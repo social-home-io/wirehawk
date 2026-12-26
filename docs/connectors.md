@@ -68,10 +68,13 @@ version may add further entries.
 `conn_feed()` gives the server what the client sent; `on_conn_output()` hands the plugin what
 the server sends, valid during the call. Back-pressure works in both directions:
 `on_conn_input_wanted()` tells the plugin to hold the client back, `conn_pause_output()`
-tells the server to wait. When the server closes the connection, `on_conn_closed()` says
-whether the client may take what it got for the whole (`reset`). The plugin calls
-`conn_close()` exactly once: when the output is on the tunnel's wire, or at any time before
-if the client is gone.
+tells the server to wait. When the server closes the connection, `on_conn_closed()` says how
+the plugin closes the channel: with `reset` 0 as a socket is closed with a FIN, after
+everything the plugin still holds for the channel; with `reset` 1 as with an RST, dropping
+what it holds. `reset` 0 does not say that the answer is complete. That is told by the
+framing of HTTP, as on a socket, where a server that gives up a response half way also
+closes without a reset in most cases. The plugin calls `conn_close()` exactly once: when the
+output is on the tunnel's wire, or at any time before if the client is gone.
 
 Holding the client back is the plugin's duty, because only the plugin knows the tunnel's flow
 control. What is under way when the peer is told still arrives, so the plugin sets a limit
@@ -84,16 +87,29 @@ one, and a paused socket hears nothing, not even a ping; a tunnel seldom wants t
 
 The address a plugin gives for a client is a claim of the tunnel. The server uses it for the
 per-client connection limit, rate limits, bans, route networks and
-`Request.remote_address`. It refuses the unspecified address and every address inside
-`trusted_proxies` or `exempt_clients` (`WH_E_ADDRESS`): a client of a tunnel is never a
-trusted proxy, and never one the limits pass over. An IPv4-mapped IPv6 address counts as its
-IPv4 address, for the refusal and for everything else. `X-Forwarded-*` headers inside a
-tunnelled request get no trust from the tunnel.
+`Request.remote_address`. It refuses (`WH_E_ADDRESS`) at least
 
-The refusal needs no setting and has none: it follows from `ServerConfig.trusted_proxies` and
-`ServerLimits.exempt_clients` as they are. Connections that the application itself adopts
-(`adopt_connection()`, `adopt_stream()`) are not affected; the application may declare any
-address for those, a trusted proxy included.
+- the unspecified address,
+- the loopback addresses, `127.0.0.0/8` and `::1`,
+- every address inside `trusted_proxies` or `exempt_clients`.
+
+A client of a tunnel is never a trusted proxy, never one the limits pass over, and never the
+machine itself: `BanList` and the network rules of many applications trust loopback without
+being told to. An IPv4-mapped IPv6 address counts as its IPv4 address, for the refusal and
+for everything else. `X-Forwarded-*` headers inside a tunnelled request get no trust from
+the tunnel. A later version may refuse more addresses, so a plugin treats `WH_E_ADDRESS` as
+"this client can not be served" whatever the address was.
+
+The refusal needs no setting and has none: the first two hold always, the third follows from
+`ServerConfig.trusted_proxies` and `ServerLimits.exempt_clients` as they are. Connections
+that the application itself adopts (`adopt_connection()`, `adopt_stream()`) are not
+affected; the application may declare any address for those, loopback and a trusted proxy
+included.
+
+One deployment needs care. If the tunnel's own server sits behind a proxy on the same
+machine and takes the proxy's address for the client's, it declares loopback for every
+client, and every one of them is refused. The tunnel's server has to learn the real address
+from its proxy (the PROXY protocol, or whatever the two speak) before it declares one.
 
 ## Limits
 
@@ -105,6 +121,12 @@ place while the plugin still passes its output on to the tunnel, so that a clien
 make a plugin hold more than the limits allow by opening connections faster than its tunnel
 takes their answers.
 
+The limit per client is as good as the tunnel's addresses. The server takes a declared
+address as it takes the address of a socket, and does not count it more strictly for being
+declared. A tunnel that declares a different address for each channel, because it does not
+know better or because its far end lies, is bound by `max_connections` alone. Set that
+limit with the tunnel in mind.
+
 The server's timeouts and its limits for requests apply as on a socket.
 `info()` tells the numbers a plugin sizes its buffers with: how many bytes one
 `on_conn_output()` or `on_tcp_read()` call hands over at most, when
@@ -113,7 +135,9 @@ The server's timeouts and its limits for requests apply as on a socket.
 ## The tunnel's socket
 
 The server connects for the plugin: `tcp_connect()` takes a name or an IP literal, a port and
-one timeout for resolving and connecting together, and returns a handle at once. The result
+one timeout for resolving and connecting together, and returns a handle at once. It refuses
+port 0 and a name that is empty, longer than 253 bytes or has a zero byte in it
+(`WH_E_INVALID`). The result
 comes with `on_tcp_connected()`: `WH_OK`, or `WH_E_RESOLVE`, `WH_E_CONNECT` (with the
 `errno`) or `WH_E_TIMEOUT`, after which the handle has ended.
 
@@ -142,8 +166,10 @@ whose task runs on the I/O thread, or is handed back as dropped if the attachmen
 The server calls the plugin back from inside a call of the plugin's in one place only:
 `conn_feed()` and `conn_pause_output(conn, 0)` may deliver output, `on_conn_input_wanted()`
 and `on_conn_closed()` of that connection before they return, and never when they are
-themselves called from one of those three functions. Everything else, including every
-callback of sockets and of timers, comes from the loop.
+themselves called from one of those three functions, for any connection of the attachment.
+Everything else, including every callback of sockets and of timers, comes from the loop.
+Two attachments know nothing of each other: a plugin that feeds a connection of one from
+inside a callback of the other is called back from in there.
 
 A plugin function never blocks and never takes the GIL: it runs on the thread that serves
 everything of the attachment. To tell Python something, it stores the event in its own
@@ -171,7 +197,8 @@ Closing the listener or stopping the server runs one sequence with one deadline:
 
 `detach()` or `release()` end an attachment from the plugin's side
 (`WH_END_DETACHED`). A stopped engine ends it with `WH_END_ENGINE_STOPPED`; that call may come
-on the thread that stops the engine, so `on_end()` never waits for another thread. The
+on the thread that stops the engine, so `on_end()` never waits for another thread. Whatever
+ends the attachment, its sockets are closed before `on_end()` is called. The
 attachment's pointer stays valid until the plugin has called `release()` and `on_end()` has
 returned. The state table in `connector.h` (section 8) has every case.
 

@@ -654,6 +654,7 @@ void case_boundary() {
     tc.size = WH_TCP_CONNECT_SIZE_1_0;
     tc.timeout_ms = 1;
     tc.host = {"h", 1};
+    tc.port = 1;
     CHECK_EQ(host->tcp_connect(q.att, &tc, &s), WH_E_INVALID);  // the four on_tcp_* are not set
     CHECK_EQ(s, wh_sock{77});
     wh_conn_open co{};

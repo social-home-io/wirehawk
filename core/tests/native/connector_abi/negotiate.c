@@ -329,6 +329,7 @@ static void refusals(const host_lib* h) {
   c.c.v1_0.timeout_ms = 1000;
   c.c.v1_0.host.data = "127.0.0.1";
   c.c.v1_0.host.size = 9;
+  c.c.v1_0.port = 9; /* whether something listens there is all the same here */
   c.c.v1_0.size = WH_TCP_CONNECT_SIZE_1_0;
 
   /* The host copied the table during attach(): changing it afterwards changes nothing. An attachment

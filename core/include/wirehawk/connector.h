@@ -175,9 +175,9 @@
  * on_conn_output(), on_conn_input_wanted() and on_conn_closed() of that same
  * connection. They do so only when they are not themselves called from
  * inside one of those three functions: the host never calls an on_conn_*
- * function from inside another one, for any connection. What would be due
- * is done later, from the loop. A plugin looks its own object up again
- * after conn_feed() and conn_pause_output().
+ * function from inside another one, for any connection of the attachment.
+ * What would be due is done later, from the loop. A plugin looks its own
+ * object up again after conn_feed() and conn_pause_output().
  *
  * Everything else comes later, from the loop, also when the result is known
  * at once: on_start, on_drain, on_end, on_timer and every on_tcp_* function
@@ -372,8 +372,11 @@
  *   sends nothing more and counts the connection as lost. In `server closed`
  *   it means: the output is on the wire or given up.
  * - on_conn_closed(reset = 0): the plugin sends what it holds for the
- *   channel, closes the channel, then conn_close(). reset = 1: it drops what
- *   it holds and resets the channel, then conn_close().
+ *   channel, closes the channel as the FIN of a socket would, then
+ *   conn_close(). reset = 1: it drops what it holds and resets the channel
+ *   as an RST would, then conn_close(). reset = 0 does not say that the
+ *   answer is whole: the framing of HTTP tells the client that, as on a
+ *   socket. A later minor version may report 1 in more cases.
  *
  *
  * 9. DECLARED ADDRESSES
@@ -382,11 +385,13 @@
  * tunnel claims the client's address to be. Nothing authenticated it. The server uses it as a
  * peer address: for the per-client connection limit, rate limits, bans,
  * route networks and the request's remote address and port. It refuses
- * (WH_E_ADDRESS) the unspecified address and every address inside the
- * server's trusted_proxies or exempt_clients: a client of a tunnel is never
- * a trusted proxy. An IPv4-mapped IPv6 address counts as the IPv4 address,
- * for these checks too. Forwarding headers inside a tunnelled request get no
- * trust from the tunnel. A plugin that cannot name the client's address must
+ * (WH_E_ADDRESS) at least the unspecified address, the loopback addresses
+ * (127.0.0.0/8 and ::1) and every address inside the server's
+ * trusted_proxies or exempt_clients: a client of a tunnel is never a trusted
+ * proxy and never the machine itself. A later version may refuse more. An
+ * IPv4-mapped IPv6 address counts as the IPv4 address, for these checks
+ * too. Forwarding headers inside a tunnelled request get no trust from the
+ * tunnel. A plugin that cannot name the client's address must
  * not invent one: it refuses the channel. wh_address has no zone; it is for
  * declared addresses only.
  */
@@ -512,9 +517,9 @@ typedef struct wh_info {
 typedef struct wh_tcp_connect {
   uint32_t size;       /* WH_TCP_CONNECT_SIZE_1_0 */
   uint32_t timeout_ms; /* for resolving and connecting together; 0 is refused */
-  wh_span host;        /* a name or an IP literal */
+  wh_span host;        /* a name or an IP literal: 1 to 253 bytes, none of them 0 */
   uint64_t user;
-  uint16_t port;
+  uint16_t port;       /* not 0 */
   uint16_t zero[3]; /* 0 */
 } wh_tcp_connect;
 #define WH_TCP_CONNECT_SIZE_1_0 40u
@@ -585,8 +590,8 @@ struct wh_connector_plugin {
   /* wanted 0: enough input waits unread, feed no more for now. wanted 1: feed again. What is fed in
    * between is kept all the same. */
   void (*on_conn_input_wanted)(void* ctx, wh_conn conn, uint64_t user, int wanted) WH_NOEXCEPT;
-  /* The server closed the connection, and all its output was handed over. reset 1: the server gave up in
-   * the middle, and the client must not take what it got for the whole. */
+  /* The server closed the connection: no on_conn_output() follows. reset 0: as the FIN of a socket.
+   * reset 1: as an RST, the client must not take what it got for the whole. Section 8. */
   void (*on_conn_closed)(void* ctx, wh_conn conn, uint64_t user, int reset) WH_NOEXCEPT;
 
 };
@@ -627,7 +632,9 @@ typedef struct wh_connector_host {
 
   /* ---- TCP client. Used by: snitun, the byte test connector. */
   /* Resolves the name without blocking and connects to one of its addresses, trying them as wirehawk's
-   * own client does. No proxy, no TLS. TCP_NODELAY is set. `*out` is a handle at once. WH_E_NOMEM. */
+   * own client does. No proxy, no TLS. TCP_NODELAY is set. `*out` is a handle at once. WH_E_NOMEM.
+   * WH_E_INVALID: no time limit, port 0, or a name that is empty, longer than 253 bytes or has a 0 in
+   * it. */
   int (*tcp_connect)(wh_att* att, const wh_tcp_connect* args, wh_sock* out) WH_NOEXCEPT;
   /* Writes all `count` pieces, in order, as one write: on_tcp_written() follows when the last byte is
    * with the kernel. One write at a time per socket: WH_E_STATE while one is in flight or before

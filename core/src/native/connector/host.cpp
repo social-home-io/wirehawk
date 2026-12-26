@@ -67,6 +67,7 @@ constexpr uint32_t kIovMax = 64;
 constexpr uint32_t kMaxSize = 4096;
 
 std::atomic<long> g_live{0};
+std::atomic<long> g_slot_misses{0};
 
 uint64_t to_ns(Clock::time_point t) noexcept {
   const auto n = std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
@@ -110,6 +111,12 @@ bool valid_name(const wh_span& name) noexcept {
   });
 }
 
+// What tcp_connect() takes for a name or an IP literal: of the length a name can have, and without
+// a 0, at which the lookup would stop reading and connect to what stands before it.
+bool valid_host(const wh_span& host) noexcept {
+  return host.data && host.size >= 1 && host.size <= 253 && !std::memchr(host.data, 0, host.size);
+}
+
 // The memory of the one task that brings the loop to an attachment (wh_att::kick): the attachment's
 // own, so that asking for it never fails. Whoever was promised an end (detach() answered WH_OK, the
 // listener closes) gets it also when no memory is left. Kept apart from the attachment, which may
@@ -120,15 +127,20 @@ bool valid_name(const wh_span& name) noexcept {
 // allocation that fails there leaves its operation destroyed twice. With the slot, and with an
 // executor of the loop's own type for that case (bound(): asio allocates for the type-erased one),
 // nothing is allocated in that place.
+//
+// `watched`: the slot is meant to serve every request (a socket's: one read and one write at a time,
+// each of a size that the build fixes). One that it does not serve is counted, for the tests: the
+// heap serves it, and the protection is gone without anything else to show it.
 struct Slot {
-  explicit Slot(unsigned char* room, size_t size) noexcept : room(room), size(size) {}
+  explicit Slot(unsigned char* room, size_t size, bool watched) noexcept : room(room), size(size), watched(watched) {}
   unsigned char* const room;
   const size_t size;
+  const bool watched;
   std::atomic<bool> taken{false};
 };
 template <size_t N>
 struct SlotOf final : Slot {
-  SlotOf() noexcept : Slot(bytes, N) {}
+  explicit SlotOf(bool watched = false) noexcept : Slot(bytes, N, watched) {}
   alignas(std::max_align_t) unsigned char bytes[N];
 };
 using Wake = SlotOf<256>;
@@ -149,6 +161,7 @@ struct SlotAllocator {
     if (n * sizeof(T) <= slot->size && alignof(T) <= alignof(std::max_align_t) &&
         !slot->taken.exchange(true, std::memory_order_acq_rel))
       return reinterpret_cast<T*>(slot->room);
+    if (slot->watched) g_slot_misses.fetch_add(1, std::memory_order_relaxed);
     return std::allocator<T>().allocate(n);  // a second one at once, or one that is larger than the slot
   }
   void deallocate(T* p, size_t n) noexcept {
@@ -264,8 +277,8 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
     std::shared_ptr<wh::Transport> t;
     std::unique_ptr<uint8_t[]> buf;
     std::vector<asio::const_buffer> wbufs;
-    conn::SlotOf<512> read_slot;
-    conn::SlotOf<2048> write_slot;
+    conn::SlotOf<512> read_slot{true};
+    conn::SlotOf<2048> write_slot{true};
   };
   // The handler of a read or write of `s`: its memory is the slot, which is part of the socket and
   // lives as long, and one that is complete at once comes from the loop like every other.
@@ -443,14 +456,12 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
     timers.clear();
     timer.reset();  // here, while the loop it belongs to exists
     waiting = rearm = false;
-    // Sockets are closed now. On the thread that stopped the engine the loop is gone, and an
-    // attempt to connect with it: the transports close when the last reference to them goes.
-    const bool loop = on_thread() && !io->stopped();
+    // Sockets are closed now, before on_end() is called (section 8). Also on the thread that stopped
+    // the engine: the I/O thread is joined, and a read that waits in the loop it left holds the
+    // socket for as long as the engine exists, which the peer must not have to wait for.
     for (auto& [id, s] : socks) {
       s->ended = true;
-      if (!loop) continue;
-      if (auto attempt = s->attempt.lock()) attempt->cancel();
-      if (s->t) s->t->close();
+      sock_close(*s);
     }
     socks.clear();
     // Connections are lost as by conn_close(), which is not done from inside a callback of
@@ -468,7 +479,7 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
   void bury() noexcept {
     const bool loop = on_thread() && !io->stopped();
     for (auto& [id, c] : buried)
-      if (loop && c->t) c->t->lost();  // a stopped loop has abandoned them itself
+      if (loop && c->t) conn_gone(*c, false);  // a stopped loop has abandoned them itself
     buried.clear();
   }
 
@@ -746,7 +757,7 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
                                            else if (t)
                                              t->close();
                                          });
-    } catch (const std::bad_alloc&) {
+    } catch (const std::exception&) {  // out of memory
       if (s) {
         s->ended = true;
         socks.erase(s->id);
@@ -908,9 +919,22 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
     const std::shared_ptr<Sock> s = std::move(it->second);
     socks.erase(it);
     s->ended = true;
-    if (auto attempt = s->attempt.lock()) attempt->cancel();
-    if (s->t) s->t->close();  // what the kernel has taken is still sent
+    sock_close(*s);  // what the kernel has taken is still sent
     return WH_OK;
+  }
+
+  // The handle has ended: the attempt to connect is given up, the socket closed. Never fails. An
+  // attempt is over once cancel() has closed what it had; what it does after that is to tell its
+  // callback from a later task, for which there may be no memory, and which the handle that has
+  // ended would not listen to.
+  void sock_close(Sock& s) noexcept {
+    if (auto attempt = s.attempt.lock()) {
+      try {
+        attempt->cancel();
+      } catch (const std::exception&) {
+      }
+    }
+    if (s.t) s.t->close();
   }
 
   // ---- byte entry
@@ -931,8 +955,11 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
     }
     // No address of a client, or one that the server trusts by its address alone (a proxy
     // whose headers it believes, a client its limits do not count): a plugin must not be able
-    // to give a connection such an address by declaring it.
-    if (address.is_unspecified() || (server->clients && server->clients->exempt(address))) return WH_E_ADDRESS;
+    // to give a connection such an address by declaring it. Loopback is refused whatever the
+    // configuration says: what decides by the address above the server (a ban list, the rules of
+    // an application) takes the machine itself for trusted, and no client of a tunnel is that.
+    if (address.is_unspecified() || address.is_loopback() || (server->clients && server->clients->exempt(address)))
+      return WH_E_ADDRESS;
     const uint64_t id = next_handle + 1;
     std::shared_ptr<Conn> c;
     wh::Adopted adopted;
@@ -996,9 +1023,30 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
     try {
       c->t->feed(data);
     } catch (const std::exception&) {  // no memory for it: the stream has a hole, the connection is over
-      if (c->server_closed) return;
-      c->broken = true;
-      wants_loop(c->id, c->listed);
+      conn_break(c);
+    }
+  }
+
+  // Something of the server had no memory in the middle of this connection's work. What state that
+  // left behind nobody knows: the loop ends the connection hard and tells the plugin of a reset.
+  void conn_break(const std::shared_ptr<Conn>& c) noexcept {
+    if (c->server_closed || c->ended) return;
+    c->broken = true;
+    wants_loop(c->id, c->listed);
+  }
+
+  // The server's side hears that the client is gone. Never fails, and not after the server's own
+  // close. `hard`: nothing is read or written for it any more, whatever waits. Without memory for
+  // the gentle way it is the hard one: what the server has pending is called with an error either way.
+  void conn_gone(Conn& c, bool hard) noexcept {
+    try {
+      c.t->lost();  // also keeps the transport from telling the plugin of the close that follows
+      if (!hard) return;
+    } catch (const std::exception&) {
+    }
+    try {
+      c.t->abort();
+    } catch (const std::exception&) {
     }
   }
 
@@ -1034,9 +1082,17 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
       c->resume = true;
       wants_loop(c->id, c->listed);
     } else {
-      c->t->pause_output(false);  // what waited may come from inside
+      conn_resume(c);  // what waited may come from inside
     }
     return WH_OK;
+  }
+
+  void conn_resume(const std::shared_ptr<Conn>& c) noexcept {
+    try {
+      c->t->pause_output(false);
+    } catch (const std::exception&) {  // no memory in what the server did with the room
+      conn_break(c);
+    }
   }
 
   int conn_close(wh_conn conn) noexcept {
@@ -1063,7 +1119,7 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
   void conn_lose(const std::shared_ptr<Conn>& c) noexcept {
     c->ended = true;
     conns.erase(c->id);
-    if (!io->stopped()) c->t->lost();
+    if (!io->stopped()) conn_gone(*c, false);
   }
 
   void conn_work(std::shared_ptr<Conn> c) noexcept {
@@ -1076,14 +1132,14 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
       if (c->ended || stopped.load(std::memory_order_relaxed)) return;
     }
     if (c->broken && !c->server_closed) {
-      c->t->lost();
+      conn_gone(*c, true);
       c->server_closed = true;
       c->pending.clear();
       conn_call(*c, [&] { plugin.on_conn_closed(ctx, c->id, c->user, 1); });
       if (c->ended || stopped.load(std::memory_order_relaxed)) return;
     }
     if (c->lose) return conn_lose(c);
-    if (std::exchange(c->resume, false) && !c->server_closed) c->t->pause_output(false);
+    if (std::exchange(c->resume, false) && !c->server_closed) conn_resume(c);
   }
 };
 
@@ -1263,7 +1319,7 @@ int host_tcp_connect(wh_att* att, const wh_tcp_connect* args, wh_sock* out) noex
   if (!out) return WH_E_INVALID;
   if (int e = check_args(args, WH_TCP_CONNECT_SIZE_1_0)) return e;
   if (args->zero[0] || args->zero[1] || args->zero[2]) return WH_E_UNSUPPORTED;
-  if (!args->timeout_ms || !args->host.data || !args->host.size) return WH_E_INVALID;
+  if (!args->timeout_ms || !args->port || !valid_host(args->host)) return WH_E_INVALID;
   const auto& p = att->plugin;
   if (!p.on_tcp_connected || !p.on_tcp_read || !p.on_tcp_written || !p.on_tcp_closed) return WH_E_INVALID;
   return att->tcp_connect(args, out);
@@ -1424,6 +1480,8 @@ std::unique_ptr<Listener> make_listener(const std::shared_ptr<ServerCore>& core,
 }
 
 long live_attachments() noexcept { return g_live.load(std::memory_order_relaxed); }
+
+long slot_misses() noexcept { return g_slot_misses.load(std::memory_order_relaxed); }
 
 int minor_of(const wh_att* att) noexcept { return att->minor; }
 

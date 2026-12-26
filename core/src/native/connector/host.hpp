@@ -42,6 +42,9 @@ std::unique_ptr<Listener> make_listener(const std::shared_ptr<ServerCore>& core,
 // The wh_att objects that exist: each from its attach() until release() and
 // the end of on_end(). For tests and for what watches a process for leaks.
 long live_attachments() noexcept;
+// How often a socket's read or write did not get its memory from the socket's own slot (taken, or
+// too small for what asio asked for) and took it from the heap instead. Always 0: for tests.
+long slot_misses() noexcept;
 // The version that applies to `att`.
 int minor_of(const wh_att* att) noexcept;
 
