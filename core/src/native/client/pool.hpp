@@ -132,7 +132,9 @@ struct Submission {
 
   Submission(ClientRequest r, ResponseCb c, RequestHandlePtr h)
       : req(std::move(r)), cb(std::move(c)), handle(std::move(h)) {}
-  ~Submission() { fail(Error::make(ErrorKind::cancelled, "request abandoned")); }
+  ~Submission() {
+    if (cb) fail(Error::make(ErrorKind::cancelled, "request abandoned"));  // (the text needs memory)
+  }
   Submission(const Submission&) = delete;
   Submission& operator=(const Submission&) = delete;
   // Does nothing once the callback was taken.
