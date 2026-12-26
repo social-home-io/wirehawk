@@ -181,6 +181,7 @@ struct World {
   std::uint64_t sock = 0;       // the open socket, or 0
   std::size_t sockets = 0;      // tcp_connect() calls
   std::size_t sock_closes = 0;  // tcp_close() calls
+  std::size_t writes = 0;       // tcp_writev() calls
   bool draining = false;
   std::atomic<int> ends{0}, end_reason{0}, dropped{0}, wrong_thread{0}, broken_rule{0};
 
@@ -560,6 +561,7 @@ inline int host_tcp_writev(wh_att* handle, wh_sock sock, const wh_iovec* iov, st
   if (sock != world.sock || sock == 0) return WH_E_STALE;
   if (world.write_in_flight || !world.sock_connected) return WH_E_STATE;
   world.write_in_flight = true;
+  ++world.writes;
   world.flight.assign(iov, iov + count);  // the pieces, not the array, stay the plugin's
   if (!world.hold_writes) {
     world.defer([&world, sock] {

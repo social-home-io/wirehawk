@@ -24,7 +24,7 @@ from ipaddress import ip_network
 from typing import Any
 
 import pytest
-from snitun_testing import BIG, DEADLINE, Reference, Rig, caller, wait_until
+from snitun_testing import BIG, CALLER_V4, CALLER_V6, DEADLINE, Reference, Rig, caller, wait_until
 from wirehawk.plugins.snitun import (
     AccessList,
     AccessListAction,
@@ -67,6 +67,20 @@ def tunnel(rig: Rig, reference: Reference, version: int, **config: Any) -> tuple
     return connector, hostname
 
 
+def test_a_tunnel_that_is_up(rig: Callable[..., Rig], shared_reference: Reference) -> None:
+    server = rig()
+    connector, hostname = tunnel(server, shared_reference, 1)
+    with pytest.raises(RuntimeError, match="connected already: disconnect"):
+        server.call(connector, "connect", shared_reference.credentials(hostname, 1))
+    for timeout in (0, 0.05):
+        with pytest.raises(TimeoutError):
+            server.call(connector, "wait_disconnected", timeout)
+    assert connector.connected
+    get(Caller(caller(server.pki, shared_reference, hostname)))  # and it still carries callers
+    server.call(connector, "disconnect")
+    assert server.call(connector, "wait_disconnected", 0) is SniTunDisconnectReason.STOPPED
+
+
 def refused(pki: Any, reference: Reference, hostname: str, **kwargs: Any) -> bool:
     """The tunnel does not take this caller: the connection ends before TLS is through."""
     try:
@@ -93,7 +107,7 @@ def test_requests_through_the_tunnel(
         hostname,
         "http/1.1",
     )
-    assert (seen["remote"], seen["client_ip"]) == (["127.0.0.1", 0], "127.0.0.1")
+    assert (seen["remote"], seen["client_ip"]) == ([CALLER_V4, 0], CALLER_V4)
     # The connection stays open for the next request, and large bodies cross whole in both directions.
     assert get(conn, "/big") == BIG
     conn.request("POST", "/echo", body=BIG[:MIB])
@@ -113,12 +127,12 @@ def test_requests_through_the_tunnel(
 def test_ipv6_callers(rig: Callable[..., Rig], shared_reference: Reference) -> None:
     """Version 2 carries an IPv6 address; before it the tunnel has none to declare, and the caller is refused."""
     if shared_reference.sni_port_v6 is None:
-        pytest.skip("no IPv6 loopback")
+        pytest.skip("this machine has no IPv6 address besides loopback")
     server = rig()
     connector, hostname = tunnel(server, shared_reference, 2)
     conn = Caller(caller(server.pki, shared_reference, hostname, v6=True))
     seen = get(conn)
-    assert (seen["remote"], seen["client_ip"]) == (["::1", 0], "::1")
+    assert (seen["remote"], seen["client_ip"]) == ([CALLER_V6, 0], CALLER_V6)
     conn.close()
     server.call(connector, "disconnect")
 
@@ -126,7 +140,7 @@ def test_ipv6_callers(rig: Callable[..., Rig], shared_reference: Reference) -> N
     assert refused(server.pki, shared_reference, hostname, v6=True)
     assert wait_until(lambda: older.stats.refused_access == 1)
     # The tunnel is not harmed: the next caller, with an address, is served.
-    assert get(Caller(caller(server.pki, shared_reference, hostname)))["client_ip"] == "127.0.0.1"
+    assert get(Caller(caller(server.pki, shared_reference, hostname)))["client_ip"] == CALLER_V4
     assert older.stats.channels_opened == 1
 
 
@@ -241,7 +255,7 @@ def test_100_callers_at_once(rig: Callable[..., Rig], shared_reference: Referenc
         thread.start()
     for thread in threads:
         thread.join(45)
-    assert results == ["127.0.0.1"] * count
+    assert results == [CALLER_V4] * count
     assert connector.stats.channels_opened == count
     assert wait_until(lambda: connector.stats.channels_open == 0)
     assert connector.connected
@@ -261,7 +275,7 @@ def test_slow_callers_do_not_hold_the_others(
     # While none of them reads, another caller is served at once, many times.
     quick = Caller(caller(server.pki, shared_reference, hostname))
     for _ in range(50):
-        assert get(quick)["client_ip"] == "127.0.0.1"
+        assert get(quick)["client_ip"] == CALLER_V4
     assert connector.stats.channels_open == 7
     for sock in slow:
         conn = Caller(sock)
@@ -287,7 +301,7 @@ def test_slow_handlers_do_not_hold_the_others(
     assert server.entered.wait(DEADLINE)
     quick = Caller(caller(server.pki, shared_reference, hostname))
     for _ in range(20):
-        assert get(quick)["client_ip"] == "127.0.0.1"
+        assert get(quick)["client_ip"] == CALLER_V4
     server.release.set()
     for conn in waiting:
         response = conn.getresponse()
@@ -303,7 +317,7 @@ def test_the_snitun_server_goes_away(rig: Callable[..., Rig], own_reference: Ref
     server = rig()
     connector, hostname = tunnel(server, own_reference, 1)
     conn = Caller(caller(server.pki, own_reference, hostname))
-    assert get(conn)["client_ip"] == "127.0.0.1"
+    assert get(conn)["client_ip"] == CALLER_V4
     waiting = server.begin(connector, "wait_disconnected")
     own_reference.stop()
     # The connector reports it and does not reconnect: that is the application's decision.
@@ -342,7 +356,7 @@ def test_disconnect_cuts_open_requests(rig: Callable[..., Rig], shared_reference
     # The same connector connects again, with new credentials for the same name.
     server.release.set()
     server.call(connector, "connect", shared_reference.credentials(hostname, version))
-    assert get(Caller(caller(server.pki, shared_reference, hostname)))["client_ip"] == "127.0.0.1"
+    assert get(Caller(caller(server.pki, shared_reference, hostname)))["client_ip"] == CALLER_V4
     assert connector.stats.channels_opened == 2
 
 
@@ -353,7 +367,7 @@ def test_stopping_the_listener_lets_requests_finish(
     server = rig()
     connector, hostname = tunnel(server, shared_reference, version)
     idle = Caller(caller(server.pki, shared_reference, hostname))
-    assert get(idle)["client_ip"] == "127.0.0.1"
+    assert get(idle)["client_ip"] == CALLER_V4
     busy = Caller(caller(server.pki, shared_reference, hostname))
     busy.request("GET", "/slow")
     assert server.entered.wait(DEADLINE)
@@ -401,7 +415,7 @@ def test_stopping_the_server_ends_the_tunnel(
 ) -> None:
     server = rig()
     connector, hostname = tunnel(server, shared_reference, version)
-    assert get(Caller(caller(server.pki, shared_reference, hostname)))["client_ip"] == "127.0.0.1"
+    assert get(Caller(caller(server.pki, shared_reference, hostname)))["client_ip"] == CALLER_V4
     server.stop_server()
     assert server.call(connector, "wait_disconnected", 5) is SniTunDisconnectReason.LISTENER_CLOSED
     assert connector.closed
@@ -472,7 +486,7 @@ def test_a_wrong_key_gets_no_tunnel(rig: Callable[..., Rig], shared_reference: R
 @pytest.mark.parametrize("version", VERSIONS)
 def test_access_list(rig: Callable[..., Rig], shared_reference: Reference, version: int) -> None:
     elsewhere = (ip_network("198.51.100.0/24"), ip_network("2001:db8::/32"))
-    here = (ip_network("127.0.0.0/8"),)
+    here = (ip_network(f"{CALLER_V4}/32"),)
     server = rig()
     connector, hostname = tunnel(server, shared_reference, version, access_list=AccessList(networks=elsewhere))
     assert connector.access_list == AccessList(action=AccessListAction.ALLOW, networks=elsewhere)
@@ -487,10 +501,10 @@ def test_access_list(rig: Callable[..., Rig], shared_reference: Reference, versi
     connector.set_access_list(AccessList(networks=(*elsewhere, *here)))
     assert wait_until(admitted)
     kept = Caller(caller(server.pki, shared_reference, hostname))
-    assert get(kept)["client_ip"] == "127.0.0.1"
+    assert get(kept)["client_ip"] == CALLER_V4
     connector.set_access_list(AccessList(action=AccessListAction.BLOCK, networks=here))
     assert wait_until(lambda: not admitted())
-    assert get(kept)["client_ip"] == "127.0.0.1"
+    assert get(kept)["client_ip"] == CALLER_V4
     connector.set_access_list(AccessList(action=AccessListAction.BLOCK, networks=elsewhere))
     assert wait_until(admitted)
     connector.set_access_list(AccessList())  # nobody
@@ -515,28 +529,28 @@ def test_the_servers_limits_count_callers_by_their_address(
     connector, hostname = tunnel(server, shared_reference, version)
     held = [Caller(caller(server.pki, shared_reference, hostname)) for _ in range(2)]
     for conn in held:
-        assert get(conn)["client_ip"] == "127.0.0.1"
-    # Both come from 127.0.0.1 as far as the server knows, so the third does not get in ...
+        assert get(conn)["client_ip"] == CALLER_V4
+    # Both come from one address as far as the server knows, so the third does not get in ...
     assert refused(server.pki, shared_reference, hostname)
     assert wait_until(lambda: connector.stats.refused_limit == 1)
     assert connector.stats.channels_open == 2
     # ... until one of them leaves.
     held.pop().close()
     assert wait_until(lambda: not refused(server.pki, shared_reference, hostname))
-    assert get(held[0])["client_ip"] == "127.0.0.1"
+    assert get(held[0])["client_ip"] == CALLER_V4
     assert connector.connected
 
 
 def test_a_caller_is_never_a_trusted_proxy(rig: Callable[..., Rig], shared_reference: Reference) -> None:
     """An address inside ``trusted_proxies`` or ``exempt_clients`` is refused: the tunnel only claims it."""
-    server = rig(trusted_proxies=("127.0.0.0/8",))
+    server = rig(trusted_proxies=(f"{CALLER_V4}/32",))
     connector, hostname = tunnel(server, shared_reference, 1)
     assert refused(server.pki, shared_reference, hostname)
     assert wait_until(lambda: connector.stats.refused_address == 1)
     assert (connector.stats.channels_opened, connector.stats.channels_open) == (0, 0)
     assert connector.connected
 
-    exempt = rig(limits=ServerLimits(exempt_clients=("127.0.0.1",)))
+    exempt = rig(limits=ServerLimits(exempt_clients=(CALLER_V4,)))
     connector, hostname = tunnel(exempt, shared_reference, 2)
     assert refused(exempt.pki, shared_reference, hostname)
     assert wait_until(lambda: connector.stats.refused_address == 1)

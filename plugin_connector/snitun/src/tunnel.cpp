@@ -315,6 +315,25 @@ class Tunnel final : private snitun::SessionEvents {
     if (dead_) reap();
   }
 
+  // What the server hands over for a caller comes in several calls, one after the other: a response is
+  // its head and then its body. While a write is in flight they collect anyway; when none is, the
+  // write waits for the task below, which runs when those calls are through, so that they share one
+  // write and the server at the other end reads one piece.
+  void pump_soon() {
+    if (writing_ || !live()) return pump();
+    if (soon_) return;
+    // Rule: fn(arg, WH_POST_RUN) comes on this thread while the attachment lives, which is as long as
+    // this object does; a dropped task frees its argument and nothing else, and this one has none.
+    if (host_->post(att_, &Tunnel::soon, this) != WH_OK) return pump();
+    soon_ = true;
+  }
+  static void soon(void* arg, int run) noexcept {
+    if (run != WH_POST_RUN) return;
+    Tunnel& t = *static_cast<Tunnel*>(arg);
+    t.soon_ = false;
+    t.pump();
+  }
+
   // Rule: conn_pause_output(conn, 0) may call on_conn_output(), on_conn_input_wanted() and
   // on_conn_closed() of that connection before it returns. They call the session, so this runs
   // outside every session call; the depth is held so that they do not come back here.
@@ -565,7 +584,7 @@ class Tunnel final : private snitun::SessionEvents {
       // on_writable(false), which pauses the connection from inside this call.
       t.session_->write(unpack(user), {reinterpret_cast<const std::byte*>(data), size});
     }
-    t.pump();
+    t.pump_soon();
   }
 
   static void plugin_conn_input_wanted(void* ctx, wh_conn conn, std::uint64_t user, int wanted) noexcept {
@@ -578,7 +597,7 @@ class Tunnel final : private snitun::SessionEvents {
       // and closes that channel alone when its budget is overrun. conn_feed() takes the bytes meanwhile.
       t.session_->want_data(unpack(user), wanted != 0);
     }
-    t.pump();
+    t.pump_soon();
   }
 
   static void plugin_conn_closed(void* ctx, wh_conn conn, std::uint64_t user, int reset) noexcept {
@@ -602,7 +621,7 @@ class Tunnel final : private snitun::SessionEvents {
         t.session_->close(unpack(user), drain, t.now());
       }
     }
-    t.pump();
+    t.pump_soon();
   }
 
   const wh_connector_host* host_;
@@ -619,6 +638,7 @@ class Tunnel final : private snitun::SessionEvents {
   std::uint64_t deadline_ns_ = 0;
   wh_sock sock_ = 0;
   bool writing_ = false;
+  bool soon_ = false;  // the task of pump_soon() is on its way
   bool established_ = false;
   bool dead_ = false;  // the session called on_end(); reap() is due
   std::error_code end_code_;

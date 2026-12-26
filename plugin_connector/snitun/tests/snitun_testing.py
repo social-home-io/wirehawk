@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import importlib.util
+import ipaddress
 import json
 import os
 import socket
@@ -138,6 +139,27 @@ def make_pki(directory: Path) -> PKI:
 # ---- the reference server
 
 
+def _own_address(family: socket.AddressFamily, towards: str) -> str | None:
+    """An address of this machine that is not loopback: the one it would send from. Nothing is sent."""
+    try:
+        with socket.socket(family, socket.SOCK_DGRAM) as probe:
+            probe.connect((towards, 9))
+            address = str(probe.getsockname()[0])
+        if ipaddress.ip_address(address).is_loopback or ipaddress.ip_address(address).is_link_local:
+            return None
+        with socket.socket(family, socket.SOCK_STREAM) as bound:
+            bound.bind((address, 0))
+    except (OSError, ValueError):
+        return None
+    return address
+
+
+#: Where callers connect to the SniTun server, and so the address they have for it and for wirehawk. A
+#: caller from loopback is one the server refuses from a tunnel: its rules trust loopback.
+CALLER_V4 = _own_address(socket.AF_INET, "192.0.2.1") or ""
+CALLER_V6 = _own_address(socket.AF_INET6, "2001:db8::1")
+
+
 class Reference:
     """The reference SniTun server in a process of its own."""
 
@@ -145,6 +167,9 @@ class Reference:
         self.fernet_key = Fernet.generate_key()
         # "=": a key may begin with "-". The process ends when its standard input closes.
         command = [sys.executable, str(HERE / "snitun_reference_server.py"), f"--fernet-key={self.fernet_key.decode()}"]
+        command.append(f"--caller-v4={CALLER_V4}")
+        if CALLER_V6:
+            command.append(f"--caller-v6={CALLER_V6}")
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         assert self.process.stdout is not None
         line = self.process.stdout.readline()
@@ -153,6 +178,7 @@ class Reference:
         self.peer_port: int = ports["peer_port"]
         self.sni_port: int = ports["sni_port"]
         self.sni_port_v6: int | None = ports["sni_port_v6"]
+        self.sni_port_loopback: int = ports["sni_port_loopback"]
         self._names = 0
 
     def hostname(self) -> str:
@@ -189,10 +215,15 @@ class Reference:
 
 
 def reference_available() -> bool:
-    if importlib.util.find_spec("snitun") is not None:
+    missing = None
+    if importlib.util.find_spec("snitun") is None:
+        missing = "the reference SniTun server is not installed (plugin_connector/snitun/tests/requirements.txt)"
+    elif not CALLER_V4:
+        missing = "this machine has no IPv4 address besides loopback for the callers to come from"
+    if missing is None:
         return True
     if os.environ.get("WH_SNITUN_REFERENCE_REQUIRED") == "1":
-        pytest.fail("the reference SniTun server is not installed (plugin_connector/snitun/tests/requirements.txt)")
+        pytest.fail(missing)
     return False
 
 
@@ -404,10 +435,18 @@ def caller(
     *,
     alpn: tuple[str, ...] = ("http/1.1",),
     v6: bool = False,
+    loopback: bool = False,
     timeout: float = DEADLINE,
 ) -> ssl.SSLSocket:
-    """A TLS connection to the SniTun server for the tunnel ``hostname``: wirehawk ends the TLS."""
-    address = ("::1", reference.sni_port_v6) if v6 else ("127.0.0.1", reference.sni_port)
+    """A TLS connection to the SniTun server for the tunnel ``hostname``: wirehawk ends the TLS.
+
+    It comes from ``CALLER_V4``, or ``CALLER_V6`` with ``v6``, or 127.0.0.1 with ``loopback``.
+    """
+    address: tuple[str | None, int | None] = (CALLER_V4, reference.sni_port)
+    if v6:
+        address = (CALLER_V6, reference.sni_port_v6)
+    elif loopback:
+        address = ("127.0.0.1", reference.sni_port_loopback)
     raw = socket.create_connection(address, timeout=timeout)
     try:
         return pki.client_context(alpn).wrap_socket(raw, server_hostname=hostname)

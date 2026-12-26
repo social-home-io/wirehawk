@@ -75,8 +75,12 @@ class SniTunConfig:
     access_list: AccessList | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.host, str) or not self.host or len(self.host) > 253:
-            raise ValueError("SniTunConfig.host must be a name or an IP address of 1 to 253 characters")
+        host = self.host
+        if not isinstance(host, str) or not 1 <= len(host) <= 253 or not host.isascii() or not host.isprintable():
+            raise ValueError(
+                "SniTunConfig.host must be a name or an IP address of 1 to 253 printable ASCII characters "
+                "(an internationalized name in its xn-- form)"
+            )
         if isinstance(self.port, bool) or not isinstance(self.port, int) or not 1 <= self.port <= 65535:
             raise ValueError("SniTunConfig.port must be between 1 and 65535")
         timeout = self.connect_timeout
@@ -131,7 +135,7 @@ class SniTunStats:
     refused_access: int
     #: Refused by the server's limits (``ServerLimits.max_connections``, ``max_connections_per_client``).
     refused_limit: int
-    #: Refused because the caller's address is inside ``trusted_proxies`` or ``exempt_clients``.
+    #: Refused because the caller's address is inside ``trusted_proxies`` or ``exempt_clients``, or is loopback.
     refused_address: int
     #: Refused because the listener was closing.
     refused_closing: int

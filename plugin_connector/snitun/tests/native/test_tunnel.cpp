@@ -223,6 +223,43 @@ void many_channels_reuse_their_slots() {
   CHECK_EQ(rig.counter(Counters::channels_open), 0);
 }
 
+void a_response_is_one_write() {
+  Rig rig;
+  CHECK(rig.up(1));
+  const std::string id = id_of(1);
+  const std::string other = id_of(2);
+  const std::uint64_t conn = rig.open(id, 1);
+  const std::uint64_t second = rig.open(other, 1);
+  std::size_t before = 0;
+  rig.world.run([&] {
+    before = rig.world.writes;
+    // As the server hands a response over: its head, then its body; and another caller's response in
+    // the same turn of the loop.
+    rig.world.conn_send(conn, "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\n");
+    rig.world.conn_send(conn, "body");
+    rig.world.conn_send(second, "more");
+    CHECK_EQ(rig.world.writes, before);  // not from inside the calls
+  });
+  CHECK(rig.world.until([&] { return rig.world.peer.data[other] == "more"; }));
+  rig.world.run([] {});
+  rig.world.run([&] {
+    CHECK_EQ(rig.world.writes, before + 1);
+    CHECK(rig.world.peer.data[id] == "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nbody");
+    // The end of a connection and what was written just before it leave together as well; the
+    // session sends the channel's Close when that data is on the wire, in a write of its own.
+    before = rig.world.writes;
+    rig.world.conn_send(second, "last");
+    rig.world.conn_closed(second, 0);
+    CHECK_EQ(rig.world.writes, before);
+  });
+  CHECK(rig.world.until([&] { return rig.world.conns.count(second) == 0; }));
+  rig.world.run([&] {
+    CHECK_EQ(rig.world.writes, before + 2);
+    CHECK(rig.world.peer.data[other] == "morelast");
+    CHECK_EQ(rig.world.peer.count(testhost::type_close, other), 1);
+  });
+}
+
 void a_handler_that_finishes_has_its_output_sent_first() {
   Rig rig;
   CHECK(rig.up(1));
@@ -698,6 +735,7 @@ const Test tests[] = {
     {"requests_on_every_version", requests_on_every_version},
     {"an_ipv6_caller", an_ipv6_caller},
     {"many_channels_reuse_their_slots", many_channels_reuse_their_slots},
+    {"a_response_is_one_write", a_response_is_one_write},
     {"a_handler_that_finishes_has_its_output_sent_first", a_handler_that_finishes_has_its_output_sent_first},
     {"a_reset_connection_is_closed_at_once", a_reset_connection_is_closed_at_once},
     {"a_slow_tunnel_pauses_the_handler", a_slow_tunnel_pauses_the_handler},

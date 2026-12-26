@@ -32,6 +32,7 @@ from wirehawk.plugins.snitun import (
     SniTunDisconnectReason,
     SniTunStats,
     SyncSniTunConnector,
+    _connector,
 )
 from wirehawk.web.listener import IP_LISTENER
 
@@ -75,6 +76,8 @@ def test_configuration_is_checked() -> None:
         {"host": ""},
         {"host": "x" * 254},
         {"host": b"tunnel.example"},
+        {"host": "tunnel\0.example"},
+        {"host": "t\u00fcnnel.example"},
         {"host": "h", "port": 0},
         {"host": "h", "port": 65536},
         {"host": "h", "port": True},
@@ -312,6 +315,59 @@ def test_cancelling_connect_ends_the_attempt(rig: Callable[..., Rig], mute: sock
         server.call(
             server.connector(host="127.0.0.1", port=mute.getsockname()[1], connect_timeout=0.1), "connect", CREDENTIALS
         )
+
+
+def test_an_exception_in_a_blocking_connect_ends_the_attempt(
+    rig: Callable[..., Rig], mute: socket.socket, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What Ctrl-C does to a blocking ``connect()``: the attempt does not go on behind the caller's back."""
+    server = rig()
+    connector = server.connector(host="127.0.0.1", port=mute.getsockname()[1])
+    if not isinstance(connector, SyncSniTunConnector):
+        pytest.skip("an awaited connect() is cancelled: test_cancelling_connect_ends_the_attempt")
+
+    class Interrupt(BaseException):
+        pass
+
+    def interrupted(*args: object) -> None:
+        raise Interrupt
+
+    native = _connector._native
+    with monkeypatch.context() as patch:
+        patch.setattr(native, "wait", interrupted)
+        with pytest.raises(Interrupt):
+            connector.connect(CREDENTIALS)
+    assert wait_until(lambda: "idle" in repr(connector))
+    pending = server.begin(connector, "connect", CREDENTIALS)  # the attempt is over: a new one may start
+    assert wait_until(lambda: "connecting" in repr(connector))
+    connector.disconnect()
+    with pytest.raises(SniTunConnectError):
+        pending()
+
+
+def test_no_memory_is_a_memory_error(
+    rig: Callable[..., Rig], mute: socket.socket, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = rig()
+    connector = server.connector(host="127.0.0.1", port=mute.getsockname()[1])
+    native = _connector._native
+    with monkeypatch.context() as patch:
+        patch.setattr(native, "set_access_list", lambda *args: native.NO_MEMORY)
+        patch.setattr(native, "connect", lambda *args: native.NO_MEMORY)
+        with pytest.raises(MemoryError):
+            connector.set_access_list(AccessList())
+        assert connector.access_list is None
+        with pytest.raises(MemoryError):
+            server.call(connector, "connect", CREDENTIALS)
+    pending = server.begin(connector, "connect", CREDENTIALS)  # neither left anything behind
+    assert wait_until(lambda: "connecting" in repr(connector))
+    with monkeypatch.context() as patch:
+        patch.setattr(native, "disconnect", lambda *args: native.NO_MEMORY)
+        with pytest.raises(MemoryError):
+            server.call(connector, "disconnect")
+    server.call(connector, "disconnect")
+    with pytest.raises(SniTunConnectError):
+        pending()
 
 
 def test_an_async_connector_belongs_to_one_loop(rig: Callable[..., Rig]) -> None:
