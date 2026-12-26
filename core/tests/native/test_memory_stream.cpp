@@ -1674,6 +1674,111 @@ void test_small_parts_are_joined() {
   }
 }
 
+// The peer calls from inside output(), and its turn comes in a task of the loop: one that could
+// not be posted for want of memory is posted by the next call, and one that has no memory when it
+// runs ends the transport, as the peer's own call would have, and takes nothing out of the loop.
+void test_a_call_from_inside_output_without_memory() {
+  constexpr size_t kChunk = MemoryTransport::kOutputChunk;
+  struct Inside final : MemoryTransport::Peer {
+    std::function<void(int)> inside;  // with the number of the output() call
+    int outputs = 0, ends = 0;
+    bool was_reset = false;
+    void output(std::string_view) override {
+      const int n = ++outputs;
+      if (inside) inside(n);
+    }
+    void input_wanted(bool) override {}
+    void closed(bool reset) override {
+      ++ends;
+      was_reset = reset;
+    }
+    void abandoned() override {}
+  };
+  auto engine = Engine::create(1);
+  IoThread& loop = engine->add_manual([] {});
+  struct Made {
+    std::shared_ptr<MemoryTransport> t;
+    Inside* peer;
+  };
+  auto make = [&] {
+    auto peer = std::make_unique<Inside>();
+    Inside* p = peer.get();
+    auto t = std::make_shared<MemoryTransport>(loop, kPeer, nullptr, std::move(peer));
+    CHECK(t->watch_loop());
+    return Made{std::move(t), p};
+  };
+  const std::vector<asio::const_buffer> two{asio::buffer(kBig.data(), kChunk), asio::buffer(kBig.data(), kChunk)};
+  {  // No memory to post the task: the bytes stay, and the next call from inside posts it.
+    auto [t, peer] = make();
+    std::string got(16, '\0');
+    size_t read = 0;
+    int reads = 0, written = 0, thrown = 0;
+    peer->inside = [&, t = t.get()](int n) {
+      if (n == 1) {
+        t_fail_in = 1;
+        t_fail_stays = true;
+        try {
+          t->feed("ab");
+        } catch (const std::bad_alloc&) {
+          ++thrown;
+        }
+        t_fail_in = 0;
+        t_fail_stays = false;
+      } else {
+        t->feed("cd");
+      }
+    };
+    CHECK(loop.enter());
+    t->read_some(asio::buffer(got), [&](const asio::error_code& ec, size_t n) {
+      CHECK(!ec);
+      read = n;
+      ++reads;
+    });
+    t->write(two, [&](const asio::error_code& ec, size_t) {
+      CHECK(!ec);
+      ++written;
+    });
+    for (int i = 0; i < 4; ++i) loop.pump();
+    CHECK_EQ(peer->outputs, 2);
+    CHECK_EQ(thrown, 1);
+    CHECK_EQ(written, 1);
+    CHECK_EQ(reads, 1);
+    CHECK(got.substr(0, read) == "abcd");
+    t->close();
+    loop.pump();
+    loop.leave();
+  }
+  {  // No memory when the task runs, in the read that it completes: the transport ends as reset.
+    auto [t, peer] = make();
+    std::string got(16, '\0');
+    int reads = 0, written = 0;
+    peer->inside = [&, t = t.get()](int n) {
+      if (n == 1) t->feed("ab");
+    };
+    CHECK(loop.enter());
+    t->read_some(asio::buffer(got), [&](const asio::error_code&, size_t) {
+      ++reads;
+      throw std::bad_alloc();  // the connection has no memory for what came
+    });
+    t->write(two, [&](const asio::error_code&, size_t) { ++written; });
+    bool thrown = false;
+    try {
+      for (int i = 0; i < 4; ++i) loop.pump();
+    } catch (const std::exception&) {
+      thrown = true;
+    }
+    for (int i = 0; i < 4; ++i) loop.pump();
+    CHECK(!thrown);
+    CHECK_EQ(reads, 1);
+    CHECK_EQ(written, 1);
+    CHECK_EQ(peer->ends, 1);
+    CHECK(peer->was_reset);
+    t->close();
+    loop.pump();
+    loop.leave();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1726,6 +1831,8 @@ int main() {
   test_a_loop_that_nobody_serves();
   std::fprintf(stderr, "[small parts of a plaintext write are joined]\n");
   test_small_parts_are_joined();
+  std::fprintf(stderr, "[a call from inside output() without memory]\n");
+  test_a_call_from_inside_output_without_memory();
   std::fprintf(stderr, "[engine dropped with a manual loop]\n");
   test_engine_dropped();
   std::fprintf(stderr, "[a manual loop is retired]\n");

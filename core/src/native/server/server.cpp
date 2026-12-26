@@ -344,35 +344,9 @@ void ServerCore::settle(uint32_t which, Ended& ended, bool every) {
 }
 
 void ServerCore::finish(Ended& ended) noexcept {
-  // A timer is its thread's: cancelled there, or gone with a stopped one. Without memory to tell
-  // its thread it stays as it is: it does nothing when it is due, and must not be destroyed here,
-  // where its thread may be using it.
-  std::unique_ptr<Timers> stale;
-  for (Drain* d = ended.first.get(); d; d = d->next.get()) {
-    if (!d->timers) continue;
-    bool kept = false;
-    for (size_t i = 0; i < d->timers->list.size(); ++i) {
-      auto& timer = d->timers->list[i];
-      if (!timer) continue;
-      try {
-        engine->at(i).try_submit([timer] { timer->cancel(); });
-        timer.reset();
-      } catch (...) {
-        kept = true;
-      }
-    }
-    if (kept) {
-      d->timers->next = std::move(stale);
-      stale = std::move(d->timers);
-    }
-  }
-  if (stale) {
-    std::lock_guard lk(mu_);
-    Timers* last = stale.get();
-    while (last->next) last = last->next.get();
-    last->next = std::move(stale_);
-    stale_ = std::move(stale);
-  }
+  // The deadlines are cancelled with the drains, by destroying their timers, here and not on their
+  // threads: that asks for no memory, and nobody else has them (arm() and force() hold their own
+  // while they use one).
   // Last: what a waiter wakes up may destroy the server, and this with it.
   auto tell = [](std::function<void()>& done) noexcept {
     try {
@@ -383,11 +357,6 @@ void ServerCore::finish(Ended& ended) noexcept {
   if (ended.now) tell(ended.now);
   for (Drain* d = ended.first.get(); d; d = d->next.get())
     for (auto& done : d->waiters) tell(done);
-}
-
-void ServerCore::force_owners(Group& group, Owners& owners) {
-  for (auto& [key, held] : group.pending)
-    if (held.owner && !std::exchange(held.forced, true)) owners.push_back(held.owner);
 }
 
 void ServerCore::park() {
@@ -442,67 +411,95 @@ bool ServerCore::drain(uint32_t listener, Clock::time_point deadline, std::funct
   std::vector<std::shared_ptr<Transport>> sniffing;
   Owners owners;
   Ended ended;
-  bool begun = false, timed = false;
+  bool begun = false;
   {
     std::lock_guard lk(mu_);
-    // Begins the drain of `group`, or joins the one that runs. What waits without a request is closed
-    // when it begins, and the owners hear of it, and again of a deadline that is sooner.
-    auto join = [&](Group& group, bool& began, bool& sooner) {
-      began = sooner = false;
-      if (!group.drain) {
-        auto drain = std::make_unique<Drain>();  // whole, or not begun
-        drain->deadline = deadline;
-        drain->timers = std::make_unique<Timers>();
-        drain->timers->list.resize(engine->size());
-        group.drain = std::move(drain);
-        for (auto& [key, held] : group.pending)
-          if (auto t = held.transport.lock()) sniffing.push_back(std::move(t));
-        began = sooner = true;
-      } else if (deadline < group.drain->deadline && !group.drain->forced) {
-        group.drain->deadline = deadline;
-        sooner = true;
-      }
-      if (!sooner) return;
-      for (auto& [key, held] : group.pending)
-        if (held.owner && !held.forced) owners.push_back(held.owner);  // not one that heard it is over
-    };
     Group* g = find(listener);
     if (listener ? !g || (kind && g->kind != *kind) : stop_done_) {
       ended.now = std::move(done);
     } else {
-      if (!listener) draining.store(true);
-      join(*g, begun, timed);
-      if (done) g->drain->waiters.push_back(std::move(done));
+      // First all that can fail, and nothing that the call would have to take back: the drains
+      // that begin are made whole, there is room for whoever must be told, and each thread was
+      // asked to keep the deadline. A call that throws has begun nothing and keeps no waiter.
       // The server's drain is that of every listener: those that drain already go on, and none of
       // them later than the server (force() ends them with it).
-      if (!listener) {
-        bool began, sooner;
-        for (auto& [id, group] : groups_) join(group, began, sooner);
+      std::vector<Group*> all;
+      all.reserve(listener ? 1 : 1 + groups_.size());
+      all.push_back(g);
+      if (!listener)
+        for (auto& [id, group] : groups_) all.push_back(&group);
+      auto sooner = [&](const Group& group) {
+        return !group.drain || (deadline < group.drain->deadline && !group.drain->forced);
+      };
+      std::vector<std::unique_ptr<Drain>> fresh(all.size());
+      size_t told = 0;
+      for (size_t i = 0; i < all.size(); ++i) {
+        if (sooner(*all[i])) told += all[i]->pending.size();
+        if (all[i]->drain) continue;
+        fresh[i] = std::make_unique<Drain>();
+        fresh[i]->deadline = deadline;
+        fresh[i]->timers.resize(engine->size());
       }
+      sniffing.reserve(told);
+      owners.reserve(told);
+      if (done) {
+        auto& waiters = (g->drain ? g->drain : fresh[0])->waiters;
+        waiters.reserve(waiters.size() + 1);
+      }
+      // On every thread: one that is stuck must not keep the deadline from the others. A thread that
+      // has stopped refuses, and when the last one has, thread_stopped() ends it all. arm() waits
+      // for this lock, and finds the drain as it is from here on.
+      if (!quiet && sooner(*g))
+        for (size_t i = 0; i < engine->size(); ++i)
+          engine->at(i).try_submit([weak = weak_from_this(), listener, i] {
+            if (auto core = weak.lock()) core->arm(listener, i);
+          });
+      // From here on nothing fails. What waits without a request is closed when a drain begins, and
+      // the owners hear of it; both again with a deadline that is sooner (a close is asked for
+      // twice then, which is nothing, or for the first time if there was no memory to ask).
+      if (!listener) draining.store(true);
+      for (size_t i = 0; i < all.size(); ++i) {
+        Group& group = *all[i];
+        if (!sooner(group)) continue;
+        if (!group.drain) {
+          group.drain = std::move(fresh[i]);
+          if (!i) begun = true;
+        } else {
+          group.drain->deadline = deadline;
+        }
+        for (auto& [key, held] : group.pending) {
+          if (auto t = held.transport.lock()) sniffing.push_back(std::move(t));
+          if (held.owner && !held.forced) owners.push_back(held.owner);  // not one that heard it is over
+        }
+      }
+      if (done) g->drain->waiters.push_back(std::move(done));
       settle(listener, ended, !listener);
     }
   }
+  // The drain has begun, and the call says so: what follows only helps it along, and where there
+  // is no memory for it, the deadline ends what would have ended sooner.
   // The pending read ends with an error, and with it the sniff and its hold.
   // A connection whose I/O thread has not come to it yet has no transport:
   // serve_fd() closes it.
   for (auto& t : sniffing) {
-    IoThread& io = t->io();
-    io.try_submit([t = std::move(t)] { t->close(); });
+    try {
+      IoThread& io = t->io();
+      io.try_submit([t] { t->close(); });
+    } catch (...) {
+    }
   }
   if (!quiet)
-    for (auto& owner : owners)
-      if (owner->drain) owner->drain(deadline);
-  if (begun) broadcast(false, listener);
-  if (quiet) {
-    give_up(std::nullopt);
-  } else if (timed) {
-    // On every thread: one that is stuck must not keep the deadline from the others. A thread that
-    // has stopped refuses, and when the last one has, thread_stopped() ends it all.
-    for (size_t i = 0; i < engine->size(); ++i)
-      engine->at(i).try_submit([weak = weak_from_this(), listener, i] {
-        if (auto core = weak.lock()) core->arm(listener, i);
-      });
+    for (auto& owner : owners) {
+      try {
+        if (owner->drain) owner->drain(deadline);
+      } catch (...) {  // as a waiter that throws: not heard, and the others are told
+      }
+    }
+  try {
+    if (begun) broadcast(false, listener);
+  } catch (...) {
   }
+  if (quiet) give_up(std::nullopt);  // nobody to tell: nothing in it asks for memory
   finish(ended);  // last: `done` may destroy the server, and this with it
   return begun;
 }
@@ -514,7 +511,7 @@ void ServerCore::arm(uint32_t which, size_t thread) {
     std::lock_guard lk(mu_);
     Group* g = find(which);
     if (!g || !g->drain || g->drain->forced) return;  // complete, or over, since it was asked for
-    auto& slot = g->drain->timers->list[thread];
+    auto& slot = g->drain->timers[thread];
     if (!slot) slot = std::make_shared<Timer>(engine->at(thread));
     timer = slot;
     deadline = g->drain->deadline;
@@ -526,84 +523,126 @@ void ServerCore::arm(uint32_t which, size_t thread) {
   });
 }
 
+// The owners that were not told to let go yet hear `why`, one at a time and without a list of
+// them: this runs where nothing can be reported (a deadline, a thread that stopped, ~Server()), so
+// it asks for no memory, and what an owner throws is not heard. Those of `which` (0: of every
+// listener), and those whose listener went with `ended`.
+void ServerCore::tell_owners(Ended& ended, uint32_t which, Forced why) noexcept {
+  const auto tell = [why](const ListenerOwner& owner) noexcept {
+    try {
+      if (owner.force) owner.force(why);
+    } catch (...) {
+    }
+  };
+  for (Drain* d = ended.first.get(); d; d = d->next.get())
+    for (auto& [key, held] : d->pending)
+      if (held.owner && !std::exchange(held.forced, true)) tell(*held.owner);
+  for (;;) {
+    std::shared_ptr<const ListenerOwner> owner;
+    {
+      std::lock_guard lk(mu_);
+      const auto next = [&](Group& group) {
+        for (auto& [key, held] : group.pending) {
+          if (!held.owner || std::exchange(held.forced, true)) continue;
+          owner = held.owner;
+          return;
+        }
+      };
+      if (which) {
+        if (auto it = groups_.find(which); it != groups_.end()) next(it->second);
+      } else {
+        for (auto it = groups_.begin(); it != groups_.end() && !owner; ++it) next(it->second);
+      }
+    }
+    if (!owner) return;
+    tell(*owner);
+  }
+}
+
+// The deadline. Everything that had no memory before was left to it, so nothing in it may fail.
+// The one thing it needs memory for is to tell the connections: without it they are told once more
+// after the wait that follows, and the drain does not wait for them longer than that either way.
 void ServerCore::force(uint32_t which, size_t thread) {
-  Owners owners;
   Ended ended;
   std::shared_ptr<Timer> timer;
   {
     std::lock_guard lk(mu_);
     Group* g = find(which);
     if (!g || !g->drain || g->drain->forced) return;  // another thread came to it first
-    auto end = [&](Group& group) {
-      if (!group.drain || group.drain->forced) return;
-      group.drain->forced = true;
-      force_owners(group, owners);
-    };
-    end(*g);
+    g->drain->forced = true;
     if (!which)
-      for (auto& [id, group] : groups_) end(group);
-    timer = g->drain->timers->list[thread];
+      for (auto& [id, group] : groups_)
+        if (group.drain) group.drain->forced = true;
+    timer = g->drain->timers[thread];
     settle(which, ended, !which);
   }
-  broadcast(true, which);
+  bool told = false;
+  try {
+    broadcast(true, which);
+    told = true;
+  } catch (...) {
+  }
   // A thread that is stuck never closes its connections: the drain does not wait for them much longer.
   // This is the timer's own thread; it is cancelled like the deadline if the drain is complete before.
-  if (timer) {
-    timer->expires_after(kForcedWait);
-    timer->async_wait([weak = weak_from_this(), which](const asio::error_code& e) {
-      if (e) return;
-      if (auto core = weak.lock()) core->abandon(which);
-    });
+  bool waits = false;
+  try {
+    if (timer) {
+      timer->expires_after(kForcedWait);
+      timer->async_wait([weak = weak_from_this(), which, told](const asio::error_code& e) {
+        if (e) return;
+        if (auto core = weak.lock()) core->abandon(which, told);
+      });
+      waits = true;
+    }
+  } catch (...) {
   }
-  for (auto& owner : owners)
-    if (owner->force) owner->force(Forced::deadline);
+  tell_owners(ended, which, Forced::deadline);
+  if (!waits) abandon(which, ended);
   finish(ended);
 }
 
-void ServerCore::abandon(uint32_t which) {
-  Ended ended;
-  {
-    std::lock_guard lk(mu_);
-    Group* g = find(which);
-    if (!g || !g->drain) return;
-    g->drain->abandoned = true;
-    if (!which)
-      for (auto& [id, group] : groups_)
-        if (group.drain) group.drain->abandoned = true;
-    settle(which, ended, !which);
+void ServerCore::abandon(uint32_t which, bool told) {
+  if (!told) {
+    try {
+      broadcast(true, which);
+    } catch (...) {  // a connection that was never told ends with its request, or with its timeouts
+    }
   }
+  Ended ended;
+  abandon(which, ended);
   finish(ended);
+}
+
+void ServerCore::abandon(uint32_t which, Ended& ended) {
+  std::lock_guard lk(mu_);
+  Group* g = find(which);
+  if (!g || !g->drain) return;
+  g->drain->abandoned = true;
+  if (!which)
+    for (auto& [id, group] : groups_)
+      if (group.drain) group.drain->abandoned = true;
+  settle(which, ended, !which);
 }
 
 void ServerCore::give_up(std::optional<Forced> why) {
-  Owners owners;
   Ended ended;
-  std::unique_ptr<Timers> stale;
   {
     std::lock_guard lk(mu_);
     over_ = true;
-    if (why)
-      for (auto& [id, group] : groups_) force_owners(group, owners);
     settle(0, ended, true);
-    stale = std::move(stale_);
   }
-  for (auto& owner : owners)
-    if (owner->force) owner->force(*why);
-  for (Drain* d = ended.first.get(); d; d = d->next.get()) d->timers.reset();  // with their thread
-  while (stale) stale = std::move(stale->next);
+  if (why) tell_owners(ended, 0, *why);
   finish(ended);
 }
 
 void ServerCore::forsake_owners() {
-  Owners owners;
   {
     std::lock_guard lk(mu_);
     forsaken_ = true;
-    if (!over_ && !engine->inherited())
-      for (auto& [id, group] : groups_) force_owners(group, owners);
+    if (over_ || engine->inherited()) return;
   }
-  for (auto& owner : owners)
-    if (owner->force) owner->force(Forced::server_destroyed);
+  Ended none;
+  tell_owners(none, 0, Forced::server_destroyed);
 }
 
 void ServerCore::broadcast(bool force, uint32_t listener) {
@@ -1080,21 +1119,26 @@ Server::~Server() {
   // there, and the lock that guards them may have been held at the fork.
   if (!core_->engine->inherited()) core_->forsake_owners();
   // If the I/O thread is stopped, the sockets close with listeners_ instead.
+  // The same without memory to ask the thread: a destructor has nobody to tell.
   for (auto& l : listeners_) {
-    auto lp = l;
-    l->io.try_submit([lp = std::move(lp)] {
-      asio::error_code e;
-      lp->acceptor.close(e);
-    });
+    try {
+      l->io.try_submit([lp = l] {
+        asio::error_code e;
+        lp->acceptor.close(e);
+      });
+    } catch (...) {
+    }
   }
 #if defined(ASIO_HAS_LOCAL_SOCKETS)
   for (auto& l : unix_listeners_) {
     l->remove_file();
-    auto lp = l;
-    l->io.try_submit([lp = std::move(lp)] {
-      asio::error_code e;
-      lp->acceptor.close(e);
-    });
+    try {
+      l->io.try_submit([lp = l] {
+        asio::error_code e;
+        lp->acceptor.close(e);
+      });
+    } catch (...) {
+    }
   }
 #endif
 }
@@ -1347,40 +1391,38 @@ void Server::stop(double grace, std::function<void()> done) {
   const auto deadline = Clock::now() + timer_duration(grace);
   // What the drain waits for besides the connections: each listening socket, until its thread
   // has closed it (at once if the thread is stopped and refuses the task: ~Server closes the
-  // socket then). Taken under the lock and before any drain of the server, so a second stop()
-  // joins a drain that waits for them, and reports no sooner than the first.
-  std::vector<std::shared_ptr<ListenerHold>> open;  // of listeners_, then of `closing`
-  std::shared_ptr<ListenerHold> open_h3;
-  std::vector<std::shared_ptr<UnixListener>> closing;
-  bool first = false;
+  // socket then). Under the lock and before any drain of the server, so a second stop() joins a
+  // drain that waits for them, and reports no sooner than the first.
+  // A call that fails for want of memory has asked some of the threads, or none, and has begun no
+  // drain: the next call asks the rest.
   {
     std::lock_guard lk(listeners_mu_);  // listen_unix() and open_adopted() refuse from here on
-    first = !std::exchange(stopped_, true);
-    if (first) {
-      open.reserve(listeners_.size() + unix_listeners_.size());
-      for (size_t i = 0; i < listeners_.size(); ++i) open.push_back(core_->closing(0));
-      if (!h3_listeners_.empty()) open_h3 = core_->closing(0);
-      closing.swap(unix_listeners_);
-      for (auto& l : closing) open.push_back(core_->closing(l->id));
-      core_->draining.store(true);
-    }
-  }
-  if (first) {
-    size_t next = 0;
-    for (auto& l : listeners_) {
-      l->io.try_submit([lp = l, token = std::move(open[next++])]() mutable {
+    const size_t tcp = listeners_.size() - asked_;
+    std::vector<std::shared_ptr<ListenerHold>> open;  // of the listeners that are still to be asked
+    std::shared_ptr<ListenerHold> open_h3;
+    std::vector<std::shared_ptr<UnixListener>> closing;
+    open.reserve(tcp + unix_listeners_.size());
+    for (size_t i = 0; i < tcp; ++i) open.push_back(core_->closing(0));
+    for (auto& l : unix_listeners_) open.push_back(core_->closing(l->id));
+    if (h3_asked_ < h3_listeners_.size()) open_h3 = core_->closing(0);
+    closing.swap(unix_listeners_);  // closed with this call, by their threads or with `closing`
+    stopped_ = true;
+    core_->draining.store(true);
+    for (; h3_asked_ < h3_listeners_.size(); ++h3_asked_) h3_listeners_[h3_asked_]->stop(open_h3);
+    for (size_t next = 0; asked_ < listeners_.size(); ++next, ++asked_) {
+      auto& l = listeners_[asked_];
+      l->io.try_submit([lp = l, token = std::move(open[next])]() mutable {
         asio::error_code ec;
         lp->acceptor.close(ec);
         lp.reset();
         token.reset();  // last: what `done` wakes up may destroy the server
       });
     }
-    for (auto& h : h3_listeners_) h->stop(open_h3);
-    open_h3.reset();
 #if defined(ASIO_HAS_LOCAL_SOCKETS)
-    for (auto& l : closing) {
+    for (size_t i = 0; i < closing.size(); ++i) {
+      auto& l = closing[i];
       l->remove_file();
-      l->io.try_submit([lp = std::move(l), token = std::move(open[next++])]() mutable {
+      l->io.try_submit([lp = std::move(l), token = std::move(open[tcp + i])]() mutable {
         asio::error_code ec;
         lp->acceptor.close(ec);
         lp.reset();

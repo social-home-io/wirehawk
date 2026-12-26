@@ -263,9 +263,9 @@ as a socket does; `lost()` and `pause_output(false)`, which the peer's side
 calls, end the transport as reset and complete what waits with
 `operation_aborted`, in the same call if that cannot be posted either. Not
 from inside `Peer::output()`, where the connection may be in the middle of
-its own call: the end then waits until `output()` has returned. If a call of
-the connection is under way (`write()`, `read_some()`), that call throws and
-the connection ends itself; otherwise what waits is completed there.
+its own call: the end then waits until `output()` has returned, and what
+waits is completed there, whoever called. Nothing is thrown for it: the
+caller may be the application, sending on a WebSocket it holds.
 
 One case is left: a connection in memory that closes itself while a write
 has no memory to complete drops that write's callback. Whoever waits for it
@@ -283,11 +283,27 @@ fragments of a message.
 The end of a drain asks for no memory. It runs when the last hold of a
 listener or of the server is let go of (`~ListenerHold()`, on any thread),
 where nothing can be reported. What it needs is made when the drain begins:
-`ServerCore::drain()` throws if that fails. A waiter that throws is not
-heard, and the others are still told. Only telling a thread to cancel its
-deadline timer can fail; the timer then waits until it is due and does
-nothing. `tests/native/test_drain_nomem.cpp` fails each allocation in turn
-there.
+`ServerCore::drain()` throws if that fails, and has then begun nothing and
+kept no waiter: `Server::stop()`, `close_unix()` and `close_adopted()` can be
+called again. Once the drain has begun the call does not fail. What it could
+not do for want of memory (close a connection that waits without a request,
+tell a connection or an owner) is left to the deadline, or to a later call
+with a sooner one. A waiter or an owner
+that throws is not heard, and the others are still told.
+
+The deadline does not fail either. It tells the owners one at a time, without
+a list of them, and so do an engine that stops and `Server::~Server()`. Only
+the connections need memory to be told: when there is none at the deadline
+they are told once more 50 ms later, when the drain stops waiting for them.
+A connection that could not be told then either ends with its request or
+with its timeouts.
+
+`Server::stop()` that fails has asked some of its listeners, with and without
+HTTP/3, or none: the next call asks the rest. `Server::~Server()` cannot
+fail: a listening socket whose thread could not be asked to close it is
+closed with the server. `tests/native/test_drain_nomem.cpp` fails each
+allocation in turn where a drain begins, and all of them where it ends, at
+the deadline, when the engine stops and when the server is destroyed.
 
 The write callbacks of `H2ServerSession` and `WebSocket`, timers and a
 response that comes from a handler's thread have no catch. An

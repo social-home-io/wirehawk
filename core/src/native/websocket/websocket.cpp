@@ -4,6 +4,7 @@
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 
+#include <exception>
 #include <cassert>
 #include <charconv>
 #include <cstring>
@@ -1120,8 +1121,20 @@ void WebSocket::finish_close(bool aborted) {
     std::lock_guard lk(info_mu_);
     reason_set_ = true;  // e.g. abort(): no reason, but closed
   }
-  for (auto& o : outq_)
-    if (o.done) o.done(Error::make(ErrorKind::closed, "websocket closed"));
+  // What a callback of the application throws keeps nothing here from happening: the stream is
+  // closed, and whoever waits for the end (the server's books) hears of it. The first of them is
+  // thrown on when all of it is done.
+  std::exception_ptr thrown;
+  for (auto& o : outq_) {
+    if (!o.done) continue;
+    try {
+      o.done(Error::make(ErrorKind::closed, "websocket closed"));
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {
+      if (!thrown) thrown = std::current_exception();
+    }
+  }
   outq_.clear();
   if (aborted)
     stream_->abort();
@@ -1138,14 +1151,13 @@ void WebSocket::finish_close(bool aborted) {
       cb(std::move(m));
     }
     WH_RETHROW_FORCED_UNWIND
-    catch (...) {  // the receiver's: whoever waits for the end (the server's books) hears of it all the same
-      for (auto& done : std::exchange(on_close_, {})) done();
-      release_when_idle();
-      throw;
+    catch (...) {  // the receiver's
+      if (!thrown) thrown = std::current_exception();
     }
   }
   for (auto& cb : std::exchange(on_close_, {})) cb();
   release_when_idle();
+  if (thrown) std::rethrow_exception(thrown);
 }
 
 void WebSocket::release_when_idle() {

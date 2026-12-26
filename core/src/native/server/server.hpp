@@ -301,13 +301,6 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
     std::shared_ptr<const ListenerOwner> owner;  // own(), closing()
     bool forced = false;  // the owner was told
   };
-  // The deadline of a drain on each of the engine's threads, by its index:
-  // whichever comes to it first forces the end. A timer is used on its thread
-  // only, and destroyed there or once that thread has stopped.
-  struct Timers {
-    std::vector<std::shared_ptr<Timer>> list;
-    std::unique_ptr<Timers> next;  // in stale_
-  };
   // Everything a drain's end needs is made when it begins, where a failure can
   // still be reported: the end runs in destructors (~ListenerHold(), on any
   // thread) and asks for no memory.
@@ -316,7 +309,10 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
     bool forced = false;     // the deadline came
     bool abandoned = false;  // and kForcedWait after it
     std::vector<std::function<void()>> waiters;
-    std::unique_ptr<Timers> timers;
+    // The deadline on each of the engine's threads, by its index: whichever comes to it first
+    // forces the end. A timer is used on its thread only, by one that holds it; it is destroyed
+    // where the drain ends.
+    std::vector<std::shared_ptr<Timer>> timers;
     // What is left of a closed listener, see Ended.
     std::shared_ptr<TlsSlot> tls;
     std::shared_ptr<const void> tag;
@@ -337,7 +333,7 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
     std::unordered_map<uint64_t, Held> pending;  // by ListenerHold::key
   };
   using Groups = std::unordered_map<uint32_t, Group>;
-  using Owners = std::vector<std::shared_ptr<const ListenerOwner>>;
+  using Owners = std::vector<std::shared_ptr<const ListenerOwner>>;  // drain(): who hears of it
   // What is left to do, and to destroy, once the lock is released: an owner's
   // callbacks and a listener's tag are the application's, and their
   // destructors may come back here.
@@ -376,14 +372,16 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   bool complete(const Group& group) const;
   // Ends the drain of `which` if it is complete (`every`: of each listener), and then the server's.
   void settle(uint32_t which, Ended& ended, bool every = false);
-  static void force_owners(Group& group, Owners& owners);
+  void tell_owners(Ended& ended, uint32_t which, Forced why) noexcept;
   // Without it. Never throws: a waiter that does is not heard, and the others are told.
   void finish(Ended& ended) noexcept;
   void park();            // once: thread_stopped() as each of the engine's threads stops
   void thread_stopped();
   void arm(uint32_t which, size_t thread);    // the deadline of that drain, on that thread of the engine
   void force(uint32_t which, size_t thread);  // its forced end
-  void abandon(uint32_t which);  // kForcedWait later: no connection is waited for any more
+  // kForcedWait later: no connection is waited for any more. `told`: they were at the deadline.
+  void abandon(uint32_t which, bool told);
+  void abandon(uint32_t which, Ended& ended);  // the same, with what ended before it; finish() is the caller's
   // Nothing makes progress any more: every drain is complete, now and from
   // here on. The owners hear `why`, or nothing at all (a fork() child).
   void give_up(std::optional<Forced> why);
@@ -399,9 +397,6 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   Groups groups_;
   Group server_;  // count: all of conns_
   std::atomic<uint64_t> next_id_{1};
-  // Timers of drains that ended when there was no memory to tell their threads: they wait here
-  // for nothing, until those threads have stopped (give_up()) or the core is destroyed.
-  std::unique_ptr<Timers> stale_;
   bool stop_done_ = false;  // the server's drain is complete
   bool forsaken_ = false;   // forsake_owners()
   bool over_ = false;       // give_up()
@@ -542,6 +537,8 @@ class Server {
   // stop() was called. Under the lock, so that a listener is opened either
   // before it, and closed by it, or not at all.
   bool stopped_ = false;
+  size_t asked_ = 0;     // stop(): of listeners_, those whose threads were asked to close them
+  size_t h3_asked_ = 0;  // and of h3_listeners_
   std::vector<std::shared_ptr<UnixListener>> unix_listeners_;
   uint32_t next_listener_id_ = 1;  // of both kinds
   bool started_ = false;
