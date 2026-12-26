@@ -528,7 +528,7 @@ class Tunnel final : private snitun::SessionEvents {
     // The session's limits count a channel only while it is open. A caller that sent less than the
     // limit and then closed would leave all of it with the server, counted by nobody, for as long as
     // its handler runs: beyond closed_unread_allowance that backlog goes with the connection too.
-    const bool backlog = channel.stopped && channel.unread > closed_unread_allowance;
+    const bool backlog = channel.unread > closed_unread_allowance;
     host_->conn_close(att_, channel.conn, (ec || backlog) && !channel.closing ? 1 : 0);
     channel.conn = 0;
   }

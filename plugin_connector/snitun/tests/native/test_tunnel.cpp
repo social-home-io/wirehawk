@@ -1108,6 +1108,15 @@ void a_caller_that_closes_leaves_no_more_than_its_allowance() {
     feed(id, conn, allowance);
     CHECK(!closed_with_reset(id, conn));
   }
+  {  // "Go on" and no stop after it: the server reads, so nothing is a backlog, however much comes.
+    const std::string id = id_of(++next);
+    const std::uint64_t conn = rig.open(id, 0);
+    rig.world.run([&] { rig.world.conn_input_wanted(conn, 0); });
+    feed(id, conn, 64 * 1024);
+    rig.world.run([&] { rig.world.conn_input_wanted(conn, 1); });
+    feed(id, conn, 3 * allowance);
+    CHECK(!closed_with_reset(id, conn));
+  }
   {  // And once more over the allowance after it.
     const std::string id = id_of(++next);
     const std::uint64_t conn = rig.open(id, 0);

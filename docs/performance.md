@@ -177,17 +177,19 @@ requests per second. On the development machine (Linux, 16 cores, CPython
   on its own port costs. It has no socket, which is also why an idle caller
   takes a third of the memory.
 - A client that forwards over loopback pays for a second connection per
-  caller: the helper's time comes on top of the server's, and the server's own
-  share is higher than with no tunnel because it reads from a socket again.
+  caller: the helper's time comes on top of the server's. For requests the
+  server's own share is also higher than with no tunnel; for big responses
+  it is lower.
 - Request bodies are the exception: through a tunnel the server's side uses
   more CPU per MiB than for a caller on its own port, with the plugin as with
-  a client that forwards. What the tunnel carries is encrypted once more, and
-  with the plugin the server's process does that work too.
+  a client that forwards.
 - The two protocol versions cost the same here.
-- The rates through the tunnel were between a third and nine tenths of the
-  rate with no tunnel in these runs, and the same for the plugin and
-  `snitun_forward`. That is the reference server's limit on one core, not
-  the client's.
+- Rates: with 100 or 1000 callers sending GETs or WebSocket messages, the
+  plugin and `snitun_forward` reached the same rate, about half of the rate
+  with no tunnel (three quarters with a new connection per request). That is
+  the reference server's limit on one core, not the client's. With a single
+  caller, where the reference server is not the limit, and for 8 MiB
+  responses the plugin was 10 to 27 % faster than `snitun_forward`.
 
 (route-lookups)=
 ## Route lookups
