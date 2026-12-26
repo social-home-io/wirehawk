@@ -1804,13 +1804,19 @@ void test_tcp_connect_fails() {
     ::getsockname(bound, reinterpret_cast<sockaddr*>(&a), &len);
     nobody = ntohs(a.sin_port);
   }
+#ifdef __APPLE__
+  // There a bound port that does not listen drops what connects to it; only a free one refuses.
+  ::close(bound);
+#endif
   int rc = -1;
   CHECK(p.on_io([&] { p.connect(nobody, 1, &rc); }));
   CHECK_EQ(rc, WH_OK);
   CHECK(p.wait_event("connected:1:13"));
   CHECK_EQ(refused_detail.load(), ECONNREFUSED);
   CHECK_EQ(stale.load(), WH_E_STALE);
+#ifndef __APPLE__
   ::close(bound);
+#endif
   // A name that is none.
   CHECK(p.on_io([&] { p.connect(80, 2, &rc, "nowhere.invalid"); }));
   CHECK_EQ(rc, WH_OK);
@@ -2843,12 +2849,13 @@ void test_end_with_handles_open() {
     CHECK(conn >= 0);
     CHECK(p.wait_event("connected:1:0"));
     CHECK(wait_for([&] { return held.size() == 1; }));
-    // What the peer of the socket sees while on_end() runs: 1 the close, 0 nothing yet.
+    // What the peer of the socket sees while on_end() runs: 1 the close, 0 nothing. It may take the
+    // system a moment to bring the close over (macOS), but it was sent before on_end().
     std::atomic<int> peer_at_end{-1};
     p.in_end = [&] {
       pollfd fd{conn, POLLIN, 0};
       char byte;
-      peer_at_end = ::poll(&fd, 1, 0) == 1 && ::recv(conn, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0;
+      peer_at_end = ::poll(&fd, 1, 2000) == 1 && ::recv(conn, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0;
     };
     if (engine_stops) {
       f.engine->stop();
