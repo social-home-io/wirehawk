@@ -225,6 +225,11 @@ see to it:
   cleartext HTTP/2 enabled, `start()` handles the first request of a
   plaintext connection, which arrives with the bytes that were read to tell
   the two protocols apart.
+- A write on a socket with TLS that takes several sends goes on from the
+  callback of each send. Without memory there it ends in its own callback,
+  with `no_memory`, and no further write is sent: whoever waits for the write
+  has only that callback. `write()` itself throws, as it has its caller to
+  tell.
 - The read callbacks of `H1ServerConn` and `H2ServerSession` catch what the
   work in them throws, and so does the write callback of `H1ServerConn`,
   which does not read while a handler streams its answer.
@@ -273,7 +278,8 @@ alone, such as the callback of `accept_websocket()` during the handshake's
 write, is not told.
 
 `tests/native/test_connection_nomem.cpp` makes every allocation of a request,
-of a WebSocket handshake and of a WebSocket message fail in turn, and those of
+of an answer of 1 MiB, of an upload, of a WebSocket handshake and of a
+WebSocket message fail in turn, and those of
 a completion that waits for the peer, also with every later allocation
 failing. It covers a peer that goes while the application holds the session,
 and one that loses the connection from inside `output()`.

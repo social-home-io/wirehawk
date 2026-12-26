@@ -252,6 +252,7 @@ class TlsTransport final : public Transport {
   std::shared_ptr<TlsTransport> self() { return std::static_pointer_cast<TlsTransport>(shared_from_this()); }
   void read_on(asio::mutable_buffer buf, IoCallback cb, bool first);
   void write_on(std::shared_ptr<Write> w, bool first);
+  bool write_step(const std::shared_ptr<Write>& w, asio::error_code& ec);
   asio::error_code encrypt(Write& w, size_t& taken);
   // Calls `step` until it wants no more input, then `done`.
   void drive(int (*step)(SSL*), Done done, bool first);

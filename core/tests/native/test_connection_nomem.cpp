@@ -41,6 +41,16 @@ const std::string kHttp2 = std::string("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") +
 const std::string kHttp2Next("\x00\x00\x06\x01\x05\x00\x00\x00\x03\x82\x86\x84\x41\x01\x78", 15);
 // GET /held over HTTP/2, as stream 1: the path as a literal.
 const std::string kHttp2Held = kHttp2.substr(0, 24 + 9) + std::string("\x00\x00\x0c\x01\x05\x00\x00\x00\x01\x82\x86\x44\x05/held\x41\x01\x78", 21);
+// An answer of 1 MiB, which a socket with TLS takes in several sends, and an upload of 200 kB.
+const std::string kBig = "GET /big HTTP/1.1\r\nHost: x\r\n\r\n";
+const std::string kUp = "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 200000\r\n\r\n" + std::string(200000, 'u');
+// HTTP/2 with windows that let the server send the whole answer: SETTINGS with
+// INITIAL_WINDOW_SIZE 2^31-1, WINDOW_UPDATE of the connection, and GET / as stream 1.
+const std::string kHttp2Wide = std::string("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") +
+                               std::string("\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x7f\xff\xff\xff", 15) +
+                               std::string("\x00\x00\x04\x08\x00\x00\x00\x00\x00\x7f\xff\x00\x00", 13) + kHttp2.substr(24 + 9);
+// GET /big as stream 3.
+const std::string kHttp2Big("\x00\x00\x0b\x01\x05\x00\x00\x00\x03\x82\x86\x44\x04/big\x41\x01\x78", 20);
 // A WebSocket: the handshake, and a text message "hi" (masked, with a key of zeros).
 const std::string kWs = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
@@ -144,6 +154,15 @@ void answer_and_throw(const std::shared_ptr<WebSocket>& ws) {
   });
 }
 
+// Reads the body to its end, then answers.
+void take_upload(std::shared_ptr<Exchange> ex) {
+  ex->read_body([ex](Payload, bool eof, Error err) {
+    if (err) return;
+    if (eof) return ex->respond(200, {}, Payload::from_string(std::string(kAnswer)), nullptr);
+    take_upload(ex);
+  });
+}
+
 struct Rig {
   std::shared_ptr<Engine> engine = Engine::create(1);
   IoThread& io = engine->at(0);
@@ -199,6 +218,9 @@ struct Rig {
         ++ws_asked;  // not if it threw: the handler knows then
         return;
       }
+      if (ex->head.target == "/big")
+        return ex->respond(200, {}, Payload::from_string(std::string(1 << 20, 'b') + std::string(kAnswer)), nullptr);
+      if (ex->head.target == "/up") return take_upload(ex);
       ex->respond(200, {}, Payload::from_string(std::string(kAnswer)), nullptr);
     });
     AdoptedListenSpec spec;
@@ -261,7 +283,10 @@ struct Client {
     if (!memory) {
       on_io(rig.io, [&] { t_fail_in = fail_in; });
       if (kind == Kind::socket) {
-        CHECK_EQ(::send(fd, data.data(), data.size(), MSG_NOSIGNAL), static_cast<ssize_t>(data.size()));
+        // A server that gave the connection up may close it before it has taken a long request.
+        const bool sent = ::send(fd, data.data(), data.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(data.size());
+        if (!sent) ended = true;
+        CHECK(sent || fail_in);
       } else if (!SSL_is_init_finished(ssl) && SSL_connect(ssl) != 1) {
         ended = true;  // the handshake is part of what may fail
       } else if (SSL_write(ssl, data.data(), static_cast<int>(data.size())) <= 0) {
@@ -337,9 +362,12 @@ bool served(Rig& rig, Kind kind, const std::string& request, const char* alpn) {
 
 // `next`: the request that fails is the second of its connection, this one, after `request` was
 // answered: the first comes with the bytes that the connection starts with, a later one with a read.
-void test_every_allocation(Kind kind, const std::string& request, const char* what, const std::string& next = {}) {
+// `stays`: a client that got no whole answer does not go either. The server must end the connection
+// by itself then: nothing that the client does would tell it.
+void test_every_allocation(Kind kind, const std::string& request, const char* what, const std::string& next = {},
+                           bool stays = false) {
   Rig rig(kind);
-  const char* alpn = request == kHttp2 ? "h2" : "http/1.1";
+  const char* alpn = request.starts_with("PRI ") ? "h2" : "http/1.1";
   CHECK(served(rig, kind, request, alpn));
   int failed = 0, answered = 0, resets = 0;
   std::string kept, refused;
@@ -366,10 +394,15 @@ void test_every_allocation(Kind kind, const std::string& request, const char* wh
       // Answered, closed, or neither: a connection that nobody serves any more. The client gives up then.
       (void)wait_for([&] { return c.answered_or_closed(); }, 150);
       on_io(rig.io, [&] { hit = std::exchange(t_fail_in, 0) == 0; });
-      answered += c.got.find(kAnswer) != std::string::npos;
+      const bool whole = c.got.find(kAnswer) != std::string::npos;
+      answered += whole;
       {
         std::lock_guard lk(c.seen->mu);
         resets += c.seen->reset;
+      }
+      if (stays && hit && !whole && !wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, 2000)) {
+        kept += " " + std::to_string(n);
+        break;
       }
       c.leave();
     }
@@ -807,6 +840,15 @@ int main(int argc, char** argv) {
     test_every_allocation(kind, kHttp2, (of + ", HTTP/2, second request").c_str(), kHttp2Next);
     test_every_allocation(kind, kWs, (of + ", WebSocket handshake").c_str());
     test_every_allocation(kind, kWs, (of + ", WebSocket message").c_str(), kWsMessage);
+  }
+  for (const auto& [kind, name] : kinds) {
+    if (!wanted("big")) break;
+    const std::string of = name;
+    test_every_allocation(kind, kHttp1, (of + ", HTTP/1.1, answer of 1 MiB").c_str(), kBig);
+    test_every_allocation(kind, kHttp1, (of + ", HTTP/1.1, upload of 200 kB").c_str(), kUp);
+    test_every_allocation(kind, kHttp2Wide, (of + ", HTTP/2, answer of 1 MiB").c_str(), kHttp2Big);
+    test_every_allocation(kind, kHttp1, (of + ", HTTP/1.1, answer of 1 MiB, the client stays").c_str(), kBig, true);
+    test_every_allocation(kind, kHttp2Wide, (of + ", HTTP/2, answer of 1 MiB, the client stays").c_str(), kHttp2Big, true);
   }
   if (wanted("peergoes")) {
     test_ws_peer_goes(Kind::socket, "socket, peer of a WebSocket goes");
