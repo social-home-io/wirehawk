@@ -1,7 +1,8 @@
 #!/bin/sh
 # Checks connector.h without a host. With every compiler found (gcc, clang):
 # 1. the header alone as C11, C17, C++17 and C++20, with the warnings of a strict build as errors;
-# 2. the example (examples/) against it, compile only: a byte test connector;
+# 2. the byte test connector (plugin_connector/_testbyte/, which only a checkout of the repository
+#    has) against it, compile only; tests/test_connector_bytes.py runs it;
 # 3. the version and lifetime cases (negotiate.c): the stub host and the stub plugin are built on their
 #    own as shared libraries, once against the frozen 1.0 header and once against a made-up 1.1 that
 #    adds a second entry at the end of both tables, the plugin as C and as C++, and the driver runs
@@ -11,6 +12,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 inc="$here/../../../include"
 frozen="$here/frozen_1_0"
+testbyte="$here/../../../../plugin_connector/_testbyte/byte_test_connector.c"
 out=${1:-$(mktemp -d)}
 warn="-Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-aliasing -Werror"
 san="-g -fsanitize=address,undefined -fno-sanitize-recover=undefined"
@@ -35,8 +37,10 @@ for pair in "gcc g++" "clang clang++"; do
   for std in c++17 c++20; do
     "$cxx" -std=$std $warn -I"$inc" -c "$here/header_only.cpp" -o "$d/h_$std.o"
   done
-  "$cc" -std=c11 $warn -I"$inc" -c "$here/examples/byte_test_connector.c" -o "$d/byte_test_connector.o"
-  echo "== $cc: byte test connector compiled"
+  if [ -f "$testbyte" ]; then
+    "$cc" -std=c11 $warn -I"$inc" -c "$testbyte" -o "$d/byte_test_connector.o"
+    echo "== $cc: byte test connector compiled"
+  fi
 
   for lang in c cxx; do
     if [ $lang = c ]; then p="$cc -std=c11 $warn"; else p="$cxx -std=c++20 -x c++ -Wall -Wextra -Werror"; fi

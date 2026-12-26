@@ -1,15 +1,23 @@
-/* An example of the byte entry of wirehawk/connector.h with one stream per socket: for each client the
- * connector connects to a TCP peer (in a test, a socket the test itself listens on and plays the client
+/* The byte test connector: the byte entry of wirehawk/connector.h with one stream per socket. For each
+ * client the connector connects to a TCP peer (a socket the test itself listens on and plays the client
  * through) and relays between that socket and one connection of the listener. With one stream per
  * socket, TCP is the flow control in both directions: tcp_pause_read() holds the peer back when the
  * server has enough input, conn_pause_output() holds the server back while a write is in flight.
  *
- * Compile only (check.sh). C11. A comment that begins with "Rule:" names the sentence of the header
- * that the code relies on. */
+ * It is in no wheel. tests/test_connector_bytes.py builds it as a shared library and drives it through
+ * the byte_test_* functions at the end; check.sh compiles it against the header alone. C11. A comment
+ * that begins with "Rule:" names the sentence of the header that the code relies on. */
 #include <wirehawk/connector.h>
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#define BYTE_TEST_EXPORT __declspec(dllexport)
+#else
+#define BYTE_TEST_EXPORT __attribute__((visibility("default")))
+#endif
 
 enum { MAX_STREAMS = 16 };
 
@@ -19,13 +27,25 @@ typedef struct stream {
   uint8_t* out; /* the write in flight, then what came while it was */
   size_t flight, queued;
   int used, server_closed;
-  uint8_t client_ip[4];
+  wh_address client;
 } stream;
+
+/* What the test asks for (byte_test_get). The driver's handle and the context each hold it: the
+ * context is freed in on_end(), which may come before or after byte_test_release(). */
+enum { BYTE_TEST_OPENED, BYTE_TEST_LAST_OPEN, BYTE_TEST_ENDED, BYTE_TEST_END_REASON, BYTE_TEST_COUNTERS };
+typedef struct counters {
+  atomic_int refs;
+  atomic_int value[BYTE_TEST_COUNTERS];
+} counters;
+static void counters_drop(counters* n) {
+  if (atomic_fetch_sub(&n->refs, 1) == 1) free(n);
+}
 
 typedef struct connector {
   const wh_connector_host* host;
   wh_att* att;
   wh_info info;
+  counters* seen;
   stream streams[MAX_STREAMS];
 } connector;
 
@@ -34,11 +54,18 @@ typedef struct byte_test {
   const wh_connector_host* host;
   wh_att* att;
   connector* c;
+  counters* seen;
 } byte_test;
 
-int byte_test_attach(const void* capsule_pointer, byte_test** out);
-int byte_test_open(byte_test* t, const char* host, uint16_t port, const uint8_t client_ip[4]);
-void byte_test_release(byte_test* t);
+/* Any thread. `capsule_pointer`: what PyCapsule_GetPointer() gives for Listener.connector_host(). */
+BYTE_TEST_EXPORT int byte_test_attach(const void* capsule_pointer, byte_test** out);
+/* Connects to host:port and opens a connection of the listener for it, with the client address `ip`
+ * (4 or 16 bytes) and `client_port`. */
+BYTE_TEST_EXPORT int byte_test_open(byte_test* t, const char* host, uint16_t port, const uint8_t* ip, size_t ip_size,
+                                    uint16_t client_port);
+BYTE_TEST_EXPORT int byte_test_get(const byte_test* t, int which);
+BYTE_TEST_EXPORT int byte_test_detach(byte_test* t);
+BYTE_TEST_EXPORT void byte_test_release(byte_test* t);
 
 static stream* by_sock(connector* c, wh_sock sock, uint64_t user) {
   return user < MAX_STREAMS && c->streams[user].used && c->streams[user].sock == sock ? &c->streams[user] : NULL;
@@ -74,9 +101,11 @@ static void on_start(void* ctx, wh_att* att) {
 static void on_end(void* ctx, int reason) {
   connector* c = (connector*)ctx;
   size_t i;
-  (void)reason;
   /* Rule: every socket and connection ended in the same step; only this side's memory is left. */
   for (i = 0; i < MAX_STREAMS; ++i) free(c->streams[i].out);
+  atomic_store(&c->seen->value[BYTE_TEST_END_REASON], reason);
+  atomic_store(&c->seen->value[BYTE_TEST_ENDED], 1);
+  counters_drop(c->seen);
   free(c);
 }
 
@@ -84,6 +113,7 @@ static void on_tcp_connected(void* ctx, wh_sock sock, uint64_t user, int error, 
   connector* c = (connector*)ctx;
   stream* s = by_sock(c, sock, user);
   wh_conn_open args;
+  int rc;
   (void)detail;
   if (s == NULL) return;
   if (error != WH_OK) { /* Rule: the handle has ended already */
@@ -94,10 +124,15 @@ static void on_tcp_connected(void* ctx, wh_sock sock, uint64_t user, int error, 
   memset(&args, 0, sizeof args);
   args.size = WH_CONN_OPEN_SIZE_1_0;
   args.user = user;
-  args.remote.family = WH_IPV4;
-  memcpy(args.remote.bytes, s->client_ip, 4);
+  args.remote = s->client;
   /* WH_E_LIMIT, WH_E_ADDRESS, WH_E_LISTENER_CLOSED: no connection; the peer sees its socket close. */
-  if (c->host->conn_open(c->att, &args, &s->conn) != WH_OK) drop(c, s);
+  rc = c->host->conn_open(c->att, &args, &s->conn);
+  atomic_store(&c->seen->value[BYTE_TEST_LAST_OPEN], rc);
+  if (rc != WH_OK) {
+    drop(c, s);
+    return;
+  }
+  atomic_fetch_add(&c->seen->value[BYTE_TEST_OPENED], 1);
 }
 
 static void on_tcp_read(void* ctx, wh_sock sock, uint64_t user, uint8_t* data, size_t size) {
@@ -193,7 +228,7 @@ static const wh_connector_plugin plugin_table = {
 typedef struct open_cmd {
   connector* c;
   uint16_t port;
-  uint8_t client_ip[4];
+  wh_address client;
   char host[256];
 } open_cmd;
 
@@ -217,7 +252,7 @@ static void run_open(void* arg, int run) {
     args.port = cmd->port;
     args.user = slot;
     s->out = (uint8_t*)malloc(2u * (size_t)c->info.conn_output_max);
-    memcpy(s->client_ip, cmd->client_ip, 4);
+    s->client = cmd->client;
     /* Rule: `*out` is a handle at once. */
     if (s->out != NULL && c->host->tcp_connect(c->att, &args, &s->sock) == WH_OK) {
       s->used = 1;
@@ -233,18 +268,24 @@ int byte_test_attach(const void* capsule_pointer, byte_test** out) {
   const wh_connector_ref* ref = (const wh_connector_ref*)capsule_pointer;
   byte_test* t;
   connector* c;
+  counters* seen;
   wh_attach args;
   int rc;
   if (ref == NULL || ref->size < WH_CONNECTOR_REF_SIZE_1_0 || ref->host == NULL) return WH_E_VERSION;
   if (ref->host->size < WH_CONNECTOR_HOST_SIZE_1_0 || ref->host->major != WH_CONNECTOR_MAJOR) return WH_E_VERSION;
   t = (byte_test*)calloc(1, sizeof *t);
   c = (connector*)calloc(1, sizeof *c);
-  if (t == NULL || c == NULL) {
+  seen = (counters*)calloc(1, sizeof *seen);
+  if (t == NULL || c == NULL || seen == NULL) {
     free(t);
     free(c);
+    free(seen);
     return WH_E_NOMEM;
   }
+  atomic_init(&seen->refs, 2);
+  atomic_store(&seen->value[BYTE_TEST_LAST_OPEN], -1);
   c->host = t->host = ref->host;
+  c->seen = t->seen = seen;
   t->c = c;
   memset(&args, 0, sizeof args);
   args.size = WH_ATTACH_SIZE_1_0;
@@ -256,28 +297,39 @@ int byte_test_attach(const void* capsule_pointer, byte_test** out) {
   if (rc != WH_OK) {
     free(t);
     free(c);
+    free(seen);
     return rc;
   }
   *out = t;
   return WH_OK;
 }
 
-int byte_test_open(byte_test* t, const char* host, uint16_t port, const uint8_t client_ip[4]) {
+int byte_test_open(byte_test* t, const char* host, uint16_t port, const uint8_t* ip, size_t ip_size,
+                   uint16_t client_port) {
   open_cmd* cmd;
   int rc;
-  if (strlen(host) >= sizeof cmd->host) return WH_E_INVALID;
+  if (strlen(host) >= sizeof cmd->host || (ip_size != 4 && ip_size != 16)) return WH_E_INVALID;
   cmd = (open_cmd*)calloc(1, sizeof *cmd);
   if (cmd == NULL) return WH_E_NOMEM;
   cmd->c = t->c;
   cmd->port = port;
-  memcpy(cmd->client_ip, client_ip, 4);
+  cmd->client.family = ip_size == 4 ? WH_IPV4 : WH_IPV6;
+  cmd->client.port = client_port;
+  memcpy(cmd->client.bytes, ip, ip_size);
   memcpy(cmd->host, host, strlen(host));
   rc = t->host->post(t->att, run_open, cmd);
   if (rc != WH_OK) free(cmd);
   return rc;
 }
 
+int byte_test_get(const byte_test* t, int which) {
+  return which >= 0 && which < BYTE_TEST_COUNTERS ? atomic_load(&t->seen->value[which]) : -1;
+}
+
+int byte_test_detach(byte_test* t) { return t->host->detach(t->att); }
+
 void byte_test_release(byte_test* t) {
-  t->host->release(t->att); /* on_end() follows and frees the context */
+  t->host->release(t->att); /* on_end() follows, if it has not come, and frees the context */
+  counters_drop(t->seen);
   free(t);
 }
