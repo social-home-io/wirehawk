@@ -1085,7 +1085,7 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
     auto it = conns.find(conn);
     if (it == conns.end() || it->second->lose) return WH_E_STALE;
     const std::shared_ptr<Conn> c = it->second;
-    if (c->server_closed || c->broken) return WH_OK;
+    if (c->server_closed) return WH_OK;
     c->resume = false;
     if (paused) {
       c->t->pause_output(true);  // takes note, and calls nothing

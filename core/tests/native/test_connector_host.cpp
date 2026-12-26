@@ -3059,6 +3059,45 @@ void test_feed_out_of_memory() {
   feed_out_of_memory(true);
 }
 
+// A feed without memory ends the connection from the loop. Until then the server goes on with what it
+// had: output that the plugin pauses in between waits, as on any other connection.
+void test_paused_after_a_failed_feed() {
+  Fixture f(1, {}, who());
+  Plugin p;
+  p.with_conn = true;
+  bool paused = false;  // I/O thread
+  int while_paused = 0, at_end = -1, opened = -1, fed = -1, pause_rc = -1;
+  bool hit = false;
+  p.in_output = [&](wh_conn, uint64_t, const uint8_t*, size_t) { while_paused += paused; };
+  CHECK_EQ(p.attach(f.target()), WH_OK);
+  CHECK(p.wait_started());
+  wh_conn c = 0;
+  CHECK(p.on_io([&] { c = p.open(1, &opened); }));
+  CHECK_EQ(opened, WH_OK);
+  const std::string more(64 * 1024, 'x');  // needs memory wherever it is kept
+  CHECK(p.on_io([&] {
+    // The first is answered at once; the second waits for the server to read again.
+    CHECK_EQ(p.feed(c, std::string(kGet) + kGet), WH_OK);
+    t_fail_in = 1;
+    fed = p.feed(c, more);
+    hit = std::exchange(t_fail_in, 0) == 0;
+    pause_rc = p.pause_output(c, 1);
+    paused = true;
+  }));
+  CHECK(hit);
+  CHECK_EQ(fed, WH_OK);
+  CHECK_EQ(pause_rc, WH_OK);
+  CHECK(p.wait_event("conn_closed:1:1"));
+  CHECK(p.on_io([] {}));
+  CHECK(p.on_io([&] { at_end = while_paused; }));
+  CHECK_EQ(at_end, 0);
+  CHECK_EQ(count_of(p.output(1), "peer="), 1);
+  CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, c, 0), WH_OK); }));
+  host->release(p.att);
+  CHECK(p.wait_ended());
+  p.check_whole(p.posts.load());
+}
+
 // The functions that end something never fail, and nothing in them may: without memory inside
 // tcp_close(), conn_close(), conn_pause_output(0), the loop's work for a connection or the end of the
 // attachment, the handle has ended all the same and the process lives.
@@ -3489,6 +3528,7 @@ int main(int argc, char** argv) {
   RUN(end_with_handles_open);
   RUN(handles_out_of_memory);
   RUN(feed_out_of_memory);
+  RUN(paused_after_a_failed_feed);
   RUN(ends_out_of_memory);
   RUN(fork_child_with_handles);
   RUN(crypto);
