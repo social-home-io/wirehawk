@@ -249,6 +249,8 @@ class Caller:
         while time.perf_counter() < until:
             if gap:
                 due += random.expovariate(1 / gap)
+                if due >= until:
+                    return
                 await asyncio.sleep(max(0.0, due - time.perf_counter()))
             try:
                 start = due if gap else time.perf_counter()  # a caller that is behind sends at once
@@ -276,6 +278,7 @@ class Caller:
                 self.close()
                 if kind != "new":  # the other kinds have one connection, and it is gone
                     return
+                await asyncio.sleep(0.01)  # a server that refuses at once is not asked in a hot loop
 
 
 async def load(spec: dict[str, Any]) -> None:

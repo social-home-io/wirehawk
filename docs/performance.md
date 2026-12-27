@@ -225,12 +225,17 @@ so their second number is close to the slowest one):
 | 8 MiB request body | idle | 36 / 82 | 34 / 76 | 34 / 74 | 50 / 107 | 26 / 73 |
 | | busy | 35 / 71 | 41 / 71 | 35 / 76 | 88 / 183 | 29 / 65 |
 
+In the first three workloads about 0.7 ms of the median, and with an idle loop
+up to 2 ms of the 99th percentile, is the timer of the load generator, which waits in whole
+milliseconds. It is the same in every column, so only the differences count.
+
 - Small requests and WebSocket messages wait for the application, not for the
   tunnel: with the busy loop the median grew by 0.4 to 0.9 ms and the 99th
   percentile to 6 to 8 ms in every column, with no tunnel as well. A `def`
   handler waited as long, for the interpreter lock that the loop holds while
-  it computes. The Python client stayed 0.3 to 0.5 ms behind the plugin, as it
-  is with an idle loop; the plugin gains nothing more here.
+  it computes. The Python client was up to about half a millisecond behind the
+  plugin, with an idle and with a busy loop. The rounds differ by 0.3 ms, so
+  no more can be read from it.
 - Large bodies are where the client matters. With the plugin and with
   `snitun_forward` an 8 MiB transfer took about as long as with an idle loop
   (the one exception: request bodies with the plugin on v2, 41 instead of
@@ -239,9 +244,10 @@ so their second number is close to the slowest one):
   the plugin for a response.
 - Between the plugin and `snitun_forward`, and between the two protocol
   versions, there was no other clear difference.
-- Every variant carried the rate that was sent, and the reference server used
-  less than a tenth of a core, so it is not the limit in these cells. One
-  pattern of a busy loop was measured; a loop that blocks for longer delays
+- Every variant carried the rate that was sent. The reference server is not
+  the limit in these cells: a response took as long with no tunnel as with the
+  plugin.
+- One pattern of a busy loop was measured. A loop that blocks for longer delays
   everything that needs it by that much.
 
 (route-lookups)=
