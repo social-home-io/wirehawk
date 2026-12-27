@@ -235,6 +235,8 @@ def test_bump_sets_the_plugin_and_every_pin_on_it(tmp_path):
 )
 def test_check_covers_the_plugin(tmp_path, old, new, error):
     root = _copy_of_the_versioned_files(tmp_path)
+    # The wheels of a release are tested with its version written into every file.
+    assert _script(root, "scripts/bump_version.py", "0.0.0.dev0").returncode == 0
     pyproject = root / SNITUN / "pyproject.toml"
     text = pyproject.read_text(encoding="utf-8")
     assert text.count(old) == 1
@@ -273,10 +275,13 @@ def test_plugin_release_blockers(monkeypatch, tmp_path, version, sha256, expecte
 
 def test_a_release_is_refused_while_a_plugin_blocks_it(monkeypatch):
     """Only ``--release`` asks; the ordinary check in CI does not."""
+    committed = _versioning.read_version()  # in the wheel tests that of the release
     monkeypatch.setattr(check_version, "read_version", lambda: "2026.12.19")
     monkeypatch.setattr(check_version, "raw_release_tags", lambda: [])
     monkeypatch.setattr(check_version, "plugin_release_blockers", lambda: ["no release: reason"])
-    version_only = [e for e in check_version.check() if "expected '2026.12.19'" not in e and "pins 0.0.0.dev0" not in e]
+    version_only = [
+        e for e in check_version.check() if "expected '2026.12.19'" not in e and f"pins {committed}" not in e
+    ]
     assert version_only == []
     assert "no release: reason" in check_version.check("2026.12.19", release=True)
 

@@ -71,6 +71,12 @@ jobs:
       - name: _core.pyi matches the built extension
         if: ${{ matrix.os == 'ubuntu-latest' && matrix.python == '3.14' }}
         run: python scripts/gen_core_stubs.py --check
+      # The wheels of a release are tested with its version in every file, which no other run has.
+      - name: The version tests under a release version
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.python == '3.14' }}
+        run: |
+          python scripts/bump_version.py --next
+          python -m pytest -q tests/test_versioning_scripts.py
 
   # Only five macOS jobs run at once for the whole organization, and release
   # wheels need one of them. So a pull request or push tests macOS only if it
