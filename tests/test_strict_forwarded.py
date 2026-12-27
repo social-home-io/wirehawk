@@ -221,7 +221,8 @@ def test_refusal_is_an_ordinary_400(
         assert (r.status_code, r.headers.get("x-hook")) == (400, "1" if hook else None)
         assert client.get(srv.url() + "/a").text == "127.0.0.1"
     lines = [rec.getMessage() for rec in caplog.records if rec.name == "wirehawk.access"]
-    assert lines[0].startswith('10.0.0.2 "POST /a HTTP/1.1" 400 ')
+    (refused,) = [line for line in lines if '"POST ' in line]  # two worker threads log in either order
+    assert refused.startswith('10.0.0.2 "POST /a HTTP/1.1" 400 ')
 
 
 @MODES

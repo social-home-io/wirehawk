@@ -140,7 +140,8 @@ def test_refusal_is_an_ordinary_404(
         assert (r.status_code, r.headers.get("x-hook")) == (404, "1" if hook else None)
         assert client.get(srv.url() + "/a").text == "ok"  # the connection stays usable
     lines = [rec.getMessage() for rec in caplog.records if rec.name == "wirehawk.access"]
-    assert '"POST /a/%2e%2e/b HTTP/1.1" 404 ' in lines[0]
+    (refused,) = [line for line in lines if '"POST ' in line]  # two worker threads log in either order
+    assert '"POST /a/%2e%2e/b HTTP/1.1" 404 ' in refused
 
 
 @pytest.mark.parametrize("version", [HTTPVersion.HTTP_2, HTTPVersion.HTTP_3])
