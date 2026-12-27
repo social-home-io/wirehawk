@@ -8,5 +8,5 @@
 #
 #   pip install -r connectors/snitun/tests/requirements.txt
 #   pip install --no-deps --ignore-requires-python -r connectors/snitun/tests/requirements-snitun.txt
-aiohttp>=3.9.3
-cryptography>=38.0.0
+aiohttp>=3.14.5
+cryptography>=51.0.1
