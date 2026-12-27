@@ -472,10 +472,17 @@ void init_client(nb::module_& m) {
         auto req = build("GET", scheme, host, port, target, headers, nb::none(), o, connect_to);
         auto slot = std::make_shared<wh::SyncSlot<WsResult>>();
         auto h = pool->websocket(std::move(req), ws, [slot](wh::WsConnectResult r, wh::Error e) {
-          slot->set(WsResult{std::move(r), std::move(e)});
+          WsResult result{std::move(r), std::move(e)};
+          if (!slot->offer(result) && result.r.ws) result.r.ws->abort();
         });
         if (forward) forward->bind(h);
-        WsResult r = wait_or_cancel(slot, h);
+        WsResult r;
+        try {
+          r = wait_or_cancel(slot, h);
+        } catch (...) {  // a signal: nobody else ends a session that came just now, or comes yet
+          if (auto late = slot->close(); late && late->r.ws) late->r.ws->abort();
+          throw;
+        }
         if (r.err && (!r.r.response || r.r.response->status == 101)) raise_error(r.err);
         return ws_result_to_py(r.r);
       }, nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"), nb::arg("headers"),

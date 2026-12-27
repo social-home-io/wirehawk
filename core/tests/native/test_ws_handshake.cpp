@@ -187,11 +187,11 @@ void test_places() {
   b->leave();
   CHECK_EQ(limit->open(), size_t{2});
   CHECK(limit->take() != nullptr);  // (gone at once)
-  a->opened();
+  CHECK(a->opened());
   a->abandon();  // a late cancel(): the session has it
   CHECK_EQ(limit->open(), size_t{2});
   c->abandon();
-  c->opened();
+  CHECK(!c->opened());
   c->leave();
   CHECK_EQ(limit->open(), size_t{1});
   a->leave();

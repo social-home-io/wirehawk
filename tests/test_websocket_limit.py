@@ -7,6 +7,7 @@ import base64
 import contextlib
 import hashlib
 import os
+import signal
 import socket
 import threading
 import time
@@ -15,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from test_proxy_response import FORMS, proxied
-from test_websocket_connection_limit import SHARDS, gated, until, until_async  # noqa: F401  (a fixture)
+from test_websocket_connection_limit import SHARDS, connections, gated, until, until_async  # noqa: F401  (a fixture)
 from wirehawk import (
     ConnectError,
     ConnectionClosedError,
@@ -268,6 +269,31 @@ async def test_cancelled_as_the_handshake_succeeds(gated, monkeypatch):  # noqa:
         await (await c.websocket(gated.url("/ws"))).close()
 
 
+@pytest.mark.skipif(not hasattr(signal, "pthread_kill"), reason="needs signal.pthread_kill")
+def test_interrupted_as_the_handshake_succeeds(gated):  # noqa: F811
+    """The same with a signal (Ctrl-C), whose handler raises."""
+
+    def interrupts(*_: object) -> None:
+        gated.gate.set()
+        until(lambda: connections(c) == 0)  # the handshake is over
+        raise KeyboardInterrupt
+
+    def send() -> None:
+        until(lambda: gated.ongoing == 1)
+        signal.pthread_kill(threading.main_thread().ident, signal.SIGUSR1)
+
+    before = signal.signal(signal.SIGUSR1, interrupts)
+    try:
+        with SyncClient(config=gated.config(ONE)) as c, ThreadPoolExecutor(1) as pool:
+            sent = pool.submit(send)
+            with pytest.raises(KeyboardInterrupt):
+                c.websocket(gated.url("/slow"))
+            sent.result(8)
+            c.websocket(gated.url("/ws")).close()
+    finally:
+        signal.signal(signal.SIGUSR1, before)
+
+
 # ---------------------------------------------------------------- what it covers
 
 
@@ -290,7 +316,7 @@ def test_all_proxy_routes_have_one_limit(gated, refused_port, monkeypatch):  # n
     with SyncClient(limits=Limits(max_websockets=1), timeout=Timeout(8)) as c:
         with c.websocket(gated.url("/ws")), pytest.raises(WebSocketLimitError, match=REFUSED):
             c.websocket("ws://behind.test/")
-        with pytest.raises(ConnectError):  # it does go to the proxy
+        with pytest.raises(ConnectError, match=str(refused_port)):  # it does go to the proxy
             c.websocket("ws://behind.test/")
 
 

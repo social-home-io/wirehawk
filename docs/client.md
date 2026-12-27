@@ -515,6 +515,10 @@ async def follow(url: str) -> None:
   cancelled, and when the session ends: with the close frame of the other side, a lost connection, an error or
   `abort()`. So after `close()` you can open the next one right away, although the server may take
   a moment longer to close the old connection.
+- Close each WebSocket, best with `async with` or `with`. One that your code drops without closing it stays open,
+  and counts, until the server ends it.
+- The close frame of the other side frees the place when it arrives, even if your code has yet to receive the `CLOSE`
+  message. So for a moment you may hold more objects than `max_websockets`; the ended ones can't send any more.
 - The limit holds for the whole client: for all its threads, hosts and proxies together. Clients that
   [share a `ConnectionPool`](shared-connection-pool) share the limit too.
 - It is separate from `max_connections`. During the handshake a WebSocket counts towards both, and may wait for a

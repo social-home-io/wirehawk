@@ -20,7 +20,8 @@ class WebSocketPlace {
   // Any thread, and each does nothing the second time.
   void leave() noexcept;    // it is free for another one from now on
   void abandon() noexcept;  // leave(), but only during the handshake: once that is over, the session has the place
-  void opened() noexcept;   // the handshake succeeded
+  // The handshake succeeded: the session has the place from now on. False: it was given back before.
+  bool opened() noexcept;
 
  private:
   friend class WebSocketLimit;
@@ -63,9 +64,9 @@ inline void WebSocketPlace::abandon() noexcept {
     limit_->open_.fetch_sub(1, std::memory_order_relaxed);
 }
 
-inline void WebSocketPlace::opened() noexcept {
+inline bool WebSocketPlace::opened() noexcept {
   State s = State::handshake;
-  state_.compare_exchange_strong(s, State::open, std::memory_order_relaxed);
+  return state_.compare_exchange_strong(s, State::open, std::memory_order_relaxed);
 }
 
 }  // namespace wh
