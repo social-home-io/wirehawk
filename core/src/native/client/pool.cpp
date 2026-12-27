@@ -247,7 +247,7 @@ void Pool::unqueue(const std::shared_ptr<PendingRequest>& pr) {
     w.erase(std::remove(w.begin(), w.end(), pr), w.end());
     abandon_lookups_if_unwanted(h);
     // Callers (cancel, deadlines) run from their own tasks, never inside dispatch().
-    if (any_unwanted(h)) {  // whoever waits for a place can have that of the dial
+    if (unwanted(h)) {  // whoever waits for a place can have that of the dial
       const size_t per_host = opts_.max_connections_per_host;
       if (per_host && !w.empty() && h.conns.size() + h.connecting + h.h3_racing >= per_host) return dispatch(h);
       wake_starved();
@@ -426,7 +426,7 @@ void Pool::dispatch(Host& h) {
   }
   if (closed_) return;  // by a callback: `h` is gone
   tell_slots(h);
-  if (!starved_.empty() && any_unwanted(h)) wake_starved();  // its request got another connection
+  if (!starved_.empty() && unwanted(h)) wake_starved();  // its request got another connection
   release(h);
 }
 
@@ -495,31 +495,36 @@ bool Pool::abandon_any_race(const Host& first) {
   return false;
 }
 
-bool Pool::unwanted(const Host& h, const std::string& pin) const {
-  const auto dials = h.connecting_by_pin.find(pin);
-  if (dials == h.connecting_by_pin.end()) return false;
-  size_t waiting = 0;
-  for (auto& pr : h.waiting)
-    if (!pr->done() && pr->req.origin.pin_id == pin && ++waiting >= dials->second) return false;
-  return true;
+const std::string* Pool::unwanted(const Host& h) const {
+  for (auto& [pin, dials] : h.connecting_by_pin) {
+    size_t waiting = 0;
+    for (auto& pr : h.waiting)
+      if (!pr->done() && pr->req.origin.pin_id == pin && ++waiting >= dials) break;
+    if (waiting < dials) return &pin;
+  }
+  return nullptr;
 }
 
-bool Pool::any_unwanted(const Host& h) const {
-  return std::any_of(h.connecting_by_pin.begin(), h.connecting_by_pin.end(),
-                     [&](auto& dials) { return unwanted(h, dials.first); });
+Pool::Host* Pool::find_unwanted() {
+  ++scan_no_;
+  for (auto& [id, dial] : dials_) {
+    if (dial.race || std::exchange(dial.host->scanned, scan_no_) == scan_no_) continue;
+    if (unwanted(*dial.host)) return dial.host;
+  }
+  return nullptr;
 }
 
-uint64_t Pool::find_unwanted(const Host* of) const {
-  if (of && !of->connecting) return 0;
-  for (auto& [id, dial] : dials_)
-    if (!dial.race && (!of || dial.host == of) && unwanted(*dial.host, dial.pin)) return id;
-  return 0;
-}
-
-bool Pool::abandon_unwanted(const Host* of) {
-  const uint64_t id = find_unwanted(of);
-  if (id) abandon(id);
-  return id != 0;
+bool Pool::abandon_unwanted(Host* h) {
+  const std::string* pin = h ? unwanted(*h) : nullptr;
+  if (!pin) return false;
+  // The n-th dial serves the n-th request that waits: the last one is left over.
+  for (auto at = dials_.rbegin(); at != dials_.rend(); ++at) {
+    auto& [id, dial] = *at;
+    if (dial.race || dial.host != h || dial.pin != *pin) continue;
+    abandon(id);
+    return true;
+  }
+  return false;
 }
 
 void Pool::abandon(uint64_t id) {
@@ -722,7 +727,7 @@ void Pool::serve(Host& h, bool race) {
         // Else a dial that nobody waits for gives way: it may never get an
         // answer. Else another host's idle one, or a background dial.
         Evicted one{detach_idle(h, unusable)};
-        const bool room = one.conn || abandon_unwanted(nullptr);
+        const bool room = one.conn || abandon_unwanted(find_unwanted());
         if (!room) one.conn = detach_idle_elsewhere(h);
         if (!room && !one.conn && !abandon_any_race(h)) {
           full = true;
@@ -795,9 +800,6 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
   const std::string dial_pin = dial.pin_id;
   const bool h3_dial = race || mode == Dial::advertised || (version == 3 && use_h3(h, 3));
   const uint64_t id = ++dial_no_;
-  Dialing& record = dials_.try_emplace(id, Dialing{&h, dial_pin, queue_seq_, Clock::now() + timer_duration(timeout), race,
-                                                   h3_dial && version != 3, {}, {}}).first->second;
-
   // Counted, unless it doesn't come to a dial.
   struct Count {
     Pool& pool;
@@ -805,24 +807,24 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
     const std::string& pin;
     const uint64_t id;
     const bool race;
-    bool counted = false, dials = false;
-    void begin() {
+    bool dials = false;
+    Count(Pool& p, Host& host, const std::string& pin_id, uint64_t dial_id, bool r)
+        : pool(p), h(host), pin(pin_id), id(dial_id), race(r) {
       if (!race) {
         ++h.connecting_by_pin[pin];
         ++h.connecting;
       }
       ++pool.total_conns_;
-      counted = true;
     }
     ~Count() {
       if (dials) return;
       pool.dials_.erase(id);
-      if (!counted) return;
       if (!race) pool.uncount_dial(h, pin);
       --pool.total_conns_;
     }
-  } count{*this, h, dial_pin, id, race};
-  count.begin();
+  } count(*this, h, dial_pin, id, race);
+  Dialing& record = dials_.try_emplace(id, Dialing{&h, dial_pin, queue_seq_, Clock::now() + timer_duration(timeout), race,
+                                                   h3_dial && version != 3, {}, {}}).first->second;
 
   if (h3_dial) {
     uint16_t port = h.origin.port;
@@ -1196,7 +1198,7 @@ void Pool::wake_pass() {
   waking_ = true;
   uint64_t seq = 0;
   for (auto next = starved_.begin(); next != starved_.end(); next = starved_.upper_bound(seq)) {
-    if (opts_.max_connections && total_conns_ >= opts_.max_connections && !any_idle() && !find_unwanted(nullptr)) break;
+    if (opts_.max_connections && total_conns_ >= opts_.max_connections && !any_idle() && !find_unwanted()) break;
     seq = next->first;
     Host& h = *next->second;
     if (std::exchange(h.woken, wake_no_) == wake_no_) continue;
@@ -1207,7 +1209,7 @@ void Pool::wake_pass() {
   // Another pass only after this one got something done (a request handed
   // out or a dial opened) and there is still room: never a spin.
   if (progress_ != before && !starved_.empty() &&
-      (!opts_.max_connections || total_conns_ < opts_.max_connections || any_idle() || find_unwanted(nullptr)))
+      (!opts_.max_connections || total_conns_ < opts_.max_connections || any_idle() || find_unwanted()))
     wake_starved();
 }
 

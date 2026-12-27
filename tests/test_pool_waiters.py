@@ -377,6 +377,7 @@ async def test_http3_dial_nobody_waits_for_gives_up_its_place(serve, pki, kind: 
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent, serve(app) as other:
         silent.bind(("127.0.0.1", 0))
+        silent.settimeout(5)
         config = {"tls": pki.client_tls(), "http3": True, "limits": Limits(max_connections=1)}
         async with driver(kind, **config, timeout=LONG) as d:
             url = f"https://127.0.0.1:{silent.getsockname()[1]}/"
@@ -419,7 +420,8 @@ async def test_dial_goes_on_for_a_later_request(serve, pki, kind: str) -> None:
 
 
 async def test_dial_somebody_waits_for_keeps_its_place(serve, pki, kind: str) -> None:
-    """Of two dials for two requests one is given up when one of the requests ends. The other request keeps its own."""
+    """Of two dials for two requests one is given up when one of the requests ends: not the one that began first, which
+    the other request has waited for the longest."""
     limits = Limits(max_connections=2)
     config = {"tls": pki.client_tls(), "http2": False, "limits": limits, "timeout": LONG}
     async with held_back(serve, pki) as srv, driver(kind, **config) as d:
@@ -431,8 +433,7 @@ async def test_dial_somebody_waits_for_keeps_its_place(serve, pki, kind: str) ->
         await give_up(gone)
         for call in others:
             assert (await asyncio.wait_for(call, 5)).text == "ok"
-        for dial in srv.dials:
-            dial.set()
+        srv.dials[0].set()
         assert (await asyncio.wait_for(stays, 5)).text == "ok"
         assert len(srv.dials) == 2
 

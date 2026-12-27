@@ -201,6 +201,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
     } told;
     uint64_t starved_seq = 0;  // its key in starved_; 0: not in there
     uint64_t woken = 0;        // the last wake_pass() it had its turn in
+    uint64_t scanned = 0;      // the last find_unwanted() that looked at it
     int busy = 0;              // dispatch() works on it: it stays in hosts_
     bool unused() const noexcept { return conns.empty() && waiting.empty() && !connecting && !h3_racing; }
   };
@@ -237,12 +238,13 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // A request needs the slot of a background dial: give the dial up.
   bool abandon_race(const Host& h);
   bool abandon_any_race(const Host& first);  // `first`'s if it has one
-  // More dials for `pin` than requests that wait for one: those were cancelled, have timed out or got another
+  // A pin with more dials than requests that wait for one: those were cancelled, have timed out or got another
   // connection. Such a dial goes on, for a later request or as an idle connection, until somebody needs its place.
-  bool unwanted(const Host& h, const std::string& pin) const;
-  bool any_unwanted(const Host& h) const;
-  uint64_t find_unwanted(const Host* of) const;  // the oldest such dial, of any origin if null; 0: none
-  bool abandon_unwanted(const Host* of);
+  // Null: there is none.
+  const std::string* unwanted(const Host& h) const;
+  // The origin that has had such a dial for the longest.
+  Host* find_unwanted();
+  bool abandon_unwanted(Host* h);  // the last one of `h`, which may be null
   void abandon(uint64_t dial);  // its place is free at once, and on_connected() hears nothing of it
   void tell_slots(Host& h);
   void erase_host(std::unordered_map<std::string, Host>::iterator it);
@@ -347,6 +349,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   };
   std::map<uint64_t, Dialing> dials_;  // the oldest first
   uint64_t dial_no_ = 0;
+  uint64_t scan_no_ = 0;  // counts find_unwanted()
   // Idle connections, least recently idle first: eviction candidates
   // (entries are re-checked when used).
   std::list<ClientConn*> idle_;
