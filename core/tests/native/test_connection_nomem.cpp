@@ -41,6 +41,16 @@ const std::string kHttp2 = std::string("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") +
 const std::string kHttp2Next("\x00\x00\x06\x01\x05\x00\x00\x00\x03\x82\x86\x84\x41\x01\x78", 15);
 // GET /held over HTTP/2, as stream 1: the path as a literal.
 const std::string kHttp2Held = kHttp2.substr(0, 24 + 9) + std::string("\x00\x00\x0c\x01\x05\x00\x00\x00\x01\x82\x86\x44\x05/held\x41\x01\x78", 21);
+// An answer of 1 MiB, which a socket with TLS takes in several sends, and an upload of 200 kB.
+const std::string kBig = "GET /big HTTP/1.1\r\nHost: x\r\n\r\n";
+const std::string kUp = "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 200000\r\n\r\n" + std::string(200000, 'u');
+// HTTP/2 with windows that let the server send the whole answer: SETTINGS with
+// INITIAL_WINDOW_SIZE 2^31-1, WINDOW_UPDATE of the connection, and GET / as stream 1.
+const std::string kHttp2Wide = std::string("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") +
+                               std::string("\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x7f\xff\xff\xff", 15) +
+                               std::string("\x00\x00\x04\x08\x00\x00\x00\x00\x00\x7f\xff\x00\x00", 13) + kHttp2.substr(24 + 9);
+// GET /big as stream 3.
+const std::string kHttp2Big("\x00\x00\x0b\x01\x05\x00\x00\x00\x03\x82\x86\x44\x04/big\x41\x01\x78", 20);
 // A WebSocket: the handshake, and a text message "hi" (masked, with a key of zeros).
 const std::string kWs = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
@@ -144,6 +154,15 @@ void answer_and_throw(const std::shared_ptr<WebSocket>& ws) {
   });
 }
 
+// Reads the body to its end, then answers.
+void take_upload(std::shared_ptr<Exchange> ex) {
+  ex->read_body([ex](Payload, bool eof, Error err) {
+    if (err) return;
+    if (eof) return ex->respond(200, {}, Payload::from_string(std::string(kAnswer)), nullptr);
+    take_upload(ex);
+  });
+}
+
 struct Rig {
   std::shared_ptr<Engine> engine = Engine::create(1);
   IoThread& io = engine->at(0);
@@ -199,6 +218,9 @@ struct Rig {
         ++ws_asked;  // not if it threw: the handler knows then
         return;
       }
+      if (ex->head.target == "/big")
+        return ex->respond(200, {}, Payload::from_string(std::string(1 << 20, 'b') + std::string(kAnswer)), nullptr);
+      if (ex->head.target == "/up") return take_upload(ex);
       ex->respond(200, {}, Payload::from_string(std::string(kAnswer)), nullptr);
     });
     AdoptedListenSpec spec;
@@ -261,7 +283,10 @@ struct Client {
     if (!memory) {
       on_io(rig.io, [&] { t_fail_in = fail_in; });
       if (kind == Kind::socket) {
-        CHECK_EQ(::send(fd, data.data(), data.size(), MSG_NOSIGNAL), static_cast<ssize_t>(data.size()));
+        // A server that gave the connection up may close it before it has taken a long request.
+        const bool sent = ::send(fd, data.data(), data.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(data.size());
+        if (!sent) ended = true;
+        CHECK(sent || fail_in);
       } else if (!SSL_is_init_finished(ssl) && SSL_connect(ssl) != 1) {
         ended = true;  // the handshake is part of what may fail
       } else if (SSL_write(ssl, data.data(), static_cast<int>(data.size())) <= 0) {
@@ -337,9 +362,12 @@ bool served(Rig& rig, Kind kind, const std::string& request, const char* alpn) {
 
 // `next`: the request that fails is the second of its connection, this one, after `request` was
 // answered: the first comes with the bytes that the connection starts with, a later one with a read.
-void test_every_allocation(Kind kind, const std::string& request, const char* what, const std::string& next = {}) {
+// `stays`: a client that got no whole answer does not go either. The server must end the connection
+// by itself then: nothing that the client does would tell it.
+void test_every_allocation(Kind kind, const std::string& request, const char* what, const std::string& next = {},
+                           bool stays = false) {
   Rig rig(kind);
-  const char* alpn = request == kHttp2 ? "h2" : "http/1.1";
+  const char* alpn = request.starts_with("PRI ") ? "h2" : "http/1.1";
   CHECK(served(rig, kind, request, alpn));
   int failed = 0, answered = 0, resets = 0;
   std::string kept, refused;
@@ -366,10 +394,15 @@ void test_every_allocation(Kind kind, const std::string& request, const char* wh
       // Answered, closed, or neither: a connection that nobody serves any more. The client gives up then.
       (void)wait_for([&] { return c.answered_or_closed(); }, 150);
       on_io(rig.io, [&] { hit = std::exchange(t_fail_in, 0) == 0; });
-      answered += c.got.find(kAnswer) != std::string::npos;
+      const bool whole = c.got.find(kAnswer) != std::string::npos;
+      answered += whole;
       {
         std::lock_guard lk(c.seen->mu);
         resets += c.seen->reset;
+      }
+      if (stays && hit && !whole && !wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, 2000)) {
+        kept += " " + std::to_string(n);
+        break;
       }
       c.leave();
     }
@@ -790,6 +823,92 @@ void test_ws_peer_goes(Kind kind, const char* what) {
   CHECK(refused.empty());
   rig.srv->stop(0.0);
 }
+// A listener's deadline closes its connections by force, each from a task on its own thread. Without
+// memory for what that close tells (the exchange of a request that is open, a handler that waits
+// for a write) the connection is closed and gone from the books all the same, and its client has
+// its place again, on a server that goes on with its other listeners.
+// `forsaken`: the close is that of a loop which is left (ServerCore::forsake()), not of a deadline.
+void test_forced_without_memory(Kind kind, const std::string& request, const char* what, bool forsaken = false) {
+  Rig rig(kind);
+  const char* alpn = request.starts_with("PRI ") ? "h2" : "http/1.1";
+  const auto open = [&] {
+    AdoptedListenSpec spec;
+    if (kind == Kind::tls) spec.tls = server_tls(rig.cert);
+    CHECK(!rig.srv->server->open_adopted(spec, rig.id));
+  };
+  CHECK(served(rig, kind, kHttp1, "http/1.1"));
+  int failed = 0;
+  std::string kept, refused, waited, open_still;
+  size_t n = 1;
+  for (; n < 200; ++n) {
+    bool hit = false;
+    // The owner is told after the connections were asked to close, on the thread that closes them:
+    // the allocations that fail from here on are those of the close.
+    ListenerOwner owner;
+    owner.force = [n, forsaken](Forced) {
+      if (!forsaken) t_fail_in = n;
+    };
+    std::shared_ptr<ListenerHold> hold;
+    CHECK(rig.srv->server->core()->own(rig.id, owner, hold) == Owned::taken);
+    std::promise<void> closed;
+    auto done = closed.get_future();
+    {
+      Client c(rig, kind, alpn);
+      c.settle();
+      c.send(request, 0);
+      CHECK(wait_for([&] { return c.answered_or_closed(); }, 3000) && !c.ended);
+      c.settle();
+      if (forsaken) {
+        on_io(rig.io, [&] {
+          t_fail_in = n;
+          try {
+            rig.srv->server->core()->forsake(rig.io);
+          } catch (const std::bad_alloc&) {  // of its own list: nothing was closed, and the caller knows
+            t_fail_in = 0;
+            rig.srv->server->core()->forsake(rig.io);
+          }
+          hit = std::exchange(t_fail_in, 0) == 0;
+        });
+      }
+      CHECK(rig.srv->server->close_adopted(rig.id, forsaken ? 30.0 : 0.05, [&] { closed.set_value(); }));
+      // The client stays: only the deadline ends the connection.
+      const bool gone = wait_for([&] { return rig.of_server() == 0; }, 2000);
+      on_io(rig.io, [&] {
+        if (!forsaken) hit = std::exchange(t_fail_in, 0) == 0;
+        rig.held.reset();
+        rig.kept_ws.reset();
+      });
+      if (!gone) kept += " " + std::to_string(n);
+      // And the client hears of it: the close is not only in the books.
+      c.got.clear();
+      if (!wait_for([&] { return c.answered_or_closed() && c.ended; }, 2000)) open_still += " " + std::to_string(n);
+      hold.reset();
+      if (done.wait_for(Ms(2000)) != std::future_status::ready) waited += " " + std::to_string(n);
+      c.leave();
+    }
+    failed += hit;
+    open();  // the server goes on, with another listener
+    if (!kept.empty() || !waited.empty() || !open_still.empty()) break;
+    if (!served(rig, kind, kHttp1, "http/1.1")) {
+      refused += " " + std::to_string(n);
+      break;
+    }
+    if (!hit) break;
+  }
+  std::fprintf(stderr, "%s: %d allocations of a forced close failed in turn\n", what, failed);
+  if (!kept.empty()) std::fprintf(stderr, "%s: a connection was still counted after allocation%s failed\n", what, kept.c_str());
+  if (!waited.empty()) std::fprintf(stderr, "%s: the listener's close was not told after allocation%s failed\n", what, waited.c_str());
+  if (!refused.empty()) std::fprintf(stderr, "%s: the client was refused after allocation%s failed\n", what, refused.c_str());
+  if (!open_still.empty()) std::fprintf(stderr, "%s: the client's connection was still open after allocation%s failed\n", what, open_still.c_str());
+  CHECK(kept.empty());
+  CHECK(waited.empty());
+  CHECK(refused.empty());
+  CHECK(open_still.empty());
+  CHECK(failed >= 1);
+  CHECK(n < 200);
+  rig.srv->stop(0.0);
+}
+
 }  // namespace
 
 // An argument: only the cases whose group has it in its name ("sweep", "peergoes", "watched",
@@ -807,6 +926,24 @@ int main(int argc, char** argv) {
     test_every_allocation(kind, kHttp2, (of + ", HTTP/2, second request").c_str(), kHttp2Next);
     test_every_allocation(kind, kWs, (of + ", WebSocket handshake").c_str());
     test_every_allocation(kind, kWs, (of + ", WebSocket message").c_str(), kWsMessage);
+  }
+  for (const auto& [kind, name] : kinds) {
+    if (!wanted("big")) break;
+    const std::string of = name;
+    test_every_allocation(kind, kHttp1, (of + ", HTTP/1.1, answer of 1 MiB").c_str(), kBig);
+    test_every_allocation(kind, kHttp1, (of + ", HTTP/1.1, upload of 200 kB").c_str(), kUp);
+    test_every_allocation(kind, kHttp2Wide, (of + ", HTTP/2, answer of 1 MiB").c_str(), kHttp2Big);
+    test_every_allocation(kind, kHttp1, (of + ", HTTP/1.1, answer of 1 MiB, the client stays").c_str(), kBig, true);
+    test_every_allocation(kind, kHttp2Wide, (of + ", HTTP/2, answer of 1 MiB, the client stays").c_str(), kHttp2Big, true);
+  }
+  for (const auto& [kind, name] : kinds) {
+    if (!wanted("forced")) break;
+    const std::string of = name;
+    test_forced_without_memory(kind, kHeld, (of + ", HTTP/1.1, forced close").c_str());
+    test_forced_without_memory(kind, kHttp2Held, (of + ", HTTP/2, forced close").c_str());
+    test_forced_without_memory(kind, "GET /ws-kept" + kWs.substr(kWs.find(" HTTP/1.1")), (of + ", WebSocket, forced close").c_str());
+    test_forced_without_memory(kind, kHeld, (of + ", HTTP/1.1, forced close of a loop that is left").c_str(), true);
+    test_forced_without_memory(kind, kHttp2Held, (of + ", HTTP/2, forced close of a loop that is left").c_str(), true);
   }
   if (wanted("peergoes")) {
     test_ws_peer_goes(Kind::socket, "socket, peer of a WebSocket goes");

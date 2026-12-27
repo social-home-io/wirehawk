@@ -859,7 +859,15 @@ H2ServerSession::~H2ServerSession() = default;
 
 void H2ServerSession::start(std::string initial) { impl_->start(std::move(initial)); }
 void H2ServerSession::graceful_shutdown() { impl_->graceful_shutdown(); }
-void H2ServerSession::force_close() { impl_->close_now(h2_closed_error("server shutdown"), Loss::stopped); }
+void H2ServerSession::force_close() {
+  try {
+    impl_->close_now(h2_closed_error("server shutdown"), Loss::stopped);
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {  // as H1ServerConn::force_close()
+    impl_->give_up();
+  }
+}
 void H2ServerSession::give_up() { impl_->give_up(); }
 
 }  // namespace wh

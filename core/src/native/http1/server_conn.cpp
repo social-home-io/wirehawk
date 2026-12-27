@@ -1344,7 +1344,16 @@ void H1ServerConn::graceful_shutdown() {
   if (phase_ == Phase::idle) close_after_output();
 }
 
-void H1ServerConn::force_close() { close_now(Loss::stopped); }
+void H1ServerConn::force_close() {
+  auto keep = shared_from_this();
+  try {
+    close_now(Loss::stopped);
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {  // no memory for what the close tells: it is forced all the same, and nobody else would end it
+    give_up();
+  }
+}
 
 void H1ServerConn::give_up() {
   if (phase_ == Phase::upgraded && !id) return;  // a WebSocket's, which has the entry and ends by itself
