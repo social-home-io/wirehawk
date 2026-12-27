@@ -117,6 +117,7 @@ class Peer:
 
     def __init__(self, port: int, ca: Path, *, version: ssl.TLSVersion | None = None, rcvbuf: int = 0) -> None:
         context = ssl.create_default_context(cafile=str(ca))
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         if version:
             context.minimum_version = context.maximum_version = version
         raw = socket.socket()
@@ -244,6 +245,7 @@ def test_a_resumed_session(serve, pki, folder, files) -> None:
     with serve(make_app(folder), tls=pki.server_tls(), kernel_tls=KernelTLSConfig()) as srv:
         for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
             context = ssl.create_default_context(cafile=str(pki.ca))
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
             context.minimum_version = context.maximum_version = version
             session = None
             for reused in (False, True, True):

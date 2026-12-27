@@ -66,6 +66,7 @@ def serve(root: str, mode: str) -> None:
 
 def connect(port: int) -> ssl.SSLSocket:
     context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
     return context.wrap_socket(socket.create_connection(("127.0.0.1", port)))
