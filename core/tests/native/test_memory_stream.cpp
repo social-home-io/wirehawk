@@ -1275,6 +1275,71 @@ void test_peer_reset_h2(bool manual) {
   rig.srv->stop(0);
 }
 
+// A stop that begins while the first request of a connection is being dispatched. The request came
+// with the bytes that told HTTP/1.1 from HTTP/2 (the sniff), so the connection is registered and its
+// request handed to the application in one step of the loop. A stop during that step must take the
+// connection for what it is, one with a request, and not for one that still waits for its first
+// bytes: those it closes at once. The handler begins the stop itself, which is the same order as
+// another thread that begins it while the loop is in that step.
+void test_a_stop_while_the_first_request_is_dispatched(bool manual, bool h2, bool whole_server) {
+  Held held;
+  Rig* rigp = nullptr;
+  std::promise<void> stopped;
+  bool began = false;
+  Rig rig(manual, [&](std::shared_ptr<Exchange> ex) {
+    if (!std::exchange(began, true)) {
+      if (whole_server)
+        rigp->srv->server->stop(30.0, [&stopped] { stopped.set_value(); });
+      else
+        CHECK(rigp->srv->server->close_adopted(rigp->id, 30.0, [&stopped] { stopped.set_value(); }));
+    }
+    held.take(std::move(ex));
+  });
+  rigp = &rig;
+  auto done = stopped.get_future();
+  Conn c(rig);
+  CHECK(c.result == Adopted::taken);
+  if (h2) {
+    // GET /hold on stream 1, behind the preface and the client's SETTINGS: one piece.
+    const std::string head = std::string("\x82\x86\x04\x05/hold\x01\x01x", 12);
+    c.send("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + h2_frame(4, 0, 0, {}) + h2_frame(1, 5, 1, head));
+  } else {
+    c.send("GET /hold HTTP/1.1\r\nHost: x\r\n\r\n");
+  }
+  CHECK(rig.wait([&] { return held.size() == 1; }));
+  // The stop waits for the request: nothing is closed, whatever the loop still had to do.
+  CHECK(!rig.wait([&] { return done.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }, 100));
+  {
+    std::lock_guard lk(c.seen->mu);
+    CHECK_EQ(c.seen->closed, 0);
+  }
+  CHECK_EQ(rig.srv->server->connection_count(), size_t{1});
+  // No new connection, and the one with the request gets its response; then the stop is complete.
+  Conn late(rig);
+  CHECK(late.result == (whole_server ? Adopted::stopped : Adopted::draining));
+  std::shared_ptr<Exchange> ex;
+  {
+    std::lock_guard lk(held.mu);
+    ex = held.exchanges.at(0);
+    held.exchanges.clear();
+  }
+  ex->respond(200, {}, Payload::from_string("answered"), nullptr);
+  ex.reset();
+  if (h2) {
+    CHECK(rig.wait([&] {
+      c.absorb();
+      return c.plain.find("answered") != std::string::npos;
+    }));
+  } else {
+    CHECK_EQ(c.body(), "answered");
+  }
+  CHECK(c.closed());
+  CHECK(rig.wait([&] { return done.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }));
+  CHECK_EQ(c.seen->after_end, 0);
+  CHECK(rig.idle());
+  if (!whole_server) rig.srv->stop(0);
+}
+
 // A peer on the transport's own thread does all it does inside output(): it
 // pauses, answers the handshake, sends the next request, resumes, and ends.
 void test_calls_from_inside_output(bool manual, bool tls, bool lose, int requests) {
@@ -1826,6 +1891,13 @@ int main() {
     }
     std::fprintf(stderr, "[the peer resets, HTTP/2, %s]\n", manual ? "manual loop" : "engine thread");
     test_peer_reset_h2(manual);
+    for (bool h2 : {false, true})
+      for (bool whole_server : {false, true}) {
+        std::fprintf(stderr, "[a stop while the first request is dispatched, %s, %s, %s]\n",
+                     manual ? "manual loop" : "engine thread", h2 ? "HTTP/2" : "HTTP/1.1",
+                     whole_server ? "the server" : "the listener");
+        test_a_stop_while_the_first_request_is_dispatched(manual, h2, whole_server);
+      }
   }
   std::fprintf(stderr, "[a loop that nobody serves]\n");
   test_a_loop_that_nobody_serves();

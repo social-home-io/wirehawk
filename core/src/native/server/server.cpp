@@ -57,6 +57,16 @@ bool ServerCore::add(const std::shared_ptr<ServerConnection>& c, ConnectionSlots
   c->id = next_id_.fetch_add(1, std::memory_order_relaxed);
   // The entry first: without memory for it nothing is counted, and nothing is left to undo.
   conns_.emplace(c->id, Entry{c, std::move(slots), c->listener, manual});
+  // Registered: from here on a drain tells the connection itself (broadcast()), which knows whether
+  // it has a request. Its transport is no longer one that waits for its first bytes, which a drain
+  // closes at once: the hold may live on for a moment (the caller's copy, and this one until the
+  // lock is released), and in that moment the first request may already be with the application
+  // (start_h1() and start_h2() with the bytes of the sniff). Under the lock that drain() looks
+  // under, so it sees the transport or the connection, never both.
+  if (hold) {
+    if (auto g = groups_.find(hold->listener); g != groups_.end())
+      if (auto p = g->second.pending.find(hold->key); p != g->second.pending.end()) p->second.transport.reset();
+  }
   if (group) {
     ++group->count;
     if (manual) ++group->manual_count;
