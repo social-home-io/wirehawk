@@ -60,15 +60,15 @@ async def failure(form: str, url: str, config: ClientConfig) -> str:
 @contextlib.contextmanager
 def peer(script: Script) -> Iterator[str]:
     """Runs `script` on each connection. What it waits for is what the client sent, so nothing here depends on time."""
+    over = threading.Event()
     with socket.create_server(("127.0.0.1", 0)) as listener:
 
         def run() -> None:
             while True:
-                try:
-                    conn, _ = listener.accept()
-                except OSError:
-                    return
+                conn, _ = listener.accept()
                 with conn, contextlib.suppress(OSError):
+                    if over.is_set():
+                        return
                     conn.settimeout(DEADLINE)
                     script(conn)
 
@@ -77,9 +77,9 @@ def peer(script: Script) -> Iterator[str]:
         try:
             yield f"https://127.0.0.1:{listener.getsockname()[1]}/"
         finally:
-            with contextlib.suppress(OSError):
-                listener.shutdown(socket.SHUT_RDWR)
-            listener.close()
+            # A connection wakes accept(). Not every system does that for a listener that is shut down or closed.
+            over.set()
+            socket.create_connection(listener.getsockname(), DEADLINE).close()
             thread.join(DEADLINE)
 
 
@@ -119,7 +119,10 @@ def reset_after_certificate(cert: Path, key: Path) -> Script:
         incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
         tls = context.wrap_bio(incoming, outgoing, server_side=True)
         while not outgoing.pending:
-            incoming.write(conn.recv(65536))
+            data = conn.recv(65536)
+            if not data:
+                return  # the client gave up
+            incoming.write(data)
             with contextlib.suppress(ssl.SSLWantReadError):
                 tls.do_handshake()
         conn.sendall(outgoing.read())  # with the certificate
