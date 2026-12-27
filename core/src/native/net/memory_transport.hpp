@@ -116,8 +116,46 @@ class MemoryTransport final : public Transport {
   static constexpr size_t kInputHigh = 256 * 1024;  // input_wanted(false) above
   static constexpr size_t kInputLow = 64 * 1024;    // input_wanted(true) at or below
   static constexpr size_t kOutputChunk = 64 * 1024;  // one output() call, at most
+  // TLS: what the engine's own buffer holds of the input that waits, at most: one feed of up to
+  // this size, given to it when it has read everything before.
+  static constexpr size_t kTlsAhead = kInputHigh;
 
  private:
+  // Input that waits to be read, in blocks of kBlock at most: adding to it never moves what is
+  // there, however much that is, and what was read is given back block by block. One block is
+  // kept when all is read, for the next input. `wipe`: a block is wiped before it is freed or
+  // used again, as the TLS engine wipes its own buffers.
+  class Backlog {
+   public:
+    static constexpr size_t kBlock = 64 * 1024;  // one allocation
+    static constexpr size_t kInline = 16;        // the first bytes need no memory, as in a string
+    explicit Backlog(bool wipe) noexcept : wipe_(wipe) {}
+    ~Backlog() { clear(); }
+    Backlog(const Backlog&) = delete;
+    Backlog& operator=(const Backlog&) = delete;
+    size_t size() const noexcept { return size_; }
+    bool empty() const noexcept { return !size_; }
+    // All of `data`, or nothing (false: no memory).
+    bool append(std::string_view data) noexcept;
+    // The first bytes, as far as they lie in one piece.
+    std::string_view front() const noexcept;
+    void consume(size_t n) noexcept;  // of front()
+    void clear() noexcept;            // all of it, and its memory
+   private:
+    struct Block {
+      Block* next;
+      char* bytes;
+      size_t room, begin, end;
+    };
+    Block* get(size_t room) noexcept;
+    void put(Block* b) noexcept;
+    Block first_{};  // of kInline bytes, in the object itself
+    char first_bytes_[kInline];
+    Block* head_ = nullptr;
+    Block* tail_ = nullptr;
+    size_t size_ = 0;
+    const bool wipe_;
+  };
   std::shared_ptr<MemoryTransport> self() { return std::static_pointer_cast<MemoryTransport>(shared_from_this()); }
   // Completions never run inside the call that asked: as with a socket.
   // Takes `cb`, and leaves it empty. Without memory for it this throws, and
@@ -138,6 +176,9 @@ class MemoryTransport final : public Transport {
   void emit(std::string_view data);  // Peer::output()
   bool put_off();         // inside output(): true, and a task goes on with input and output
   void flush_tls(bool closing = false);  // records from the TLS engine to the peer
+  // The engine has read all it was given: the next block of what waits goes to it. False: nothing
+  // waits, or there is no memory for it (`ec`).
+  bool tls_refill(asio::error_code& ec);
   size_t tls_pending() const;            // of them, not handed over yet
   void resume_output();   // pause_output(false)
   void advance_handshake();
@@ -175,8 +216,9 @@ class MemoryTransport final : public Transport {
   bool notified_ = false;    // ours was sent
   bool write_wants_input_ = false;
 
-  std::string rx_;  // plaintext input not read yet (TLS: it waits in rbio_)
-  size_t rpos_ = 0;
+  // Input not read yet. TLS: what was fed while the engine had not read all of its own (rbio_,
+  // kTlsAhead at most); handed to it block by block as it reads.
+  Backlog rx_;
   asio::mutable_buffer rbuf_;
   IoCallback rcb_;
   std::vector<asio::const_buffer> wbufs_;
