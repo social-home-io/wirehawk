@@ -185,7 +185,8 @@ def test_format_access_log_matches_the_default_line(serve, caplog, sync, mode):
         _exercise(srv)
     lines = [r.getMessage() for r in caplog.records if r.name == "wirehawk.access"]
     assert len(seen) == len(EXPECTED)
-    assert lines == [line for line, _ in seen]
+    # Sorted: a line is logged after its response went out, so two worker threads may swap theirs.
+    assert sorted(lines) == sorted(line for line, _ in seen)
     for line, ms in seen:
         assert DEFAULT_LINE.match(line), line
         assert line.endswith(" " + ms)
