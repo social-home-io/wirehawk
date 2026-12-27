@@ -2,7 +2,7 @@
 // and with all that follow: in a handshake, a request, a large answer, a streamed one, an upload, a reset, a refused
 // request, a timer of QUIC or of a stream, a close and a stop. Whatever fails, only this connection may end. Whoever
 // waits in a handler is told, once. The books are right. The listener goes on: a connection that was there before
-// still gets its answers, and so does a new one.
+// still gets its answers, and so does a new one. A place in the stream limit that could not be given back is not lost.
 #include <algorithm>
 #include <array>
 #include <functional>
@@ -166,7 +166,9 @@ bool run_one(const TempCert& cert, Kind kind, size_t nth, bool stays, Trouble& t
   cfg.limits.max_connections = 3;
   cfg.limits.max_connections_per_client = 6;  // half of them for clients without a token
   cfg.limits.max_headers = 20;
-  cfg.timeouts.tls_handshake = 1;  // of one that the client has given up
+  // Of one that the client has given up. Longer than its dial below may take: a connection that is dropped for this
+  // after the client's half of the handshake looks fine to the client.
+  cfg.timeouts.tls_handshake = 3;
   if (kind == Kind::idle) cfg.timeouts.keepalive = 0.05;
   if (kind == Kind::write_timeout) cfg.timeouts.write = 0.2;
   std::atomic<bool> own{false};  // the requests are those of the connection under test
@@ -189,18 +191,32 @@ bool run_one(const TempCert& cert, Kind kind, size_t nth, bool stays, Trouble& t
   auto began = std::chrono::steady_clock::now();  // before a packet that starts the idle time again
   ConnResult conn;
   const auto dial = [&] { conn = connect(mine, srv.port, tls, std::make_shared<Owner>(), "127.0.0.1", 2.0, limits); };
-  if (kind != Kind::handshake) {
+  // Until the last acknowledgments are through: nothing happened on the loop for a while.
+  const auto settle = [&] {
+    for (size_t before = 0, now = 1; now != before;) {
+      before = on_io(io, [] { return wh::test::t_allocations; });
+      std::this_thread::sleep_for(milliseconds(40));
+      now = on_io(io, [] { return wh::test::t_allocations; });
+    }
+  };
+  if (kind == Kind::handshake) {
+    settle();
+  } else if (kind == Kind::idle) {
     dial();
     H3CHECK(conn.conn != nullptr);
-    began = std::chrono::steady_clock::now();
-    if (conn.conn && kind != Kind::idle)
-      H3CHECK(!request_async(mine, conn.conn, make_req(srv.port, "GET", "/")).get().err);
-  }
-  // Until the last acknowledgments are through: nothing happened on the loop for a while.
-  for (size_t before = 0, now = 1; kind != Kind::idle && now != before;) {
-    before = on_io(io, [] { return wh::test::t_allocations; });
-    std::this_thread::sleep_for(milliseconds(40));
-    now = on_io(io, [] { return wh::test::t_allocations; });
+  } else {
+    // On a machine that stalls the connection may be gone before anything fails: that says nothing, so another one.
+    bool ready = false;
+    for (int tries = 0; !ready && tries < 5; ++tries) {
+      dial();
+      if (!conn.conn) continue;
+      began = std::chrono::steady_clock::now();
+      ready = !request_async(mine, conn.conn, make_req(srv.port, "GET", "/")).get().err;
+      settle();
+      ready = ready && on_io(mine, [&] { return conn.conn->usable(); });
+    }
+    H3CHECK(ready);
+    if (!ready) std::exit(finish("test_h3_server_nomem"));
   }
   own = true;
   const auto arm = [&] {
@@ -351,7 +367,7 @@ bool run_one(const TempCert& cert, Kind kind, size_t nth, bool stays, Trouble& t
     });
   }
   if (conn.conn && kind != Kind::idle) conn.conn->close();
-  if (!wait_for([&] { return srv.server->connection_count() == 0; }, 4000)) trouble.emplace_back("the connection stays in the books", nth);
+  if (!wait_for([&] { return srv.server->connection_count() == 0; }, 7000)) trouble.emplace_back("the connection stays in the books", nth);
   if (!wait_for([&] { return calls.settled(false); }, 1000)) trouble.emplace_back("a call of the handler was not answered", nth);
   else if (!calls.settled(true)) trouble.emplace_back("a call was answered twice", nth);
   std::vector<ClientLimiter::SlotPtr> slots(6);
@@ -369,10 +385,59 @@ bool run_one(const TempCert& cert, Kind kind, size_t nth, bool stays, Trouble& t
   return hit;
 }
 
+// An exchange that ends on a thread without memory cannot hand its place in the peer's stream limit to the loop. The
+// next packet returns it.
+void test_a_place_is_returned_later(const TempCert& cert) {
+  auto engine = Engine::create(1);
+  auto client_engine = Engine::create(1);
+  IoThread& mine = client_engine->at(0);
+  std::mutex mu;
+  std::vector<std::shared_ptr<Exchange>> held;
+  ServerConfig cfg;
+  cfg.http3.max_streams_bidi = 2;
+  TestServer srv(engine, cfg, [&](std::shared_ptr<Exchange> ex) {
+    ex->respond(200, {}, {}, nullptr);
+    std::lock_guard lk(mu);
+    held.push_back(std::move(ex));
+  }, server_quic_tls(cert));
+  auto conn = connect(mine, srv.port, client_quic_tls(cert.cert_pem()), std::make_shared<Owner>());
+  H3CHECK(conn.conn != nullptr);
+  if (!conn.conn) return;
+  const auto get = [&] { return request_async(mine, conn.conn, make_req(srv.port, "GET", "/")); };
+  H3CHECK(!get().get().err);
+  std::shared_ptr<Exchange> last;
+  const std::weak_ptr<Exchange> gone = [&] {
+    std::lock_guard lk(mu);
+    last = std::move(held.at(0));
+    return last;
+  }();
+  H3CHECK(wait_for([&] { return last.use_count() == 1; }));  // the connection has let go of its stream
+  t_failed = 0;
+  t_fail_stays = true;
+  t_fail_in = 1;
+  last.reset();
+  t_fail_in = 0;
+  t_fail_stays = false;
+  H3CHECK(gone.expired());
+  H3CHECK(t_failed != 0);
+  // The second and last place, whose exchange is kept: only the first one's can serve the third request.
+  H3CHECK(!get().get().err);
+  auto third = get();
+  const bool served = third.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+  H3CHECK(served);
+  if (served) H3CHECK(!third.get().err);
+  conn.conn->close();
+  held.clear();
+  srv.stop(0);
+  client_engine->stop();
+  engine->stop();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   TempCert cert;
+  if (argc == 1) test_a_place_is_returned_later(cert);
   std::vector<std::unique_ptr<wh::test::NomemCase>> cases;
   for (int k = 0; k <= static_cast<int>(Kind::stop); ++k)
     for (const bool stays : {false, true}) {

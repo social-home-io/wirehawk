@@ -1,6 +1,6 @@
 // A request of the client over HTTP/3 whose work on the I/O thread runs out of memory, at each allocation in turn,
 // alone and with all that follow: from its arrival at the pool to the end of the response, on a new connection and on
-// one that is there, with a body, an upload and a slow reader, with others that wait for their stream, given up,
+// one that is there, with a body, an upload, a slow reader and a compressed answer that is cut off, with others that wait for their stream, given up,
 // timed out, resent by the timers of QUIC, and at a GOAWAY. Whatever fails, every request ends, once and soon, and an
 // error says that it was the memory. The pool goes on: with a single connection allowed, the next request gets one.
 #include <functional>
@@ -21,12 +21,12 @@ using std::chrono::seconds;
 
 namespace {
 
-enum class Kind { fresh, pinned, kept, streamed, large, upload, others, given_up, timeout, quic_timer, goaway, close };
+enum class Kind { fresh, pinned, kept, streamed, large, upload, others, given_up, timeout, quic_timer, goaway, close, cut };
 const char* name(Kind k) {
   static constexpr const char* names[] = {"a new connection", "a pinned address", "a kept connection",
                                           "a slow reader", "a large body", "an upload", "others that wait",
                                           "a request that is given up", "a read timeout", "the timers of QUIC",
-                                          "a GOAWAY", "a pool that is closed"};
+                                          "a GOAWAY", "a pool that is closed", "an answer that is cut off"};
   return names[static_cast<size_t>(k)];
 }
 
@@ -78,6 +78,7 @@ CallPtr send(Pool& pool, uint16_t port, Kind kind, const char* target = "/") {
   if (kind == Kind::pinned) r.origin.pin = {"127.0.0.1"};
   if (kind == Kind::streamed) r.stream = true;
   if (kind == Kind::timeout) r.read_timeout = 0.1;
+  if (kind == Kind::cut) r.decompress = true;
   if (kind == Kind::upload || kind == Kind::large) {
     r.method = "POST";
     r.has_body = true;
@@ -111,6 +112,10 @@ struct Site {
       held.push_back(ex);
     } else if (ex->head.target == "/stream") {
       ex->respond(200, {}, kStreamBody, nullptr);
+    } else if (ex->head.target == "/cut") {
+      // The start of a gzip body. What is wrong with it shows only when the stream ends.
+      static constexpr char start[] = "\x1f\x8b\x08\0\0\0\0\0\0\x03\0\x05\0\xfa\xffhello";
+      ex->respond(200, {{"content-encoding", "gzip"}}, Payload::from_string(std::string(start, sizeof(start) - 1)), nullptr);
     } else if (ex->body_complete) {
       ex->respond(200, {}, kSmallBody, nullptr);
     } else {
@@ -204,7 +209,7 @@ bool run_one(Shared& shared, Kind kind, size_t nth, bool stays, Trouble& trouble
       for (int i = 0; i < 4; ++i) calls.push_back(send(*pool, port, kind));
       break;
     default:
-      calls.push_back(send(*pool, port, kind, kind == Kind::streamed ? "/stream" : "/"));
+      calls.push_back(send(*pool, port, kind, kind == Kind::streamed ? "/stream" : kind == Kind::cut ? "/cut" : "/"));
   }
   for (auto& call : calls)
     if (!call->ends()) trouble.emplace_back("a request doesn't end", nth);
@@ -228,6 +233,10 @@ bool run_one(Shared& shared, Kind kind, size_t nth, bool stays, Trouble& trouble
       case Kind::timeout: right = e.kind == ErrorKind::timeout; break;
       case Kind::goaway:
       case Kind::close: right = bool(e); break;
+      case Kind::cut:  // without memory for its text the error keeps its kind
+        right = e.kind == ErrorKind::protocol &&
+                (e.message == "truncated compressed response body" || (hit && e.message == Error::kNoMemory));
+        break;
       default: right = !e && call->body == (kind == Kind::streamed ? kStream : kSmall);
     }
     if (!right) {
@@ -256,7 +265,7 @@ bool run_one(Shared& shared, Kind kind, size_t nth, bool stays, Trouble& trouble
 int main(int argc, char** argv) {
   Shared shared;
   std::vector<std::unique_ptr<wh::test::NomemCase>> cases;
-  for (int k = 0; k <= static_cast<int>(Kind::close); ++k)
+  for (int k = 0; k <= static_cast<int>(Kind::cut); ++k)
     for (const bool stays : {false, true}) {
       const Kind kind = static_cast<Kind>(k);
       cases.push_back(std::make_unique<wh::test::NomemCase>(name(kind), stays, [&shared, kind, stays](size_t nth, Trouble& t) {

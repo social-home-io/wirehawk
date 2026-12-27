@@ -576,6 +576,20 @@ void test_a_fork_child_and_the_parents_server_while_the_threads_are_busy() {
     const bool taken = engine->at(1).try_submit([&ran] { ran = true; });
     return taken && !ran && engine->inherited() && engine->at(0).inherited();
   }));
+  // The same for one that must not be lost, on a loop that somebody has to be woken for.
+  IoThread& manual = engine->add_manual([] {});
+  std::thread busy([&] {
+    while (!stop->load()) {
+      manual.submit([] {});
+      if (!manual.enter()) continue;
+      manual.pump();
+      manual.leave();
+    }
+  });
+  check("submit_patiently", fork_children(200, [&] {
+    manual.submit_patiently([] {});
+    return manual.inherited();
+  }));
   // A request that the child was handed with the rest: answered and dropped there, it is the parent's still.
   check("exchange", fork_children(200, [&] {
     held->answer();
@@ -583,6 +597,7 @@ void test_a_fork_child_and_the_parents_server_while_the_threads_are_busy() {
   }));
 
   stop->store(true);
+  busy.join();
   CHECK(exists(path));
   CHECK_EQ(Client(path).get(), std::to_string(id) + " :: 0");  // the parent still serves it
   held->answer();

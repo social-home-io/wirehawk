@@ -118,7 +118,8 @@ class H3ClientConn final : public QuicConnBase, public ClientConn {
   void arm_read();
   void on_readable();
   void submit_or_fail(const std::shared_ptr<PendingRequest>& pr);  // where nobody is there to be thrown at
-  // If one of these throws, `pr` is still the caller's, and the connection as it was.
+  // If one of these throws, `pr` is still the caller's, and the books are as they were. (Where it was ngtcp2 that had no
+  // memory, the connection ends with its next step.)
   void do_submit(const std::shared_ptr<PendingRequest>& pr);
   void open_stream(const std::shared_ptr<PendingRequest>& pr);
   void open_waiting();
@@ -1118,7 +1119,7 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
 
   void start() {
     auto self = shared_from_this();
-    // Always there, for lose().
+    // Also without a deadline: lose() needs it until the lookup is over. The attempts have timers of their own.
     timer.expires_at(deadline ? *deadline : Clock::now() + timer_duration(kNoDeadline));
     timer.async_wait([self](const asio::error_code& ec) {
       if (self->lost) return self->finish(nullptr, no_memory_error());

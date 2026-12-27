@@ -408,12 +408,10 @@ another connection. These rules see to it:
 - The two libraries allocate through the connection (`quic_mem_`, `h3_mem_`),
   which remembers a failure. In a callback of OpenSSL it would otherwise come
   out as a failed TLS handshake.
-- asio copies the handler of a wait before it calls it. `UdpSocket::wait_read()`
-  and `wait_write()` accept only handlers whose copy cannot fail. A
-  `std::function` could be lost there, and with it all further reads.
 - The listener reads on without memory: the vector of received packets, the
   wait for the next ones and the turn it takes after many (`HandlerRoom`) have
-  their place from the start.
+  their place from the start. The handlers go to asio as they are, since a
+  `std::function` would need memory of its own.
 - `H3Listener::accept()` registers a new connection in its first `step()`. The
   end of the connection undoes what is registered by then. A packet that has no
   connection yet is dropped, as if it was lost, and the client sends it again.

@@ -82,7 +82,7 @@ bool IoThread::wake() {
 }
 
 bool IoThread::wake_again() {
-  if (!manual_ || !wake_) return true;
+  if (!manual_ || !wake_ || inherited()) return true;  // a fork() child: no lock, see submit()
   {
     std::lock_guard lk(mu_);
     if (scheduled_ || pending_.empty()) return true;

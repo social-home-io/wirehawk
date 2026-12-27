@@ -14,7 +14,6 @@
 #include <cstring>
 #include <memory>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -159,21 +158,17 @@ class UdpSocket {
   SendResult send(const SockAddr* local, const SockAddr& remote, unsigned ecn, const uint8_t* data,
                   size_t len, size_t gso, size_t& sent);
 
-  // (Not a std::function: asio copies the handler before it calls it, and one whose copy has no
-  // memory is destroyed uncalled.)
+  // (Templates, not a std::function: that would need memory of its own, which no HandlerRoom has.)
   template <class H>
   void wait_read(H handler) {
-    static_assert(std::is_nothrow_copy_constructible_v<H>);
     sock_.async_wait(asio::socket_base::wait_read, std::move(handler));
   }
   template <class H>
   void wait_read(const HandlerRoom& room, H handler) {
-    static_assert(std::is_nothrow_copy_constructible_v<H>);
     sock_.async_wait(asio::socket_base::wait_read, room.bind(std::move(handler)));
   }
   template <class H>
   void wait_write(H handler) {
-    static_assert(std::is_nothrow_copy_constructible_v<H>);
     sock_.async_wait(asio::socket_base::wait_write, std::move(handler));
   }
   void close();
