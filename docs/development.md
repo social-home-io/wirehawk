@@ -455,12 +455,61 @@ As the result is the same, a mistake in the call would go unnoticed:
 `test_linux_has_openat2` fails if a Linux build doesn't have it, or if it doesn't work.
 `_core._openat2()` is for these tests only.
 
+### Stopping an engine that is in use
+
+Nothing in wirehawk stops an engine while a server or a client still uses
+it: `Server::stop()` comes first, and the engine goes with its last
+reference. `Engine::stop()` on an engine in use is for embedders and the
+native tests, and it leaves nothing behind that would keep the stopped
+engine alive. In this order:
+
+1. Each loop is stopped and its thread joined, and the queued tasks are
+   destroyed unrun.
+2. Whoever parked something on a loop (`IoThread::park()`) is told on the
+   stopping thread. A client pool ends its requests: those in flight and
+   those that wait get an error. When the last thread has stopped, a server
+   tells its listeners' owners and ends its drains, and then closes every
+   connection on the engine's threads as `ServerCore::forsake()` does. A
+   connection that keeps the exchange of an open request would otherwise
+   keep the server's core, and that the engine.
+3. `IoThread::drop_waiting()` destroys the handlers that still wait in each
+   `io_context` (a read of a kept connection, a timer, an accept), with what
+   they hold. asio keeps them until the `io_context` is destroyed, which the
+   engine owns: a handler that owns a connection would keep the engine
+   through the server for ever.
+
+From then on a task that is submitted to one of the loops is destroyed where
+it is submitted, as on a manual loop that was stopped.
+
+The destructors of what is dropped, and the callbacks of step 2, run on the
+thread that called `stop()`, under the engine's teardown lock. They may call
+`stop()` or `halt()` again, which return at once. `Engine.stop()` in the
+bindings runs without the GIL; a Python object that a dropped handler held
+takes it for its release (`PyHandle`).
+
+Step 3 uses `asio::execution_context::shutdown()`, which asio also runs when
+an `io_context` is destroyed, and twice then. It takes no locks for the
+reactor's lists. So while `Engine::stop()` runs, no other thread opens,
+closes or uses a socket or a timer of the engine by itself; what goes
+through `IoThread::submit()` is safe. Afterwards no socket is opened on
+these loops (`Server::listen()` and `listen_unix()` refuse), because asio
+would give the reactor's record of an older socket away a second time.
+
+A stop from one of the engine's own threads returns without steps 2 and 3
+for that thread: its handler is still on the stack. They come when the
+engine is destroyed, so a server with a connection on that thread keeps the
+engine. A stop that follows a halt is as silent as the halt: nobody is told,
+and no connection is closed.
+
+`tests/native/test_engine_stop.cpp` has the cases, and
+`tests/test_engine_stop.py` a request in flight from Python.
+
 ### Terminal halt at interpreter exit
 
 During normal shutdown, `Server::stop()` keeps the I/O loops running while
 it closes listeners, gives requests time to finish and closes any remaining
 connections. `Engine::stop()` stops the loops, joins the threads and drops
-queued tasks.
+queued tasks and what waited in the loops (see above).
 
 At interpreter exit, `quiesce_native()` in `core/src/bindings/lifecycle.cpp`
 calls `Engine::halt()`. This stops the loops and joins the threads while

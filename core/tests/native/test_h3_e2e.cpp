@@ -463,6 +463,47 @@ int main(int argc, char** argv) {
     H3CHECK(::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
     ::close(fd);
   }
+  // ---- Engine::stop() with an HTTP/3 connection whose request the application holds: the server's
+  // books are right at once, and the engine goes with its last reference (see test_engine_stop.cpp)
+  for (const bool late : {false, true}) {
+    auto engine = Engine::create(2);
+    std::weak_ptr<Engine> weak = engine;
+    auto kept = std::make_shared<std::pair<std::mutex, std::vector<std::shared_ptr<Exchange>>>>();
+    auto srv = std::make_unique<TestServer>(engine, ServerConfig{}, [kept](std::shared_ptr<Exchange> ex) {
+      std::lock_guard lk(kept->first);
+      kept->second.push_back(std::move(ex));
+    }, server_quic_tls(cert));
+    auto held = [&] {
+      std::lock_guard lk(kept->first);
+      return kept->second.size();
+    };
+    auto let_go = [&] {
+      std::vector<std::shared_ptr<Exchange>> gone;
+      std::lock_guard lk(kept->first);
+      gone.swap(kept->second);
+    };
+    auto c = connect(cio, srv->port, ctls, std::make_shared<Owner>());
+    H3CHECK(!c.err && c.conn);
+    if (c.conn) {
+      auto answer = request_async(cio, c.conn, make_req(srv->port, "GET", "/held"));
+      for (int i = 0; i < 5000 && held() != 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      H3CHECK(held() == 1);
+      H3CHECK(srv->server->connection_count() == 1);
+      engine->stop();
+      H3CHECK(srv->server->connection_count() == 0);
+      if (!late) let_go();
+      srv.reset();
+      let_go();
+      engine.reset();
+      H3CHECK(weak.expired());
+      on_io(cio, [&] {
+        c.conn->close();
+        return 0;
+      });
+      H3CHECK(answer.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    }
+    if (engine) engine->stop();
+  }
   conn.reset();
   server.reset();
   client_engine->stop();

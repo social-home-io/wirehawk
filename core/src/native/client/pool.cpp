@@ -47,7 +47,13 @@ Error check_target_and_host(const ClientRequest& req) {
 }  // namespace
 
 std::shared_ptr<Pool> Pool::create(std::shared_ptr<Engine> engine, PoolOptions opts) {
-  return std::shared_ptr<Pool>(new Pool(std::move(engine), std::move(opts)));
+  auto pool = std::shared_ptr<Pool>(new Pool(std::move(engine), std::move(opts)));
+  // Nothing runs on a stopped loop that would ever end a request: whoever waits for one hears now.
+  pool->parked_ = pool->io_.park([weak = std::weak_ptr<Pool>(pool)] {
+    auto self = weak.lock();
+    if (self && !self->engine_->halted()) self->end_all(Error::make(ErrorKind::cancelled, "the engine was stopped"));
+  });
+  return pool;
 }
 
 Pool::Pool(std::shared_ptr<Engine> engine, PoolOptions opts)
@@ -69,6 +75,7 @@ Pool::Pool(std::shared_ptr<Engine> engine, PoolOptions opts)
 }
 
 Pool::~Pool() {
+  parked_.release();
   // The pools of a group end together. Nobody serves its queue any more.
   if (queue_) queue_->close(Error::make(ErrorKind::cancelled, "request abandoned"));
 }
@@ -1309,36 +1316,39 @@ void Pool::close(std::function<void()> done) {
         if (d) d();
       }
     } notify{done};
-    if (self->closed_) return;
-    self->closed_ = true;
-    self->reaper_.cancel();
-    self->queue_alarm_.cancel();
-    self->wake_timer_.cancel();
-    self->starved_.clear();
-    for (auto& [key, give_up] : std::exchange(self->races_, {})) give_up();
-    for (auto& [k, h] : self->hosts_)
-      for (auto& c : h.conns) self->unlist_idle(*c);
-    try {
-      if (self->dns_) self->dns_->close();  // ends every lookup: their dials fail and are dropped
-    } catch (const std::bad_alloc&) {
-      // The rest end with their timeouts.
-    }
-    if (self->queue_) self->queue_->close(Error::make(ErrorKind::closed, "client closed"));
-    // Out of the pool first: what they say while they end finds nothing to do.
-    auto hosts = std::exchange(self->hosts_, {});
-    self->count_origins();
-    const Error e = Error::make(ErrorKind::closed, "client closed");
-    for (auto& [k, h] : hosts) self->fail_waiting(h, e);
-    for (auto& [k, h] : hosts) {
-      self->total_conns_ -= h.conns.size();
-      if (h.told != Host::Told{}) self->slots_->connections(k, 0, 0);
-      for (auto& c : h.conns) end(*c);
-    }
+    self->end_all(Error::make(ErrorKind::closed, "client closed"));
   };
   if (io_.in_thread())
     fn();
   else
     io_.try_submit(fn);
+}
+
+void Pool::end_all(const Error& why) {
+  if (closed_) return;
+  closed_ = true;
+  reaper_.cancel();
+  queue_alarm_.cancel();
+  wake_timer_.cancel();
+  starved_.clear();
+  for (auto& [key, give_up] : std::exchange(races_, {})) give_up();
+  for (auto& [k, h] : hosts_)
+    for (auto& c : h.conns) unlist_idle(*c);
+  try {
+    if (dns_) dns_->close();  // ends every lookup: their dials fail and are dropped
+  } catch (const std::bad_alloc&) {
+    // The rest end with their timeouts.
+  }
+  if (queue_) queue_->close(why);
+  // Out of the pool first: what they say while they end finds nothing to do.
+  auto hosts = std::exchange(hosts_, {});
+  count_origins();
+  for (auto& [k, h] : hosts) fail_waiting(h, why);
+  for (auto& [k, h] : hosts) {
+    total_conns_ -= h.conns.size();
+    if (h.told != Host::Told{}) slots_->connections(k, 0, 0);
+    for (auto& c : h.conns) end(*c);
+  }
 }
 
 RequestHandlePtr Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb cb) {
