@@ -168,7 +168,6 @@ app.add_static("/local", "www", cache_control="private, no-cache")
 Use long public lifetimes only for public files whose URLs change with their
 contents. For user-specific files that must never be stored, use `no-store`.
 
-(runtime-routes)=
 (kernel-tls)=
 ### Kernel TLS for large files (experimental)
 
@@ -208,7 +207,7 @@ connection. The server still decrypts what the client sends.
 - ciphers other than AES-GCM and ChaCha20-Poly1305 of TLS 1.2 and 1.3, or one that this kernel
   doesn't have;
 - a large file that is requested while an earlier response is still being sent (pipelining);
-- listeners without TLS, Unix domain sockets and adopted streams;
+- listeners without TLS, Unix domain sockets, and adopted connections that aren't TCP sockets;
 - every connection, if the system has no kernel TLS.
 
 **The system.** Kernel TLS needs Linux with the `tls` module. Load it before the server starts, because the
@@ -231,9 +230,10 @@ changed (`TlsTxDevice` those that a network card encrypts).
 - The kernel needs a copy of the connection's sending key. The private key of the
   certificate stays in the server process.
 - If a client asks for new keys on such a connection (a TLS 1.3 `KeyUpdate` that requests one), the server
-  ends the connection, in the middle of a download if it notices then. Few clients ever do that, and only after very many
-  bytes. A client that only renews its own keys is served on.
+  ends the connection with a fatal alert, in the middle of a download if it notices then. Few clients ever do
+  that, and only after very many bytes. A client that only renews its own keys is served on.
 
+(runtime-routes)=
 ### Changing routes while the server runs
 
 The routes are fixed once the server started: `add_route()` and the decorators

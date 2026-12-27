@@ -1178,8 +1178,9 @@ void H1ServerConn::close_after_output(bool graceful) {
   paused_ = true;
   if (graceful) graceful_close_ = true;
   if (writing_ || !outq_.empty()) return;  // on_written() comes back here
-  // The kernel may still hold a record that didn't fit into the socket (kernel TLS), and drops it with the connection.
-  if (has_unread_input() || (t_->kernel_tls() && t_->unacked())) {
+  // Kernel TLS: the kernel may still hold a record that didn't fit into the socket, which no call tells us, and
+  // drops it with the connection.
+  if (t_->kernel_tls() || has_unread_input()) {
     linger_close();
     return;
   }
@@ -1287,8 +1288,14 @@ void H1ServerConn::linger_half_close() {
 void H1ServerConn::on_linger_read(const asio::error_code& ec, size_t n) {
   if (!lingering_) return;
   if (ec) {  // EOF (the client closed) or an error
-    // Closed for sending only, it may still read: on_linger_deadline() ends that.
-    if (ec == asio::error::eof && t_->kernel_tls() && t_->unacked()) return;
+    if (ec == asio::error::eof && t_->kernel_tls()) {
+      // Closed for sending only, it may still read. on_linger_deadline() ends that, or an error of the
+      // socket. This wait also keeps the connection alive: the deadline doesn't.
+      t_->socket().async_wait(tcp::socket::wait_error, [self = shared_from_this()](const asio::error_code&) {
+        self->step([&] { self->finish_linger(); });
+      });
+      return;
+    }
     finish_linger();
     return;
   }

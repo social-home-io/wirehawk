@@ -710,12 +710,14 @@ class Server:
 
     def _native_config(self) -> _core.ServerConfig:
         """The native configuration, for a server that starts now."""
+        native = self.config.to_native()
         if self.config.kernel_tls is not None and not _core.kernel_tls_available():
+            native.kernel_tls_min_file = 0  # off: no connection has to find out by itself
             log.warning(
                 "kernel_tls: this system has no kernel TLS, files are sent with the server's own (%s)",
                 "is the kernel module `tls` loaded?" if sys.platform == "linux" else "it needs Linux",
             )
-        return self.config.to_native()
+        return native
 
     def _mark_handler_thread(self) -> None:
         """Executor thread initializer: the thread runs this server's plain handlers (see :meth:`_own_caller`)."""

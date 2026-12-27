@@ -45,6 +45,10 @@ from wirehawk.web import (
 
 MIN = 1024 * 1024
 SIZE = 9 * MIN + 4321
+WS_UPGRADE = (
+    b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+)
 TCP_ULP, SOL_TLS, TLS_TX = 31, 282, 1
 AVAILABLE = _core.kernel_tls_available() or bool(os.environ.get("WIREHAWK_REQUIRE_KERNEL_TLS"))
 needs_kernel = pytest.mark.skipif(not AVAILABLE, reason="no kernel TLS (Linux with the `tls` module)")
@@ -377,6 +381,7 @@ def test_a_slow_client(serve, pki, folder, files) -> None:
 
 
 @needs_kernel
+@pytest.mark.timeout(60)  # it waits for slow clients
 @pytest.mark.parametrize("half_closed", [False, True])
 def test_the_last_records_may_still_be_in_the_kernel(serve, pki, folder, files, half_closed) -> None:
     """The kernel takes data that doesn't fit into the socket any more, and would drop it with the connection."""
@@ -403,6 +408,11 @@ def test_the_last_records_may_still_be_in_the_kernel(serve, pki, folder, files, 
         with ThreadPoolExecutor(len(sizes)) as pool:
             whole = list(pool.map(slow_end, [port_of(srv)] * len(sizes), sizes))
         assert [size for size, ok in zip(sizes, whole, strict=True) if not ok] == []
+        # Each connection also leaves the server: none is forgotten once its client is gone.
+        deadline = time.monotonic() + 20
+        while srv.server.connection_count and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert srv.server.connection_count == 0
 
 
 @needs_kernel
@@ -436,10 +446,7 @@ def test_a_websocket_afterwards(serve, pki, folder, files) -> None:
         Peer(port_of(srv), pki.ca) as peer,
     ):
         assert peer.get("/static/big") == (200, files["big"])
-        peer.sock.sendall(
-            b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-            b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
-        )
+        peer.sock.sendall(WS_UPGRADE)
         got = b""
         while b"\r\n\r\n" not in got:
             got += peer.sock.recv(1000)
@@ -449,15 +456,58 @@ def test_a_websocket_afterwards(serve, pki, folder, files) -> None:
         assert peer.in_kernel
 
 
-@needs_kernel
-def test_an_idle_connection_when_the_server_stops(serve, pki, folder, files) -> None:
+@pytest.mark.timeout(60)  # it waits for slow clients
+@pytest.mark.parametrize("kernel_tls", [None, pytest.param(KernelTLSConfig(), marks=needs_kernel)])
+def test_the_last_message_of_a_websocket(serve, pki, folder, files, kernel_tls) -> None:
+    """The client asks for a large message, says that it closes and reads late: it still gets all of it."""
+    app = make_app(folder)
+
+    @app.websocket("/ws")
+    async def ws(request: AsyncRequest) -> None:
+        async with await request.websocket() as session:
+            async for message in session:
+                await session.send_bytes(files["big"][: int(message.data)])
+
+    def slow(port: int, size: int) -> bool:
+        with Peer(port, pki.ca, rcvbuf=32768) as peer:
+            assert peer.get("/static/edge") == (200, files["edge"])
+            with server_side(peer.sock) as server:
+                server.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+            peer.sock.sendall(WS_UPGRADE)
+            got = b""
+            while b"\r\n\r\n" not in got:
+                got += peer.sock.recv(1000)
+            text = str(size).encode()
+            peer.sock.sendall(bytes([0x81, 0x80 | len(text), 0, 0, 0, 0]) + text)
+            time.sleep(1)
+            peer.sock.sendall(b"\x88\x82\0\0\0\0\x03\xe8")  # close, 1000
+            time.sleep(4)
+            got = b""
+            with contextlib.suppress(ssl.SSLError, ConnectionError):
+                while part := peer.sock.recv(1 << 18):
+                    got += part
+            return got.endswith(files["big"][:size][-100:] + b"\x88\x02\x03\xe8")
+
+    with serve(app, tls=pki.server_tls(), kernel_tls=kernel_tls) as srv:
+        sizes = list(range(30_000, 430_000, 5_000))  # around what the sockets hold
+        with ThreadPoolExecutor(len(sizes)) as pool:
+            whole = list(pool.map(slow, [port_of(srv)] * len(sizes), sizes))
+        assert [size for size, ok in zip(sizes, whole, strict=True) if not ok] == []
+
+
+@pytest.mark.parametrize("kernel_tls", [None, pytest.param(KernelTLSConfig(), marks=needs_kernel)])
+def test_an_idle_connection_when_the_server_stops(serve, pki, folder, files, kernel_tls) -> None:
+    """It ends at once. With kernel TLS always in order; the server's own TLS leaves the close_notify out."""
     with (
-        serve(make_app(folder), tls=pki.server_tls(), kernel_tls=KernelTLSConfig()) as srv,
+        serve(make_app(folder), tls=pki.server_tls(), kernel_tls=kernel_tls) as srv,
         Peer(port_of(srv), pki.ca) as peer,
     ):
         assert peer.get("/static/big") == (200, files["big"])
+        started = time.monotonic()
         srv.server.stop()
-        assert peer.sock.recv(1) == b""  # a close_notify
+        assert time.monotonic() - started < 2
+        with contextlib.nullcontext() if kernel_tls else contextlib.suppress(ssl.SSLEOFError):
+            assert peer.sock.recv(1) == b""
 
 
 # ---- Everywhere: the option, and a system without kernel TLS
@@ -493,6 +543,7 @@ async def test_a_system_without_it_is_told_once(unavailable, pki, folder, form, 
             told = [r.getMessage() for r in caplog.records if "kernel_tls" in r.getMessage()]
             assert len(told) == count
             assert all(hint in text for text in told)
+            assert SyncServer(app, config)._native_config().kernel_tls_min_file == 0  # no connection tries it either
 
 
 def test_files_come_whole_with_the_option_on_any_system(serve, pki, folder, files, mode) -> None:

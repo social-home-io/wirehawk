@@ -168,10 +168,11 @@ and tests, CMake files or the nanobind
 version. Changes to Python code (including `core/python`) or documentation skip
 them, and so do the weekly and manual runs. To check other changes with the
 sanitizers, run the commands of the `sanitizers` and `thread-sanitizer` jobs in `ci.yml` locally.
-The tests of [kernel TLS](kernel-tls) (`tests/test_kernel_tls.py` and part of
+The tests of [kernel TLS](kernel-tls) (`tests/test_kernel_tls.py`, `test_h1_kernel_tls` and part of
 `test_tls_transport`) are skipped on a system without it. Load the module with `sudo modprobe tls`
-to run them. The Linux jobs do that on x86-64 with CPython 3.14 and in the sanitizer jobs, and set
-`WIREHAWK_REQUIRE_KERNEL_TLS=1`, so that the tests fail there instead of being skipped.
+to run them. The x86-64 job with CPython 3.14 and the sanitizer jobs do that and set
+`WIREHAWK_REQUIRE_KERNEL_TLS=1`, so that the tests fail there instead of being skipped. In the other
+Linux jobs they run if the runner's kernel has the module loaded.
 macOS runners are scarce: pull requests and pushes test macOS only if they change
 the C++ core as well, with CPython 3.14 and once lint and the Linux tests passed.
 The Linux jobs cover changes to Python code. The weekly run tests 3.12–3.15 on

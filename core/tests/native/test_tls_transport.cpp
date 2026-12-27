@@ -764,6 +764,11 @@ void test_kernel_tls_waits_for_the_engine() {
 void test_kernel_tls_ends_with_a_key_update_request() {
   Pair c;
   CHECK(c.t->start_kernel_tls());
+  static int alert;
+  alert = 0;
+  SSL_set_info_callback(c.ssl, [](const SSL*, int type, int value) {
+    if (type == SSL_CB_READ_ALERT) alert = value;
+  });
   CHECK_EQ(SSL_key_update(c.ssl, SSL_KEY_UPDATE_REQUESTED), 1);
   c.send("x");
   for (int i = 0; i < 2; ++i) {
@@ -774,8 +779,9 @@ void test_kernel_tls_ends_with_a_key_update_request() {
     CHECK(r.ec == asio::error::operation_not_supported);
     CHECK_EQ(r.n, 0u);
   }
-  // Nor does anybody send more, whoever has the socket.
-  CHECK(c.wait([&] { return c.peer_eof && (SSL_get_shutdown(c.ssl) & SSL_RECEIVED_SHUTDOWN); }));
+  // Nor does anybody send more, whoever has the socket. The peer must not take it for an orderly end.
+  CHECK(c.wait([&] { return c.peer_eof && alert != 0; }));
+  CHECK_EQ(alert, SSL3_AL_FATAL << 8 | SSL_AD_INTERNAL_ERROR);
   // (The kernel may take it, but it goes nowhere.)
   (void)::send(c.t->socket().native_handle(), "x", 1, MSG_NOSIGNAL);
   CHECK(c.t->kernel_tls_error() == asio::error::operation_not_supported);

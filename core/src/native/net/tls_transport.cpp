@@ -267,8 +267,8 @@ void TlsTransport::stop_kernel_tls(const asio::error_code& why) {
   broken_ = why;
   // The first error of a record that can't be decrypted is the cipher's.
   const auto code = static_cast<uint32_t>(why.value());
-  if (why.category() != asio::error::get_ssl_category())
-    kernel_tls_send_alert(sock_.native_handle(), kCloseNotify);
+  if (why.category() != asio::error::get_ssl_category())  // not close_notify: a response may be cut off here
+    kernel_tls_send_alert(sock_.native_handle(), {SSL3_AL_FATAL, SSL_AD_INTERNAL_ERROR});
   else if (ERR_GET_LIB(code) != ERR_LIB_SSL || ERR_GET_REASON(code) == SSL_R_DECRYPTION_FAILED_OR_BAD_RECORD_MAC)
     kernel_tls_send_alert(sock_.native_handle(), {SSL3_AL_FATAL, SSL_AD_BAD_RECORD_MAC});
   else if (ERR_GET_REASON(code) < SSL_AD_REASON_OFFSET)  // else it is an alert of the peer's

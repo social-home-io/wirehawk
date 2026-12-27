@@ -50,7 +50,7 @@ class H1ServerConn final : public ServerConnection,
   void send_file(H1Exchange* ex, int status, Headers headers, std::shared_ptr<FileBody> file, Exchange::DoneCb done);
   // Whether send_file() can take a file of this size. With TLS only the kernel's (ServerConfig::kernel_tls_min_file):
   // a large file is what makes the connection change to it, and then all files go that way.
-  bool can_send_file(uint64_t size) noexcept {
+  bool can_send_file(uint64_t size) {
     if (!FileBody::supported() || t_->is_memory()) return false;
     if (!tls_ || t_->kernel_tls()) return true;
     return cfg_.kernel_tls_min_file && size >= cfg_.kernel_tls_min_file && !writing_ && outq_.empty() &&
