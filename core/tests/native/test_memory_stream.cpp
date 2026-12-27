@@ -225,6 +225,15 @@ struct Conn {
     }
     flush();
   }
+  // To the client's TLS engine only: its records stay in `out`.
+  void send_to_engine(std::string_view data) {
+    while (!data.empty()) {
+      const int n = SSL_write(ssl, data.data(), static_cast<int>(std::min<size_t>(data.size(), 16384)));
+      CHECK(n > 0);
+      if (n <= 0) return;
+      data.remove_prefix(static_cast<size_t>(n));
+    }
+  }
   void send(std::string_view data) {
     if (!ssl) return feed(std::string(data));
     while (!data.empty()) {
@@ -1178,6 +1187,104 @@ void test_a_backlog_is_not_copied(bool manual, bool tls) {
   rig.srv->stop(0);
 }
 
+// A handler that reads its request body to the end and says whether it is the beginning of kBig.
+void check_body(std::shared_ptr<Exchange> ex) {
+  auto body = std::make_shared<std::string>();
+  auto step = std::make_shared<std::function<void()>>();
+  *step = [ex, body, weak = std::weak_ptr<std::function<void()>>(step)] {
+    ex->read_body([ex, body, next = weak.lock()](Payload chunk, bool eof, Error err) {
+      body->append(chunk.data, chunk.size);
+      if (err) return;
+      if (!eof && next) return (*next)();
+      const bool same = *body == kBig.substr(0, body->size());
+      ex->respond(200, {}, Payload::from_string(std::to_string(body->size()) + (same ? " same" : " differs")), nullptr);
+    });
+  };
+  (*step)();
+}
+
+// What the client's TLS engine has written and not handed over yet.
+std::string take_records(Conn& c) {
+  char* p = nullptr;
+  const long n = BIO_get_mem_data(c.out, &p);
+  std::string records(p, n > 0 ? static_cast<size_t>(n) : 0);
+  (void)BIO_reset(c.out);
+  return records;
+}
+
+std::string post_records(Conn& c, size_t size) {
+  c.send_to_engine("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: " + std::to_string(size) + "\r\n\r\n");
+  c.send_to_engine(std::string_view(kBig).substr(0, size));
+  return take_records(c);
+}
+
+// The client's last flight of the handshake with a request of 400 KiB behind it, in one feed: more
+// than the engine is given at once, so all of it waits in blocks, and the handshake has to fetch
+// its part of them itself. Nothing else would: no read is made before the handshake is over.
+void test_tls_handshake_from_the_backlog(bool manual) {
+  TempCert cert;
+  ServerConfig cfg;
+  cfg.limits.max_body_size = 1 << 30;
+  Rig rig(manual, check_body, server_tls(cert), cfg);
+  {
+    Conn c(rig);
+    c.make_ssl();
+    CHECK(rig.wait([&] {
+      if (SSL_do_handshake(c.ssl) == 1) return true;  // its last flight stays with the client
+      c.flush();
+      c.absorb();
+      return false;
+    }));
+    std::string all = post_records(c, 400000);
+    CHECK(all.size() > MemoryTransport::kTlsAhead);
+    c.feed(std::move(all));
+    CHECK_EQ(c.body(), "400000 same");
+    c.lose();
+    CHECK(rig.idle());
+    CHECK_EQ(c.seen->after_end, 0);
+  }
+  rig.srv->stop(0);
+}
+
+// Input that comes while blocks wait goes behind them, also when the engine's own buffer is empty.
+// That is so when feeds come from inside output(): they are only taken, and the engine reads
+// later. The first is too large to go to the engine, the second is not, and must not overtake it.
+void test_tls_feed_behind_the_backlog(bool manual) {
+  TempCert cert;
+  ServerConfig cfg;
+  cfg.limits.max_body_size = 1 << 30;
+  Rig rig(manual, check_body, server_tls(cert), cfg);
+  {
+    Conn c(rig);
+    std::string first, second;
+    std::atomic<bool> armed{false};
+    c.seen->inside = [&] {
+      if (!armed.exchange(false)) return;
+      c.t->feed(first);
+      c.t->feed(second);
+    };
+    CHECK(c.start_tls());
+    CHECK_EQ(c.get(), "0 same");
+    c.absorb();  // the engine has read all it was given
+    c.send_to_engine("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    const std::string get = take_records(c);
+    const std::string post = post_records(c, 400000);
+    const size_t cut = post.size() - 20000;
+    first = post.substr(0, cut);
+    second = post.substr(cut);
+    CHECK(first.size() > MemoryTransport::kTlsAhead);
+    armed = true;
+    c.feed(get);  // its response is the output that the two feeds come from
+    CHECK_EQ(c.body(), "0 same");
+    CHECK_EQ(c.body(), "400000 same");
+    CHECK(!armed);
+    c.lose();
+    CHECK(rig.idle());
+    CHECK_EQ(c.seen->after_end, 0);
+  }
+  rig.srv->stop(0);
+}
+
 // The TLS engine has no memory for the next block of what waits: the connection ends, and nothing
 // of the stream is handed out with a hole in it.
 void test_tls_backlog_without_memory(bool manual) {
@@ -2055,6 +2162,10 @@ int main() {
       std::fprintf(stderr, "[the peer resets elsewhere, %s, %s]\n", where, tls ? "tls" : "plain");
       test_peer_reset_elsewhere(manual, tls);
     }
+    std::fprintf(stderr, "[the tls handshake from the backlog, %s]\n", manual ? "manual loop" : "engine thread");
+    test_tls_handshake_from_the_backlog(manual);
+    std::fprintf(stderr, "[a tls feed behind the backlog, %s]\n", manual ? "manual loop" : "engine thread");
+    test_tls_feed_behind_the_backlog(manual);
     std::fprintf(stderr, "[a tls backlog without memory, %s]\n", manual ? "manual loop" : "engine thread");
     test_tls_backlog_without_memory(manual);
     std::fprintf(stderr, "[the peer resets, HTTP/2, %s]\n", manual ? "manual loop" : "engine thread");
