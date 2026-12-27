@@ -112,6 +112,7 @@ measure a server behind a SniTun tunnel: with the connector plugin, with a clien
 forwards to the server's port over loopback TCP, and with no tunnel. `report results.jsonl`
 prints the table. It needs Linux, the plugin and the reference SniTun server (installed as above);
 the script's docstring names the variants, the cells and what the numbers do not compare.
+`--busy 5/10 --cell paced` measures latency at a fixed rate while the application's event loop is busy.
 
 CI runs the first two on macOS with Python 3.14. Rates are informational and have no
 pass threshold.

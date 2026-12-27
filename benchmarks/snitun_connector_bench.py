@@ -21,6 +21,19 @@ which needs the server installed as docs/development.md says), (B) the applicati
 Cells: 1000 idle callers (resident memory of B); small GETs on kept connections and with a
 new TLS connection per request, with 1, 100 and 1000 callers; an 8 MiB response and an 8 MiB
 request body on 4 callers; WebSocket echo of 212-byte messages with 1 and 100 callers.
+In those the callers send as fast as they are answered. The ``paced`` cells send at a fixed
+rate instead, at times that do not depend on the answers (exponential gaps), and their
+latency counts from the time a request was due: 200 a second on 20 kept connections for a
+GET with an ``async def`` handler, for a GET with a ``def`` handler (a worker thread) and
+for WebSocket messages, and two a second on 4 connections for the 8 MiB bodies.
+``--cell paced`` measures those only; a cell's name without its last part selects its group.
+
+``--busy 5/10`` keeps the application's event loop busy while the cells run: a task computes
+for 5 ms, in Python and so with the interpreter lock held, then sleeps 5 ms, again and
+again. That is an application that leaves its loop half of the time, in steps of the length
+of one slow callback. The loop is the one the ``async def`` handlers run on, and the
+``snitun`` Python client forwards on it. The task's CPU time, half a core, is in the
+application's: under ``--busy`` the latency compares the variants, not the CPU time.
 
 For every cell: operations per second, the callers' latency (p50, p99), the CPU time B used
 per operation (and ``snitun_forward``, which is B's helper), and how much of a core A and C
@@ -38,6 +51,7 @@ import asyncio
 import datetime as dt
 import json
 import os
+import random
 import socket
 import ssl
 import statistics
@@ -56,20 +70,27 @@ DOMAIN = "tunnel.test"
 BODY = 8 * 1024 * 1024
 MESSAGE = 212
 SMALL = b"GET /small HTTP/1.1\r\nhost: bench\r\n\r\n"
+THREAD = b"GET /thread HTTP/1.1\r\nhost: bench\r\n\r\n"
 TICK = os.sysconf("SC_CLK_TCK")
-#: (cell, kind, callers); the first runs on a fresh B.
+#: (cell, kind, callers, operations a second of all callers or 0: as fast as they are answered);
+#: the first runs on a fresh B.
 CELLS = (
-    ("idle-1000", "idle", 1000),
-    ("keep-1", "keep", 1),
-    ("keep-100", "keep", 100),
-    ("keep-1000", "keep", 1000),
-    ("new-1", "new", 1),
-    ("new-100", "new", 100),
-    ("new-1000", "new", 1000),
-    ("down-4", "down", 4),
-    ("up-4", "up", 4),
-    ("ws-1", "ws", 1),
-    ("ws-100", "ws", 100),
+    ("idle-1000", "idle", 1000, 0),
+    ("keep-1", "keep", 1, 0),
+    ("keep-100", "keep", 100, 0),
+    ("keep-1000", "keep", 1000, 0),
+    ("new-1", "new", 1, 0),
+    ("new-100", "new", 100, 0),
+    ("new-1000", "new", 1000, 0),
+    ("down-4", "down", 4, 0),
+    ("up-4", "up", 4, 0),
+    ("ws-1", "ws", 1, 0),
+    ("ws-100", "ws", 100, 0),
+    ("paced-get", "keep", 20, 200),
+    ("paced-thread", "thread", 20, 200),
+    ("paced-ws", "ws", 20, 200),
+    ("paced-down", "down", 4, 2),
+    ("paced-up", "up", 4, 2),
 )
 
 
@@ -86,6 +107,7 @@ async def serve(spec: dict[str, Any]) -> None:
         ListenConfig,
         Response,
         ServerConfig,
+        SyncRequest,
         TLSConfig,
     )
 
@@ -94,6 +116,10 @@ async def serve(spec: dict[str, Any]) -> None:
 
     @app.get("/small")
     async def small(request: AsyncRequest) -> Response:
+        return Response(text="hello through the tunnel\n")
+
+    @app.get("/thread")
+    def thread(request: SyncRequest) -> Response:
         return Response(text="hello through the tunnel\n")
 
     @app.get("/down")
@@ -135,6 +161,17 @@ async def serve(spec: dict[str, Any]) -> None:
         peer = ClientPeer("127.0.0.1", spec["peer_port"])
         await peer.start(EndpointConnector("127.0.0.1", port), token, key, iv, protocol_version=spec["protocol"])
         keep.append(peer)
+    if spec["busy"]:
+        block, pause = spec["busy"][0] / 1e3, (spec["busy"][1] - spec["busy"][0]) / 1e3
+
+        async def busy() -> None:
+            while True:
+                until = time.perf_counter() + block
+                while time.perf_counter() < until:
+                    pass
+                await asyncio.sleep(pause)
+
+        keep.append(asyncio.create_task(busy()))
     print(json.dumps({"port": port}), flush=True)
     await asyncio.get_running_loop().run_in_executor(None, sys.stdin.read)  # until the parent closes it
     os._exit(0)
@@ -207,11 +244,20 @@ class Caller:
         payload = bytes(BODY) if kind == "up" else b""
         mask = b"\x01\x02\x03\x04"
         frame = b"\x82\xfe" + struct.pack("!H", MESSAGE) + mask + bytes(mask[i % 4] for i in range(MESSAGE))
+        gap = self.spec["gap"]  # the mean time between two operations of a paced caller
+        due = time.perf_counter()
         while time.perf_counter() < until:
+            if gap:
+                due += random.expovariate(1 / gap)
+                if due >= until:
+                    return
+                await asyncio.sleep(max(0.0, due - time.perf_counter()))
             try:
-                start = time.perf_counter()
+                start = due if gap else time.perf_counter()  # a caller that is behind sends at once
                 if kind == "keep":
                     await self.exchange(SMALL)
+                elif kind == "thread":
+                    await self.exchange(THREAD)
                 elif kind == "new":
                     await self.open()
                     await self.exchange(SMALL)
@@ -227,11 +273,12 @@ class Caller:
             except (OSError, RuntimeError, asyncio.IncompleteReadError, ssl.SSLError) as error:
                 self.errors += 1
                 step = "open" if self.writer is None else "exchange"
-                kind = f"{step}: {type(error).__name__}: {str(error)[:60]}"
-                self.kinds[kind] = self.kinds.get(kind, 0) + 1
+                label = f"{step}: {type(error).__name__}: {str(error)[:60]}"
+                self.kinds[label] = self.kinds.get(label, 0) + 1
                 self.close()
                 if kind != "new":  # the other kinds have one connection, and it is gone
                     return
+                await asyncio.sleep(0.01)  # a server that refuses at once is not asked in a hot loop
 
 
 async def load(spec: dict[str, Any]) -> None:
@@ -355,7 +402,14 @@ def line(process: subprocess.Popen[str]) -> str:
 
 
 def piece(
-    variant: str, protocol: int, seconds: float, forward: str | None, out: Path, round_: int, only: list[str]
+    variant: str,
+    protocol: int,
+    seconds: float,
+    forward: str | None,
+    out: Path,
+    round_: int,
+    only: list[str],
+    busy: tuple[float, float] | None,
 ) -> None:
     from cryptography.fernet import Fernet
 
@@ -390,6 +444,7 @@ def piece(
                 "token": token.decode(),
                 "aes_key": aes_key.hex(),
                 "aes_iv": aes_iv.hex(),
+                "busy": busy,
             }
             application = child(__file__, "serve", json.dumps(spec))
             processes.append(application)
@@ -413,8 +468,8 @@ def piece(
             target = ("127.0.0.1", port) if variant == "direct" else (outside, ports["sni_port"])
             time.sleep(0.5)  # the tunnel is known to the SniTun server
 
-            for cell, kind, callers in CELLS:
-                if only and cell not in only:
+            for cell, kind, callers, rate in CELLS:
+                if only and cell not in only and cell.rpartition("-")[0] not in only:
                     continue
                 count = min(4, callers)
                 workers = []
@@ -424,6 +479,7 @@ def piece(
                         "kind": kind,
                         "callers": share,
                         "seconds": seconds,
+                        "gap": callers / rate if rate else 0,
                         "host": target[0],
                         "port": target[1],
                         "sni": hostname,
@@ -462,6 +518,7 @@ def piece(
                     "variant": variant,
                     "protocol": protocol,
                     "round": round_,
+                    "busy": busy,
                     "cell": cell,
                     "callers": callers,
                     "seconds": took,
@@ -510,11 +567,17 @@ def spread(values: list[float], digits: int = 0) -> str:
 
 def report(path: Path) -> None:
     records = [json.loads(text) for text in path.read_text(encoding="utf-8").splitlines() if text]
-    columns = sorted({(r["variant"], r["protocol"]) for r in records}, key=lambda c: (VARIANTS.index(c[0]), c[1]))
+    for r in records:
+        r["busy"] = tuple(r.get("busy") or ())
+    columns = sorted(
+        {(r["variant"], r["protocol"], r["busy"]) for r in records}, key=lambda c: (c[2], VARIANTS.index(c[0]), c[1])
+    )
     rounds = len({r["round"] for r in records})
     print(f"{rounds} rounds; median (lowest to highest). CPU: of the application's process per operation.")
     print("* the reference server used more than 0.85 of a core: the rate is its limit.\n")
-    for cell, kind, callers in CELLS:
+    for cell, kind, callers, _rate in CELLS:
+        if not any(r["cell"] == cell for r in records):
+            continue
         print(f"### {cell}\n")
         if kind == "idle":
             print("| variant | resident memory with 1000 idle callers, MiB | growth per caller, KiB | helper, KiB |")
@@ -524,11 +587,14 @@ def report(path: Path) -> None:
             per = "ms/MiB" if kind in ("down", "up") else "µs/op"
             print(f"| variant | {unit} | p50 ms | p99 ms | app {per} | helper {per} | A cores | C cores | errors |")
             print("|---|---|---|---|---|---|---|---|---|")
-        for variant, protocol in columns:
-            rows = [r for r in records if (r["cell"], r["variant"], r["protocol"]) == (cell, variant, protocol)]
+        for column in columns:
+            variant, protocol, busy = column
+            rows = [r for r in records if (r["cell"], r["variant"], r["protocol"], r["busy"]) == (cell, *column)]
             if not rows:
                 continue
             name = variant if variant == "direct" else f"{variant} v{protocol}"
+            if busy:
+                name += f", busy {busy[0]:g}/{busy[1]:g}"
             if kind == "idle":
                 total = [r["rss_after"][0] / 1024 for r in rows]
                 growth = [(r["rss_after"][0] - r["rss_before"][0]) / callers for r in rows]
@@ -555,6 +621,17 @@ def report(path: Path) -> None:
         print()
 
 
+def busy_loop(text: str) -> tuple[float, float]:
+    block, _, period = text.partition("/")
+    try:
+        value = float(block), float(period)
+    except ValueError:
+        value = 0.0, 0.0
+    if not 0 < value[0] < value[1]:
+        raise argparse.ArgumentTypeError("the milliseconds computed and the period, as in 5/10")
+    return value
+
+
 def main() -> None:
     if len(sys.argv) == 3 and sys.argv[1] == "serve":
         asyncio.run(serve(json.loads(sys.argv[2])))
@@ -570,13 +647,19 @@ def main() -> None:
     run.add_argument("--out", type=Path, required=True, help="results are appended, one JSON object a line")
     run.add_argument("--seconds", type=float, default=3.0, help="per cell")
     run.add_argument("--round", type=int, default=1)
-    run.add_argument("--cell", action="append", default=[], help="only this cell; may be repeated")
+    run.add_argument("--cell", action="append", default=[], help="only this cell or group of cells; may be repeated")
+    run.add_argument(
+        "--busy",
+        type=busy_loop,
+        metavar="MS/PERIOD",
+        help="the application's event loop computes for MS of every PERIOD milliseconds, as in 5/10",
+    )
     run.add_argument("--forward", default=os.environ.get("SNITUN_FORWARD"))
     table = commands.add_parser("report", help="the table of a results file")
     table.add_argument("results", type=Path)
     args = parser.parse_args()
     if args.command == "piece":
-        piece(args.variant, args.protocol, args.seconds, args.forward, args.out, args.round, args.cell)
+        piece(args.variant, args.protocol, args.seconds, args.forward, args.out, args.round, args.cell, args.busy)
     else:
         report(args.results)
 
