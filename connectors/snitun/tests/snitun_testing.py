@@ -17,6 +17,8 @@ import importlib.util
 import ipaddress
 import json
 import os
+import select
+import signal
 import socket
 import ssl
 import subprocess
@@ -181,6 +183,7 @@ class Reference:
         self.sni_port_v6: int | None = ports["sni_port_v6"]
         self.sni_port_loopback: int = ports["sni_port_loopback"]
         self._names = 0
+        self._answers = b""  # of state(): read and not handed out yet
 
     def hostname(self) -> str:
         """A name no other tunnel of this server has."""
@@ -206,6 +209,27 @@ class Reference:
             aes_iv=iv,
             protocol_version=version,
         )
+
+    def state(self, timeout: float = 1.5) -> str:
+        """What the server holds for its tunnels, for the message of a test that found a caller stuck."""
+        assert self.process.stdout is not None
+        answers = self.process.stdout.fileno()  # read here, so that select() knows of every line there is
+        asked = time.monotonic()
+        self.process.send_signal(signal.SIGUSR1)
+        while True:
+            line, newline, rest = self._answers.partition(b"\n")
+            if newline:
+                self._answers = rest
+                # An answer to an earlier question that came too late for it is not the answer to this one.
+                if json.loads(line)["at"] >= asked:
+                    return line.decode()
+            elif not select.select([answers], [], [], max(0.0, asked + timeout - time.monotonic()))[0]:
+                return f"no answer in {timeout:g} s: its loop does not run"
+            elif more := os.read(answers, 65536):
+                self._answers += more
+            else:
+                self.process.kill()  # it is gone already; this makes the wait a short one in any case
+                return f"it has exited with {self.process.wait()}"
 
     def stop(self) -> None:
         self.process.kill()
