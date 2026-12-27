@@ -163,6 +163,16 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   // would otherwise keep it, its slots and this object for ever: a stopped
   // loop runs nothing that could end it.
   void forsake(const IoThread& loop);
+  // From Server, once: the server hears of Engine::stop(), with or without an owner or a drain.
+  // When the last thread has stopped, it closes every connection on the engine's threads as
+  // forsake() does, on the thread that stops the engine: nothing else ever would, and a connection
+  // that keeps its exchange keeps this object and the engine with it. Not after a halt, which is
+  // silent, nor in a fork() child.
+  void watch_engine() {
+    if (!quiet()) park();
+  }
+  // Every thread of the engine was told to stop: nothing new is begun on them.
+  bool engine_stopped() const { return told_to_stop(); }
   // Let `c` answer for the registered connection `id` (an HTTP/1.1
   // connection that became a WebSocket). No-op if `id` is gone.
   void replace(uint64_t id, const std::shared_ptr<ServerConnection>& c);
@@ -377,6 +387,7 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   void finish(Ended& ended) noexcept;
   void park();            // once: thread_stopped() as each of the engine's threads stops
   void thread_stopped();
+  void engine_gone();     // the last of them has
   void arm(uint32_t which, size_t thread);    // the deadline of that drain, on that thread of the engine
   void force(uint32_t which, size_t thread);  // its forced end
   // kForcedWait later: no connection is waited for any more. `told`: they were at the deadline.

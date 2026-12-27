@@ -232,6 +232,30 @@ void IoThread::stop() {
   drop_all();
 }
 
+void IoThread::drop_waiting() {
+#if !defined(_WIN32)
+  {
+    // Not stopped, or stopped from its own thread, which may still be in the loop.
+    std::lock_guard lk(mu_);
+    if (!dropped_) return;
+  }
+  ctx_.drop_waiting();
+  drop_tasks(true);
+#endif
+}
+
+// What a destructor of a task submits comes behind it, and goes in the next round.
+void IoThread::drop_tasks(bool last) {
+  for (;;) {
+    std::vector<std::function<void()>> dropped;
+    std::lock_guard lk(mu_);
+    dropped.swap(pending_);
+    if (!dropped.empty()) continue;  // destroyed unlocked, at the end of the round
+    if (last) emptied_ = true;
+    return;
+  }
+}
+
 void IoThread::drop_all() {
   if (manual_) drop_timers();
   std::vector<std::function<void()>> dropped;
@@ -240,6 +264,7 @@ void IoThread::drop_all() {
     std::lock_guard lk(mu_);
     dropped.swap(pending_);
     dropped_ = true;
+    emptied_ = manual_;
   }
   {
     std::lock_guard lk(parked_->mu);
@@ -293,7 +318,7 @@ void IoThread::submit_kept(std::function<void()>& fn) {
   bool wake_manual;
   {
     std::lock_guard lk(mu_);
-    if (manual_ && dropped_) {
+    if (emptied_) {
       dropped.swap(fn);
       return;
     }
@@ -320,7 +345,7 @@ bool IoThread::enqueue(std::function<void()>& fn) {
   if (!scheduled_) {
     if (manual_)
       wake_manual = wake_ && !in_thread();  // the thread that serves it looks again before it leaves
-    else
+    else if (!dropped_)                       // nothing runs it any more, and drop_waiting() may be at the queue
       asio::post(ctx_, [this] { drain(); });  // drain() waits for the lock
     scheduled_ = true;                        // only now: a wakeup is on its way
   }
@@ -488,12 +513,29 @@ std::vector<IoThread*> Engine::manual_loops() const {
   return loops;
 }
 
+namespace {
+// Who holds the lock of a teardown, for the callbacks that it runs.
+struct TearingDown {
+  explicit TearingDown(std::atomic<std::thread::id>& who) : who_(who) {
+    who_.store(std::this_thread::get_id(), std::memory_order_relaxed);
+  }
+  ~TearingDown() { who_.store(std::thread::id(), std::memory_order_relaxed); }
+  std::atomic<std::thread::id>& who_;
+};
+}  // namespace
+
 void Engine::stop() {
   if (inherited()) return;
+  // From what this very call runs: it is at it already, and the lock is its own.
+  if (tearing_down_.load(std::memory_order_relaxed) == std::this_thread::get_id()) return;
   std::lock_guard lk(teardown_mu_);
   if (stopped_.exchange(true)) return;
+  TearingDown mine(tearing_down_);
   for (auto& t : threads_) t->stop();
   for (auto* t : manual_loops()) t->stop();
+  // Only now: every thread is joined, and whoever was parked has been told and has ended what it
+  // had on the loops. What that left waiting goes with the rest.
+  for (auto& t : threads_) t->drop_waiting();
 }
 
 void Engine::halt() {
@@ -505,7 +547,9 @@ void Engine::halt() {
 }
 
 void Engine::join() {
+  if (tearing_down_.load(std::memory_order_relaxed) == std::this_thread::get_id()) return;  // as in stop()
   std::lock_guard lk(teardown_mu_);
+  TearingDown mine(tearing_down_);
   for (auto& t : threads_) t->halt();
   for (auto* t : manual_loops()) t->halt();
 }

@@ -68,7 +68,10 @@ class IoThread {
   // Thread-safe: run `fn` on this I/O thread. Submissions made while the
   // thread is busy are coalesced into a single wakeup. If it throws (out of
   // memory), `fn` is gone and never runs; later submissions are not affected.
-  // A manual loop that stop() has emptied destroys `fn` here, unrun.
+  // A loop that was stopped and emptied destroys `fn` here, unrun: a manual
+  // loop from its stop() on, a thread's from drop_waiting() on. Nothing will
+  // ever run it, and in the queue it would keep what it holds for as long as
+  // the engine lives (the engine itself, if it holds that).
   // In a fork() child of the process that made the loop, both this and
   // try_submit() take `fn` and leak it, before any lock: nothing runs it
   // here, and what it holds (a listener, a socket) is the parent's to end.
@@ -160,6 +163,22 @@ class IoThread {
   void halt();
   // Stop the loop and detach the thread (process exit: never wait).
   void abandon();
+  // After stop(), for the loop of a thread: destroys, uncalled, every handler
+  // that waits in its io_context (for a socket, a timer, its turn), with what
+  // it holds, and the tasks that were submitted since stop(). The io_context
+  // would keep them until it is destroyed, and with them the connections of a
+  // loop that is long gone, each of which holds its server and so the engine.
+  // Destructors of what the handlers hold run here, on the calling thread.
+  // Nothing for a loop whose stop() has not dropped its tasks, as one that
+  // was stopped from its own thread (a handler of the loop is on the stack
+  // there), and where it would wait for the sockets (Windows).
+  //
+  // While it runs, no other thread opens, closes or uses a socket or timer of
+  // this loop by itself (asio empties its lists without their locks, as it
+  // does when an io_context is destroyed); what comes through submit() waits
+  // for it. And no socket is opened on the loop afterwards while an older
+  // one is alive: asio gives its place in the reactor away a second time.
+  void drop_waiting();
 
  private:
   friend class Timer;
@@ -168,6 +187,7 @@ class IoThread {
   // With mu_ held; takes `fn` unless it throws. True: a manual loop needs its wake().
   bool enqueue(std::function<void()>& fn);
   void drop_all();  // the end of stop(): queued tasks and the parked
+  void drop_tasks(bool last);  // the queued tasks; `last`: and every later one where it is submitted
   bool entered();   // enter(), with serve_mu_ held
   // wh::Timer of a manual loop.
   void timer_wait(Timer& timer, std::function<void(const asio::error_code&)> handler);
@@ -178,7 +198,12 @@ class IoThread {
   static void leak(std::function<void()>& fn);
 
   const unsigned fork_ = detail::watched_fork_generation();  // first: before anything a child must not touch
-  asio::io_context ctx_;
+  // asio::io_context, whose shutdown() is for its destructor only.
+  struct Context : asio::io_context {
+    using asio::io_context::io_context;
+    void drop_waiting() { shutdown(); }
+  };
+  Context ctx_;
   asio::executor_work_guard<asio::io_context::executor_type> guard_;
   std::thread thread_;
   // Written by the I/O thread when it starts, read from any thread.
@@ -190,6 +215,7 @@ class IoThread {
   bool refusing_ = false;  // the loop was told to stop, see try_submit()
   const std::shared_ptr<Parked> parked_ = std::make_shared<Parked>();
   bool dropped_ = false;           // under mu_: stop() dropped the queued tasks
+  bool emptied_ = false;           // under mu_: a task that comes now is destroyed, see submit()
   bool drop_at_leave_ = false;     // stop() came from the thread that serves the loop
   std::atomic<bool> stopped_{false};
   // A manual loop.
@@ -287,12 +313,18 @@ class Engine : public std::enable_shared_from_this<Engine> {
   // wh::fork_generation().
   static unsigned fork_generation() noexcept { return wh::fork_generation(); }
   size_t size() const noexcept { return threads_.size(); }
-  // Stop the loops, join the threads and drop queued tasks. Idempotent.
-  // From one of the engine's own threads, that thread's queued tasks and what
-  // is parked on it (IoThread::park) are dropped only when the engine is
-  // destroyed. Whatever keeps the engine alive until it is told of the stop
-  // waits for ever then: an attachment of a connector plugin on that thread
-  // gets no on_end(). Nothing in wirehawk stops an engine from its own thread.
+  // Stop the loops, join the threads and drop queued tasks, and then what
+  // waits in the loops (IoThread::drop_waiting(), with what it asks of other
+  // threads meanwhile): nothing of a stopped engine keeps it alive but the
+  // references that somebody holds. Idempotent, also from a callback that
+  // it runs itself (an owner that is told, a destructor of what it drops).
+  // From one of the engine's own threads, that thread's queued tasks, what
+  // is parked on it (IoThread::park) and what waits in its loop are dropped
+  // only when the engine is destroyed. Whatever keeps the engine alive until
+  // it is told of the stop waits for ever then: an attachment of a connector
+  // plugin on that thread gets no on_end(), and a server with a connection
+  // on it keeps the engine. Nothing in wirehawk stops an engine from its own
+  // thread.
   void stop();
   // Stop the loops and join the threads, keeping queued tasks (they are
   // dropped by stop() or the destructor). Not from an engine thread. Terminal:
@@ -339,6 +371,7 @@ class Engine : public std::enable_shared_from_this<Engine> {
   std::atomic<bool> halted_{false};
   std::atomic<bool> halting_{false};
   std::mutex teardown_mu_;  // serializes stop() / halt() (never taken on I/O threads)
+  std::atomic<std::thread::id> tearing_down_{};  // who holds teardown_mu_
 };
 
 // Multi-producer queue of callbacks that must run on the runtime thread.

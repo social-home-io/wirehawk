@@ -816,7 +816,9 @@ void H3ServerConn::force_close() {
     for (auto& [sid, ex] : streams_) ex->lost_to(Loss::stopped);
     if (usable_state()) close_application(NGHTTP3_H3_NO_ERROR, "server shutting down");
     remove_from_core();
-    return;
+    // A loop that runs sees the close to its end. One that has stopped (Engine::stop()) never
+    // would: the connection would keep its requests, and they the connection, for ever.
+    if (!io_.stopped()) return;
   }
   WH_RETHROW_FORCED_UNWIND
   catch (...) {  // no memory to tell the peer or the requests: it ends here all the same

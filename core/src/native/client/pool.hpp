@@ -147,6 +147,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   RequestHandlePtr resolve(std::string host, double timeout, DnsCb cb);
   // Fails waiters and WebSocket connects and closes all connections; `done` runs (on the I/O thread)
   // once that has happened, or not at all if the engine was stopped.
+  // Engine::stop() does the same for the pool, on the thread that stops the engine: a request that
+  // waits or is in flight gets its result then, and no later one is taken. Not after a halt.
   void close(std::function<void()> done = {});
 
   IoThread& io() noexcept { return io_; }
@@ -321,6 +323,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   std::atomic<size_t> origins_{0};      // hosts_.size(), for origin_count()
   void count_origins() noexcept { origins_.store(hosts_.size(), std::memory_order_relaxed); }
   bool closed_ = false;
+  void end_all(const Error& why);      // close(), on the pool's thread or when that has stopped
+  IoThread::Ticket parked_;            // end_all() when the loop stops
   uint64_t queue_seq_ = 0;  // PendingRequest::queue_seq
   // Origins waiting for a slot under max_connections, by the queue_seq of
   // their oldest request that lacked one when marked.
