@@ -4,6 +4,7 @@
 #include <cassert>
 #include <charconv>
 
+#include "base/told.hpp"
 #include "client/shards.hpp"
 #include "http1/client_conn.hpp"
 #include "http2/client_conn.hpp"
@@ -1314,22 +1315,17 @@ void Pool::fail_waiting(Host& h, const Error& e) {
 }
 
 void Pool::close(std::function<void()> done) {
-  // Called when the task goes, run or not: a stopped loop refuses it or drops it, and whoever waits
-  // for `done` would wait for nothing. (Shared: a task is copyable.)
-  struct Told {
-    explicit Told(std::function<void()> d) : done(std::move(d)) {}
-    ~Told() { tell(); }
-    void tell() {
-      if (auto d = std::exchange(done, {})) d();
-    }
-    std::function<void()> done;
-  };
-  std::function<void()> fn = [self = shared_from_this(), told = std::make_shared<Told>(std::move(done))] {
+  // Also if the task goes unrun: a stopped loop refuses it or drops it, and whoever waits for `done`
+  // would wait for nothing.
+  tell_once<>(done, [](std::function<void()>& untold) { untold(); });
+  std::function<void()> fn = [self = shared_from_this(), done = std::move(done)] {
     // With the close, also if that throws: not with the other tasks that the loop took beside it.
     struct Now {
-      Told& told;
-      ~Now() { told.tell(); }
-    } now{*told};
+      const std::function<void()>& done;
+      ~Now() {
+        if (done) done();
+      }
+    } now{done};
     self->end_all(Error::make(ErrorKind::closed, "client closed"));
   };
   if (io_.in_thread()) {
