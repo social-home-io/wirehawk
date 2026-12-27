@@ -6,15 +6,22 @@ import asyncio
 import gc
 import os
 import socket
+import stat
+import subprocess
+import sys
+import threading
 import time
 import weakref
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
 from test_cov_web_websocket import _h2_frames, _h2_open
-from test_http3_hardening import h3_port, h3_server, open_websocket, peer
+from test_http3_hardening import h3_port, open_websocket, peer
+from wirehawk._runtime.engine import EngineProvider
 from wirehawk.client import ClientConfig, SyncClient
 from wirehawk.web import (
     Application,
@@ -25,6 +32,8 @@ from wirehawk.web import (
     ListenConfig,
     ServerTimeouts,
     SyncRequest,
+    SyncServer,
+    TLSConfig,
 )
 from wirehawk.websocket import WebSocketClosed, WSMsgType
 
@@ -101,20 +110,84 @@ def eventually(condition: Callable[[], bool]) -> None:
         time.sleep(0.01)
 
 
-def descriptors() -> int:
-    return len(os.listdir("/dev/fd"))
+def described(fd: int) -> str:
+    mode = os.fstat(fd).st_mode
+    if not stat.S_ISSOCK(mode):
+        try:
+            return os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:  # no /proc: macOS
+            return stat.filemode(mode)
+    with socket.socket(fileno=os.dup(fd)) as s:
+        ends = []
+        for end in (s.getsockname, s.getpeername):
+            try:
+                ends.append(str(end()))
+            except OSError:
+                ends.append("-")
+        listens = " listening" if s.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) else ""
+        return f"socket {s.family.name} {s.type.name}{listens} {ends[0]} to {ends[1]}"
 
 
-def settled() -> int:
-    """The descriptors that stay after a first server: those of the client's shared engine."""
-    # For a second, not a number of times: in a run of the whole suite one collection takes 0.2 s and more.
-    counts = []
-    until = time.monotonic() + 1
-    while not counts or time.monotonic() < until:
+def descriptors() -> dict[int, str]:
+    """The open descriptors of this process and what each of them is."""
+    found = {}
+    for name in os.listdir("/dev/fd"):
+        try:
+            found[int(name)] = described(int(name))
+        except OSError:  # the one that listed the directory, or one that a thread closed meanwhile
+            continue
+    return found
+
+
+def settled() -> dict[int, str]:
+    """The descriptors that stay after a first server: those of the client's shared engine and of the interpreter."""
+    seen = []
+    until = time.monotonic() + 0.2
+    while not seen or time.monotonic() < until:
         gc.collect()
-        counts.append(descriptors())
+        seen.append(descriptors())
         time.sleep(0.01)
-    return min(counts)
+    return min(seen, key=len)
+
+
+def released(once: Callable[[], None], kept: list[Any], patience: float = 5) -> None:
+    """Three more servers leave no descriptor that the first one did not leave, whatever ``kept`` has of them.
+
+    For a process of its own (see :func:`alone`). A failure names the descriptors that are new.
+    """
+    once()
+    kept.clear()
+    before = settled()
+    for _ in range(3):
+        once()
+    until = time.monotonic() + patience
+    while len(now := descriptors()) > len(before):
+        if time.monotonic() > until:
+            new = Counter(what for fd, what in now.items() if before.get(fd) != what)
+            threads = sorted(thread.name for thread in threading.enumerate())
+            sys.exit(f"{len(now) - len(before)} descriptors stayed open: {dict(new)}; threads: {threads}")
+        gc.collect()
+        time.sleep(0.01)
+    assert len(kept) == 3
+
+
+class Serving:
+    """What the ``serve`` fixture gives, for a process without fixtures."""
+
+    def __init__(self, app: Application, *, tls: TLSConfig | None = None, http3: bool = False, **config: Any) -> None:
+        listen = ListenConfig(host="127.0.0.1", port=0, tls=tls, http3=http3)
+        self.server = SyncServer(app, replace(app.config, listen=(listen,), **config))
+
+    def __enter__(self) -> Serving:
+        self.server.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.server.stop()
+
+    def url(self) -> str:
+        address = self.server.addresses[0]
+        return f"{address.scheme}://{address.host}:{address.port}"
 
 
 def reused(kept: list[Any], form: str = "async") -> Application:
@@ -142,27 +215,20 @@ def reused(kept: list[Any], form: str = "async") -> Application:
 GRACE = {"timeouts": ServerTimeouts(shutdown_grace=0.2)}
 
 
-@pytest.mark.skipif(not os.path.isdir("/dev/fd"), reason="counts descriptors")
-@pytest.mark.parametrize("form", ["async", "sync", "threaded"])
-def test_kept_websockets_do_not_keep_the_engines_of_their_servers(serve, form: str) -> None:
+def over_http1(form: str) -> None:
     kept: list[Any] = []
     app = reused(kept, form)
     mode = ExecutionMode.THREADED if form == "threaded" else ExecutionMode.AUTO
+    execution = ExecutionConfig(mode=mode)
 
     def once() -> None:
-        with serve(app, mode=mode, **GRACE) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:
+        with Serving(app, execution=execution, **GRACE) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:
             ws = c.websocket(srv.url().replace("http", "ws", 1) + "/x")
             assert ws.receive_text(5) == "hi"
             ws.send_text("unread")
             ws.close()
 
-    once()
-    kept.clear()
-    before = settled()
-    for _ in range(3):
-        once()
-    eventually(lambda: descriptors() <= before)
-    assert len(kept) == 3
+    released(once, kept)
     if form != "async":  # what is left still answers, without the engine
         for ws in kept:
             assert ws.receive(5).type is WSMsgType.TEXT
@@ -174,48 +240,96 @@ def test_kept_websockets_do_not_keep_the_engines_of_their_servers(serve, form: s
             ws.abort()
 
 
-@pytest.mark.skipif(not os.path.isdir("/dev/fd"), reason="counts descriptors")
-def test_kept_websockets_do_not_keep_the_engines_of_their_servers_http2(serve) -> None:
+def over_http2(patience: str = "5") -> None:
     kept: list[Any] = []
     app = reused(kept)
 
     def once() -> None:
-        with serve(app, **GRACE) as srv:
+        with Serving(app, **GRACE) as srv:
             with socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=5) as s:
                 s.sendall(_h2_open("websocket"))
                 assert next(data for kind, stream, data in _h2_frames(s) if stream == 1 and kind == 0)
             eventually(lambda: kept[-1].closed)
 
-    once()
-    kept.clear()
-    before = settled()
-    for _ in range(3):
-        once()
-    eventually(lambda: descriptors() <= before)
-    assert len(kept) == 3
+    released(once, kept, float(patience))
 
 
-@pytest.mark.skipif(not os.path.isdir("/dev/fd"), reason="counts descriptors")
-async def test_kept_websockets_do_not_keep_the_engines_of_their_servers_http3(serve, pki) -> None:
+def over_http3(ca: str, cert: str, key: str) -> None:
     kept: list[Any] = []
     app = reused(kept)
+    tls = TLSConfig(cert_file=Path(cert), key_file=Path(key), ca_file=Path(ca), use_system_store=False)
 
     async def once() -> None:
-        with h3_server(serve, app, pki, **GRACE) as srv:
-            async with peer(h3_port(srv), str(pki.ca)) as p:
+        with Serving(app, tls=tls, http3=True, **GRACE) as srv:
+            async with peer(h3_port(srv), ca) as p:
                 await open_websocket(p, "/x")
 
-    await once()
-    kept.clear()
-    before = settled()
-    for _ in range(3):
-        await once()
-    until = time.monotonic() + 5
-    while descriptors() > before:
-        assert time.monotonic() < until
-        gc.collect()
-        await asyncio.sleep(0.01)
-    assert len(kept) == 3
+    released(lambda: asyncio.run(once()), kept)
+
+
+def with_engines_kept(patience: str) -> None:
+    """What the count is there to catch: something keeps the engine of every server."""
+    engines = []
+    dedicated = EngineProvider.dedicated
+
+    def keeping_it(threads: int) -> Any:
+        engines.append(dedicated(threads))
+        return engines[-1]
+
+    EngineProvider.dedicated = staticmethod(keeping_it)  # type: ignore[method-assign]
+    over_http2(patience)
+
+
+SCENARIOS = {"http1": over_http1, "http2": over_http2, "http3": over_http3, "engines kept": with_engines_kept}
+
+
+def alone(scenario: str, *args: str) -> subprocess.CompletedProcess[str]:
+    """Runs a scenario in a process of its own, where every descriptor is one of its servers or its client.
+
+    The process of the tests also has what other tests left in it, and late in a run every collection
+    of its many objects takes long. A test that collects often then runs into the limit of
+    pytest-timeout inside a collection, in a weakref callback, where the exception is only reported.
+    pytest keeps that exception until the test ends, with the frames it passed and the server in
+    them: the descriptors of that server never go.
+    """
+    code = "import sys, test_stopped_server_released as t; t.SCENARIOS[sys.argv[1]](*sys.argv[2:])"
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    return subprocess.run(
+        [sys.executable, "-c", code, scenario, *args], capture_output=True, text=True, timeout=25, env=env, check=False
+    )
+
+
+counts_descriptors = pytest.mark.skipif(not os.path.isdir("/dev/fd"), reason="counts descriptors")
+
+
+@counts_descriptors
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("form", ["async", "sync", "threaded"])
+def test_kept_websockets_do_not_keep_the_engines_of_their_servers(form: str) -> None:
+    done = alone("http1", form)
+    assert done.returncode == 0, done.stderr
+
+
+@counts_descriptors
+@pytest.mark.timeout(30)
+def test_kept_websockets_do_not_keep_the_engines_of_their_servers_http2() -> None:
+    done = alone("http2")
+    assert done.returncode == 0, done.stderr
+
+
+@counts_descriptors
+@pytest.mark.timeout(30)
+def test_kept_websockets_do_not_keep_the_engines_of_their_servers_http3(pki: Any) -> None:
+    done = alone("http3", str(pki.ca), str(pki.server_cert), str(pki.server_key))
+    assert done.returncode == 0, done.stderr
+
+
+@counts_descriptors
+@pytest.mark.timeout(30)
+def test_an_engine_that_is_kept_is_noticed() -> None:
+    done = alone("engines kept", "0.5")
+    assert done.returncode == 1, done.stderr
+    assert "descriptors stayed open: {'" in done.stderr
 
 
 async def test_a_kept_async_websocket_answers_without_its_engine(serve) -> None:
