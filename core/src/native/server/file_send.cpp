@@ -64,6 +64,7 @@ bool FileWorkers::post(std::function<void()> job) {
         std::thread([st] { run(st); }).detach();
         ++st->threads;
       } catch (const std::system_error&) {  // out of threads: the running ones do the work
+      } catch (const std::bad_alloc&) {  // the same
       }
       pthread_sigmask(SIG_SETMASK, &old, nullptr);
       if (!st->threads) {
@@ -97,7 +98,11 @@ void FileWorkers::run(const std::shared_ptr<State>& st) {
 // ---------------------------------------------------------------- FileBody
 FileBody::~FileBody() {
   if (sock >= 0) ::close(sock);
-  if (!workers || !workers->post([fd = fd] { ::close(fd); })) ::close(fd);
+  try {
+    if (workers && workers->post([fd = fd] { ::close(fd); })) return;
+  } catch (const std::bad_alloc&) {
+  }
+  ::close(fd);
 }
 
 namespace {

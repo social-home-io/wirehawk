@@ -37,38 +37,40 @@ H3Exchange::~H3Exchange() {
 // each hook keeps its own reference.
 void H3Exchange::do_respond(int status, Headers headers, Payload body, DoneCb done, bool /*notify_head*/) {
   auto c = conn;
-  c->ex_respond(this, status, std::move(headers), std::move(body), std::move(done));
+  c->step([&] { c->ex_respond(this, status, std::move(headers), std::move(body), std::move(done)); });
 }
 
 void H3Exchange::do_start_response(int status, Headers headers, DoneCb done) {
   auto c = conn;
-  c->ex_start(this, status, std::move(headers), std::move(done));
+  c->step([&] { c->ex_start(this, status, std::move(headers), std::move(done)); });
 }
 
 void H3Exchange::do_write(Payload chunk, DoneCb done) {
   auto c = conn;
-  c->ex_write(this, std::move(chunk), std::move(done));
+  c->step([&] { c->ex_write(this, std::move(chunk), std::move(done)); });
 }
 
 void H3Exchange::do_write_ahead(Payload chunk, DoneCb done) {
   auto c = conn;
-  c->ex_write(this, std::move(chunk), std::move(done), /*until_acked=*/true);
+  c->step([&] { c->ex_write(this, std::move(chunk), std::move(done), /*until_acked=*/true); });
 }
 
 void H3Exchange::do_finish(Headers trailers, DoneCb done) {
   auto c = conn;
-  c->ex_finish(this, std::move(trailers), std::move(done));
+  c->step([&] { c->ex_finish(this, std::move(trailers), std::move(done)); });
 }
 
 void H3Exchange::do_abort(bool connection) {
   auto c = conn;
-  c->ex_abort(this, NGHTTP3_H3_INTERNAL_ERROR);
-  if (connection) c->abort_connection();
+  c->step([&] {
+    c->ex_abort(this, NGHTTP3_H3_INTERNAL_ERROR);
+    if (connection) c->abort_connection();
+  });
 }
 
 std::function<void()> H3Exchange::connection_abort() {
   return [w = std::weak_ptr(conn)] {
-    if (auto c = w.lock()) c->abort_connection();
+    if (auto c = w.lock()) c->step([&] { c->abort_connection(); });
   };
 }
 
@@ -76,17 +78,24 @@ std::shared_ptr<FileWorkers> H3Exchange::file_workers() const { return conn->fil
 
 void H3Exchange::do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
   auto c = conn;
-  c->ex_websocket(std::static_pointer_cast<H3Exchange>(shared_from_this()), std::move(headers), opts, std::move(cb));
+  c->step([&] {
+    c->ex_websocket(std::static_pointer_cast<H3Exchange>(shared_from_this()), std::move(headers), opts, std::move(cb));
+  });
+}
+
+void H3Exchange::on_out_of_memory() noexcept {
+  auto c = conn;
+  c->give_up();
 }
 
 void H3Exchange::on_body_consumed(size_t n) {
   auto c = conn;
-  c->ex_body_consumed(this, n);
+  c->step([&] { c->ex_body_consumed(this, n); });
 }
 
 void H3Exchange::on_body_rejected() {
   auto c = conn;
-  c->ex_body_rejected(this);
+  c->step([&] { c->ex_body_rejected(this); });
 }
 
 // ========================================================= response side

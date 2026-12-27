@@ -2,7 +2,8 @@
 // max_connections_per_client) there is no memory: its datagram is lost, but
 // neither a slot nor the listener. And a connection that is closed by force
 // (the deadline of a stop) without memory for what the close tells: it leaves
-// the books all the same.
+// the books all the same. And the calls of a handler without memory: whoever
+// waits for one is told how it ended.
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -239,6 +240,100 @@ bool force_one(const TempCert& cert, size_t fail, bool stays) {
   return hit && gone;
 }
 
+// What a handler does with an HTTP/3 request, each call with a callback that somebody waits for.
+enum class Calls { whole, streamed, file, read };
+
+// The calls of a handler run on the loop, and the `fail`th allocation in them fails (`stays`: and every
+// one after it). Each call throws or is answered, once. True: one failed.
+bool tell_one(const TempCert& cert, Calls calls, size_t fail, bool stays) {
+  auto engine = Engine::create(1);
+  auto client_engine = Engine::create(1);
+  IoThread& io = engine->at(0);
+  static std::shared_ptr<Exchange> held;  // the loop's
+  TestServer srv(engine, ServerConfig{}, [](std::shared_ptr<Exchange> ex) { held = std::move(ex); }, server_quic_tls(cert));
+  auto r = connect(client_engine->at(0), srv.port, client_quic_tls(cert.cert_pem()), std::make_shared<Owner>());
+  H3CHECK(!r.err && r.conn);
+  if (!r.conn) return false;
+  auto req = make_req(srv.port, calls == Calls::read ? "POST" : "GET", "/");
+  if (calls == Calls::read) req.body = Payload::from_string(std::string(100'000, 'u'));
+  auto answer = request_async(client_engine->at(0), r.conn, std::move(req));
+  H3CHECK(wait_for([&] { return on_io(io, [] { return held != nullptr; }); }));
+  std::string path = "/tmp/wh-h3-nomem-XXXXXX";
+  std::shared_ptr<FileBody> file;
+  if (calls == Calls::file) {
+    const int fd = ::mkstemp(path.data());
+    H3CHECK(fd >= 0 && ::ftruncate(fd, 200'000) == 0);
+    ::unlink(path.c_str());
+    file = std::make_shared<FileBody>(fd, 0, 200'000, size_t{65536});
+  }
+  // The loop's: how often each call was answered, and whether it threw.
+  struct Asked {
+    int times = 0;
+    bool threw = false;
+  };
+  Asked asked[3];
+  const auto told = [&asked](int i) { return [&asked, i](Error) { ++asked[i].times; }; };
+  const bool hit = on_io(io, [&] {
+    const auto call = [&](int i, auto op) {
+      try {
+        op();
+      } catch (const std::bad_alloc&) {
+        asked[i].threw = true;
+      }
+    };
+    // Made before: they are the caller's.
+    Exchange::DoneCb done[3] = {told(0), told(1), told(2)};
+    std::function<void(Payload, bool, Error)> got = [&asked](Payload, bool, Error) { ++asked[0].times; };
+    Payload body[2] = {Payload::from_string(std::string(300'000, 'b')), Payload::from_string(std::string(300'000, 'b'))};
+    const Headers head{{"Content-Length", "200000"}};
+    t_failed = 0;
+    wh::test::t_fail_stays = stays;
+    t_fail_in = fail;
+    switch (calls) {
+      case Calls::whole:
+        call(0, [&] { held->respond(200, {}, std::move(body[0]), std::move(done[0])); });
+        break;
+      case Calls::streamed:
+        call(0, [&] { held->start_response(200, {}, std::move(done[0])); });
+        call(1, [&] { held->write(std::move(body[0]), std::move(done[1])); });
+        call(2, [&] { held->write(std::move(body[1]), std::move(done[2])); });
+        break;
+      case Calls::file:
+        call(0, [&] { held->respond_file(200, head, std::move(file), std::move(done[0])); });
+        break;
+      case Calls::read:
+        call(0, [&] { held->read_body(std::move(got)); });
+        break;
+    }
+    t_fail_in = 0;
+    wh::test::t_fail_stays = false;
+    return t_failed != 0;
+  });
+  const int n = calls == Calls::streamed ? 3 : 1;
+  const auto settled = [&] {
+    return on_io(io, [&] { return std::all_of(asked, asked + n, [](const Asked& a) { return a.times || a.threw; }); });
+  };
+  if (hit) H3CHECK(wait_for(settled));  // (without a failure, a client that does not read may keep a write waiting)
+  on_io(io, [] {
+    if (held) held->abort(true);
+    held.reset();
+    return true;
+  });
+  H3CHECK(wait_for(settled));
+  H3CHECK(wait_for([&] { return srv.server->connection_count() == 0; }));
+  // With memory for it the client is told as well. Without, it finds out by its own idle timeout.
+  if (!stays) H3CHECK(answer.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  on_io(io, [&] {
+    for (int i = 0; i < n; ++i) H3CHECK(asked[i].times + asked[i].threw == 1);
+    return true;
+  });
+  r.conn->close();
+  srv.stop(0);
+  client_engine->stop();
+  engine->stop();
+  return hit;
+}
+
 }  // namespace
 
 int main() {
@@ -265,5 +360,15 @@ int main() {
     std::fprintf(stderr, "%zu allocations of a forced close failed %s\n", forced, stays ? "with all that followed" : "in turn");
     H3CHECK(forced >= 1 && forced < 99);
   }
+  std::fprintf(stderr, "[whoever waits is told]\n");
+  const std::pair<Calls, const char*> all[] = {
+      {Calls::whole, "an answer"}, {Calls::streamed, "a streamed answer"}, {Calls::file, "a file"}, {Calls::read, "a read"}};
+  for (const auto& [calls, name] : all)
+    for (const bool stays : {false, true}) {
+      size_t failed = 0;
+      for (size_t nth = 1; nth < 200 && tell_one(cert, calls, nth, stays); ++nth) ++failed;
+      std::fprintf(stderr, "%zu allocations of %s failed %s\n", failed, name, stays ? "with all that followed" : "in turn");
+      H3CHECK(failed >= 1 && failed < 199);
+    }
   return finish("test_h3_accept_memory");
 }

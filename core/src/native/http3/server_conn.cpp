@@ -48,6 +48,18 @@ void H3ServerConn::on_closing() {
 
 // The end without memory to tell anybody of it: the listener and the books wait for nothing of
 // this connection any more. What on_closed() does last, if it did not get there.
+void H3ServerConn::give_up() {
+  auto self = shared_from_this();
+  try {
+    if (usable_state()) close_application(NGHTTP3_H3_INTERNAL_ERROR, "");
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {  // the peer finds out by its idle timeout, or by a reset when it sends again
+  }
+  // No closing period: its streams would wait for the end of it.
+  end_untold();
+}
+
 void H3ServerConn::end_untold() {
   auto self = shared_from_this();
   try {
@@ -589,15 +601,38 @@ void H3ServerConn::on_stream_closed(int64_t sid, bool tx_error) {
   if (!has_live_streams()) arm_idle();
   bool clean = !tx_error && ex->fin_read;
   Error err = clean ? Error{} : closed_error("stream closed before the response completed");
-  post(io_, [w, ex, clean, err] {
+  try {
+    post(io_, [w, ex, clean, err] {
+      finalize_stream(ex, clean, err);
+      if (auto c = w.lock()) c->check_drained();
+    });
+  } catch (const std::bad_alloc&) {  // nobody else knows this stream any more
     finalize_stream(ex, clean, err);
-    if (auto c = w.lock()) c->check_drained();
-  });
-  ex->closed = true;
+  }
 }
 
 void H3ServerConn::finalize_stream(const std::shared_ptr<H3Exchange>& ex, bool clean, const Error& err) {
   ex->closed = true;
+  try {
+    tell_stream(*ex, clean, err);
+  } catch (const std::bad_alloc&) {
+    ex->conn.reset();
+    ex->abandon();
+    // The callbacks that are left tell by their end (Told).
+    while (!ex->inflight.empty()) {
+      const auto done = std::move(ex->inflight.front().done);
+      ex->inflight.pop_front();
+    }
+    while (!ex->outq.empty()) {
+      const auto done = std::move(ex->outq.front().done);
+      ex->outq.pop_front();
+    }
+    const auto done = std::exchange(ex->final_done, nullptr);
+  }
+}
+
+void H3ServerConn::tell_stream(H3Exchange& stream, bool clean, const Error& err) {
+  auto* const ex = &stream;
   if (!clean && err) ex->close_err = err;
   std::vector<Exchange::DoneCb> ok, failed;
   for (auto& f : ex->inflight)
@@ -611,7 +646,7 @@ void H3ServerConn::finalize_stream(const std::shared_ptr<H3Exchange>& ex, bool c
   ex->release_body(closed_error("request stream closed"));
   ex->conn.reset();
   for (auto& d : ok) d({});
-  for (auto& d : failed) d(err ? err : closed_error());
+  for (auto& d : failed) d(err ? err.copy() : closed_error());
   ex->pump();
 }
 
@@ -750,6 +785,10 @@ void H3ServerConn::remove_from_core() {
 }
 
 void H3ServerConn::graceful_shutdown() {
+  step([this] { wind_down(); });
+}
+
+void H3ServerConn::wind_down() {
   if (state_ == State::closing || state_ == State::draining) {
     // Already on its way out; when the listener is stopping this drops the
     // remaining closing/draining period (see on_closing()).
@@ -807,11 +846,13 @@ void H3ServerConn::arm_drain_deadline() {
 }
 
 void H3ServerConn::force_close() {
+  auto self = shared_from_this();
   if (closed()) {
+    // Also from the listener: on_closed() may not have got there (a callback that threw).
+    if (auto l = listener_.lock()) l->conn_gone(this);
     remove_from_core();
     return;
   }
-  auto self = shared_from_this();
   try {
     for (auto& [sid, ex] : streams_) ex->lost_to(Loss::stopped);
     if (usable_state()) close_application(NGHTTP3_H3_NO_ERROR, "server shutting down");

@@ -71,7 +71,7 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
 
   // The close that follows tells the peer that the connection broke: a
   // reset (SO_LINGER 0), not an orderly end.
-  virtual void reset_on_close() {
+  void reset_on_close() override {
     asio::error_code ec;
     socket().set_option(asio::socket_base::linger(true, 0), ec);
   }
@@ -107,7 +107,7 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   // TLS: called once, on the I/O thread, if a step between a call and its callback runs out of memory. That callback
   // was destroyed, uncalled, and the connection is of no use any more. Must not throw. Without it, the exception goes
   // to the loop. (Plain TCP has no such steps of its own.)
-  void set_on_lost(std::function<void()> fn) noexcept { on_lost_ = std::move(fn); }
+  void set_on_lost(std::function<void()> fn) noexcept override { on_lost_ = std::move(fn); }
   // Bytes handed to the socket since set_write_progress() (TLS: before encryption).
   uint64_t written() const noexcept { return progress_ ? progress_->bytes : 0; }
   // Bytes in the socket that the peer's kernel has not acknowledged yet (0 if

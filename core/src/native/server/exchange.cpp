@@ -1,5 +1,8 @@
 #include "server/exchange.hpp"
 
+#include <exception>
+
+#include "base/unwind.hpp"
 #include "net/deadline.hpp"
 #include "server/file_pump.hpp"
 #include "server/file_send.hpp"
@@ -8,13 +11,29 @@ namespace wh {
 
 namespace {
 Error closed_error() { return Error::make(ErrorKind::closed, "connection closed"); }
+
+Told* tell_once(Exchange::ChunkCb& cb) {
+  return wh::tell_once<Payload, bool, Error>(cb, [](Exchange::ChunkCb& fn) { fn({}, false, closed_error()); });
+}
+Told* tell_once(Exchange::WsCb& cb) {
+  return wh::tell_once<std::shared_ptr<WebSocket>, Error>(cb, [](Exchange::WsCb& fn) { fn(nullptr, closed_error()); });
+}
 }  // namespace
 
 Exchange::Exchange(IoThread& io, std::weak_ptr<Engine> engine) : io_(io), engine_(std::move(engine)) {}
-Exchange::~Exchange() { drop_deadlines(); }
+Exchange::~Exchange() {
+  drop_deadlines();
+  if (!deadline_ && !abort_deadline_) return;
+  const auto engine = engine_.lock();  // io_ may be gone without it
+  if (engine && io_.in_thread()) return;
+  // Still there: no memory to send them to their thread. They can't end on this one.
+  static_cast<void>(deadline_.release());
+  static_cast<void>(abort_deadline_.release());
+}
 
 // ------------------------------------------------------------- application
 void Exchange::respond(int status, Headers headers, Payload body, DoneCb done, bool notify_head) {
+  Told* const told = wh::tell_once(done);
   on_io([self = shared_from_this(), status, headers = std::move(headers), body = std::move(body),
          done = std::move(done), notify_head](bool live) mutable {
     if (!live || !self->attached()) {
@@ -23,20 +42,22 @@ void Exchange::respond(int status, Headers headers, Payload body, DoneCb done, b
     }
     self->response_over();
     self->do_respond(status, std::move(headers), std::move(body), std::move(done), notify_head);
-  });
+  }, told);
 }
 
 void Exchange::start_response(int status, Headers headers, DoneCb done) {
+  Told* const told = wh::tell_once(done);
   on_io([self = shared_from_this(), status, headers = std::move(headers), done = std::move(done)](bool live) mutable {
     if (!live || !self->attached()) {
       if (done) done(closed_error());
       return;
     }
     self->do_start_response(status, std::move(headers), std::move(done));
-  });
+  }, told);
 }
 
 void Exchange::write(Payload chunk, DoneCb done) {
+  Told* const told = wh::tell_once(done);
   on_io([self = shared_from_this(), chunk = std::move(chunk), done = std::move(done)](bool live) mutable {
     if (!live || self->ahead_error_ || !self->sendable()) {
       if (done) done(live && self->ahead_error_ ? self->ahead_error_ : closed_error());
@@ -48,7 +69,7 @@ void Exchange::write(Payload chunk, DoneCb done) {
       self->awaited_ = false;
       if (done) done(std::move(e));
     });
-  });
+  }, told);
 }
 
 bool Exchange::write_ahead(Payload chunk) {
@@ -81,6 +102,7 @@ void Exchange::ahead_done(size_t size, Error e) {
 }
 
 void Exchange::finish(Headers trailers, DoneCb done) {
+  Told* const told = wh::tell_once(done);
   on_io([self = shared_from_this(), trailers = std::move(trailers), done = std::move(done)](bool live) mutable {
     if (!live || self->ahead_error_ || !self->sendable()) {
       if (done) done(live && self->ahead_error_ ? self->ahead_error_ : closed_error());
@@ -94,10 +116,11 @@ void Exchange::finish(Headers trailers, DoneCb done) {
       return;
     }
     self->do_finish(std::move(trailers), std::move(done));
-  });
+  }, told);
 }
 
 void Exchange::respond_file(int status, Headers headers, std::shared_ptr<FileBody> file, DoneCb done) {
+  Told* const told = wh::tell_once(done);
   on_io([self = shared_from_this(), status, headers = std::move(headers), file = std::move(file),
          done = std::move(done)](bool live) mutable {
     if (!live || !self->attached()) {
@@ -106,17 +129,24 @@ void Exchange::respond_file(int status, Headers headers, std::shared_ptr<FileBod
     }
     self->response_over();
     self->do_respond_file(status, std::move(headers), std::move(file), std::move(done));
-  });
+  }, told);
 }
 
 void Exchange::do_respond_file(int status, Headers headers, std::shared_ptr<FileBody> file, DoneCb done) {
   pump_file(shared_from_this(), file_workers(), status, std::move(headers), std::move(file), std::move(done));
 }
 
-void Exchange::run_on_io(std::function<void()> f) {
-  on_io([f = std::move(f)](bool live) {
-    if (live) f();
-  });
+void Exchange::run_on_io(std::function<void()>& f) {
+  auto kept = std::make_shared<std::function<void()>>();
+  kept->swap(f);
+  try {
+    on_io([kept](bool live) {
+      if (auto run = std::exchange(*kept, nullptr); live) run();
+    });
+  } catch (...) {
+    kept->swap(f);
+    throw;
+  }
 }
 
 void Exchange::abort(bool connection) {
@@ -140,7 +170,7 @@ void Exchange::abort_after_chunks(bool connection) {
   if (abort_deadline_) return;
   abort_deadline_ = std::make_unique<Deadline>(io_);
   abort_deadline_->on_expire([weak = weak_from_this()] {
-    if (auto ex = weak.lock()) ex->abort_now(ex->abort_ == Abort::connection);
+    if (auto ex = weak.lock()) ex->run_step([&] { ex->abort_now(ex->abort_ == Abort::connection); });
   });
   abort_deadline_->expire_after(kAbortGrace);
 }
@@ -157,6 +187,7 @@ void Exchange::abort_now(bool connection) {
 }
 
 void Exchange::accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
+  Told* const told = tell_once(cb);
   on_io([self = shared_from_this(), headers = std::move(headers), opts, cb = std::move(cb)](bool live) mutable {
     if (!live || !self->attached()) {
       cb(nullptr, closed_error());
@@ -164,7 +195,7 @@ void Exchange::accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
     }
     self->response_over();
     self->do_accept_websocket(std::move(headers), opts, std::move(cb));
-  });
+  }, told);
 }
 
 void Exchange::watch_peer(std::function<void()> lost) {
@@ -192,10 +223,20 @@ void Exchange::peer_lost() {
   gone_watched_ = false;
   auto gone = std::exchange(on_gone_, {});
   const bool over = response_over_.load(std::memory_order_relaxed);
-  if (auto lost = std::exchange(lost_, {})) lost();
-  if (over) return;  // complete, upgraded or aborted: no loss
-  set_gone();
-  if (gone) gone(keep);
+  // What one of them throws keeps nothing from the other: neither gets a second call.
+  std::exception_ptr thrown;
+  try {
+    if (auto lost = std::exchange(lost_, {})) lost();
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {
+    thrown = std::current_exception();
+  }
+  if (!over) {  // complete, upgraded or aborted: no loss
+    set_gone();
+    if (gone) gone(keep);
+  }
+  if (thrown) std::rethrow_exception(thrown);
 }
 
 void Exchange::set_gone() noexcept {
@@ -236,6 +277,7 @@ void Exchange::watch_gone(GoneCb gone) {
 }
 
 void Exchange::read_body(ChunkCb cb) {
+  Told* const told = tell_once(cb);
   on_io([self = shared_from_this(), cb = std::move(cb)](bool live) mutable {
     if (self->body_complete) {
       if (self->commit_body_limit()) {  // arrived whole, but over the cap
@@ -278,7 +320,7 @@ void Exchange::read_body(ChunkCb cb) {
     self->pump();
     if (!rejected && self->attached()) self->on_body_read();
     if (self->waiter_ && !self->body_finished()) self->arm_body_deadline();
-  });
+  }, told);
 }
 
 // ---------------------------------------------------------------- body cap
@@ -374,7 +416,10 @@ void Exchange::pump() {
   }
   if (pumping_ || !waiter_) return;
   auto keep = shared_from_this();  // a callback may drop the last reference
-  pumping_ = true;
+  struct Scope {  // also if a callback throws
+    bool& flag;
+    ~Scope() { flag = false; }
+  } scope{pumping_ = true};
   while (waiter_) {
     if (chunks_.empty()) seal();
     if (!chunks_.empty()) {
@@ -391,14 +436,30 @@ void Exchange::pump() {
       waiter_ = nullptr;
       if (deadline_) deadline_->cancel();
       if (error_)
-        cb({}, false, error_);
+        cb({}, false, error_.copy());
       else
         cb({}, true, {});
     } else {
       break;
     }
   }
-  pumping_ = false;
+}
+
+void Exchange::abandon() noexcept {
+  const auto keep = weak_from_this().lock();
+  release_body(closed_error());
+  try {
+    pump();
+  } catch (...) {
+  }
+  // (Inside a callback of pump() its loop goes on, and finds the error.)
+  // If pump() did not get there, the reader is told by the end of its callback.
+  if (!pumping_) const auto untold = std::exchange(waiter_, nullptr);
+}
+
+void Exchange::out_of_memory() noexcept {
+  if (attached()) on_out_of_memory();
+  if (!attached()) abandon();
 }
 
 void Exchange::arm_body_deadline() {
@@ -410,15 +471,17 @@ void Exchange::arm_body_deadline() {
     deadline_->on_expire([weak] {
       auto ex = weak.lock();
       if (!ex || !ex->waiter_ || ex->body_finished()) return;
-      ex->body_fail(Error::make(ErrorKind::timeout, "request body read timeout"));
-      if (ex->attached()) ex->on_body_rejected();
-      ex->pump();
+      ex->run_step([&] {
+        ex->body_fail(Error::make(ErrorKind::timeout, "request body read timeout"));
+        if (ex->attached()) ex->on_body_rejected();
+        ex->pump();
+      });
     });
   }
   deadline_->expire_after(timeout);
 }
 
-void Exchange::drop_deadline(std::unique_ptr<Deadline>& deadline) {
+void Exchange::drop_deadline(std::unique_ptr<Deadline>& deadline) noexcept {
   // Never destroyed in place: this may run inside the deadline's own expiry
   // callback, or on a non-I/O thread (the application dropped the last
   // reference). The timer belongs to the I/O thread. Protocols release the
@@ -432,9 +495,22 @@ void Exchange::drop_deadline(std::unique_ptr<Deadline>& deadline) {
     static_cast<void>(deadline.release());
     return;
   }
-  std::shared_ptr<Deadline> d(std::move(deadline));
-  if (io_.in_thread()) d->cancel();
-  io_.submit([d] {});
+  const bool here = io_.in_thread();
+  if (here) deadline->cancel();
+  std::function<void()> task;
+  try {
+    auto kept = std::make_shared<std::unique_ptr<Deadline>>();
+    task = [kept] {};
+    kept->swap(deadline);
+    try {
+      io_.submit_kept(task);
+    } catch (const std::bad_alloc&) {
+      kept->swap(deadline);
+    }
+  } catch (const std::bad_alloc&) {
+  }
+  // Without memory it is still here, cancelled, and goes with the exchange. That may be inside its expiry callback, which
+  // then does nothing more: to let go of the exchange is the last thing it does.
 }
 
 }  // namespace wh

@@ -182,9 +182,9 @@ class MemoryTransport final : public Transport {
   size_t tls_pending() const;            // of them, not handed over yet
   void resume_output();   // pause_output(false)
   void advance_handshake();
-  // close() / abort(). `inline_ok`: the call is not the connection's own, so
-  // what waits and cannot be posted is called here instead of being dropped.
-  void end(bool notify, bool inline_ok = false);
+  void end(bool notify);  // close() / abort()
+  // Completes what waits, at the end: posted, or in this call without memory for that.
+  void settle();
   // The callbacks that wait here own the connection, which owns this: a loop
   // that stops without closing its connections lets go of them (IoThread::park).
   void abandon();
@@ -208,7 +208,7 @@ class MemoryTransport final : public Transport {
   bool out_paused_ = false;
   bool in_paused_ = false;   // input_wanted(false) was said
   bool in_output_ = false;   // inside Peer::output()
-  bool unsettled_ = false;   // give_up() from inside output(): the end waits for output() to return
+  bool unsettled_ = false;   // the end, or what is left of it, waits for output() to return
   bool put_off_ = false;     // the task of put_off() waits
   bool handshaking_ = false;
   bool handshaken_ = false;
@@ -224,7 +224,7 @@ class MemoryTransport final : public Transport {
   std::vector<asio::const_buffer> wbufs_;
   size_t wi_ = 0, woff_ = 0, wtotal_ = 0;
   IoCallback wcb_;
-  std::function<void(const asio::error_code&)> hcb_;
+  IoCallback hcb_;  // the handshake's
   std::string scratch_;  // small parts of one write, as one TLS record or one output()
   IoThread::Ticket parked_;
 };

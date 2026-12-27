@@ -291,7 +291,11 @@ void WebSocket::start() {
   on_io([self] {
     if (self->started_) return;
     self->started_ = true;
-    self->arm_ping();
+    if (self->stream_)
+      self->stream_->set_on_lost([weak = self->weak_from_this()] {
+        if (auto ws = weak.lock()) ws->give_up();
+      });
+    self->step([&] { self->arm_ping(); });
     if (!self->rbuf_.empty() && !self->process()) return;
     self->do_read();
   });
@@ -313,17 +317,20 @@ void WebSocket::arm_ping() {
         std::lock_guard lk(self->inbox_mu_);
         paused = self->paused_;
       }
-      if (paused) {
-        self->arm_ping();
-        return;
-      }
-      self->fail(1011, "keepalive ping timeout");  // a dead peer
+      self->step([&] {
+        if (paused)
+          self->arm_ping();
+        else
+          self->fail(1011, "keepalive ping timeout");  // a dead peer
+      });
       return;
     }
-    self->awaiting_pong_ = true;
-    self->ping_queued_ = true;
-    self->queue_frame(WsMessage::ping, "wh", {}, false, nullptr, /*keepalive=*/true);
-    self->arm_ping();
+    self->step([&] {
+      self->awaiting_pong_ = true;
+      self->ping_queued_ = true;
+      self->queue_frame(WsMessage::ping, "wh", {}, false, nullptr, /*keepalive=*/true);
+      self->arm_ping();
+    });
   });
 }
 
@@ -360,34 +367,31 @@ void WebSocket::do_read() {
 
 void WebSocket::give_up() {
   auto self = shared_from_this();
-  try {
-    lose("out of memory");
-    finish_close(true);
-    return;
-  }
-  WH_RETHROW_FORCED_UNWIND
-  catch (...) {  // again without memory, for what the end tells: the rest of it follows here
-  }
-  state_ = State::closed;
-  try {
-    stream_->abort();
-  }
-  WH_RETHROW_FORCED_UNWIND
-  catch (...) {
-  }
-  for (auto& cb : std::exchange(on_close_, {})) {
+  if (state_ != State::closed) {
+    stream_->reset_on_close();  // the peer must not take this for an orderly end
     try {
-      cb();
+      lose(Error::kNoMemory);
     }
     WH_RETHROW_FORCED_UNWIND
     catch (...) {
     }
+    try {
+      finish_close(true);
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {  // the application's: all is done by then
+    }
   }
-  try {
-    release_when_idle();
-  }
-  WH_RETHROW_FORCED_UNWIND
-  catch (...) {
+  // The write in flight may have gone with the memory, without its callback: the senders are told
+  // now, as in write_timed_out().
+  for (auto& o : inflight_) {
+    if (!o.done) continue;
+    try {
+      std::exchange(o.done, nullptr)(Error::make(ErrorKind::closed, "websocket write failed"));
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {
+    }
   }
 }
 
@@ -581,7 +585,7 @@ bool WebSocket::handle_frame(int opcode, bool fin, bool rsv1, std::string_view p
         auto self = shared_from_this();
         close_timer_->expires_after(timer_duration(opts_.close_timeout));
         close_timer_->async_wait([self](const asio::error_code& ec) {
-          if (!ec) self->finish_close();
+          if (!ec) self->step([&] { self->finish_close(); });
         });
       }
       return true;
@@ -791,9 +795,13 @@ void WebSocket::note_close(std::string_view reason, bool failed) {
   close_reason_.assign(reason);
 }
 
-std::string WebSocket::reason_now() const {
+std::string WebSocket::reason_now() const noexcept {
   std::lock_guard lk(info_mu_);
-  return close_reason_;
+  try {
+    return close_reason_;
+  } catch (const std::bad_alloc&) {
+    return Error::kNoMemory;
+  }
 }
 
 std::optional<std::string> WebSocket::close_reason() const {
@@ -856,22 +864,24 @@ void WebSocket::put_back(WsMessage m) {
 
 void WebSocket::send(int opcode, Payload data, DoneCb done) {
   const size_t n = data.size + kMessageCost;
-  unsent_.fetch_add(n, std::memory_order_relaxed);
   // The session outlives its callbacks: it calls each of them itself, or drops it.
+  done = [this, n, done = std::move(done)](Error e) {
+    unsent_.fetch_sub(n, std::memory_order_relaxed);
+    if (done) done(std::move(e));
+  };
+  Told* const told = tell_once(done);  // around the count, so that a message that is dropped is counted out as well
+  unsent_.fetch_add(n, std::memory_order_relaxed);
   try {
-    post_message(opcode, std::move(data), [this, n, done = std::move(done)](Error e) {
-      unsent_.fetch_sub(n, std::memory_order_relaxed);
-      if (done) done(std::move(e));
-    });
+    post_message(opcode, std::move(data), std::move(done), told);
   } catch (...) {  // no memory
     unsent_.fetch_sub(n, std::memory_order_relaxed);
     throw;
   }
 }
 
-void WebSocket::post_message(int opcode, Payload data, DoneCb done) {
+void WebSocket::post_message(int opcode, Payload data, DoneCb done, Told* told) {
   auto self = shared_from_this();
-  on_io([self, opcode, data = std::move(data), done = std::move(done)]() mutable {
+  route([self, opcode, data = std::move(data), done = std::move(done)]() mutable {
     if (self->state_ != State::open) {
       if (done) done(Error::make(ErrorKind::closed, "websocket is closed"));
       return;
@@ -887,17 +897,20 @@ void WebSocket::post_message(int opcode, Payload data, DoneCb done) {
       return;
     }
     if (!control && self->deflater_ && data.size >= self->opts_.compress_threshold) {
-      std::string comp;
-      if (self->deflater_->compress(data.view(), comp)) {
+      bool sent = false;
+      self->step([&] {
+        std::string comp;
+        if (!self->deflater_->compress(data.view(), comp)) return;
+        sent = true;
         Payload p = Payload::from_string(std::move(comp));
         std::string_view v = p.view();
         self->queue_frame(opcode, v, std::move(p), true, std::move(done));
-        return;
-      }
+      });
+      if (sent || self->state_ == State::closed) return;
     }
     std::string_view v = data.view();
-    self->queue_frame(opcode, v, std::move(data), false, std::move(done));
-  });
+    self->step([&] { self->queue_frame(opcode, v, std::move(data), false, std::move(done)); });
+  }, /*here=*/true, told);
 }
 
 bool WebSocket::try_send(int opcode, Payload& data) {
@@ -978,23 +991,25 @@ void WebSocket::flush() {
     std::weak_ptr<WebSocket> w = self;
     write_timer_->async_wait([w, id = write_id_](const asio::error_code& ec) {
       if (ec) return;
-      if (auto s = w.lock(); s && s->write_id_ == id) s->write_timed_out();  // peer stopped reading
+      if (auto s = w.lock(); s && s->write_id_ == id) s->step([&] { s->write_timed_out(); });  // peer stopped reading
     });
   }
   stream_->write(wbufs_, [self](const asio::error_code& ec, size_t) {
     self->writing_ = false;
     self->end_write_timeout();
-    auto items = std::move(self->inflight_);
-    self->inflight_.clear();
-    Error err = ec ? Error::make(ErrorKind::closed, "websocket write failed") : Error{};
-    if (ec) {
-      self->lose("connection lost");
-      self->finish_close();  // before the senders know: none of them may queue another message then
-    }
-    for (auto& o : items)
-      if (o.done) o.done(err);
-    self->flush();  // nothing, if it has ended
-    self->release_when_idle();
+    self->step([&] {
+      auto items = std::move(self->inflight_);
+      self->inflight_.clear();
+      Error err = ec ? Error::make(ErrorKind::closed, "websocket write failed") : Error{};
+      if (ec) {
+        self->lose("connection lost");
+        self->finish_close();  // before the senders know: none of them may queue another message then
+      }
+      for (auto& o : items)
+        if (o.done) o.done(err.copy());
+      self->flush();  // nothing, if it has ended
+      self->release_when_idle();
+    });
   });
 }
 
@@ -1020,7 +1035,8 @@ void WebSocket::write_timed_out() {
 
 void WebSocket::close(uint16_t code, std::string reason, DoneCb done) {
   auto self = shared_from_this();
-  on_io([self, code, reason = std::move(reason), done = std::move(done)]() mutable {
+  Told* const told = tell_once(done);
+  route([self, code, reason = std::move(reason), done = std::move(done)]() mutable {
     if (self->close_sent_ || self->state_ == State::closed) {
       if (done) done({});
       return;
@@ -1031,27 +1047,31 @@ void WebSocket::close(uint16_t code, std::string reason, DoneCb done) {
       if (done) done(Error::make(ErrorKind::invalid, "invalid close code or reason too long"));
       return;
     }
-    std::string pl;
-    if (!bare) {
-      pl.push_back(static_cast<char>(code >> 8));
-      pl.push_back(static_cast<char>(code & 0xff));
-      pl += reason;
-    }
-    self->close_sent_ = true;
-    self->state_ = State::closing;
-    self->close_code_ = code;
-    self->note_close(reason, false);
-    self->queue_frame(WsMessage::close, pl, {}, false, nullptr);
-    // Wait for the peer's close frame, bounded by close_timeout.
-    self->close_timer_->expires_after(timer_duration(self->opts_.close_timeout));
-    self->close_timer_->async_wait([self](const asio::error_code& ec) {
-      if (ec) return;
-      self->lose("close handshake timeout");  // the peer never answered our close frame
-      self->finish_close();
+    self->step([&] {
+      std::string pl;
+      if (!bare) {
+        pl.push_back(static_cast<char>(code >> 8));
+        pl.push_back(static_cast<char>(code & 0xff));
+        pl += reason;
+      }
+      self->close_sent_ = true;
+      self->state_ = State::closing;
+      self->close_code_ = code;
+      self->note_close(reason, false);
+      self->queue_frame(WsMessage::close, pl, {}, false, nullptr);
+      // Wait for the peer's close frame, bounded by close_timeout.
+      self->close_timer_->expires_after(timer_duration(self->opts_.close_timeout));
+      self->close_timer_->async_wait([self](const asio::error_code& ec) {
+        if (ec) return;
+        self->step([&] {
+          self->lose("close handshake timeout");  // the peer never answered our close frame
+          self->finish_close();
+        });
+      });
+      if (done) done({});
+      self->do_read();
     });
-    if (done) done({});
-    self->do_read();
-  });
+  }, /*here=*/true, told);
 }
 
 void WebSocket::fail(uint16_t code, std::string reason) {
@@ -1075,7 +1095,7 @@ void WebSocket::fail(uint16_t code, std::string reason) {
     // write_timeout disabled): bound the wait so the session always ends.
     close_timer_->expires_after(timer_duration(opts_.close_timeout > 0 ? opts_.close_timeout : 5.0));
     close_timer_->async_wait([self](const asio::error_code& ec) {
-      if (!ec) self->finish_close();
+      if (!ec) self->step([&] { self->finish_close(); });
     });
   } else {
     finish_close();
@@ -1107,7 +1127,7 @@ void WebSocket::when_answered(std::function<void()> cb) {
 
 void WebSocket::abort() {
   auto self = shared_from_this();
-  on_io([self] { self->finish_close(); });
+  on_io([self] { self->step([&] { self->finish_close(); }); });
 }
 
 void WebSocket::finish_close(bool aborted) {
@@ -1136,10 +1156,16 @@ void WebSocket::finish_close(bool aborted) {
     }
   }
   outq_.clear();
-  if (aborted)
-    stream_->abort();
-  else
-    stream_->close();
+  try {
+    if (aborted)
+      stream_->abort();
+    else
+      stream_->close();
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {
+    if (!thrown) thrown = std::current_exception();
+  }
   if (waiter_) {
     auto cb = std::move(waiter_);
     waiter_ = nullptr;
@@ -1155,17 +1181,29 @@ void WebSocket::finish_close(bool aborted) {
       if (!thrown) thrown = std::current_exception();
     }
   }
-  for (auto& cb : std::exchange(on_close_, {})) cb();
+  for (auto& cb : std::exchange(on_close_, {})) {
+    try {
+      cb();
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {
+      if (!thrown) thrown = std::current_exception();
+    }
+  }
   release_when_idle();
   if (thrown) std::rethrow_exception(thrown);
 }
 
 void WebSocket::release_when_idle() {
   if (!keepalive_ || releasing_ || state_ != State::closed || reading_ || writing_) return;
-  releasing_ = true;
   // Not here: the stream and the session's own code are still running. (A loop
   // that was told to stop goes with the session, as if it had not ended.)
-  io_->try_submit([self = shared_from_this()] { self->release_io(); });
+  // Without memory the session keeps what it has, as in release_io().
+  try {
+    io_->try_submit([self = shared_from_this()] { self->release_io(); });
+    releasing_ = true;
+  } catch (const std::bad_alloc&) {
+  }
 }
 
 void WebSocket::release_io() {

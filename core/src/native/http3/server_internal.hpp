@@ -153,6 +153,7 @@ class H3Exchange final : public Exchange {
   void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) override;
   void on_body_consumed(size_t n) override;
   void on_body_rejected() override;
+  void on_out_of_memory() noexcept override;
 };
 
 // ------------------------------------------------------------- connection
@@ -168,7 +169,19 @@ class H3ServerConn final : public QuicConnBase,
 
   void graceful_shutdown() override;
   void force_close() override;
+  // A step had no memory: the peer is told if there is memory for that, and the connection ends now.
+  void give_up();
   void end_untold();
+  // Runs f(), a step that has nobody to throw to: as H1ServerConn::step().
+  template <class F>
+  void step(F&& f) {
+    auto self = shared_from_this();
+    try {
+      f();
+    } catch (const std::bad_alloc&) {
+      give_up();
+    }
+  }
   std::weak_ptr<Engine> core_engine() const { return core_->engine; }
   const std::shared_ptr<FileWorkers>& file_workers() const noexcept { return core_->file_workers; }
 
@@ -251,6 +264,8 @@ class H3ServerConn final : public QuicConnBase,
   void dispatch(const std::shared_ptr<H3Exchange>& ex);
   void post_pump(const std::shared_ptr<H3Exchange>& ex);
   static void finalize_stream(const std::shared_ptr<H3Exchange>& ex, bool clean, const Error& err);
+  static void tell_stream(H3Exchange& stream, bool clean, const Error& err);
+  void wind_down();  // graceful_shutdown()
   void check_drained();
   void remove_from_core();
   void arm_stream_timer();

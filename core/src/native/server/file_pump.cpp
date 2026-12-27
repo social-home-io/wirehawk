@@ -5,7 +5,10 @@
 #include <algorithm>
 #include <asio.hpp>
 #include <cerrno>
+#include <chrono>
+#include <functional>
 #include <new>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -22,10 +25,14 @@ class FilePump : public std::enable_shared_from_this<FilePump> {
     file_->workers = workers_;
   }
   ~FilePump() {
-    // Dropped unfinished: the I/O thread stopped with a step still queued.
+    // Dropped unfinished: the I/O thread stopped with a step still queued, or one had no memory.
     if (!done_) return;
     try {
       done_(Error::make(ErrorKind::closed, "connection closed"));
+    } catch (...) {
+    }
+    try {
+      ex_->abort();  // never leave a response that has begun without its end
     } catch (...) {
     }
   }
@@ -74,9 +81,18 @@ class FilePump : public std::enable_shared_from_this<FilePump> {
         got += static_cast<size_t>(r);
       }
       auto ex = self->ex_;
-      ex->run_on_io([self = std::move(self), part = std::move(part), n, got, error]() mutable {
+      auto step = [self = std::move(self), part = std::move(part), n, got, error]() mutable {
         self->on_read(std::move(part), n, got, error);
-      });
+      };
+      std::function<void()> next;
+      for (;;) {  // the response waits for this: until there is memory for it
+        try {
+          if (!next) next = std::move(step);  // allocates before it moves
+          return ex->run_on_io(next);
+        } catch (const std::bad_alloc&) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+      }
     });
     if (!queued) fail_later("cannot start a file worker thread");
   }

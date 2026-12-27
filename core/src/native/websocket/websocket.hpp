@@ -9,12 +9,14 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "base/common.hpp"
+#include "base/told.hpp"
 #include "net/stream.hpp"
 #include "websocket/deflate.hpp"
 #include "websocket/options.hpp"
@@ -64,7 +66,8 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   // gone on with. The session ends as one whose connection was lost. Never throws.
   void give_up();
   // Thread-safe API; callbacks run on the I/O thread. After release_io() they
-  // run on a calling thread, maybe before the call returns.
+  // run on a calling thread, maybe before the call returns. That of send() and
+  // close() runs once, whatever has no memory, unless the call throws.
   // Returns an id for cancel_receive(). After interrupt_receive(), only a
   // `drain` receive (the closing side's) reads; others get `closing`.
   uint64_t receive(RecvCb cb, bool drain = false);
@@ -161,27 +164,51 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   void finish_release();
   void run_late();
   // `here`: inline if this thread has the session now.
+  // Without memory for it this throws, and `told` (the callback of the call, null: none) is not called.
   template <class F>
-  void route(F&& f, bool here) {
-    std::unique_lock lk(io_mu_);
-    if (here && (io_ ? io_->in_thread() : late_runner_ == std::this_thread::get_id())) {
-      lk.unlock();
-      f();
-    } else if (io_ && !draining_) {
-      io_->submit([self = shared_from_this(), f = std::forward<F>(f)]() mutable { f(); });
-    } else {
-      late_.emplace_back(std::forward<F>(f));
+  void route(F&& f, bool here, Told* told = nullptr) {
+    if (here) {
+      std::unique_lock lk(io_mu_);
+      if (io_ ? io_->in_thread() : late_runner_ == std::this_thread::get_id()) {
+        lk.unlock();
+        f();
+        return;
+      }
+    }
+    auto kept = [self = shared_from_this(), f = std::forward<F>(f)]() mutable { f(); };
+    std::function<void()> task;
+    try {
+      task = std::move(kept);  // allocates before it moves
+      std::lock_guard lk(io_mu_);
+      if (io_ && !draining_) {
+        io_->submit_kept(task);
+        return;
+      }
+      late_.push_back(std::move(task));
       if (io_ || late_runner_ != std::thread::id{}) return;  // finish_release(), or that thread, runs it
       late_runner_ = std::this_thread::get_id();
-      lk.unlock();
-      run_late();
+    } catch (...) {
+      if (told) told->forget();
+      throw;
+    }
+    run_late();
+  }
+  // Runs f(), a step that has nobody to throw to: without memory in it the session gives up.
+  // (Other exceptions are the application's, from one of its callbacks.)
+  template <class F>
+  void step(F&& f) {
+    auto self = shared_from_this();
+    try {
+      f();
+    } catch (const std::bad_alloc&) {
+      give_up();
     }
   }
   // The session ends without the peer's close frame: close code 1006.
   void lose(std::string_view reason);
   // Record why the session ends; a failure is kept over later reasons.
   void note_close(std::string_view reason, bool failed);
-  std::string reason_now() const;
+  std::string reason_now() const noexcept;
 
   std::shared_ptr<void> keepalive_;  // first: destroyed after every I/O object below
   std::shared_ptr<ByteStream> stream_;  // null after release_io()
@@ -248,9 +275,10 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
     std::string owned;  // masked / compressed copy
     DoneCb done;
   };
+  // Messages of send() and try_send(): bytes, and kMessageCost for each. Before the queues, whose callbacks count.
+  std::atomic<size_t> unsent_{0};
   std::deque<Out> outq_;
-  std::atomic<size_t> unsent_{0};  // messages of send() and try_send(): bytes, and kMessageCost for each
-  void post_message(int opcode, Payload data, DoneCb done);
+  void post_message(int opcode, Payload data, DoneCb done, Told* told = nullptr);
   std::vector<Out> inflight_;
   std::vector<asio::const_buffer> wbufs_;
   bool writing_ = false;

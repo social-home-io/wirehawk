@@ -24,6 +24,10 @@ class ByteStream {
   // take it. (On a stream whose close() ends it after that output.)
   virtual void abort() { close(); }
   virtual void shutdown(std::function<void()> done) = 0;
+  // The close that follows tells the peer that the connection broke, if the stream has a way to.
+  virtual void reset_on_close() {}
+  // See Transport.
+  virtual void set_on_lost(std::function<void()>) noexcept {}
   virtual bool is_open() = 0;
   virtual IoThread& io() noexcept = 0;
 };

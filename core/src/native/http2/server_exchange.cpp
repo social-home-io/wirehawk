@@ -14,34 +14,40 @@ namespace wh {
 // owner) while the session is still working: each keeps its own reference.
 void H2Exchange::do_respond(int status, Headers headers, Payload body, DoneCb done, bool notify_head) {
   auto keep = owner_;
-  impl_->respond(id_, status, std::move(headers), std::move(body), std::move(done), notify_head);
+  auto* impl = impl_;
+  impl->step([&] { impl->respond(id_, status, std::move(headers), std::move(body), std::move(done), notify_head); });
 }
 
 void H2Exchange::do_start_response(int status, Headers headers, DoneCb done) {
   auto keep = owner_;
-  impl_->start_response(id_, status, std::move(headers), std::move(done));
+  auto* impl = impl_;
+  impl->step([&] { impl->start_response(id_, status, std::move(headers), std::move(done)); });
 }
 
 void H2Exchange::do_write(Payload chunk, DoneCb done) {
   auto keep = owner_;
-  impl_->write(id_, std::move(chunk), std::move(done));
+  auto* impl = impl_;
+  impl->step([&] { impl->write(id_, std::move(chunk), std::move(done)); });
 }
 
 void H2Exchange::do_finish(Headers trailers, DoneCb done) {
   auto keep = owner_;
-  impl_->finish(id_, std::move(trailers), std::move(done));
+  auto* impl = impl_;
+  impl->step([&] { impl->finish(id_, std::move(trailers), std::move(done)); });
 }
 
 void H2Exchange::do_abort(bool connection) {
   auto keep = owner_;
   auto* impl = impl_;  // the reset may detach this exchange
-  impl->reset_stream(id_, NGHTTP2_INTERNAL_ERROR);
-  if (connection) impl->abort_connection();
+  impl->step([&] {
+    impl->reset_stream(id_, NGHTTP2_INTERNAL_ERROR);
+    if (connection) impl->abort_connection();
+  });
 }
 
 std::function<void()> H2Exchange::connection_abort() {
   return [session = std::weak_ptr(owner_), impl = impl_] {
-    if (auto keep = session.lock()) impl->abort_connection();
+    if (auto keep = session.lock()) impl->step([&] { impl->abort_connection(); });
   };
 }
 
@@ -54,18 +60,28 @@ std::shared_ptr<FileWorkers> H2Exchange::file_workers() const { return impl_->co
 
 void H2Exchange::do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
   auto keep = owner_;
-  impl_->accept_websocket(std::static_pointer_cast<H2Exchange>(shared_from_this()), std::move(headers), opts,
-                          std::move(cb));
+  auto* impl = impl_;
+  impl->step([&] {
+    impl->accept_websocket(std::static_pointer_cast<H2Exchange>(shared_from_this()), std::move(headers), opts,
+                           std::move(cb));
+  });
+}
+
+void H2Exchange::on_out_of_memory() noexcept {
+  auto keep = owner_;
+  impl_->give_up();
 }
 
 void H2Exchange::on_body_consumed(size_t n) {
   auto keep = owner_;
-  impl_->body_taken(id_, n);
+  auto* impl = impl_;
+  impl->step([&] { impl->body_taken(id_, n); });
 }
 
 void H2Exchange::on_body_rejected() {
   auto keep = owner_;
-  impl_->body_rejected(id_);
+  auto* impl = impl_;
+  impl->step([&] { impl->body_rejected(id_); });
 }
 
 // ========================================================= response side
@@ -105,10 +121,7 @@ void Impl::direct_response(SStream* s, int status, const char* msg) {
   if (s->ex) {
     // The application never sees this stream (or loses it).
     method = s->ex->head.method;
-    s->ex->release_body(h2_closed_error());
-    s->ex->detach();
-    defer_pump(s->ex);
-    s->ex.reset();
+    release(std::exchange(s->ex, nullptr), h2_closed_error());
   }
   settle(s);  // discarded: return all credit
   std::string body = std::string(msg ? msg : "") + "\n";

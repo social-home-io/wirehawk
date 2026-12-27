@@ -10,6 +10,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "base/common.hpp"
@@ -72,6 +73,12 @@ class OutBatch {
     for (auto& d : dones_) out.push_back(std::move(d.fn));
     dones_.clear();
     return out;
+  }
+  // Moves one of them out; not for an empty list. Needs no memory.
+  DoneFn take_done() noexcept {
+    DoneFn fn = std::exchange(dones_.back().fn, nullptr);
+    dones_.pop_back();
+    return fn;
   }
   // Moves the callbacks out that do not wait `elapsed` seconds, and appends
   // their streams.

@@ -208,7 +208,7 @@ void MemoryTransport::give_up() {
     unsettled_ = true;
     return;
   }
-  end(false, true);
+  end(false);
 }
 
 size_t MemoryTransport::buffered() const {
@@ -225,10 +225,17 @@ void MemoryTransport::emit(std::string_view data) {
     } inside(in_output_);
     app_->output(data);
   }
-  // The peer lost the connection in there when nothing could be posted (give_up()): the end comes
-  // here, whoever called. What waits is completed with operation_aborted, as by a close; nothing
-  // is thrown to a caller that may be the application's, with no catch for the peer's sake.
-  if (!in_output_ && std::exchange(unsettled_, false)) end(false, true);
+  // The connection was lost or closed in there when nothing could be posted (give_up(), settle()):
+  // the end comes here, whoever called. What waits is completed with operation_aborted, as by a
+  // close; nothing is thrown to a caller that may be the application's, with no catch for the
+  // peer's sake.
+  if (!in_output_ && std::exchange(unsettled_, false)) {
+    auto keep = shared_from_this();
+    if (open_)
+      end(false);
+    else
+      settle();
+  }
 }
 
 // The application calls from inside output(): the connection, the TLS engine
@@ -444,13 +451,10 @@ void MemoryTransport::peer_reset() {
     rbio_ = nullptr;
   }
   if (!open_) return;
-  if (hcb_) {
-    handshaking_ = false;
-    io_.submit([keep, cb = std::exchange(hcb_, nullptr)] { cb(asio::error::connection_reset); });
-  }
+  handshaking_ = false;
   // Without memory to post one, what waits is completed by the end instead, in this call if need be.
-  if (!later_or_keep(rcb_, asio::error::connection_reset, 0) || !later_or_keep(wcb_, asio::error::connection_reset, 0))
-    return give_up();
+  for (IoCallback* waits : {&hcb_, &rcb_, &wcb_})
+    if (!later_or_keep(*waits, asio::error::connection_reset, 0)) return give_up();
   wbufs_.clear();
 }
 
@@ -520,9 +524,8 @@ void MemoryTransport::advance_handshake() {
   }
   handshaking_ = false;
   handshaken_ = !ec;
-  auto cb = std::move(hcb_);
-  hcb_ = nullptr;
-  if (cb) io_.submit([keep = shared_from_this(), cb = std::move(cb), ec] { cb(ec); });
+  // Nobody else would tell it, and the caller may be the application, which only fed the bytes.
+  if (!later_or_keep(hcb_, ec, 0)) give_up();
 }
 
 void MemoryTransport::handshake(asio::ssl::stream_base::handshake_type type,
@@ -532,11 +535,12 @@ void MemoryTransport::handshake(asio::ssl::stream_base::handshake_type type,
     io_.submit([cb = std::move(cb)] { cb(asio::error::operation_aborted); });
     return;
   }
+  IoCallback kept = [cb = std::move(cb)](const asio::error_code& ec, size_t) { cb(ec); };
   if (type == asio::ssl::stream_base::server)
     SSL_set_accept_state(ssl_);
   else
     SSL_set_connect_state(ssl_);
-  hcb_ = std::move(cb);
+  hcb_ = std::move(kept);
   handshaking_ = true;
   advance_handshake();
 }
@@ -632,27 +636,30 @@ void MemoryTransport::drain_output() {
   }
 }
 
-void MemoryTransport::end(bool notify, bool inline_ok) {
-  if (!open_) return;
-  auto keep = shared_from_this();
-  open_ = false;
-  if (hcb_) {
-    handshaking_ = false;
-    io_.submit([cb = std::exchange(hcb_, nullptr)] { cb(asio::error::operation_aborted); });
-  }
-  // Without memory to post one: called here if the call is not the connection's own, which would
-  // otherwise never hear of the end; dropped if it is, the connection being at its end by itself.
-  for (IoCallback* waits : {&rcb_, &wcb_}) {
+void MemoryTransport::settle() {
+  for (IoCallback* waits : {&hcb_, &rcb_, &wcb_}) {
     if (!*waits || later_or_keep(*waits, asio::error::operation_aborted, 0)) continue;
-    auto cb = std::exchange(*waits, nullptr);
-    if (!inline_ok || in_output_) continue;
+    // No memory to post it. Whoever waits hears of the end in this call, unless the connection is in
+    // the middle of its own: then once output() has returned, see emit().
+    if (in_output_) {
+      unsettled_ = true;
+      continue;
+    }
     try {
-      cb(asio::error::operation_aborted, 0);
+      std::exchange(*waits, nullptr)(asio::error::operation_aborted, 0);
     }
     WH_RETHROW_FORCED_UNWIND
     catch (...) {
     }
   }
+}
+
+void MemoryTransport::end(bool notify) {
+  if (!open_) return;
+  auto keep = shared_from_this();
+  open_ = false;
+  handshaking_ = false;
+  settle();
   wbufs_.clear();
   if (ssl_ && !lost_) {
     if (notify && !reset_ && handshaken_ && !notified_) {

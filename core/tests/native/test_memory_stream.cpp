@@ -838,6 +838,33 @@ void test_engine_dropped() {
   }
 }
 
+// The same for a transport whose TLS handshake was still going on: what the server had put on it for
+// the handshake (its deadline, what to do without memory) must not need the loop any more.
+void test_engine_dropped_in_the_handshake() {
+  const TempCert cert;
+  for (const bool manual : {false, true}) {
+    auto rig = std::make_unique<Rig>(manual, who, server_tls(cert));
+    auto c = std::make_unique<Conn>(*rig);
+    c->make_ssl();
+    (void)SSL_do_handshake(c->ssl);
+    c->flush();
+    CHECK(rig->wait([&] {
+      std::lock_guard lk(c->seen->mu);
+      return !c->seen->out.empty();  // the server has answered, and waits for the client
+    }));
+    auto outlives = std::move(c->t);
+    c.reset();
+    rig->srv->stop(0);
+    rig->engine->stop();
+    rig->srv.reset();
+    rig.reset();
+    CHECK(Engine::wait_deferred_deletes(std::chrono::seconds(10)));
+    std::weak_ptr<MemoryTransport> weak = outlives;
+    outlives.reset();
+    CHECK(weak.expired());
+  }
+}
+
 // A manual loop ends while its server and engine go on: its connections are
 // lost first, what that leaves is served, and then nothing of it is left in
 // the server.
@@ -1694,6 +1721,55 @@ void test_calls_from_inside_output(bool manual, bool tls, bool lose, int request
   rig.srv->stop(0);
 }
 
+// To wake whoever serves a manual loop may take memory, and there is none. The task was taken then: the call does not
+// throw, the task runs when the loop is next served, and the next one asks for a wake again.
+void test_manual_loop_without_memory_to_wake() {
+  auto engine = Engine::create(1);
+  int wakes = 0, fail = 1;
+  IoThread& loop = engine->add_manual([&] {
+    if (fail) {
+      --fail;
+      throw std::bad_alloc();
+    }
+    ++wakes;
+  });
+  int ran = 0;
+  const auto serve = [&] {
+    CHECK(loop.enter());
+    loop.pump();
+    loop.leave();
+  };
+  const auto submits = [&] {
+    std::function<void()> task = [&ran] { ++ran; };
+    try {
+      loop.submit_kept(task);
+    } catch (const std::bad_alloc&) {
+      return false;
+    }
+    return !task;
+  };
+  CHECK(submits());
+  CHECK_EQ(wakes, 0);
+  CHECK(submits());
+  CHECK_EQ(wakes, 1);
+  serve();
+  CHECK_EQ(ran, 2);
+  // The same when the loop is left with a task in it.
+  fail = 1;
+  CHECK(loop.enter());
+  loop.submit([&ran] { ++ran; });
+  try {
+    loop.leave();
+  } catch (const std::bad_alloc&) {
+    CHECK(!"leave() threw");
+  }
+  CHECK(submits());
+  CHECK_EQ(wakes, 2);
+  serve();
+  CHECK_EQ(ran, 4);
+  engine->stop();
+}
+
 // Other threads submit to a manual loop while its thread serves it: every task runs once, on that thread.
 void test_manual_loop_from_other_threads() {
   auto engine = Engine::create(1);
@@ -2186,10 +2262,12 @@ int main() {
   test_a_call_from_inside_output_without_memory();
   std::fprintf(stderr, "[engine dropped with a manual loop]\n");
   test_engine_dropped();
+  test_engine_dropped_in_the_handshake();
   std::fprintf(stderr, "[a manual loop is retired]\n");
   test_loop_retired();
   std::fprintf(stderr, "[manual loop from other threads]\n");
   test_manual_loop_from_other_threads();
+  test_manual_loop_without_memory_to_wake();
   std::fprintf(stderr, "[timers of a manual loop]\n");
   test_manual_loop_timers();
   for (bool tls : {false, true}) {
