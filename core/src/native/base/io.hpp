@@ -183,8 +183,9 @@ class IoThread {
   // thread itself, its leave() does what is left to do.
   // `emptied_after`: the caller follows up with drop_waiting(), see try_submit().
   void stop(bool emptied_after = false);
-  // Stop the loop and join the thread without dropping queued tasks (they
-  // may own objects that must be released elsewhere, see Engine teardown).
+  // Stop the loop and join the thread (unless this is that thread) without
+  // dropping queued tasks (they may own objects that must be released
+  // elsewhere, see Engine teardown).
   void halt();
   // Stop the loop and detach the thread (process exit: never wait).
   void abandon();
@@ -352,10 +353,12 @@ class Engine : public std::enable_shared_from_this<Engine> {
   // references that somebody holds. Idempotent, also from a callback that
   // it runs itself (an owner that is told, a destructor of what it drops).
   // Such a callback may let go of the last reference to the engine: it is
-  // destroyed when stop() returns, if that was called from a thread that is
-  // not the engine's. After a stop from one of its own threads the caller
-  // keeps the engine until the handler that called it has returned: that
-  // thread is detached, and nothing else waits for it.
+  // destroyed when stop() returns. After a stop from one of the engine's own
+  // threads its destruction waits for the handler that called stop(): on a
+  // helper thread if the last reference went on a thread of the engine, or
+  // else on the thread that let go of it. A handler without a reference of
+  // its own does not touch the engine again after its stop(), not even for
+  // another stop().
   // Returns when all of that is done. It waits for a handler that runs on a
   // loop, and for a name lookup of the system resolver that is in flight
   // (asio joins the thread that runs getaddrinfo when the loop is emptied,
@@ -416,7 +419,7 @@ class Engine : public std::enable_shared_from_this<Engine> {
   std::atomic<bool> stopped_{false};
   std::atomic<bool> halted_{false};
   std::atomic<bool> halting_{false};
-  std::mutex teardown_mu_;  // serializes stop() / halt() (never taken on I/O threads)
+  std::mutex teardown_mu_;  // serializes stop() / halt(); on an I/O thread only if a handler calls them
   std::atomic<std::thread::id> tearing_down_{};  // who holds teardown_mu_
 };
 

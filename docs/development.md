@@ -521,9 +521,9 @@ client after its engine was stopped returns at once, in both forms.
 The destructors of what is dropped, and the callbacks of step 2, run on the
 thread that called `stop()`, under the engine's teardown lock. They may call
 `stop()` or `halt()` again, which return at once, and they may let go of the
-last reference to the engine: a `stop()` from a thread that is not the
-engine's holds one of its own, and the engine is destroyed when it returns.
-An exception from a callback of step 2 ends
+last reference to the engine: `stop()` holds one of its own, and the engine
+is destroyed when it returns (after a stop from one of its own threads, when
+the handler is over: see below). An exception from a callback of step 2 ends
 that callback and is dropped; the stop goes on. `Engine.stop()` in the
 bindings runs without the GIL; a Python object that a dropped handler held
 takes it for its release (`PyHandle`).
@@ -577,12 +577,15 @@ stop, and nothing enforces it:
 A stop from one of the engine's own threads returns without steps 2 and 3
 for that thread: its handler is still on the stack. They come when the
 engine is destroyed, so a server with a connection on that thread keeps the
-engine. That thread is detached, not joined, and nothing waits for the
-handler: whoever stops an engine from its own thread keeps a reference to it
-until that handler has returned. The reference that `stop()` holds ends when
-it returns, and what the stop dropped on the other threads may have held the
-last other one. A stop that follows a halt is as silent as the halt: nobody is told,
-and no connection is closed.
+engine. The handler may let go of the last reference: the engine is then
+destroyed on a helper thread, which joins the handler's thread first. If
+another thread lets go of it meanwhile, that thread waits for the handler, so
+the handler must not wait for it. Nor may a handler that holds no reference
+of its own use the engine after its `stop()`: a second `stop()` or `halt()`
+could wait for the thread that is waiting for the handler.
+
+A stop that follows a halt is as silent as the halt: nobody is told, and no
+connection is closed.
 
 `tests/native/test_engine_stop.cpp` has the cases, and
 `tests/test_engine_stop.py` a request in flight from Python.
