@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <new>
+#include <optional>
 #include <string>
 #include <type_traits>
 
@@ -96,7 +97,9 @@ inline Error short_response_error() {
 //
 // Every callback given to these calls runs once, unless the call throws: an
 // operation that is lost on its way (out of memory) fails with
-// ErrorKind::closed, and the exchange has lost its connection then.
+// ErrorKind::closed, and the exchange loses its connection. The callback may
+// run just before that, from inside the step that failed: it may call the
+// exchange, but not rely on attached().
 //
 // Request bodies that are not delivered inline (body_complete == false) go
 // through the body queue below, shared by HTTP/1.1, HTTP/2 and HTTP/3: the
@@ -366,12 +369,17 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
       self->run_step([&f] { f(true); });
     };
     using Task = OnceTask<decltype(step)>;
+    std::optional<Task> once;
     std::function<void()> task;
     try {
-      task = Task(step);
+      once.emplace(step);
+      task = *once;  // takes memory of its own: until it has it, `once` keeps the step from ending
+      once.reset();  // the loop has the only copy
       io_.submit_kept(task);
     } catch (...) {
+      // One of `step`, `once` and `task` still has the callback, so `told` is valid.
       if (told) told->forget();
+      if (once) once->forget();
       if (auto* t = task.target<Task>()) t->forget();
       throw;
     }

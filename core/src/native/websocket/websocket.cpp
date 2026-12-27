@@ -864,14 +864,15 @@ void WebSocket::put_back(WsMessage m) {
 
 void WebSocket::send(int opcode, Payload data, DoneCb done) {
   const size_t n = data.size + kMessageCost;
-  Told* const told = tell_once(done);
-  unsent_.fetch_add(n, std::memory_order_relaxed);
   // The session outlives its callbacks: it calls each of them itself, or drops it.
+  done = [this, n, done = std::move(done)](Error e) {
+    unsent_.fetch_sub(n, std::memory_order_relaxed);
+    if (done) done(std::move(e));
+  };
+  Told* const told = tell_once(done);  // around the count, so that a message that is dropped is counted out as well
+  unsent_.fetch_add(n, std::memory_order_relaxed);
   try {
-    post_message(opcode, std::move(data), [this, n, done = std::move(done)](Error e) {
-      unsent_.fetch_sub(n, std::memory_order_relaxed);
-      if (done) done(std::move(e));
-    }, told);
+    post_message(opcode, std::move(data), std::move(done), told);
   } catch (...) {  // no memory
     unsent_.fetch_sub(n, std::memory_order_relaxed);
     throw;

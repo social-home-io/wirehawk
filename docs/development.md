@@ -239,7 +239,12 @@ see to it:
   callback: when its last copy is dropped without a call, the drop itself
   calls it with `ErrorKind::closed`. So a handler that waits on another thread
   is told, wherever on the way the memory ran out. Wrap the callback of every
-  new operation.
+  new operation. A call that throws on its way to the loop has to `forget()`
+  the callback while something still holds it: name what holds it, since a
+  temporary would drop it, and so call it, before the `catch`.
+- A task that a manual loop has taken stays queued if there is no memory to
+  wake the thread that serves the loop. The call doesn't throw then, and the
+  task runs when the loop is next served.
 - A worker thread that sends a file, or reads one, has nobody to throw to. It
   tries again until the loop takes its result (`IoThread::submit_patiently()`,
   `FilePump`). A file that cannot be read on over HTTP/2 or HTTP/3 may end
@@ -311,7 +316,9 @@ and one that loses the connection from inside `output()`, and the forced
 close of a connection with a request open. It also runs handlers on a thread of
 their own (an answer, a streamed one, a file, an upload, a WebSocket) and checks
 that each call is answered exactly once and that the client gets its answer or
-an end. `tests/native/test_h3_accept_memory.cpp` has the forced close and the
+an end. The same handlers run with the memory out on their own thread, where a
+call that throws must not call its callback too, and on the thread of a file
+worker. `tests/native/test_h3_accept_memory.cpp` has the forced close and the
 calls of a handler for HTTP/3.
 `tests/native/test_ws_keepalive.cpp` does the same for the frames and
 fragments of a message.

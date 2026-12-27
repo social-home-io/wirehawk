@@ -26,6 +26,11 @@ inline thread_local bool t_fail_stays = false;            // and every one after
 inline thread_local void (*t_on_allocation)() = nullptr;  // called before each one; must not allocate
 inline thread_local size_t t_failed = 0;                  // how many failed
 
+// Of the threads that are not spared, counted together: for a thread that the test doesn't start, as a file worker.
+inline std::atomic<long> g_fail_in{0};         // as t_fail_in
+inline std::atomic<size_t> g_failed{0};        // how many failed
+inline thread_local bool t_spared = false;
+
 // Of all threads: the bytes that operator new gave out and that are not freed
 // yet, as the allocator sizes them. For tests that say when memory is given
 // back, which a count of what a container holds cannot (it may keep its room).
@@ -62,6 +67,10 @@ inline bool allocation_fails() {
     --t_fail_in;
   }
   if (fail) ++t_failed;
+  if (!t_spared && g_fail_in.load(std::memory_order_relaxed) > 0 && g_fail_in.fetch_sub(1) == 1) {
+    ++g_failed;
+    fail = true;
+  }
   return fail;
 }
 

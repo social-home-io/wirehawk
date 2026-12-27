@@ -509,7 +509,8 @@ void Exchange::drop_deadline(std::unique_ptr<Deadline>& deadline) noexcept {
     }
   } catch (const std::bad_alloc&) {
   }
-  // Without memory it is still here, cancelled, and goes with the exchange.
+  // Without memory it is still here, cancelled, and goes with the exchange. That may be inside its expiry callback, which
+  // then does nothing more: to let go of the exchange is the last thing it does.
 }
 
 }  // namespace wh

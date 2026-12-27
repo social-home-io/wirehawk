@@ -275,8 +275,9 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
     std::string owned;  // masked / compressed copy
     DoneCb done;
   };
+  // Messages of send() and try_send(): bytes, and kMessageCost for each. Before the queues, whose callbacks count.
+  std::atomic<size_t> unsent_{0};
   std::deque<Out> outq_;
-  std::atomic<size_t> unsent_{0};  // messages of send() and try_send(): bytes, and kMessageCost for each
   void post_message(int opcode, Payload data, DoneCb done, Told* told = nullptr);
   std::vector<Out> inflight_;
   std::vector<asio::const_buffer> wbufs_;

@@ -182,6 +182,9 @@ class IoThread {
   void refuse_tasks();
   // With mu_ held; takes `fn` unless it throws. True: a manual loop needs its wake().
   bool enqueue(std::function<void()>& fn);
+  // Asks for the thread that serves a manual loop. Without memory for that nothing is thrown: the
+  // tasks stay queued until the loop is served for another reason (a stream, a timer) or asked for again.
+  void wake();
   void drop_all();  // the end of stop(): queued tasks and the parked
   bool entered();   // enter(), with serve_mu_ held
   // wh::Timer of a manual loop.

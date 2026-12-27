@@ -938,13 +938,21 @@ struct Handler {
     };
     auto told = std::make_shared<Told>();
     ++steps;
+    bool threw = false;
+    t_fail_in = std::exchange(fail_in, 0);
     try {
       op([told](bool ok) {
         MemoryPeer::Mine mine;
         if (++told->times == 1) told->ok.set_value(ok);
       });
     } catch (const std::bad_alloc&) {
-      return false;  // that is an answer, too
+      threw = true;
+    }
+    fail_in = std::exchange(t_fail_in, 0);
+    if (threw) {  // that is an answer, too, and the only one: nobody keeps the callback to call it later
+      ++thrown;
+      if (!wait_for([&] { return told.use_count() == 1; }, 2000) || told->times.load()) ++thrown_and_told;
+      return false;
     }
     auto ok = told->ok.get_future();
     if (ok.wait_for(Ms(2000)) != std::future_status::ready) {
@@ -1020,27 +1028,37 @@ struct Handler {
     return std::any_of(all.begin(), all.end(), [](auto& times) { return times() != 1; });
   }
 
-  int steps = 0, untold = 0;
+  int steps = 0, untold = 0, thrown = 0, thrown_and_told = 0;
+  size_t fail_in = 0;  // which allocation of the steps fails on the handler's own thread; 0: none
   std::vector<std::function<int()>> all;
 };
 
-// Memory runs out on the I/O thread at each allocation in turn while such a handler answers. Each of its steps is
-// told how it ended, once: a handler that waits for one is never left behind. And its client, which stays, gets the
+// Which thread has no memory: that of the loop (once, or from then on), the handler's own or a file worker's.
+enum class Lacks { loop, loop_stays, handler, worker };
+
+// Memory runs out there at each allocation in turn while such a handler answers. Each of its steps is told how it
+// ended, once, or throws: a handler that waits for one is never left behind. And its client, which stays, gets the
 // whole answer or sees the connection or its stream end.
-void test_whoever_waits_is_told(Kind kind, bool http2, Answer how, bool stays) {
+void test_whoever_waits_is_told(Kind kind, bool http2, Answer how, Lacks who) {
+  const bool stays = who == Lacks::loop_stays;
+  t_spared = true;
   Rig rig(kind);
   const char* alpn = http2 ? "h2" : "http/1.1";
   const std::string what = std::string(kind == Kind::socket ? "socket" : kind == Kind::tls ? "TLS" : "memory") +
                            (http2 ? ", HTTP/2, " : ", HTTP/1.1, ") + name(how) + " from another thread" +
-                           (stays ? ", memory stays out" : "");
+                           (stays                    ? ", memory stays out"
+                            : who == Lacks::handler ? ", which has no memory"
+                            : who == Lacks::worker  ? ", the file worker has no memory"
+                                                    : "");
   const std::string request = how == Answer::websocket ? "GET /later" + kWs.substr(kWs.find(" HTTP/1.1"))
                               : how == Answer::upload  ? kUpLater
                               : http2                  ? kHttp2Later
                                                        : kLater;
   CHECK(served(rig, kind, http2 ? kHttp2 : kHttp1, alpn));
   int failed = 0;
-  std::string untold, twice, kept, refused, silent;
+  std::string untold, twice, kept, refused, silent, thrown_and_told;
   size_t n = 1;
+  on_io(rig.io, [] { t_spared = true; });
   for (; n < 600; ++n) {
     bool hit = false;
     Handler handler;
@@ -1055,12 +1073,22 @@ void test_whoever_waits_is_told(Kind kind, bool http2, Answer how, bool stays) {
       }, 3000));
       c.settle();
       size_t before = 0;
+      const size_t before_of_all = g_failed;
       on_io(rig.io, [&] { before = t_failed; });
-      on_io(rig.io, [&] {
-        t_fail_stays = stays;
-        t_fail_in = n;
+      if (who == Lacks::handler)
+        handler.fail_in = n;
+      else if (who == Lacks::worker)
+        g_fail_in = static_cast<long>(n);
+      else
+        on_io(rig.io, [&] {
+          t_fail_stays = stays;
+          t_fail_in = n;
+        });
+      std::thread app([&] {
+        t_spared = true;
+        handler.run(ex, how);
+        if (handler.thrown) ex->abort(true);  // as the server does when a handler ends with an exception
       });
-      std::thread app([&] { handler.run(ex, how); });
       if (how == Answer::upload) {
         c.settle();
         if (kind == Kind::memory) {
@@ -1085,6 +1113,7 @@ void test_whoever_waits_is_told(Kind kind, bool http2, Answer how, bool stays) {
       // (It must take all of the answer, or a write waits for it.)
       std::atomic<bool> over{false};
       std::thread reader([&] {
+        t_spared = true;
         while (!over) {
           c.got.clear();
           (void)c.answered_or_closed();
@@ -1099,6 +1128,9 @@ void test_whoever_waits_is_told(Kind kind, bool http2, Answer how, bool stays) {
         t_fail_stays = false;
         hit = t_failed != before;
       });
+      g_fail_in = 0;
+      hit = hit || handler.thrown || g_failed != before_of_all;
+      if (handler.thrown_and_told) thrown_and_told += " " + std::to_string(n);
       if (handler.untold) untold += " " + std::to_string(n);
       if (handler.twice()) twice += " " + std::to_string(n);
       ex.reset();
@@ -1121,6 +1153,8 @@ void test_whoever_waits_is_told(Kind kind, bool http2, Answer how, bool stays) {
   if (!twice.empty()) std::fprintf(stderr, "%s: told more than once after allocation%s failed\n", what.c_str(), twice.c_str());
   if (!kept.empty()) std::fprintf(stderr, "%s: a connection was still counted after allocation%s failed\n", what.c_str(), kept.c_str());
   if (!refused.empty()) std::fprintf(stderr, "%s: the client was refused after allocation%s failed\n", what.c_str(), refused.c_str());
+  if (!thrown_and_told.empty()) std::fprintf(stderr, "%s: a call threw and told the callback as well after allocation%s failed\n", what.c_str(), thrown_and_told.c_str());
+  CHECK(thrown_and_told.empty());
   CHECK(untold.empty());
   CHECK(silent.empty());
   CHECK(twice.empty());
@@ -1134,7 +1168,7 @@ void test_whoever_waits_is_told(Kind kind, bool http2, Answer how, bool stays) {
 }  // namespace
 
 // An argument: only the cases whose group has it in its name ("sweep", "peergoes", "watched",
-// "lostinside", "task", "completion", "told").
+// "lostinside", "task", "completion", "told", "thrown", "worker").
 int main(int argc, char** argv) {
   ::signal(SIGPIPE, SIG_IGN);
   const auto wanted = [&](std::string_view group) { return argc < 2 || group == argv[1]; };
@@ -1208,8 +1242,19 @@ int main(int argc, char** argv) {
       for (const Answer how : {Answer::whole, Answer::large, Answer::streamed, Answer::file, Answer::upload, Answer::websocket})
         for (const bool stays : {false, true}) {
           if (http2 && (how == Answer::upload || how == Answer::websocket)) continue;
-          if (wanted("told")) test_whoever_waits_is_told(kind, http2, how, stays);
+          if (wanted("told")) test_whoever_waits_is_told(kind, http2, how, stays ? Lacks::loop_stays : Lacks::loop);
         }
+  if (wanted("thrown"))
+    for (const Answer how : {Answer::whole, Answer::streamed, Answer::file, Answer::upload, Answer::websocket}) {
+      test_whoever_waits_is_told(Kind::socket, false, how, Lacks::handler);
+      if (how != Answer::upload && how != Answer::websocket)
+        test_whoever_waits_is_told(Kind::socket, true, how, Lacks::handler);
+    }
+  if (wanted("worker")) {
+    test_whoever_waits_is_told(Kind::socket, false, Answer::file, Lacks::worker);  // sendfile()
+    test_whoever_waits_is_told(Kind::tls, false, Answer::file, Lacks::worker);     // FilePump
+    test_whoever_waits_is_told(Kind::socket, true, Answer::file, Lacks::worker);
+  }
   for (const bool stays : {false, true})
     for (const Waits waits : {Waits::answer, Waits::held, Waits::held_h2, Waits::websocket}) {
       if (!wanted("completion")) break;

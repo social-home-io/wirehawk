@@ -66,7 +66,17 @@ void IoThread::leave() {
   if (drop)
     drop_all();  // stop() from inside
   else if (more && wake_)
+    wake();
+}
+
+// The tasks are in the queue already, and the caller must not take them for lost.
+void IoThread::wake() {
+  try {
     wake_();
+  } catch (const std::bad_alloc&) {
+    std::lock_guard lk(mu_);
+    scheduled_ = false;  // the next submission asks again
+  }
 }
 
 bool IoThread::timers_due() const noexcept {
@@ -303,7 +313,7 @@ void IoThread::submit_kept(std::function<void()>& fn) {
     }
     wake_manual = enqueue(fn);
   }
-  if (wake_manual) wake_();
+  if (wake_manual) wake();
 }
 
 bool IoThread::try_submit(std::function<void()> fn) {
@@ -314,7 +324,7 @@ bool IoThread::try_submit(std::function<void()> fn) {
     if (refusing_) return false;
     wake_manual = enqueue(fn);
   }
-  if (wake_manual) wake_();
+  if (wake_manual) wake();
   return true;
 }
 
