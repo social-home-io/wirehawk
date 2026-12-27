@@ -10,7 +10,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <functional>
 #include <future>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -44,6 +47,20 @@ bool eventually(F f, int ms = 5000) {
     std::this_thread::sleep_for(Ms(1));
   }
   return f();
+}
+
+// Runs `fn` when the calling thread is over. A thread that has stopped its own engine is joined by
+// nobody and uses the engine until then. (Not std::promise's set_value_at_thread_exit(): the thread
+// sanitizer does not see into the library that keeps it.)
+void at_thread_exit(std::function<void()> fn) {
+  struct AtExit {
+    std::function<void()> fn;
+    ~AtExit() {
+      if (fn) fn();
+    }
+  };
+  thread_local AtExit last;
+  last.fn = std::move(fn);
 }
 
 // What the application keeps of its requests.
@@ -596,7 +613,7 @@ void test_a_refused_task_waits_for_the_emptying() {
     engine->at(0).submit([&] {
       engine->stop();
       const bool taken = engine->at(0).try_submit([held] {});
-      stopped.set_value(taken ? -1 : held.use_count());
+      at_thread_exit([&, count = taken ? -1 : held.use_count()] { stopped.set_value(count); });
     });
     auto f = stopped.get_future();
     CHECK(f.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
@@ -604,40 +621,48 @@ void test_a_refused_task_waits_for_the_emptying() {
   }
 }
 
-bool port_is_free(uint16_t port) {
-  asio::io_context ctx;
-  tcp::acceptor probe(ctx);
-  asio::error_code ec;
-  probe.open(tcp::v4(), ec);
-  probe.bind(tcp::endpoint(asio::ip::make_address("127.0.0.1"), port), ec);
-  if (!ec) probe.listen(1, ec);
-  return !ec;
+// The descriptors of this process: a listener that is closed is not among them. (Whether its port is
+// free again depends on every other program, too.)
+size_t open_descriptors() {
+#if defined(_WIN32)
+  return 0;
+#else
+  const std::filesystem::directory_iterator all("/dev/fd");
+  return static_cast<size_t>(std::distance(begin(all), end(all)));
+#endif
+}
+
+// The same before the engine has a socket: a loop opens its own descriptors for its first one.
+size_t descriptors_of_idle(Engine& engine) {
+  for (size_t i = 0; i < engine.size(); ++i) tcp::acceptor first(engine.at(i).context());
+  return open_descriptors();
 }
 
 // A server that is destroyed on a halted engine closes its listeners itself, as nothing else will:
-// the port is free when the destructor returns.
+// it is closed when the destructor returns.
 void test_a_server_goes_on_a_halted_engine() {
   auto engine = Engine::create(1);
+  const size_t before = descriptors_of_idle(*engine);
   auto srv = std::make_unique<TestServer>(engine, ServerConfig{}, [](std::shared_ptr<Exchange>) {});
-  const uint16_t port = srv->port;
-  CHECK(!port_is_free(port));
   engine->halt();
+#if !defined(_WIN32)
+  CHECK(open_descriptors() > before);
+#endif
   srv.reset();
-  CHECK(port_is_free(port));
+  CHECK_EQ(open_descriptors(), before);
 }
 
 // A server is destroyed on another thread while the engine stops. Its listeners cannot close on
 // their loops any more, and closing them beside the emptying of a loop would corrupt the reactor:
-// they go with the stop, and the ports are free when both have returned. (The sanitizers judge.)
+// they go with the stop, and are closed when both have returned. (The sanitizers judge.)
 void test_a_server_goes_beside_the_stop() {
   for (int round = 0; round < 40; ++round) {
     auto engine = Engine::create(2);
+    const size_t before = descriptors_of_idle(*engine);
     auto server = std::make_unique<Server>(engine, ServerConfig{}, [](std::shared_ptr<Exchange>) {});
-    std::vector<uint16_t> ports;
     for (int i = 0; i < 100; ++i) {
       uint16_t bound = 0;
       CHECK(!server->listen(ListenSpec{}, bound));
-      ports.push_back(bound);
     }
 #if !defined(_WIN32)
     UnixListenSpec spec;
@@ -656,7 +681,7 @@ void test_a_server_goes_beside_the_stop() {
     go.store(true);
     engine->stop();
     other.join();
-    for (const uint16_t port : ports) CHECK(port_is_free(port));
+    CHECK_EQ(open_descriptors(), before);
     std::weak_ptr<Engine> weak = engine;
     engine.reset();
     CHECK(weak.expired());
@@ -732,12 +757,12 @@ void test_stop_from_a_thread_of_the_engine() {
     });
     armed[i].get_future().wait();
   }
-  CHECK_EQ(own.use_count(), 2L);
-  CHECK_EQ(other.use_count(), 2L);
+  // The loop still has the task that armed the timer for a moment, with a reference of its own.
+  CHECK(eventually([&] { return own.use_count() == 2 && other.use_count() == 2; }));
   std::promise<void> stopped;
   engine->at(0).submit([&] {
     engine->stop();
-    stopped.set_value();
+    at_thread_exit([&] { stopped.set_value(); });
   });
   CHECK(stopped.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
   CHECK_EQ(own.use_count(), 2L);
