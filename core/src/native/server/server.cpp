@@ -702,8 +702,9 @@ void ServerCore::serve_tls(std::shared_ptr<T> t, ConnectionSlots slots) {
     timer->async_wait([t](const asio::error_code& e) {
       if (!e) t->close();
     });
-    t->set_on_lost([weak = std::weak_ptr<Transport>(t), timer] {
-      timer->cancel();
+    // The timer weakly: it must not outlive the loop, as a transport in memory may.
+    t->set_on_lost([weak = std::weak_ptr<Transport>(t), deadline = std::weak_ptr<Timer>(timer)] {
+      if (auto waits = deadline.lock()) waits->cancel();
       if (auto open = weak.lock()) {
         open->reset_on_close();
         open->abort();

@@ -838,6 +838,33 @@ void test_engine_dropped() {
   }
 }
 
+// The same for a transport whose TLS handshake was still going on: what the server had put on it for
+// the handshake (its deadline, what to do without memory) must not need the loop any more.
+void test_engine_dropped_in_the_handshake() {
+  const TempCert cert;
+  for (const bool manual : {false, true}) {
+    auto rig = std::make_unique<Rig>(manual, who, server_tls(cert));
+    auto c = std::make_unique<Conn>(*rig);
+    c->make_ssl();
+    (void)SSL_do_handshake(c->ssl);
+    c->flush();
+    CHECK(rig->wait([&] {
+      std::lock_guard lk(c->seen->mu);
+      return !c->seen->out.empty();  // the server has answered, and waits for the client
+    }));
+    auto outlives = std::move(c->t);
+    c.reset();
+    rig->srv->stop(0);
+    rig->engine->stop();
+    rig->srv.reset();
+    rig.reset();
+    CHECK(Engine::wait_deferred_deletes(std::chrono::seconds(10)));
+    std::weak_ptr<MemoryTransport> weak = outlives;
+    outlives.reset();
+    CHECK(weak.expired());
+  }
+}
+
 // A manual loop ends while its server and engine go on: its connections are
 // lost first, what that leaves is served, and then nothing of it is left in
 // the server.
@@ -2186,6 +2213,7 @@ int main() {
   test_a_call_from_inside_output_without_memory();
   std::fprintf(stderr, "[engine dropped with a manual loop]\n");
   test_engine_dropped();
+  test_engine_dropped_in_the_handshake();
   std::fprintf(stderr, "[a manual loop is retired]\n");
   test_loop_retired();
   std::fprintf(stderr, "[manual loop from other threads]\n");
