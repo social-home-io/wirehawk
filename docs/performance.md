@@ -195,6 +195,54 @@ requests per second. On the development machine (Linux, 16 cores, CPython
   caller, where the reference server is not the limit, and for 8 MiB
   responses the plugin was about 10 to 27 % faster than `snitun_forward`.
 
+### With a busy event loop
+
+The Python client forwards on the application's event loop, the plugin and
+`snitun_forward` do not. `--busy 5/10` gives that loop a task that computes for
+5 ms of every 10 ms, in Python, as an application does that leaves its loop
+idle half of the time. The `paced` cells then send at a fixed, moderate rate
+(200 requests or WebSocket messages a second on 20 connections, two 8 MiB
+bodies a second on 4), and the latency counts from the time a request was due:
+
+```bash
+python benchmarks/snitun_connector_bench.py piece plugin 2 --cell paced --busy 5/10 --out results.jsonl
+```
+
+Median and 99th percentile of the latency in milliseconds (same machine, three
+rounds, median of the rounds; the body cells have about 30 transfers a round,
+so their second number is close to the slowest one):
+
+| Workload | Loop | Plugin, v0 | Plugin, v2 | `snitun_forward` | Python client | No tunnel |
+|---|---|---|---|---|---|---|
+| GET, `async def` handler | idle | 1.4 / 3.6 | 1.2 / 3.0 | 1.3 / 2.9 | 1.7 / 3.4 | 0.9 / 2.3 |
+| | busy | 1.8 / 6.7 | 1.8 / 7.1 | 2.0 / 6.8 | 2.3 / 7.5 | 1.6 / 6.3 |
+| GET, `def` handler (worker thread) | idle | 1.5 / 3.0 | 1.2 / 2.6 | 1.3 / 2.9 | 1.8 / 3.2 | 1.1 / 2.4 |
+| | busy | 2.1 / 6.8 | 2.0 / 6.7 | 2.2 / 7.0 | 2.5 / 7.8 | 1.8 / 6.5 |
+| WebSocket echo | idle | 1.3 / 2.8 | 1.1 / 2.4 | 1.2 / 2.6 | 1.6 / 3.1 | 1.0 / 2.3 |
+| | busy | 1.9 / 6.5 | 1.7 / 6.5 | 2.0 / 6.6 | 2.2 / 7.0 | 1.6 / 6.3 |
+| 8 MiB response | idle | 17 / 26 | 15 / 22 | 17 / 25 | 46 / 82 | 16 / 22 |
+| | busy | 16 / 31 | 15 / 25 | 16 / 28 | 81 / 192 | 13 / 20 |
+| 8 MiB request body | idle | 36 / 82 | 34 / 76 | 34 / 74 | 50 / 107 | 26 / 73 |
+| | busy | 35 / 71 | 41 / 71 | 35 / 76 | 88 / 183 | 29 / 65 |
+
+- Small requests and WebSocket messages wait for the application, not for the
+  tunnel: with the busy loop the median grew by 0.4 to 0.9 ms and the 99th
+  percentile to 6 to 8 ms in every column, with no tunnel as well. A `def`
+  handler waited as long, for the interpreter lock that the loop holds while
+  it computes. The Python client stayed 0.3 to 0.5 ms behind the plugin, as it
+  is with an idle loop; the plugin gains nothing more here.
+- Large bodies are where the client matters. With the plugin and with
+  `snitun_forward` an 8 MiB transfer took as long as with an idle loop. With
+  the Python client, which moves every byte on the loop, it took nearly twice
+  as long as with an idle loop, and five times as long as with the plugin
+  for a response.
+- Between the plugin and `snitun_forward`, and between the two protocol
+  versions, no difference held over the rounds.
+- Every variant carried the rate that was sent, and the reference server used
+  less than a tenth of a core, so it is not the limit in these cells. One
+  pattern of a busy loop was measured; a loop that blocks for longer delays
+  everything that needs it by that much.
+
 (route-lookups)=
 ## Route lookups
 
