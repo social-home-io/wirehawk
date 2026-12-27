@@ -59,7 +59,8 @@ struct ConnectAttempt {
 // resolve fails with ErrorKind::connect and ErrorDetail::resolve, addresses
 // that cannot be reached with ErrorKind::connect and no detail, and the
 // deadline (`timeout`, for the lookup and all the rest together) with
-// ErrorKind::timeout. However it ends, nothing of it is left open. The result
+// ErrorKind::timeout. Out of memory: this throws and `cb` is never called, or `cb` gets
+// no_memory_error(). However it ends, nothing of it is left open. The result
 // is for cancel(), and expires when the attempt is over.
 std::weak_ptr<ConnectAttempt> connect_transport(IoThread& io, ConnectSpec spec, ConnectCb cb);
 

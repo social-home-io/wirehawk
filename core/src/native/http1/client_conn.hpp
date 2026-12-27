@@ -36,6 +36,17 @@ class H1ClientConn final : public ClientConn {
 
  private:
   friend struct H1ClientCallbacks;
+  // Each step of the connection that something else than the pool begins.
+  template <class F>
+  void step(F&& f) {
+    try {
+      f();
+    } catch (const std::bad_alloc&) {
+      out_of_memory();
+    }
+  }
+  // Nobody would go on with what a step was about to do: the connection ends, and its request.
+  void out_of_memory();
   void pull_upload();
   void write_failed(Error e);
   void do_read();
@@ -104,6 +115,9 @@ class WebSocketDial final : public ClientConn {
   void close() override;
 
  private:
+  // Out of memory: the handshake fails.
+  template <class F>
+  void step(F&& f);
   void start();
   void answered(std::shared_ptr<WebSocket> ws, std::shared_ptr<ClientResponse> resp, std::string extensions, Error e);
   // Out of the pool. Returns the request, which has not ended.

@@ -9,7 +9,7 @@
 #include <string>
 #include <unordered_map>
 #include <list>
-#include <set>
+#include <map>
 #include <vector>
 
 #include "base/io.hpp"
@@ -59,9 +59,6 @@ using WsConnectCb = std::function<void(WsConnectResult, Error)>;
 
 class Pool;
 struct Submission;
-
-// Making it allocates nothing: the text is short enough for the string itself.
-inline Error no_memory_error() { return Error::make(ErrorKind::internal, "out of memory"); }
 
 // Cancels one submitted request or WebSocket connect, from any thread.
 // cancel() is idempotent and harmless once the operation completed. A
@@ -120,7 +117,7 @@ struct Submission {
   Submission(ClientRequest r, ResponseCb c, RequestHandlePtr h)
       : req(std::move(r)), cb(std::move(c)), handle(std::move(h)) {}
   ~Submission() {
-    if (cb) fail(Error::make(ErrorKind::cancelled, "request abandoned"));  // (the text needs memory)
+    if (cb) fail(Error::make(ErrorKind::cancelled, "request abandoned"));
   }
   Submission(const Submission&) = delete;
   Submission& operator=(const Submission&) = delete;
@@ -179,6 +176,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   Pool(std::shared_ptr<Engine> engine, PoolOptions opts);
 
   struct Host {
+    const std::string* key = nullptr;  // Origin::key(): the one in hosts_
     Origin origin;
     std::vector<std::shared_ptr<ClientConn>> conns;
     std::deque<std::shared_ptr<PendingRequest>> waiting;
@@ -197,6 +195,10 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
       size_t multiplexed = 0, capacity = 0, others = 0;
       bool operator==(const Told&) const = default;
     } told;
+    uint64_t starved_seq = 0;  // its key in starved_; 0: not in there
+    uint64_t woken = 0;        // the last wake_pass() it had its turn in
+    int busy = 0;              // dispatch() works on it: it stays in hosts_
+    bool unused() const noexcept { return conns.empty() && waiting.empty() && !connecting && !h3_racing; }
   };
   struct AltSvc {
     uint16_t port = 0;
@@ -212,10 +214,16 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   bool start(const SubmissionPtr& s);
   // There: makes a PendingRequest of it, or fails it. If it throws, one of the two still has the callback.
   void begin(Submission& s);
+  // From here on, running out of memory fails requests (or connections) and is no exception for the caller.
   void enqueue(std::shared_ptr<PendingRequest> pr);
   void unqueue(const std::shared_ptr<PendingRequest>& pr);
+  // Serves the requests of `h`, as far as there are connections and room for new ones. Forgets `h` if it is unused then.
   void dispatch(Host& h);
-  // The part of dispatch() that serves requests. `race`: one is to start afterwards.
+  void release(Host& h);  // the end of its `busy`
+  // Out of memory: a request that waits at `h` fails, first of all one that no dial serves. false: there is none.
+  bool fail_waiter(Host& h, bool undialed_only);
+  // The part of dispatch() that serves requests. `race`: one is to start afterwards. If it throws (out of memory), it
+  // may have served some, and can be called again.
   void serve(Host& h, bool race);
   // HTTP/3 was advertised while the origin has only TCP connections.
   bool wants_race(const Host& h) const;
@@ -239,12 +247,14 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   static double advertised_dial(double shortest) { return std::min(shortest / 2, kAdvertisedDial); }
   // Dial for `dial` (a waiting request's origin: its pin decides the addresses).
   // `fresh`: the connection is for one request with fresh_connection.
+  // If it throws (out of memory), there is no dial.
   void open_connection(Host& h, const Origin& dial, double timeout, int version, bool fresh, Dial mode);
   // `dial_seq`: requests queued when the dial started; `dial_until`: its deadline;
   // `alt_svc`: HTTP/3 that only Alt-Svc asked for, so TCP is left if it failed.
   void on_connected(const std::string& key, const std::string& dial_pin, uint64_t dial_seq,
                     Clock::time_point dial_until, std::shared_ptr<ClientConn> c, Error err, Dial mode,
                     bool alt_svc);
+  void uncount_dial(Host& h, const std::string& dial_pin) noexcept;
   // A dial now serves `pr`: its connect timeout replaces the pool timeout
   // (once per wait).
   static void start_connect_clock(PendingRequest& pr);
@@ -253,21 +263,24 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // The timeout for a dial serving `pr`: what is left of its connect timeout.
   static double dial_timeout(const PendingRequest& pr);
   // Nobody waits for `h` any more: its dials still resolving give up.
-  void abandon_lookups_if_unwanted(const std::string& key, const Host& h);
+  void abandon_lookups_if_unwanted(const Host& h);
   // The request `seq` of `h` needs a connection but max_connections is
   // reached: remember it, so that a slot freed on another origin (or an idle
   // connection there that can be evicted) wakes `h`. It must be the oldest
   // request that really lacks a slot: others leave their slot to it.
-  void mark_starved(const Host& h, uint64_t seq);
-  void forget_starved(const std::string& key);
+  // If it throws (out of memory), nothing has changed.
+  void mark_starved(Host& h, uint64_t seq);
+  void forget_starved(Host& h);
   // An origin other than `h` waits for a slot with a request queued before `seq`.
   bool older_starved(uint64_t seq, const Host& h) const;
   void list_idle(ClientConn& c);
   void unlist_idle(ClientConn& c);
   // A connection slot was freed or an idle connection became evictable:
-  // dispatch the starved origins (posted, never re-entrant).
+  // dispatch the starved origins (from a later task, never re-entrant).
   void wake_starved();
+  void arm_wake();
   void wake_pass();
+  void fail_starved();  // nothing could wake them any more
   // `c` closes once its first request ended.
   bool one_request(const ClientConn& c) const noexcept { return opts_.force_close || c.single_use; }
   // `c` may carry `req` (version, pin, keep-alive), capacity aside.
@@ -275,12 +288,13 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   bool any_idle();
   // Drop `it` once nothing refers to it (no connection, waiter or dial).
   void forget_if_unused(const std::string& key);
+  void forget_if_unused(Host& h);
   // Take the least recently used idle connection of `h` that `pred` accepts
   // out of the pool (counts included) and return it, for the caller to close.
   template <class Pred>
   std::shared_ptr<ClientConn> detach_idle(Host& h, Pred pred);
-  // The least recently idle connection of an origin other than `key`, likewise.
-  std::shared_ptr<ClientConn> detach_idle_elsewhere(const std::string& key);
+  // The least recently idle connection of an origin other than `h`, likewise.
+  std::shared_ptr<ClientConn> detach_idle_elsewhere(const Host& h);
   void reap_idle();
   void fail_waiting(Host& h, const Error& e);
   bool use_h3(const Host& h, int version, bool pinned = false) const;
@@ -308,15 +322,18 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   uint64_t queue_seq_ = 0;  // PendingRequest::queue_seq
   // Origins waiting for a slot under max_connections, by the queue_seq of
   // their oldest request that lacked one when marked.
-  std::set<std::pair<uint64_t, std::string>> starved_;
-  std::unordered_map<std::string, uint64_t> starved_at_;
+  std::map<uint64_t, Host*> starved_;
   // Background HTTP/3 dials (Host::h3_racing) by origin: what gives them up.
   std::unordered_map<std::string, std::function<void()>> races_;
   // Idle connections, least recently idle first: eviction candidates
   // (entries are re-checked when used).
   std::list<ClientConn*> idle_;
+  // Never expires: its wait is armed as long as an origin starves, and cancelling it needs no memory.
+  asio::steady_timer wake_timer_;
+  bool wake_armed_ = false;
   bool wake_posted_ = false;
   bool waking_ = false;     // inside wake_pass()
+  uint64_t wake_no_ = 0;    // counts them
   uint64_t progress_ = 0;   // requests handed out + dials opened (wake_pass)
   asio::steady_timer reaper_;
   bool reaper_armed_ = false;

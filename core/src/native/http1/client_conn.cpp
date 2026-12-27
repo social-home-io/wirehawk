@@ -87,12 +87,12 @@ struct H1ClientCallbacks {
       std::weak_ptr<ClientConn> weak = c->shared_from_this();
       std::weak_ptr<PendingRequest> wpr = c->cur_;
       c->cur_->set_on_drain([weak] {
-        if (auto s = std::static_pointer_cast<H1ClientConn>(weak.lock())) {
-          if (s->cur_ && s->cur_->release()) {
-            s->cur_->arm_deadline();
-            s->do_read();
-          }
-        }
+        auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
+        if (!s || !s->cur_ || !s->cur_->release()) return;
+        s->step([&] {
+          s->cur_->arm_deadline();
+          s->do_read();
+        });
       });
       c->cur_->set_on_cancel([weak, wpr] {
         auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
@@ -162,9 +162,18 @@ void H1ClientConn::start() {
   t_->set_write_progress([weak] {
     auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
     if (!s || !s->writing_ || !s->cur_ || s->cur_->done()) return;
-    s->cur_->arm_deadline();
+    s->step([&] { s->cur_->arm_deadline(); });
   });
+  if (t_->ssl())
+    t_->set_on_lost([weak] {
+      if (auto s = std::static_pointer_cast<H1ClientConn>(weak.lock())) s->out_of_memory();
+    });
   do_read();
+}
+
+void H1ClientConn::out_of_memory() {
+  auto keep = shared_from_this();
+  fail_current(no_memory_error(), true);
 }
 
 // The server also makes progress while the socket has no room yet, and after
@@ -174,7 +183,10 @@ void H1ClientConn::watch_taken() {
     taken_ = std::make_unique<TakenWatch>(
         *t_,
         [this](uint64_t) {
-          if (body_timeout() > 0) cur_->arm_deadline();
+          auto keep = shared_from_this();
+          step([&] {
+            if (body_timeout() > 0) cur_->arm_deadline();
+          });
         },
         [this](uint64_t) { return body_timeout(); });
   taken_->start(body_timeout());
@@ -271,56 +283,62 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
   llhttp_init(&parser_, HTTP_RESPONSE, &H1ClientCallbacks::settings());
   parser_.data = this;
 
-  std::weak_ptr<ClientConn> weak = shared_from_this();
-  std::weak_ptr<PendingRequest> wpr = cur_;
-  cur_->deadline.on_expire([weak, wpr] {
-    auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
-    auto p = wpr.lock();
-    if (!s || !p || s->cur_ != p) return;
-    if (s->taken_ && !s->write_error_) {
-      s->taken_->look();
-      if (p->deadline.is_set()) return;  // the server took something since the last look
-    }
-    s->fail_current(s->write_error_ && !s->got_bytes_ ? s->write_error_ : p->timeout_error(), true);
-  });
-  // Cancelled by the application: the response can no longer be skipped
-  // reliably, so the connection goes (and frees its pool slot).
-  cur_->set_abort([weak, wpr] {
-    auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
-    auto p = wpr.lock();
-    if (s && p && s->cur_ == p) s->fail_current(Error::make(ErrorKind::cancelled, "request cancelled"), true);
-  });
+  step([&] {
+    std::weak_ptr<ClientConn> weak = shared_from_this();
+    std::weak_ptr<PendingRequest> wpr = cur_;
+    cur_->deadline.on_expire([weak, wpr] {
+      auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
+      auto p = wpr.lock();
+      if (!s || !p || s->cur_ != p) return;
+      s->step([&] {
+        if (s->taken_ && !s->write_error_) {
+          s->taken_->look();
+          if (p->deadline.is_set()) return;  // the server took something since the last look
+        }
+        s->fail_current(s->write_error_ && !s->got_bytes_ ? s->write_error_ : p->timeout_error(), true);
+      });
+    });
+    // Cancelled by the application: the response can no longer be skipped
+    // reliably, so the connection goes (and frees its pool slot).
+    cur_->set_abort([weak, wpr] {
+      auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
+      auto p = wpr.lock();
+      if (s && p && s->cur_ == p) s->fail_current(Error::make(ErrorKind::cancelled, "request cancelled"), true);
+    });
 
-  std::vector<asio::const_buffer> bufs;
-  bufs.emplace_back(out_head_.data(), out_head_.size());
-  if (cur_->req.has_body && cur_->req.body.size) bufs.emplace_back(cur_->req.body.data, cur_->req.body.size);
-  cur_->sent_any = true;
-  writing_ = true;
-  cur_->request_starts();
-  cur_->arm_deadline();
-  if (cur_->req.has_body || cur_->req.upload) watch_taken();
-  auto self = std::static_pointer_cast<H1ClientConn>(shared_from_this());
-  auto pr_keep = cur_;
-  t_->write(bufs, [self, pr_keep](const asio::error_code& ec, size_t) {
-    // Cleared first: the response may have completed (and the connection
-    // been closed) while this write was still in flight.
-    self->writing_ = false;
-    if (self->cur_ != pr_keep) return;
-    if (ec) {
-      self->write_failed(Error::make(ErrorKind::closed, "write failed: " + ec.message()));
-      return;
-    }
-    if (pr_keep->req.upload && !pr_keep->done()) {
-      self->writing_ = true;
-      self->pull_upload();
-      return;
-    }
-    if (!pr_keep->done()) {
-      pr_keep->request_sent();
-      pr_keep->arm_deadline();
-    }
+    std::vector<asio::const_buffer> bufs;
+    bufs.emplace_back(out_head_.data(), out_head_.size());
+    if (cur_->req.has_body && cur_->req.body.size) bufs.emplace_back(cur_->req.body.data, cur_->req.body.size);
+    cur_->sent_any = true;
+    writing_ = true;
+    cur_->request_starts();
+    cur_->arm_deadline();
+    if (cur_->req.has_body || cur_->req.upload) watch_taken();
+    auto self = std::static_pointer_cast<H1ClientConn>(shared_from_this());
+    auto pr_keep = cur_;
+    t_->write(bufs, [self, pr_keep](const asio::error_code& ec, size_t) {
+      // Cleared first: the response may have completed (and the connection
+      // been closed) while this write was still in flight.
+      self->writing_ = false;
+      if (self->cur_ != pr_keep) return;
+      self->step([&] {
+        if (ec) {
+          self->write_failed(Error::make(ErrorKind::closed, "write failed: " + ec.message()));
+          return;
+        }
+        if (pr_keep->req.upload && !pr_keep->done()) {
+          self->writing_ = true;
+          self->pull_upload();
+          return;
+        }
+        if (!pr_keep->done()) {
+          pr_keep->request_sent();
+          pr_keep->arm_deadline();
+        }
+      });
+    });
+    do_read();
   });
-  do_read();
 }
 
 void H1ClientConn::pull_upload() {
@@ -331,34 +349,38 @@ void H1ClientConn::pull_upload() {
     auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
     auto pr = request.lock();
     if (!s || !pr || s->cur_ != pr || pr->done()) return;
-    pr->await_write();
-    bool eof = chunk.empty();
-    bool chunked = s->cur_->req.upload->length.empty();
-    auto done = [s, pr, eof, chunk](const asio::error_code& ec, size_t) {
-      if (s->cur_ != pr || pr->done()) return;
-      if (ec) {
-        s->write_failed(Error::make(ErrorKind::closed, "upload failed: " + ec.message()));
-      } else if (eof) {
-        s->writing_ = false;
-        pr->upload_complete();
-        pr->arm_deadline();
-      } else {
-        s->pull_upload();
+    s->step([&] {
+      pr->await_write();
+      bool eof = chunk.empty();
+      bool chunked = s->cur_->req.upload->length.empty();
+      auto done = [s, pr, eof, chunk](const asio::error_code& ec, size_t) {
+        if (s->cur_ != pr || pr->done()) return;
+        s->step([&] {
+          if (ec) {
+            s->write_failed(Error::make(ErrorKind::closed, "upload failed: " + ec.message()));
+          } else if (eof) {
+            s->writing_ = false;
+            pr->upload_complete();
+            pr->arm_deadline();
+          } else {
+            s->pull_upload();
+          }
+        });
+      };
+      if (!chunked && eof) return done({}, 0);
+      std::vector<asio::const_buffer> bufs;
+      if (chunked) {
+        char num[24];
+        auto res = std::to_chars(num, num + sizeof(num), chunk.size, 16);
+        s->out_head_.assign(num, res.ptr);
+        s->out_head_ += "\r\n";
+        bufs.emplace_back(asio::buffer(s->out_head_));
       }
-    };
-    if (!chunked && eof) return done({}, 0);
-    std::vector<asio::const_buffer> bufs;
-    if (chunked) {
-      char num[24];
-      auto res = std::to_chars(num, num + sizeof(num), chunk.size, 16);
-      s->out_head_.assign(num, res.ptr);
-      s->out_head_ += "\r\n";
-      bufs.emplace_back(asio::buffer(s->out_head_));
-    }
-    if (!eof) bufs.emplace_back(chunk.data, chunk.size);
-    if (chunked) bufs.emplace_back("\r\n", 2);
-    s->watch_taken();
-    s->t_->write(bufs, std::move(done));
+      if (!eof) bufs.emplace_back(chunk.data, chunk.size);
+      if (chunked) bufs.emplace_back("\r\n", 2);
+      s->watch_taken();
+      s->t_->write(bufs, std::move(done));
+    });
   });
 }
 
@@ -384,7 +406,7 @@ void H1ClientConn::do_read() {
   reading_ = true;
   auto self = std::static_pointer_cast<H1ClientConn>(shared_from_this());
   t_->read_some(asio::buffer(rbuf_.get(), rcap_),
-                [self](const asio::error_code& ec, size_t n) { self->on_read(ec, n); });
+                [self](const asio::error_code& ec, size_t n) { self->step([&] { self->on_read(ec, n); }); });
 }
 
 void H1ClientConn::on_read(const asio::error_code& ec, size_t n) {
@@ -411,7 +433,7 @@ void H1ClientConn::on_read(const asio::error_code& ec, size_t n) {
       closed_ = true;
       t_->close();
       auto o = owner.lock();
-      retry_or_fail(pr, write_error_ ? write_error_ : Error::make(ErrorKind::closed, "connection closed before response"),
+      retry_or_fail(pr, write_error_ ? std::move(write_error_) : Error::make(ErrorKind::closed, "connection closed before response"),
                     false);
       if (o) o->conn_closed(this);
       return;
@@ -468,7 +490,11 @@ void H1ClientConn::finish_response() {
     closed_ = true;
     t_->close();
   }
-  pr->deliver_end({});
+  try {
+    pr->deliver_end({});
+  } catch (const std::bad_alloc&) {
+    pr->fail(no_memory_error());
+  }
   auto o = owner.lock();
   if (closed_) {
     if (o) o->conn_closed(this);
@@ -479,6 +505,7 @@ void H1ClientConn::finish_response() {
 }
 
 void H1ClientConn::fail_current(Error e, bool close_conn) {
+  auto keep = shared_from_this();
   auto pr = std::move(cur_);
   cur_.reset();
   if (close_conn) {
@@ -496,6 +523,7 @@ void H1ClientConn::fail_current(Error e, bool close_conn) {
 
 void H1ClientConn::shutdown(Error e) {
   if (closed_) return;
+  auto keep = shared_from_this();
   closed_ = true;
   t_->close();
   auto pr = std::move(cur_);
@@ -540,75 +568,95 @@ struct WsHs : std::enable_shared_from_this<WsHs> {
     if (finished) return;
     finished = true;
     if (timer) timer->cancel();
+    t->set_on_lost(nullptr);
     if (e) t->close();
     auto c = std::move(cb);
     c(std::move(ws), std::move(r), std::move(ext), std::move(e));
   }
+
+  template <class F>
+  void step(F&& f) {
+    try {
+      f();
+    } catch (const std::bad_alloc&) {
+      done(nullptr, nullptr, {}, no_memory_error());
+    }
+  }
 };
+
+void read_answer(const std::shared_ptr<WsHs>& hs);
+
+void on_answer(const std::shared_ptr<WsHs>& hs, const asio::error_code& ec, size_t n) {
+  if (hs->finished) return;
+  if (ec && !hs->head_done) {
+    hs->done(nullptr, nullptr, {}, Error::make(ErrorKind::closed, "connection closed during websocket handshake"));
+    return;
+  }
+  llhttp_errno_t err = ec ? HPE_OK : llhttp_execute(&hs->parser, hs->buf, n);
+  if (err == HPE_OK && !ec) {
+    read_answer(hs);
+    return;
+  }
+  if (err != HPE_OK && err != HPE_PAUSED && err != HPE_PAUSED_UPGRADE) {
+    hs->done(nullptr, nullptr, {}, Error::make(ErrorKind::protocol, "invalid websocket handshake response"));
+    return;
+  }
+  const char* pos = err == HPE_OK ? hs->buf + n : llhttp_get_error_pos(&hs->parser);
+  hs->leftover.assign(pos, static_cast<size_t>(hs->buf + n - pos));
+  auto resp = std::make_shared<ClientResponse>();
+  resp->status = hs->status;
+  resp->version = "1.1";
+  resp->headers = hs->headers;
+  resp->tls = hs->tls;
+  resp->remote_address = hs->t->remote_address();
+  resp->remote_port = hs->t->remote_port();
+  if (hs->status != 101) {
+    resp->body = std::move(hs->refusal);
+    hs->done(nullptr, resp, {},
+             Error::make(ErrorKind::protocol, "websocket handshake rejected with status " + std::to_string(hs->status)));
+    return;
+  }
+  bool upgrade_ok = false, conn_ok = false, accept_ok = false;
+  std::string ext;
+  int ext_count = 0;
+  std::string expected = ws::accept_key(hs->key);
+  for (auto& [k, v] : hs->headers) {
+    if (iequals(k, "upgrade") && iequals(v, "websocket")) upgrade_ok = true;
+    if (iequals(k, "connection") && v.size() >= 7) {
+      std::string lv = v;
+      to_lower_inplace(lv);
+      if (lv.find("upgrade") != std::string::npos) conn_ok = true;
+    }
+    if (iequals(k, "sec-websocket-accept") && v == expected) accept_ok = true;
+    if (iequals(k, "sec-websocket-extensions")) {
+      ext = v;
+      ++ext_count;
+    }
+  }
+  if (!upgrade_ok || !conn_ok || !accept_ok) {
+    hs->done(nullptr, resp, {}, Error::make(ErrorKind::protocol, "invalid websocket handshake (Upgrade/Connection/Accept)"));
+    return;
+  }
+  WsOptions o2 = hs->opts;
+  o2.compress = false;
+  if (!ext.empty()) {
+    if (ext_count > 1 || !hs->opts.compress || !ws::accept_deflate_client(ext, o2)) {
+      hs->done(nullptr, resp, {}, Error::make(ErrorKind::protocol, "server selected an unsupported websocket extension"));
+      return;
+    }
+  }
+  auto sock = WebSocket::create(hs->t, o2, std::move(hs->leftover));
+  hs->done(sock, resp, ext, {});
+  try {
+    sock->start();
+  } catch (const std::bad_alloc&) {
+    sock->give_up();  // it has gone to the caller
+  }
+}
 
 void read_answer(const std::shared_ptr<WsHs>& hs) {
   hs->t->read_some(asio::buffer(hs->buf), [hs](const asio::error_code& ec, size_t n) {
-    if (hs->finished) return;
-    if (ec && !hs->head_done) {
-      hs->done(nullptr, nullptr, {}, Error::make(ErrorKind::closed, "connection closed during websocket handshake"));
-      return;
-    }
-    llhttp_errno_t err = ec ? HPE_OK : llhttp_execute(&hs->parser, hs->buf, n);
-    if (err == HPE_OK && !ec) {
-      read_answer(hs);
-      return;
-    }
-    if (err != HPE_OK && err != HPE_PAUSED && err != HPE_PAUSED_UPGRADE) {
-      hs->done(nullptr, nullptr, {}, Error::make(ErrorKind::protocol, "invalid websocket handshake response"));
-      return;
-    }
-    const char* pos = err == HPE_OK ? hs->buf + n : llhttp_get_error_pos(&hs->parser);
-    hs->leftover.assign(pos, static_cast<size_t>(hs->buf + n - pos));
-    auto resp = std::make_shared<ClientResponse>();
-    resp->status = hs->status;
-    resp->version = "1.1";
-    resp->headers = hs->headers;
-    resp->tls = hs->tls;
-    resp->remote_address = hs->t->remote_address();
-    resp->remote_port = hs->t->remote_port();
-    if (hs->status != 101) {
-      resp->body = std::move(hs->refusal);
-      hs->done(nullptr, resp, {},
-               Error::make(ErrorKind::protocol, "websocket handshake rejected with status " + std::to_string(hs->status)));
-      return;
-    }
-    bool upgrade_ok = false, conn_ok = false, accept_ok = false;
-    std::string ext;
-    int ext_count = 0;
-    std::string expected = ws::accept_key(hs->key);
-    for (auto& [k, v] : hs->headers) {
-      if (iequals(k, "upgrade") && iequals(v, "websocket")) upgrade_ok = true;
-      if (iequals(k, "connection") && v.size() >= 7) {
-        std::string lv = v;
-        to_lower_inplace(lv);
-        if (lv.find("upgrade") != std::string::npos) conn_ok = true;
-      }
-      if (iequals(k, "sec-websocket-accept") && v == expected) accept_ok = true;
-      if (iequals(k, "sec-websocket-extensions")) {
-        ext = v;
-        ++ext_count;
-      }
-    }
-    if (!upgrade_ok || !conn_ok || !accept_ok) {
-      hs->done(nullptr, resp, {}, Error::make(ErrorKind::protocol, "invalid websocket handshake (Upgrade/Connection/Accept)"));
-      return;
-    }
-    WsOptions o2 = hs->opts;
-    o2.compress = false;
-    if (!ext.empty()) {
-      if (ext_count > 1 || !hs->opts.compress || !ws::accept_deflate_client(ext, o2)) {
-        hs->done(nullptr, resp, {}, Error::make(ErrorKind::protocol, "server selected an unsupported websocket extension"));
-        return;
-      }
-    }
-    auto sock = WebSocket::create(hs->t, o2, std::move(hs->leftover));
-    hs->done(sock, resp, ext, {});
-    sock->start();
+    hs->step([&] { on_answer(hs, ec, n); });
   });
 }
 }  // namespace
@@ -692,16 +740,22 @@ void h1_websocket_handshake(std::shared_ptr<Transport> t, std::shared_ptr<const 
   hs->timer->expires_after(timer_duration(req.read_timeout > 0 ? req.read_timeout : 30.0));
   hs->timer->async_wait([hs](const asio::error_code& ec) {
     if (ec || hs->finished) return;
-    if (hs->head_done && hs->status != 101) {
-      auto resp = std::make_shared<ClientResponse>();
-      resp->status = hs->status;
-      resp->headers = hs->headers;
-      resp->body = std::move(hs->refusal);
-      hs->done(nullptr, resp, {}, Error::make(ErrorKind::protocol, "websocket handshake rejected"));
-    } else {
-      hs->done(nullptr, nullptr, {}, Error::make(ErrorKind::timeout, "websocket handshake timeout"));
-    }
+    hs->step([&] {
+      if (hs->head_done && hs->status != 101) {
+        auto resp = std::make_shared<ClientResponse>();
+        resp->status = hs->status;
+        resp->headers = hs->headers;
+        resp->body = std::move(hs->refusal);
+        hs->done(nullptr, resp, {}, Error::make(ErrorKind::protocol, "websocket handshake rejected"));
+      } else {
+        hs->done(nullptr, nullptr, {}, Error::make(ErrorKind::timeout, "websocket handshake timeout"));
+      }
+    });
   });
+  if (hs->t->ssl())
+    hs->t->set_on_lost([weak = std::weak_ptr<WsHs>(hs)] {
+      if (auto h = weak.lock()) h->done(nullptr, nullptr, {}, no_memory_error());
+    });
 
   std::vector<asio::const_buffer> bufs{asio::buffer(hs->out)};
   hs->t->write(bufs, [hs](const asio::error_code& ec, size_t) {
@@ -709,7 +763,7 @@ void h1_websocket_handshake(std::shared_ptr<Transport> t, std::shared_ptr<const 
       hs->done(nullptr, nullptr, {}, Error::make(ErrorKind::closed, "websocket handshake write failed"));
       return;
     }
-    read_answer(hs);
+    hs->step([&] { read_answer(hs); });
   });
 }
 
@@ -740,14 +794,25 @@ void WebSocketDial::submit(std::shared_ptr<PendingRequest> pr) {
   cur_ = std::move(pr);
   cur_->sent_any = true;
   cur_->deadline.clear();  // of the connect: the handshake has its own
-  std::weak_ptr<ClientConn> weak = shared_from_this();
-  cur_->set_abort([weak] {  // (the request then fails by itself)
-    if (auto self = std::static_pointer_cast<WebSocketDial>(weak.lock())) self->leave();
+  step([&] {
+    std::weak_ptr<ClientConn> weak = shared_from_this();
+    cur_->set_abort([weak] {  // (the request then fails by itself)
+      if (auto self = std::static_pointer_cast<WebSocketDial>(weak.lock())) self->leave();
+    });
+    // Not in here: a handshake may fail at once, and the pool is still busy with its queue.
+    io_.submit([weak] {
+      if (auto self = std::static_pointer_cast<WebSocketDial>(weak.lock())) self->step([&] { self->start(); });
+    });
   });
-  // Not in here: a handshake may fail at once, and the pool is still busy with its queue.
-  io_.submit([weak] {
-    if (auto self = std::static_pointer_cast<WebSocketDial>(weak.lock())) self->start();
-  });
+}
+
+template <class F>
+void WebSocketDial::step(F&& f) {
+  try {
+    f();
+  } catch (const std::bad_alloc&) {
+    if (auto pr = leave()) pr->fail(no_memory_error());
+  }
 }
 
 void WebSocketDial::start() {
@@ -771,16 +836,22 @@ void WebSocketDial::answered(std::shared_ptr<WebSocket> ws, std::shared_ptr<Clie
     return;
   }
   WsConnectResult& r = cur_->req.websocket->result;
-  if (resp) {
-    bool chosen = false;
-    for (auto& [k, v] : resp->headers)
-      if (iequals(k, "sec-websocket-protocol")) r.subprotocol += (std::exchange(chosen, true) ? ", " : "") + v;
-  }
-  // RFC 6455 4.1: the server selects one token.
-  if (!e && !r.subprotocol.empty() && !is_token(r.subprotocol)) {
-    e = Error::make(ErrorKind::protocol,
-                    "invalid Sec-WebSocket-Protocol in handshake response: " + printable(r.subprotocol, 64));
-    ws->abort();
+  try {
+    if (resp) {
+      bool chosen = false;
+      for (auto& [k, v] : resp->headers)
+        if (iequals(k, "sec-websocket-protocol")) r.subprotocol += (std::exchange(chosen, true) ? ", " : "") + v;
+    }
+    // RFC 6455 4.1: the server selects one token.
+    if (!e && !r.subprotocol.empty() && !is_token(r.subprotocol)) {
+      e = Error::make(ErrorKind::protocol,
+                      "invalid Sec-WebSocket-Protocol in handshake response: " + printable(r.subprotocol, 64));
+      ws->abort();
+      ws = nullptr;
+    }
+  } catch (const std::bad_alloc&) {
+    e = no_memory_error();
+    if (ws) ws->abort();
     ws = nullptr;
   }
   if (!e) t_.reset();  // the WebSocket has it

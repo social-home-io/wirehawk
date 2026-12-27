@@ -326,6 +326,42 @@ exception from one of them reaches the catch-all of the loop
 pending read or write as a rule, which ends it in the ordinary way; one that
 has neither is not covered.
 
+The client keeps the same promise: a request that a pool has taken ends once,
+at the latest with an "out of memory" error (`ErrorKind::internal`), and the
+pool goes on with the others. This covers HTTP/1.1, HTTP/2 and the handshake
+of a WebSocket, with and without TLS. These rules see to it:
+
+- `Pool::dispatch()` never throws. If a pass over the waiting requests has no
+  memory, one request fails and the rest are tried again. An error text that is
+  a literal needs none (`Error::make()`).
+- A dial is counted in `open_connection()`, which takes that back if it throws.
+  Otherwise the callback of `connect_transport()` comes and counts it out.
+- asio may run out of memory before it calls a handler, which it then only
+  destroys. The handlers of a dial notice that (`Connector::Handler`) and let
+  the dial's own timer report it. A `TlsTransport` calls what
+  `set_on_lost()` was given.
+- `H1ClientConn` and `H2ClientConn` run each callback of a socket, a timer or
+  an upload in `step()`. Without memory the connection closes and its requests
+  fail. HTTP/2 requests that were never sent go to another connection.
+- `ClientConn::submit()` throws only with the connection as it was. The pool
+  fails the request then.
+- What wakes requests that wait for a slot is a timer that was armed when they
+  began to wait: to cancel it needs no memory. Nor does the list of idle
+  connections, whose entries belong to the connections.
+
+A callback of the caller that runs out of memory itself is not called again.
+In Python this is the task that hands the result to the event loop: without
+memory for it, the awaiting coroutine is not told. In these cases a request
+ends only with its timeouts, or a lookup with that of its caller:
+
+- a plain TCP write of several parts, if asio loses its callback between two,
+- the HTTP/3 connection and the native DNS resolver, which have no such catch.
+
+`tests/native/test_client_nomem.cpp` makes every allocation on the I/O thread
+fail in turn, from the arrival of a request to its end, also with every later
+one failing. It checks that the request ends within two seconds, once, and
+that the only connection place of the pool is free for the next one.
+
 `H3Listener::accept()` catches `std::bad_alloc` while reserving connection
 slots (`max_connections` and `max_connections_per_client`). At that point
 it can release the slots and drop the datagram. The client can retry.

@@ -45,8 +45,7 @@ class Deadline {
  private:
   void arm() {
     if (armed_ && armed_at_ <= at_) return;  // fires earlier; will re-check
-    armed_ = true;
-    armed_at_ = at_;
+    armed_ = false;  // unless there is memory for it
     uint64_t gen = ++gen_;
     timer_.expires_at(at_);
     std::weak_ptr<char> alive = alive_;
@@ -58,9 +57,17 @@ class Deadline {
         at_ = Clock::time_point::max();
         if (cb_) cb_();
       } else {
-        arm();
+        try {
+          arm();
+        } catch (const std::bad_alloc&) {
+          // No time left that could be waited for.
+          at_ = Clock::time_point::max();
+          if (cb_) cb_();
+        }
       }
     });
+    armed_ = true;
+    armed_at_ = at_;
   }
 
   Timer timer_;

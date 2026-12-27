@@ -88,12 +88,12 @@ inline std::shared_ptr<TlsContext> server_tls(const TempCert& c) {
   return ctx;
 }
 
-inline std::shared_ptr<TlsContext> client_tls() {
+inline std::shared_ptr<TlsContext> client_tls(std::vector<std::string> alpn = {"h2"}) {
   TlsOptions o;
   o.verify = false;
   o.check_hostname = false;
   o.use_system_store = false;
-  o.alpn = {"h2"};
+  o.alpn = std::move(alpn);
   Error err;
   auto ctx = TlsContext::create(o, err);
   if (err) std::fprintf(stderr, "client tls: %s\n", err.message.c_str());

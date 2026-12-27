@@ -77,7 +77,11 @@ class H2ClientConn final : public ClientConn {
     auto it = streams_.find(id);
     return it == streams_.end() ? nullptr : it->second.get();
   }
-  void defer(std::function<void()> fn) { pending_.push_back(std::move(fn)); }
+  // `pr`: the request that `fn` is about, which fails if `fn` runs out of memory. Whatever `fn` alone would still
+  // know of it is changed after this call, which may throw.
+  void defer(std::function<void()> fn, std::shared_ptr<PendingRequest> pr = nullptr) {
+    pending_.push_back({std::move(fn), std::move(pr)});
+  }
   void on_begin_headers(CStream* s);
   int on_header(CStream* s, std::string_view name, std::string_view value);
   void on_headers_done(CStream* s, bool end_stream);
@@ -97,6 +101,16 @@ class H2ClientConn final : public ClientConn {
  private:
   std::shared_ptr<H2ClientConn> self() {
     return std::static_pointer_cast<H2ClientConn>(shared_from_this());
+  }
+  // Each step of the connection that something else than the pool begins. Without memory nobody would go on with what
+  // it was about to do: the connection ends, and its requests.
+  template <class F>
+  void step(F&& f) {
+    try {
+      f();
+    } catch (const std::bad_alloc&) {
+      close_now(no_memory_error());
+    }
   }
   void do_read();
   void on_read(const asio::error_code& ec, size_t n);
@@ -144,7 +158,11 @@ class H2ClientConn final : public ClientConn {
   uint16_t remote_port_ = 0;
 
   std::unordered_map<int32_t, std::unique_ptr<CStream>> streams_;
-  std::vector<std::function<void()>> pending_;
+  struct Work {
+    std::function<void()> fn;
+    std::shared_ptr<PendingRequest> pr;
+  };
+  std::vector<Work> pending_;
   bool running_pending_ = false;
   bool reading_ = false, writing_ = false, in_ng_ = false;
   bool closed_ = false, goaway_ = false, terminating_ = false, peer_settings_ = false;
@@ -296,8 +314,12 @@ void H2ClientConn::start() {
         ng_, NGHTTP2_FLAG_NONE, 0, std::min<uint32_t>(limits_.h2_connection_window_size, NGHTTP2_MAX_WINDOW_SIZE));
   std::weak_ptr<H2ClientConn> weak = self();
   t_->set_write_progress([weak] {
-    if (auto c = weak.lock(); c && !c->closed_) c->on_write_progress();
+    if (auto c = weak.lock(); c && !c->closed_) c->step([&] { c->on_write_progress(); });
   });
+  if (t_->ssl())
+    t_->set_on_lost([weak] {
+      if (auto c = weak.lock()) c->close_now(no_memory_error());
+    });
   flush();
   do_read();
 }
@@ -332,7 +354,12 @@ void H2ClientConn::watch_taken() {
 void H2ClientConn::watch(double timeout) {
   if (!taken_)
     taken_ = std::make_unique<TakenWatch>(
-        *t_, [this](uint64_t before) { on_taken(before); }, [this](uint64_t taken) { return awaited(taken); });
+        *t_,
+        [this](uint64_t before) {
+          auto keep = self();
+          step([&] { on_taken(before); });
+        },
+        [this](uint64_t taken) { return awaited(taken); });
   // Nobody has waited so far: a quiet connection isn't a stalled one.
   if (!taken_->on()) moved_at_ = Clock::now();
   taken_->start(timeout);
@@ -390,7 +417,10 @@ void H2ClientConn::left(const CStream& s) {
   watch(timeout);
   if (!owed_deadline_) {
     owed_deadline_ = std::make_unique<Deadline>(t_->io());
-    owed_deadline_->on_expire([this] { on_owed(); });  // a member: it doesn't outlive this
+    owed_deadline_->on_expire([this] {  // a member: it doesn't outlive this
+      auto keep = self();
+      step([&] { on_owed(); });
+    });
   }
   arm_owed();
 }
@@ -437,7 +467,7 @@ void H2ClientConn::do_read() {
   reading_ = true;
   auto keep = self();
   t_->read_some(asio::buffer(rbuf_.get(), kReadBuf),
-                [this, keep](const asio::error_code& ec, size_t n) { on_read(ec, n); });
+                [this, keep](const asio::error_code& ec, size_t n) { step([&] { on_read(ec, n); }); });
 }
 
 void H2ClientConn::on_read(const asio::error_code& ec, size_t n) {
@@ -482,7 +512,7 @@ void H2ClientConn::flush() {
     writing_ = true;
     watch_taken();
     auto keep = self();
-    t_->write(batch_.buffers(), [this, keep](const asio::error_code& ec, size_t) { on_written(ec); });
+    t_->write(batch_.buffers(), [this, keep](const asio::error_code& ec, size_t) { step([&] { on_written(ec); }); });
   }
   run_pending();
 }
@@ -500,7 +530,7 @@ void H2ClientConn::on_written(const asio::error_code& ec) {
     write_error_ = Error::make(ErrorKind::closed, "write failed: " + ec.message());
     t_->stop_sending();
     for (auto& [id, s] : streams_)
-      if (s->pr) defer([pr = s->pr] { if (!pr->done()) pr->upload_dropped(); });
+      if (s->pr) defer([pr = s->pr] { if (!pr->done()) pr->upload_dropped(); }, s->pr);
     defer([this] { notify_changed(false); });
     run_pending();
     maybe_finish();
@@ -514,12 +544,21 @@ void H2ClientConn::on_written(const asio::error_code& ec) {
 void H2ClientConn::run_pending() {
   if (running_pending_) return;
   running_pending_ = true;
+  bool lost = false;
   while (!pending_.empty()) {
     auto work = std::move(pending_);
     pending_.clear();
-    for (auto& fn : work) fn();
+    for (auto& w : work) {
+      try {
+        w.fn();
+      } catch (const std::bad_alloc&) {
+        lost = true;
+        if (w.pr) w.pr->fail(no_memory_error());
+      }
+    }
   }
   running_pending_ = false;
+  if (lost) close_now(no_memory_error());
 }
 
 void H2ClientConn::maybe_finish() {
@@ -541,20 +580,25 @@ void H2ClientConn::maybe_finish() {
 
 void H2ClientConn::close_now(Error why) {
   if (closed_) return;
+  auto keep = self();
   closed_ = true;
+  in_ng_ = false;  // out of memory in there, perhaps: it isn't called again
   auto ss = std::move(streams_);
   streams_.clear();
   for (auto& [id, s] : ss) {
     if (!s->pr) continue;
     auto pr = s->pr;
-    Error e = why;
-    // Never sent (no HEADERS frame went out): another connection may take it.
-    defer([this, pr, e]() mutable {
-      if (pr->sent_any)
-        pr->fail(std::move(e));
-      else
-        retry_or_fail(pr, std::move(e), true);
-    });
+    try {
+      // Never sent (no HEADERS frame went out): another connection may take it.
+      defer([this, pr, e = why]() mutable {
+        if (pr->sent_any)
+          pr->fail(std::move(e));
+        else
+          retry_or_fail(pr, std::move(e), true);
+      }, pr);
+    } catch (const std::bad_alloc&) {
+      pr->fail(no_memory_error());
+    }
   }
   t_->close();
   run_pending();
@@ -565,10 +609,15 @@ void H2ClientConn::notify_closed() {
   if (closed_notified_) return;
   closed_notified_ = true;
   auto keep = self();
-  // Always asynchronous: the pool may be iterating its connection list.
-  asio::post(t_->io().context(), [keep] {
+  const auto tell_owner = [keep] {
     if (auto o = keep->owner.lock()) o->conn_closed(keep.get());
-  });
+  };
+  // Asynchronous, as this may be called from anywhere.
+  try {
+    asio::post(t_->io().context(), tell_owner);
+  } catch (const std::bad_alloc&) {
+    tell_owner();  // the pool can take that, too
+  }
 }
 
 void H2ClientConn::notify_available() {
@@ -591,8 +640,12 @@ void H2ClientConn::close() {
   if (closed_) return;
   if (ng_ && !terminating_) {
     terminating_ = true;
-    nghttp2_session_terminate_session(ng_, NGHTTP2_NO_ERROR);
-    flush();
+    try {
+      nghttp2_session_terminate_session(ng_, NGHTTP2_NO_ERROR);
+      flush();
+    } catch (const std::bad_alloc&) {
+      // Without a GOAWAY.
+    }
   }
   close_now(Error::make(ErrorKind::cancelled, "connection closed locally"));
 }
@@ -653,32 +706,39 @@ void H2ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
     return;
   }
   s->id = id;
-  std::weak_ptr<H2ClientConn> weak = self();
-  if (whole) {
-    pr->request_starts();
-    // The end of the body was written: the server speaks next.
-    s->out.push(r.body, [weak, id](Error) {
-      auto c = weak.lock();
-      auto* st = c && !c->closed_ ? c->find(id) : nullptr;
-      if (!st || !st->pr || st->pr->done()) return;
-      st->pr->request_sent();
-      st->pr->arm_deadline();
-    });
+  CStream* stream = s.get();
+  try {
+    streams_.emplace(id, std::move(s));
+  } catch (const std::bad_alloc&) {
+    nghttp2_submit_rst_stream(ng_, NGHTTP2_FLAG_NONE, id, NGHTTP2_CANCEL);
+    throw;
   }
-  streams_.emplace(id, std::move(s));
   idle_since = Clock::now();
-
-  pr->deadline.on_expire([weak, id] {
-    if (auto c = weak.lock()) c->on_timeout(id);
+  step([&] {
+    std::weak_ptr<H2ClientConn> weak = self();
+    if (whole) {
+      pr->request_starts();
+      // The end of the body was written: the server speaks next.
+      stream->out.push(r.body, [weak, id](Error) {
+        auto c = weak.lock();
+        auto* st = c && !c->closed_ ? c->find(id) : nullptr;
+        if (!st || !st->pr || st->pr->done()) return;
+        st->pr->request_sent();
+        st->pr->arm_deadline();
+      });
+    }
+    pr->deadline.on_expire([weak, id] {
+      if (auto c = weak.lock()) c->step([&] { c->on_timeout(id); });
+    });
+    pr->arm_deadline();
+    pr->set_abort([weak, id] {
+      if (auto c = weak.lock()) c->step([&] { c->cancel_stream(id); });
+    });
+    if (r.upload) pull_upload(id);
+    // It waits for the write in flight. (The others are watched already.)
+    if (const double timeout = pr->stall_timeout(); writing_ && !pr->done() && timeout > 0) watch(timeout);
+    flush();
   });
-  pr->arm_deadline();
-  pr->set_abort([weak, id] {
-    if (auto c = weak.lock()) c->cancel_stream(id);
-  });
-  if (r.upload) pull_upload(id);
-  // It waits for the write in flight. (The others are watched already.)
-  if (const double timeout = pr->stall_timeout(); writing_ && !pr->done() && timeout > 0) watch(timeout);
-  flush();
 }
 
 void H2ClientConn::pull_upload(int32_t id) {
@@ -689,25 +749,27 @@ void H2ClientConn::pull_upload(int32_t id) {
   stream->pr->req.upload->pull(stream->pr->io, [weak, id](Payload chunk) {
     auto c = weak.lock();
     if (!c || c->closed_ || c->write_error_) return;
-    auto* s = c->find(id);
-    if (!s || !s->pr || s->pr->done()) return;
-    s->out_eof = chunk.empty();
-    if (s->out_eof) {
-      s->end_due = true;
-      s->pr->producer_done();
-      s->pr->arm_deadline();
-      s->pr->upload_complete();
-    } else {
-      s->pr->await_write();
-    }
-    if (!s->out_eof) {
-      s->out.push(std::move(chunk), [weak, id](Error err) {
-        if (auto conn = weak.lock(); conn && !err) conn->pull_upload(id);
-      });
-    }
-    nghttp2_session_resume_data(c->ng_, id);
-    if (c->writing_) c->watch_taken();
-    c->flush();
+    c->step([&] {
+      auto* s = c->find(id);
+      if (!s || !s->pr || s->pr->done()) return;
+      s->out_eof = chunk.empty();
+      if (s->out_eof) {
+        s->end_due = true;
+        s->pr->producer_done();
+        s->pr->arm_deadline();
+        s->pr->upload_complete();
+      } else {
+        s->pr->await_write();
+      }
+      if (!s->out_eof) {
+        s->out.push(std::move(chunk), [weak, id](Error err) {
+          if (auto conn = weak.lock(); conn && !err) conn->pull_upload(id);
+        });
+      }
+      nghttp2_session_resume_data(c->ng_, id);
+      if (c->writing_) c->watch_taken();
+      c->flush();
+    });
   });
 }
 
@@ -792,11 +854,11 @@ void H2ClientConn::on_headers_done(CStream* s, bool end_stream) {
     return;
   }
   if (s->too_large) {
-    s->pr = nullptr;
     defer([this, pr, id] {
       reset_stream(id, NGHTTP2_CANCEL);
       pr->fail(Error::make(ErrorKind::too_large, "response header too large"));
-    });
+    }, pr);
+    s->pr = nullptr;
     return;
   }
   if (s->status >= 100 && s->status < 200) {  // interim response: skip
@@ -820,21 +882,23 @@ void H2ClientConn::on_headers_done(CStream* s, bool end_stream) {
     if (pr->req.stream) {
       std::weak_ptr<H2ClientConn> weak = self();
       pr->set_on_drain([weak, id] {
-        if (auto c = weak.lock()) c->release(id);
+        if (auto c = weak.lock()) c->step([&] { c->release(id); });
       });
       pr->set_on_cancel([weak, id] {
         auto c = weak.lock();
         if (!c) return;
-        // The reset may never go out, and then nothing else ends the request.
-        auto* st = c->find(id);
-        if (st) c->left(*st);
-        auto request = st ? std::exchange(st->pr, nullptr) : nullptr;
-        c->reset_stream(id, NGHTTP2_CANCEL);
-        if (request) request->fail(Error::make(ErrorKind::cancelled, "response stream closed"));
-        if (c->stalled_) c->maybe_finish();
+        c->step([&] {
+          // The reset may never go out, and then nothing else ends the request.
+          auto* st = c->find(id);
+          if (st) c->left(*st);
+          if (auto request = st ? std::exchange(st->pr, nullptr) : nullptr)
+            request->fail(Error::make(ErrorKind::cancelled, "response stream closed"));
+          c->reset_stream(id, NGHTTP2_CANCEL);
+          if (c->stalled_) c->maybe_finish();
+        });
       });
     }
-  });
+  }, pr);
   if (end_stream) on_end_stream(s);
 }
 
@@ -868,7 +932,7 @@ void H2ClientConn::on_data(int32_t id, const uint8_t* data, size_t len) {
       pr->hold_back();  // until release()
       pr->arm_deadline();
     }
-  });
+  }, pr);
 }
 
 void H2ClientConn::release(int32_t id) {
@@ -890,15 +954,13 @@ void H2ClientConn::on_end_stream(CStream* s) {
     if (!pr->done()) pr->deliver_end({});
     // An early response stops the producer. End the deferred send side too.
     if (auto* stream = find(id); stream && !stream->out_eof) reset_stream(id, NGHTTP2_CANCEL);
-  });
+  }, pr);
 }
 
 void H2ClientConn::on_stream_close(int32_t id, uint32_t code) {
   auto it = streams_.find(id);
   if (it == streams_.end()) return;
-  auto s = std::move(it->second);
-  streams_.erase(it);
-  if (auto pr = s->pr) {
+  if (auto pr = it->second->pr) {
     defer([this, pr, code] {
       if (pr->done()) return;
       if (code == NGHTTP2_REFUSED_STREAM) {
@@ -910,8 +972,9 @@ void H2ClientConn::on_stream_close(int32_t id, uint32_t code) {
       } else {
         pr->fail(Error::make(ErrorKind::closed, "stream closed before response completed"));
       }
-    });
+    }, pr);
   }
+  streams_.erase(it);
   if (streams_.empty()) idle_since = Clock::now();
   defer([this] { notify_available(); });
 }
@@ -921,11 +984,11 @@ void H2ClientConn::on_goaway(int32_t last_id, uint32_t code) {
   for (auto& [id, s] : streams_) {
     if (id <= last_id || !s->pr) continue;
     auto pr = s->pr;
-    s->pr = nullptr;
     defer([this, pr] {
       // The server guarantees it was not processed.
       retry_or_fail(pr, Error::make(ErrorKind::closed, "GOAWAY received before the request was processed"), true);
-    });
+    }, pr);
+    s->pr = nullptr;
   }
   (void)code;
   if (first) defer([this] { notify_changed(false); });

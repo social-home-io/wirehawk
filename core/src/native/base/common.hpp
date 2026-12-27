@@ -79,11 +79,30 @@ struct Error {
   static Error make(ErrorKind k, std::string m, ErrorDetail d = ErrorDetail::none) {
     return Error{k, std::move(m), d};
   }
+  // For a text that is a literal: without memory for it, that is what the text says.
+  static Error make(ErrorKind k, const char* m, ErrorDetail d = ErrorDetail::none) noexcept {
+    try {
+      return Error{k, std::string(m), d};
+    } catch (const std::bad_alloc&) {
+      return Error{k, kNoMemory, d};
+    }
+  }
+  Error copy() const noexcept {
+    try {
+      return *this;
+    } catch (const std::bad_alloc&) {
+      return Error{kind, kNoMemory, detail, os_errno, fatal};
+    }
+  }
+  // Short enough for the string itself, so that making it allocates nothing.
+  static constexpr const char* kNoMemory = "out of memory";
   // A failed socket(), bind() or listen(): the error code's value is the errno.
   static Error make_bind(const std::string& what, const std::error_code& ec) {
     return Error{ErrorKind::bind, what + ": " + ec.message(), ErrorDetail::none, ec.value()};
   }
 };
+
+inline Error no_memory_error() noexcept { return Error::make(ErrorKind::internal, Error::kNoMemory); }
 
 // An immutable byte payload with shared ownership. `owner` keeps whatever
 // backs `data` alive (a std::string, a Python bytes object, ...).
