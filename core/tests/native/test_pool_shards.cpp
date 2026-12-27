@@ -702,6 +702,57 @@ void test_no_memory_on_the_io_thread(bool queued) {
   std::fprintf(stderr, "%d requests failed\n", failed);
 }
 
+// Memory runs out on the I/O thread while the request before ends there: those that wait for its connection in the
+// queue get it, or end. None waits beside it for the one of the other pool.
+void test_no_memory_where_a_request_ends(bool stays) {
+  int failed = 0;
+  size_t k = 1;
+  for (bool more = true; more; ++k) {
+    Full f;
+    CallPtr calls[] = {f.group.send(0, f.origin, "/0"), f.group.send(1, f.origin, "/1")};
+    CHECK_EQ(f.group.waiting(), 2u);
+    IoThread& io = f.group.engine->next();  // the one of the first pool
+    size_t before = 0;
+    const auto there = [&](auto what) {
+      std::promise<void> done;
+      io.submit([&] {
+        what();
+        done.set_value();
+      });
+      done.get_future().wait();
+    };
+    there([&] { before = t_failed; });
+    there([&] {
+      t_fail_stays = stays;
+      t_fail_in = k;
+    });
+    f.server.answer("/held0");
+    const Error e = f.held[0]->wait();
+    CHECK(!e || out_of_memory(e));
+    // Until the first of the two is on its way, or has failed.
+    CHECK(eventually([&] { return calls[0]->done() || f.server.holds("/0"); }));
+    there([&] {
+      t_fail_in = 0;
+      t_fail_stays = false;
+      more = t_failed != before;
+    });
+    for (size_t i = 0; i < 2; ++i) {
+      const std::string target = "/" + std::to_string(i);
+      CHECK(eventually([&] { return calls[i]->done() || f.server.holds(target); }));
+      if (f.server.holds(target)) f.server.answer(target);
+      const Error e = calls[i]->wait();
+      CHECK(!e || out_of_memory(e));
+      failed += static_cast<bool>(e);
+      check_ended(calls[i]);
+    }
+    CHECK_EQ(f.group.waiting(), 0u);
+    f.end(1);
+    CHECK(eventually([&] { return f.group.unused(f.origin); }));
+  }
+  CHECK(failed > 0);
+  std::fprintf(stderr, "%zu allocations, %d requests failed\n", k - 2, failed);
+}
+
 // Memory runs out while a request is sent: it goes on, or ends, or the caller has the exception and no callback.
 void test_no_memory_to_send(bool queued, bool stays) {
   Server server(false);
@@ -788,6 +839,7 @@ int main(int argc, char** argv) {
   for (bool stays : {false, true})
     for (bool queued : {false, true}) RUN(test_no_memory_to_send(queued, stays));
   for (bool queued : {false, true}) RUN(test_no_memory_on_the_io_thread(queued));
+  for (bool stays : {false, true}) RUN(test_no_memory_where_a_request_ends(stays));
   RUN(test_nothing_is_left());
   return finish_tests("test_pool_shards");
 }

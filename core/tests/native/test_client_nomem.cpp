@@ -1,7 +1,8 @@
 // A request of the client whose work on the I/O thread runs out of memory, at each allocation in turn: from its
 // arrival at the pool to the end of the response, on a new connection and on one that is there, with HTTP/1.1,
-// HTTP/2, TLS, an upload and a WebSocket, and if another origin has the only connection. Whatever fails, the request ends, once and soon, and the pool goes on: with a single
-// connection allowed, the next request gets one.
+// HTTP/2, TLS, an upload and a WebSocket, and if another origin has the only connection. Whatever fails, the request
+// ends, once and soon, and says that it was the memory. The pool goes on: with a single connection allowed, the next
+// request gets one.
 #include <condition_variable>
 #include <future>
 #include <mutex>
@@ -20,16 +21,21 @@ namespace {
 
 size_t first = 1;  // the allocation to begin with
 const std::string kAnswer(3000, 'a');
+const std::string kLarge(200'000, 'b');  // more than a TlsTransport sends at once
 
-enum class Kind { http1, tls, http2, websocket };
+enum class Kind { http1, tls, http2, websocket, wss };
 const char* name(Kind k) {
   switch (k) {
     case Kind::http1: return "HTTP/1.1";
     case Kind::tls: return "HTTP/1.1 with TLS";
     case Kind::http2: return "HTTP/2";
-    default: return "WebSocket";
+    case Kind::websocket: return "WebSocket";
+    default: return "WebSocket with TLS";
   }
 }
+
+bool is_secure(Kind k) { return k == Kind::tls || k == Kind::http2 || k == Kind::wss; }
+bool is_websocket(Kind k) { return k == Kind::websocket || k == Kind::wss; }
 
 struct Case {
   Kind kind = Kind::http1;
@@ -43,6 +49,7 @@ struct Case {
   size_t more = 0;           // requests that are sent together with this one
   bool one_request = false;  // PoolOptions::force_close
   bool per_host = false;     // the limit is the one per origin
+  bool large = false;        // a body of kLarge, or such chunks
   bool closes = false;       // the first request that fails closes the pool from its callback
 };
 
@@ -99,12 +106,13 @@ struct Mine {
 
 // Three chunks, each from a later task.
 struct Chunks final : Upload {
+  explicit Chunks(bool l) : large(l) {}
+  const bool large;
   int left = 3;
   void pull(IoThread& io, std::function<void(Payload)> consume) override {
     Mine mine;
-    io.submit([consume = std::move(consume), chunk = left-- > 0 ? Payload::from_string("chunk") : Payload{}] {
-      consume(chunk);
-    });
+    io.submit([consume = std::move(consume),
+               chunk = left-- > 0 ? Payload::from_string(large ? kLarge : "chunk") : Payload{}] { consume(chunk); });
   }
   bool detach_for_retry() override { return false; }
 };
@@ -122,17 +130,20 @@ CallPtr send(Pool& pool, uint16_t port, const Case& c, const char* target = "/",
              const char* host = nullptr) {
   auto call = std::make_shared<Call>();
   if (c.closes) call->closes = &pool;
-  ClientRequest r = make_req(port, c.upload ? "POST" : "GET", target, c.kind == Kind::tls || c.kind == Kind::http2);
+  ClientRequest r = make_req(port, c.upload || c.large ? "POST" : "GET", target, is_secure(c.kind));
   if (host) r.origin.host = host;
   r.stream = c.stream;
   r.total_timeout = c.total;
   if (c.upload) {
-    r.upload = std::make_shared<Chunks>();
+    r.upload = std::make_shared<Chunks>(c.large);
+    r.has_body = true;
+  } else if (c.large) {
+    r.body = Payload::from_string(kLarge);
     r.has_body = true;
   }
   if (c.kind == Kind::tls) r.version = 1;
-  if (c.kind == Kind::websocket) {
-    r.origin.scheme = "ws";
+  if (is_websocket(c.kind)) {
+    r.origin.scheme = c.kind == Kind::wss ? "wss" : "ws";
     r.target = "/ws";
     call->handle = pool.websocket(std::move(r), {}, [call](WsConnectResult ws, Error e) {
       Mine mine;
@@ -150,10 +161,12 @@ CallPtr send(Pool& pool, uint16_t port, const Case& c, const char* target = "/",
   return call;
 }
 
+bool tells_of_memory(const Error& e) { return e.kind == ErrorKind::internal && e.message == "out of memory"; }
+
 void test_each_allocation(uint16_t port, uint16_t tls_port, Case c) {
-  const bool secure = c.kind == Kind::tls || c.kind == Kind::http2;
+  const bool secure = is_secure(c.kind);
   const uint16_t to = secure ? tls_port : port;
-  const std::string what = std::string(name(c.kind)) + (c.upload ? ", upload" : "") +
+  const std::string what = std::string(name(c.kind)) + (c.upload ? ", upload" : "") + (c.large ? ", large body" : "") +
                            (c.other == Case::Other::idle   ? ", instead of another origin"
                             : c.other == Case::Other::busy ? ", after another origin"
                                                            : "") + (c.kept ? ", kept" : "") + (c.stream ? ", streamed" : "") +
@@ -217,7 +230,8 @@ void test_each_allocation(uint16_t port, uint16_t tls_port, Case c) {
     const bool more = failed.get_future().get();
     if (ended) {
       ++seen[call->error ? call->error.message : "as usual"];
-      if (!call->error && c.kind != Kind::websocket) CHECK(call->body == kAnswer);
+      if (call->error && !c.closes) CHECK(tells_of_memory(call->error));
+      if (!call->error && !is_websocket(c.kind)) CHECK(call->body == kAnswer);
     } else {
       lost += " " + std::to_string(k);
     }
@@ -265,17 +279,21 @@ int main(int argc, char** argv) {
   const int only = argc > 1 ? std::atoi(argv[1]) : -1;
   if (argc > 2) first = std::strtoul(argv[2], nullptr, 10);
   int i = 0;
-  for (Kind kind : {Kind::http1, Kind::tls, Kind::http2, Kind::websocket})
+  for (Kind kind : {Kind::http1, Kind::tls, Kind::http2, Kind::websocket, Kind::wss})
     for (bool stays : {false, true})
       for (bool kept : {false, true})
         for (bool stream : {false, true}) {
-          if (kind == Kind::websocket && (kept || stream)) continue;
+          if (is_websocket(kind) && (kept || stream)) continue;
           if (only < 0 || only == i) test_each_allocation(plain.port, secure.port, {kind, kept, stream, stays});
           ++i;
         }
   std::vector<Case> more;
   for (bool stays : {false, true}) {
     more.push_back({.stays = stays, .total = 1});
+    for (Kind kind : {Kind::tls, Kind::http2})
+      for (bool kept : {false, true})
+        for (bool upload : {false, true})
+          more.push_back({.kind = kind, .kept = kept, .stays = stays, .upload = upload, .large = true});
     for (Kind kind : {Kind::http1, Kind::http2}) {
       more.push_back({.kind = kind, .stays = stays, .upload = true});
       more.push_back({.kind = kind, .kept = true, .stays = stays, .upload = true});
