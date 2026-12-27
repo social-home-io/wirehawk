@@ -19,6 +19,7 @@
 #include "base/told.hpp"
 #include "net/stream.hpp"
 #include "websocket/deflate.hpp"
+#include "websocket/limit.hpp"
 #include "websocket/options.hpp"
 
 namespace wh {
@@ -113,6 +114,12 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   // out; released once the session has ended and nothing of it is in flight,
   // see release_io().
   void set_keepalive(std::shared_ptr<void> k) { keepalive_ = std::move(k); }
+  // Client side: given back when the session ends, before anybody is told. After the close frame of the peer nothing
+  // comes any more, so that is the end too, although the connection may stay for a moment. Set before start().
+  void set_place(std::shared_ptr<WebSocketPlace> p) {
+    place_ = std::move(p);
+    if (place_) place_->opened();
+  }
   bool closed() const noexcept { return state_ == State::closed; }
   uint16_t close_code() const noexcept { return close_code_; }
   // In the session's order: the peer has sent its close frame.
@@ -147,6 +154,9 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   bool process_frames();
   bool handle_frame(int opcode, bool fin, bool rsv1, std::string_view payload);
   void deliver(WsMessage m);
+  void leave_place() noexcept {
+    if (place_) place_->leave();
+  }
   void put_back(WsMessage m);  // the end of unreceive()
   void fail(uint16_t code, std::string reason);
   void queue_frame(int opcode, std::string_view payload, Payload keep, bool rsv1, DoneCb done,
@@ -212,6 +222,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
 
   std::shared_ptr<void> keepalive_;  // first: destroyed after every I/O object below
   std::shared_ptr<ByteStream> stream_;  // null after release_io()
+  std::shared_ptr<WebSocketPlace> place_;  // null: there is no limit. Not changed after start()
   std::mutex io_mu_;  // guards the four fields below, never held while a callback runs
   IoThread* io_;      // null after finish_release()
   bool draining_ = false;                   // release_io() ran: calls go to late_, behind those the loop still has

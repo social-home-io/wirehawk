@@ -38,6 +38,9 @@ SyncClient(limits=wirehawk.Limits(keepalive=False))  # aiohttp TCPConnector(forc
 wirehawk.post("https://example.com", content=b"x", fresh_connection=True)
 wirehawk.post("https://example.com", fresh_connection="yes")  # type: ignore[arg-type]
 wirehawk.Limits(keepalive="no")  # type: ignore[arg-type]
+wirehawk.Limits(max_websockets=50)
+wirehawk.Limits(max_websockets="50")  # type: ignore[arg-type]
+websocket_limit: type[wirehawk.WebSocketError] = wirehawk.WebSocketLimitError
 SyncClient(timeout=Timeout(total="60"))  # type: ignore[arg-type]
 total_timeout: type[wirehawk.TimeoutException] = wirehawk.TotalTimeout
 client.get("https://example.com", timeout=Timeout(connect=5, total=30))

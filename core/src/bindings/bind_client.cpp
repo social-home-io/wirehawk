@@ -276,6 +276,10 @@ void init_client(nb::module_& m) {
       .def_rw("tries", &wh::DnsOptions::tries)
       .def_rw("rotate", &wh::DnsOptions::rotate);
 
+  nb::class_<wh::WebSocketLimit>(m, "WebSocketLimit")
+      .def(nb::new_([](size_t max) { return std::make_shared<wh::WebSocketLimit>(max); }), nb::arg("max"))
+      .def_prop_ro("open", &wh::WebSocketLimit::open);
+
   nb::class_<wh::PoolOptions>(m, "PoolOptions")
       .def(nb::init<>())
       .def_prop_rw("tls", [](const wh::PoolOptions& o) { return o.tls; },
@@ -295,6 +299,11 @@ void init_client(nb::module_& m) {
                    nb::for_setter(nb::sig("def quic_tls(self, value: TlsContext | None, /) -> None")))
       .def_rw("max_connections", &wh::PoolOptions::max_connections)
       .def_rw("max_connections_per_host", &wh::PoolOptions::max_connections_per_host)
+      .def_prop_rw("websocket_limit", [](const wh::PoolOptions& o) { return o.websocket_limit; },
+                   [](wh::PoolOptions& o, std::shared_ptr<wh::WebSocketLimit> v) { o.websocket_limit = std::move(v); },
+                   nb::for_getter(nb::sig("def websocket_limit(self, /) -> WebSocketLimit | None")),
+                   nb::for_setter(nb::arg("value").none()),
+                   nb::for_setter(nb::sig("def websocket_limit(self, value: WebSocketLimit | None, /) -> None")))
       .def_rw("keepalive_expiry", &wh::PoolOptions::keepalive_expiry)
       .def_rw("force_close", &wh::PoolOptions::force_close)
       .def_rw("http1", &wh::PoolOptions::http1)

@@ -861,7 +861,10 @@ void WebSocketDial::answered(std::shared_ptr<WebSocket> ws, std::shared_ptr<Clie
     if (ws) ws->abort();
     ws = nullptr;
   }
-  if (!e) t_.reset();  // the WebSocket has it
+  if (!e) {
+    t_.reset();  // the WebSocket has it
+    ws->set_place(cur_->req.websocket->place);
+  }
   r.ws = std::move(ws);
   r.response = resp;
   r.extensions = std::move(extensions);

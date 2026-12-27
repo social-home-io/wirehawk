@@ -248,7 +248,11 @@ SPECS: list[ConfigSpec] = [
             "max_response_body": "1.max_body_size",
             "max_decompressed_body": "1.max_decoded_size",
         },
-        python_only={"pool_shards": "number of native pools (PoolGroup)"},
+        python_only={
+            "pool_shards": "number of native pools (PoolGroup)",
+            "max_websockets": "one WebSocketLimit for all native pools of a ConnectionPool "
+            "(tests/test_websocket_limit.py)",
+        },
         convert={"keepalive": lambda v: not v},
     ),
     ConfigSpec(

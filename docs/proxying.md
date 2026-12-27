@@ -226,6 +226,7 @@ longer one of `read` and `write` applies. The server's
 | --- | --- |
 | The upstream can't be reached, breaks the protocol, or `address_filter` refuses it | 502 |
 | A client timeout ran out before the upstream's answer | 504 |
+| A WebSocket, and the client that sends to the upstream has as many open as its [`Limits(max_websockets=)`](client-websocket-limit) allows | 503 |
 | The request body is over `max_body_size` | 413 |
 | The client stopped sending its body | 408 |
 | A `CONNECT` request that opens no WebSocket | 501 |

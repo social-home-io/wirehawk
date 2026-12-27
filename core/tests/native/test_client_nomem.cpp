@@ -180,12 +180,13 @@ void test_each_allocation(uint16_t port, uint16_t tls_port, Case c) {
                            (c.stays ? ", memory stays out" : "") + (c.total ? ", total timeout" : "");
   static const auto h2 = client_tls(), h1 = client_tls({"http/1.1"});
   std::map<std::string, int> seen;
-  std::string lost, stuck, twice, open;
+  std::string lost, stuck, twice, open, taken;
   size_t k = first;
   for (;; ++k) {
     PoolOptions o;
     (c.per_host ? o.max_connections_per_host : o.max_connections) = 1;
     o.force_close = c.one_request;
+    o.websocket_limit = std::make_shared<WebSocketLimit>(1);
     const bool dialling = c.other == Case::Other::cancelled || c.other == Case::Other::cancels;
     if (secure || dialling) o.tls = h2, o.tls_h1 = h1;
     if (c.kind == Kind::tls) o.http2 = false;
@@ -266,6 +267,7 @@ void test_each_allocation(uint16_t port, uint16_t tls_port, Case c) {
       if (pool->connection_count()) open += " " + std::to_string(k);
     }
     if (!c.closes && !send(*pool, to, c)->succeeds()) stuck += " " + std::to_string(k);
+    if (o.websocket_limit->open()) taken += " " + std::to_string(k);
     pool.reset();
     engine.reset();  // nothing calls back any more
     others.push_back(call);
@@ -279,6 +281,8 @@ void test_each_allocation(uint16_t port, uint16_t tls_port, Case c) {
   if (!stuck.empty()) std::fprintf(stderr, "    nothing after it:%s\n", stuck.c_str());
   if (!twice.empty()) std::fprintf(stderr, "    ended twice:%s\n", twice.c_str());
   if (!open.empty()) std::fprintf(stderr, "    connection left open:%s\n", open.c_str());
+  if (!taken.empty()) std::fprintf(stderr, "    place of a WebSocket not given back:%s\n", taken.c_str());
+  CHECK(taken.empty());
   CHECK(open.empty());
   CHECK(lost.empty());
   CHECK(stuck.empty());

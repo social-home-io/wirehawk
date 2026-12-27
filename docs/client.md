@@ -468,8 +468,8 @@ A [WebSocket](websockets.md) counts towards the limits until its handshake is ov
 no longer. A client that opens many at once, for example after a restart of the server,
 sets up at most `max_connections` at a time; the others wait in the same queue as the
 requests. **Open WebSockets don't count**, so they never keep a request waiting, and
-a client can have more of them than `max_connections`. If your application needs a
-limit for those, count them where you open them.
+a client can have more of them than `max_connections`. They have
+[a limit of their own](client-websocket-limit).
 
 If a request or a handshake ends while its connection is still being set up, because you
 cancel it or by a timeout, the connection goes on: the next request for the same server
@@ -482,6 +482,45 @@ With both limits set, a request needs room under both on the same thread. With
 may open two connections, one of them to any given host. So a request can wait
 although the client as a whole is below both limits. `Limits(pool_shards=1)` keeps
 all connections on one thread, where the limits are exact.
+
+(client-websocket-limit)=
+### Limiting open WebSockets
+
+`Limits(max_websockets=50)` limits how many [WebSockets](websockets.md) a client has open
+at once. The default, 0, sets no limit. Set one if users or remote peers decide how many are opened, as in
+a server that opens a WebSocket for each of its visitors:
+
+```python
+import wirehawk
+
+client = wirehawk.AsyncClient(limits=wirehawk.Limits(max_connections=100, max_websockets=50))
+
+
+async def follow(url: str) -> None:
+    try:
+        ws = await client.websocket(url)
+    except wirehawk.WebSocketLimitError:
+        print("too many live views are open, please try again later")
+        return
+    async with ws:
+        async for message in ws:
+            print(message.data)
+```
+
+`SyncClient` works the same, with `with` and `for`.
+
+- At the limit, `websocket()` raises `WebSocketLimitError` **at once**, and nothing is sent. It doesn't wait
+  as a request does at `max_connections`, because an open WebSocket may last for days.
+- A WebSocket counts from the start of its handshake. Its place is free again when the handshake fails or is
+  cancelled, and when the session ends: with the close frame of the other side, a lost connection, an error or
+  `abort()`. So after `close()` you can open the next one right away, although the server may take
+  a moment longer to close the old connection.
+- The limit holds for the whole client: for all its threads, hosts and proxies together. Clients that
+  [share a `ConnectionPool`](shared-connection-pool) share the limit too.
+- It is separate from `max_connections`. During the handshake a WebSocket counts towards both, and may wait for a
+  connection there while it holds its place here.
+- A [`ProxyResponse`](proxying.md) that passes a WebSocket on opens one with its client. At the limit its visitor
+  gets a 503.
 
 ## Timeouts
 
