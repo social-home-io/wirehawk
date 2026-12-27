@@ -73,10 +73,8 @@ void QuicConnBase::handle_error(int rv) {
   if (!terminal_error_) {
     if (rv == NGTCP2_ERR_CRYPTO) {
       std::string msg = "TLS handshake failed";
-      long vr = ssl_ ? SSL_get_verify_result(ssl_) : X509_V_OK;
-      if (vr != X509_V_OK) {
-        msg += ": certificate verify failed: ";
-        msg += X509_verify_cert_error_string(vr);
+      if (const std::string cert = ssl_ ? TlsContext::verify_failure(ssl_) : std::string(); !cert.empty()) {
+        msg += ": " + cert;
       } else if (uint8_t alert = ngtcp2_conn_get_tls_alert2(conn_)) {
         msg += ": alert ";
         msg += SSL_alert_desc_string_long(alert);

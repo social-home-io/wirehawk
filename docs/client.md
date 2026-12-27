@@ -613,6 +613,15 @@ A CA, certificate or key file that can't be used raises `TLSError` on the first
 request. So does any path in `TLSConfig` that contains a NUL byte, in a server
 when it starts, even if the setting isn't used otherwise.
 
+A TLS handshake that fails raises `TLSError` too, and the message gives the cause.
+It says `certificate verify failed: <reason>` only if verification is on and the
+server's certificate did not pass, for example because it is self-signed or for
+another name. For anything else, such as a connection reset or an alert from the
+server, it names that instead, whatever `verify=` is. This is the same with both
+clients. Over HTTP/3, too, only a certificate that did not pass is reported as one,
+but a server that refuses the handshake closes the QUIC connection, which raises
+`ProtocolError` with its reason.
+
 (tls-key-log)=
 ### TLS key log
 

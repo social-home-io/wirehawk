@@ -83,6 +83,9 @@ class TlsContext : public std::enable_shared_from_this<TlsContext> {
 
   static TlsInfo info(SSL* ssl);
   static std::string last_error_string();
+  // After a failed handshake: "certificate verify failed: <reason>" if the peer's
+  // certificate was the cause, else empty.
+  static std::string verify_failure(const SSL* ssl);
 
  private:
   TlsContext() = default;

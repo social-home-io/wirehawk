@@ -333,6 +333,18 @@ std::string TlsContext::last_error_string() {
   return out;
 }
 
+std::string TlsContext::verify_failure(const SSL* ssl) {
+  // Not from the error of the handshake: that is the first one in the queue, for a bad
+  // signature in the chain the one of ECDSA or RSA, and not SSL_R_CERTIFICATE_VERIFY_FAILED.
+  // With SSL_VERIFY_NONE there is a result too, but it does not end the handshake. With
+  // verification on, a bad one always does.
+  if (SSL_get_verify_mode(ssl) == SSL_VERIFY_NONE) return {};
+  const long result = SSL_get_verify_result(ssl);
+  // X509_V_ERR_INVALID_CALL: its value until a certificate was verified.
+  if (result == X509_V_OK || result == X509_V_ERR_INVALID_CALL) return {};
+  return std::string("certificate verify failed: ") + X509_verify_cert_error_string(result);
+}
+
 std::shared_ptr<TlsContext> TlsContext::create(const TlsOptions& o, Error& err) {
   ERR_clear_error();
   // First, and also for options this context does not use: no file is opened before.
