@@ -869,6 +869,8 @@ void Pool::on_connected(const std::string& key, const std::string& dial_pin, uin
   dispatch(h);
   // Its request is gone: a connection kept for later would not be fresh.
   if (c->single_use && c->dispatched == 0) c->close();
+  // Still idle, its request ended meanwhile: an origin waiting for a slot can evict it.
+  if (c->active() == 0) wake_starved();
   if (!reaper_armed_ && opts_.keepalive_expiry > 0) reap_idle();
 }
 

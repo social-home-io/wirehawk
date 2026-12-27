@@ -277,6 +277,51 @@ async def test_idle_connection_of_another_origin_makes_room(serve, kind: str) ->
     assert results[1][1] < 3.0, results
 
 
+@pytest.mark.parametrize("http2", [False, True], ids=["h1", "h2"])
+@pytest.mark.parametrize("one_shard", [True, False], ids=["one-shard", "shards"])
+async def test_connection_nobody_waits_for_any_more_makes_room(
+    serve, pki, kind: str, one_shard: bool, http2: bool
+) -> None:
+    """Its request ended while it was being set up: once established it is idle, like any other."""
+    app = Application()
+
+    @app.get("/")
+    async def index(request: AsyncRequest) -> WebResponse:
+        return WebResponse(text="ok")
+
+    async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        while data := await reader.read(65536):
+            writer.write(data)
+        writer.close()
+
+    dialling, answer = asyncio.Event(), asyncio.Event()
+
+    async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        dialling.set()
+        await answer.wait()  # holds the TLS handshake back
+        up_reader, up_writer = await asyncio.open_connection("127.0.0.1", int(tls.url().rsplit(":", 1)[1]))
+        await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer), return_exceptions=True)
+
+    shards = 1 if one_shard else 2
+    with serve(app, tls=pki.server_tls()) as tls, serve(app) as other:
+        front = await asyncio.start_server(relay, "127.0.0.1", 0)
+        limits = Limits(max_connections=shards, pool_shards=shards)
+        config = {"tls": pki.client_tls(), "http2": http2, "io_threads": shards, "limits": limits}
+        async with front, driver(kind, one_shard=one_shard, **config, timeout=Timeout(pool=5)) as d:
+            url = f"https://localhost:{front.sockets[0].getsockname()[1]}/"
+            gone = [d.start(url, timeout=Timeout(total=0.5)) for _ in range(shards)]
+            await asyncio.wait_for(dialling.wait(), 5)
+            for call in gone:
+                with pytest.raises(TotalTimeout):
+                    await call
+            waits = [d.start(other.url()) for _ in range(shards)]
+            await asyncio.sleep(0.1)
+            assert not any(call.done() for call in waits)
+            answer.set()
+            for call in waits:
+                assert (await asyncio.wait_for(call, 3)).text == "ok"
+
+
 async def test_origin_with_a_backlog_does_not_starve_another(serve, kind: str) -> None:
     """max_connections=2, origin A keeps a backlog on both connections; a request
     for origin B queued meanwhile gets a connection before A's requests queued
