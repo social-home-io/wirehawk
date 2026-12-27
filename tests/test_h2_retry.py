@@ -212,6 +212,7 @@ class _Scripted:
         self.paths: list[list[str]] = []  # requests of each connection, in the order the connections opened
         self.conns: list[tuple[h2_connection.H2Connection, asyncio.StreamWriter]] = []
         self.streams: list[tuple[int, int]] = []  # not answered yet: connection, stream
+        self.acks: list[int] = []  # SETTINGS of each connection that the client has taken in
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         conn = h2_connection.H2Connection(h2_config.H2Configuration(client_side=False))
@@ -219,16 +220,24 @@ class _Scripted:
         index = len(self.conns)
         self.conns.append((conn, writer))
         self.paths.append([])
+        self.acks.append(0)
         try:
             while data := await reader.read(65536):
                 for ev in conn.receive_data(data):
                     if isinstance(ev, h2_events.RequestReceived):
                         self.streams.append((index, ev.stream_id))
                         self.paths[index].append(dict(ev.headers)[b":path"].decode())
+                    elif isinstance(ev, h2_events.SettingsAcknowledged):
+                        self.acks[index] += 1
         except ConnectionError:
             pass
         finally:
             writer.close()
+
+    async def settled(self, index: int, limit: int) -> None:
+        """settle(), and the client knows."""
+        self.settle(index, limit)
+        await self.until(lambda: self.acks[index] == 2)  # of initiate_connection() and update_settings()
 
     def settle(self, index: int, limit: int) -> None:
         """The first SETTINGS of the connection."""
@@ -289,8 +298,7 @@ async def test_a_higher_limit_lets_waiting_requests_go(form: str) -> None:
     async with _scripted_server() as (seen, url), _getter(form, 3) as get:
         requests = [asyncio.create_task(get(f"{url}/first"))]
         await seen.until(lambda: seen.paths == [["/first"]])
-        seen.settle(0, 1)
-        await asyncio.sleep(0.05)
+        await seen.settled(0, 1)
         requests.append(asyncio.create_task(get(f"{url}/second")))  # no room on the first; this one says nothing yet
         await seen.until(lambda: seen.paths == [["/first"], ["/second"]])
         requests.append(asyncio.create_task(get(f"{url}/own", fresh_connection=True)))
@@ -312,8 +320,7 @@ async def test_a_limit_of_none_is_not_for_new_connections(form: str) -> None:
     async with _scripted_server() as (seen, url), _getter(form, 2) as get:
         first = asyncio.create_task(get(f"{url}/first"))
         await seen.until(lambda: seen.paths == [["/first"]])
-        seen.settle(0, 0)
-        await asyncio.sleep(0.05)
+        await seen.settled(0, 0)
         second = asyncio.create_task(get(f"{url}/second"))
         await seen.until(lambda: seen.paths == [["/first"], ["/second"]])
         seen.settle(1, 50)
