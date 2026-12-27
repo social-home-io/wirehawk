@@ -25,6 +25,9 @@ class ConnOwner {
   // since, or the server changed how many it takes. `fewer`: only that number
   // went down, so nothing that waits can go on.
   virtual void conn_changed(ClientConn* /*c*/, bool /*fewer*/) {}
+  // HTTP/2: the server says how many requests this connection takes at once. Comes before conn_available() or
+  // conn_changed() for it.
+  virtual void conn_limit(ClientConn* /*c*/, size_t /*requests*/) noexcept {}
   // The connection is gone (closed, GOAWAY drained, error).
   virtual void conn_closed(ClientConn* c) = 0;
   // Alt-Svc advertisement seen on a response (for HTTP/3 discovery).
@@ -82,6 +85,8 @@ class ClientConn : public std::enable_shared_from_this<ClientConn> {
   // peer is among its vetted addresses (Origin::allows_peer).
   std::string peer;
   Clock::time_point idle_since = Clock::now();
+  // capacity() at most, until the server has said its own limit: what it said on another connection.
+  size_t expected_capacity = SIZE_MAX;
   uint64_t dispatched = 0;  // requests the pool handed to this connection (I/O thread)
   // Dialled for a ClientRequest::fresh_connection: carries such a request, and only one.
   bool single_use = false;
