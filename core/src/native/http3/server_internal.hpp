@@ -168,6 +168,7 @@ class H3ServerConn final : public QuicConnBase,
 
   void graceful_shutdown() override;
   void force_close() override;
+  void end_untold();
   std::weak_ptr<Engine> core_engine() const { return core_->engine; }
   const std::shared_ptr<FileWorkers>& file_workers() const noexcept { return core_->file_workers; }
 

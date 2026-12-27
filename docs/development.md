@@ -225,6 +225,12 @@ see to it:
   cleartext HTTP/2 enabled, `start()` handles the first request of a
   plaintext connection, which arrives with the bytes that were read to tell
   the two protocols apart.
+- A write on a socket with TLS that takes several sends goes on from the
+  callback of each send. Without memory there it ends in its own callback,
+  with `no_memory`, and no further write is sent: whoever waits for the write
+  has only that callback. `write()` itself has its caller to tell and throws;
+  only when it is the buffer of the records that it does not get, it ends in
+  its callback with an error as well.
 - The read callbacks of `H1ServerConn` and `H2ServerSession` catch what the
   work in them throws, and so does the write callback of `H1ServerConn`,
   which does not read while a handler streams its answer.
@@ -246,6 +252,11 @@ see to it:
   read of the HTTP/1 connection pending, which brings the session's first
   bytes. Without memory to hand them over, the session gets a failed read
   instead and ends.
+
+- A close by force (the deadline of a drain, a loop that is left) runs in a
+  task of the connection's thread. Without memory for what it tells, an
+  HTTP/1.x or HTTP/2 connection is given up, and an HTTP/3 connection ends
+  untold, so that its listener can close.
 
 `give_up()` of the connection or session closes it whatever state it is in.
 An HTTP connection is closed as one that broke
@@ -273,10 +284,13 @@ alone, such as the callback of `accept_websocket()` during the handshake's
 write, is not told.
 
 `tests/native/test_connection_nomem.cpp` makes every allocation of a request,
-of a WebSocket handshake and of a WebSocket message fail in turn, and those of
+of an answer of 1 MiB, of an upload, of a WebSocket handshake and of a
+WebSocket message fail in turn, and those of
 a completion that waits for the peer, also with every later allocation
 failing. It covers a peer that goes while the application holds the session,
-and one that loses the connection from inside `output()`.
+and one that loses the connection from inside `output()`, and the forced
+close of a connection with a request open. `tests/native/test_h3_accept_memory.cpp`
+has the forced close of an HTTP/3 connection.
 `tests/native/test_ws_keepalive.cpp` does the same for the frames and
 fragments of a message.
 
@@ -385,6 +399,25 @@ for code on the server side:
 
 `core/tests/native/test_memory_stream.cpp` covers these; the `sanitizers` job runs it
 under ASan and UBSan.
+
+### Input that waits for a connection without a socket
+
+`MemoryTransport` keeps what was fed and not read yet in blocks of 64 KiB at most
+(`MemoryTransport::Backlog`), plaintext and TLS records alike, so that a step never
+handles all of it again: the application may let it grow to hundreds of MiB, as the
+SniTun connector does for a tunnel on protocol version 0. A block is freed when it was
+read.
+
+Do not let the TLS engine's memory BIO hold it. A write to a memory BIO moves all the
+BIO holds to its front (`mem_buf_sync()`), onto itself if nothing was read since.
+That costs nothing only where `memmove()` returns for equal pointers: glibc's does on
+x86-64, musl's does not there, and a feed then takes as long as the backlog is large.
+After a read the move is real on every platform. The BIO also grows by a third at a
+time, copying and wiping all it holds, and never gives its room back. So
+`MemoryTransport::feed()` writes to the BIO only when it is empty and nothing waits
+behind it, which is the connection that keeps up, and `tls_refill()` hands it one block
+each time the engine asks for more. The test "a backlog is not copied" in
+`test_memory_stream.cpp` fails if a buffer of the TLS library holds more than that.
 
 ### Directories of static files
 

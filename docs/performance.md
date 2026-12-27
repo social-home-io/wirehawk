@@ -193,7 +193,7 @@ requests per second. On the development machine (Linux, 16 cores, CPython
   with no tunnel (three quarters with a new connection per request). That is
   the reference server's limit on one core, not the client's. With a single
   caller, where the reference server is not the limit, and for 8 MiB
-  responses the plugin was 10 to 27 % faster than `snitun_forward`.
+  responses the plugin was about 10 to 27 % faster than `snitun_forward`.
 
 (route-lookups)=
 ## Route lookups

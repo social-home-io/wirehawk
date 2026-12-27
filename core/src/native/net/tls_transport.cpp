@@ -312,13 +312,14 @@ asio::error_code TlsTransport::encrypt(Write& w, size_t& taken) {
   return {};
 }
 
-void TlsTransport::write_on(std::shared_ptr<Write> w, bool first) {
+// True: the write goes on with the socket, and `w` hears of it there.
+bool TlsTransport::write_step(const std::shared_ptr<Write>& w, asio::error_code& ec) {
   if (auto s = sending_.lock()) {
-    s->after.push_back([this, w = std::move(w)]() mutable { write_on(std::move(w), false); });
-    return;
+    s->after.push_back([this, w]() mutable { write_on(std::move(w), false); });
+    return true;
   }
   size_t taken = 0;
-  asio::error_code ec = broken_;
+  ec = broken_;
   if (!ec && w->left) {
     ec = encrypt(*w, taken);
     if (ec && taken) {  // some records are lost: none may follow
@@ -326,15 +327,30 @@ void TlsTransport::write_on(std::shared_ptr<Write> w, bool first) {
       out_ = {};
     }
   }
-  if (!ec && taken) {
-    auto progress = w->progress;  // read before `w` is moved
-    return send(std::move(progress), taken, [this, w = std::move(w), taken](const asio::error_code& e) mutable {
-      if (e) return w->cb(e, w->written);
-      w->written += taken;
-      if (!w->left) return w->cb({}, w->written);
-      if (w->progress) w->progress->fn();
-      write_on(std::move(w), false);
-    });
+  if (ec || !taken) return false;
+  send(w->progress, taken, [this, w, taken](const asio::error_code& e) mutable {
+    if (e) return w->cb(e, w->written);
+    w->written += taken;
+    if (!w->left) return w->cb({}, w->written);
+    if (w->progress) w->progress->fn();
+    write_on(std::move(w), false);
+  });
+  return true;
+}
+
+void TlsTransport::write_on(std::shared_ptr<Write> w, bool first) {
+  asio::error_code ec;
+  try {
+    if (write_step(w, ec)) return;
+  } catch (const std::bad_alloc&) {
+    // No memory to wait for the socket or to send. The records that were made are lost, so none
+    // may follow. write() tells its caller. A write that goes on does so from a callback of the
+    // loop, where the exception would reach nobody: its own callback is all that its owner waits
+    // for, so that is where it ends.
+    ec = asio::error::no_memory;
+    broken_ = ec;
+    out_ = {};
+    if (first) throw;
   }
   auto end = [w = std::move(w), ec] { w->cb(ec, w->written); };
   if (first)

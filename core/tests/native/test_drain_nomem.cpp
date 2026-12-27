@@ -498,12 +498,16 @@ bool h3_stop_round(size_t n, Fail how, const std::shared_ptr<TlsContext>& quic) 
   t_failed = 0;
   server->stop(1.0, std::move(second));
   CHECK(soon([&] { return w.calls[1].load() == 1; }));
-  CHECK_EQ(w.calls[0].load(), threw ? 0 : 1);
+  // Nothing holds this stop back: the first can be complete before the second begins, which then
+  // reports at once, also while the thread that completed the first is still about to report it.
+  if (!threw) CHECK(soon([&] { return w.calls[0].load() == 1; }));
   for (const uint16_t port : ports) {
     CHECK(!listens(port));
     CHECK(!udp_bound(port));
   }
   engine->stop();
+  CHECK_EQ(w.calls[0].load(), threw ? 0 : 1);
+  CHECK_EQ(w.calls[1].load(), 1);
   return hit;
 }
 

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstring>
+#include <new>
 
 namespace wh {
 
@@ -18,9 +19,96 @@ constexpr size_t kTlsRecord = 16384;
 constexpr size_t kTlsRecordOverhead = 256;
 }
 
+MemoryTransport::Backlog::Block* MemoryTransport::Backlog::get(size_t room) noexcept {
+  void* p = nullptr;
+  if (wipe_) {
+    p = OPENSSL_malloc(sizeof(Block) + room);
+  } else {
+    try {
+      p = ::operator new(sizeof(Block) + room);
+    } catch (const std::bad_alloc&) {
+    }
+  }
+  if (!p) return nullptr;
+  return new (p) Block{nullptr, static_cast<char*>(p) + sizeof(Block), room, 0, 0};
+}
+
+void MemoryTransport::Backlog::put(Block* b) noexcept {
+  if (b == &first_) {
+    if (wipe_) OPENSSL_cleanse(first_bytes_, b->end);
+    return;
+  }
+  if (wipe_)
+    OPENSSL_free(b);  // wipes it
+  else
+    ::operator delete(b);
+}
+
+bool MemoryTransport::Backlog::append(std::string_view data) noexcept {
+  if (!tail_ && !data.empty()) {
+    first_ = Block{nullptr, first_bytes_, kInline, 0, 0};
+    head_ = tail_ = &first_;
+  }
+  const size_t fits = tail_ ? std::min(data.size(), tail_->room - tail_->end) : 0;
+  // The blocks for the rest first: with all of them there, nothing can fail. Small input gets a
+  // small block, and each one twice the room of the one before, up to kBlock.
+  Block* first = nullptr;
+  Block* last = nullptr;
+  size_t room = tail_ ? tail_->room : 0;
+  for (size_t left = data.size() - fits; left;) {
+    room = std::min(kBlock - sizeof(Block), std::max({left, 2 * room, size_t{256}}));
+    Block* b = get(room);
+    if (!b) {
+      while (first) put(std::exchange(first, first->next));
+      return false;
+    }
+    (last ? last->next : first) = b;
+    last = b;
+    left -= std::min(left, room);
+  }
+  if (fits) {
+    std::memcpy(tail_->bytes + tail_->end, data.data(), fits);
+    tail_->end += fits;
+  }
+  size_t done = fits;
+  for (Block* b = first; b; b = b->next) {
+    b->end = std::min(data.size() - done, b->room);
+    std::memcpy(b->bytes, data.data() + done, b->end);
+    done += b->end;
+  }
+  if (first) {
+    (tail_ ? tail_->next : head_) = first;
+    tail_ = last;
+  }
+  size_ += data.size();
+  return true;
+}
+
+std::string_view MemoryTransport::Backlog::front() const noexcept {
+  return head_ ? std::string_view(head_->bytes + head_->begin, head_->end - head_->begin) : std::string_view();
+}
+
+void MemoryTransport::Backlog::consume(size_t n) noexcept {
+  head_->begin += n;
+  size_ -= n;
+  if (head_->begin < head_->end) return;
+  if (head_ == tail_) {  // the last one is kept, for the next input
+    if (wipe_) OPENSSL_cleanse(head_->bytes, head_->end);
+    head_->begin = head_->end = 0;
+    return;
+  }
+  put(std::exchange(head_, head_->next));
+}
+
+void MemoryTransport::Backlog::clear() noexcept {
+  while (head_) put(std::exchange(head_, head_->next));
+  tail_ = nullptr;
+  size_ = 0;
+}
+
 MemoryTransport::MemoryTransport(IoThread& io, const tcp::endpoint& peer, std::shared_ptr<TlsContext> tls,
                                  std::unique_ptr<Peer> app)
-    : Transport(io, peer), app_(std::move(app)), none_(io.context()), tls_(std::move(tls)) {
+    : Transport(io, peer), app_(std::move(app)), none_(io.context()), tls_(std::move(tls)), rx_(tls_ != nullptr) {
   memory_ = true;
   app_->attached(*this);
   if (!tls_) return;
@@ -124,8 +212,7 @@ void MemoryTransport::give_up() {
 }
 
 size_t MemoryTransport::buffered() const {
-  if (ssl_) return rbio_ ? BIO_ctrl_pending(rbio_) : 0;
-  return rx_.size() - rpos_;
+  return rx_.size() + (rbio_ ? BIO_ctrl_pending(rbio_) : 0);
 }
 
 void MemoryTransport::emit(std::string_view data) {
@@ -181,39 +268,56 @@ size_t MemoryTransport::take_input(asio::mutable_buffer buf, asio::error_code& e
     return 0;
   }
   if (!ssl_) {
-    const size_t n = std::min(buf.size(), rx_.size() - rpos_);
-    if (n) {
-      std::memcpy(buf.data(), rx_.data() + rpos_, n);
-      rpos_ += n;
-      if (rpos_ == rx_.size()) {
-        rx_.clear();
-        rpos_ = 0;
-      }
-    } else if (eof_) {
-      ec = asio::error::eof;
+    size_t n = 0;
+    while (n < buf.size() && !rx_.empty()) {
+      const std::string_view part = rx_.front();
+      const size_t take = std::min(part.size(), buf.size() - n);
+      std::memcpy(static_cast<char*>(buf.data()) + n, part.data(), take);
+      rx_.consume(take);
+      n += take;
     }
+    if (!n && eof_) ec = asio::error::eof;
     return n;
   }
   if (tls_eof_) {
     ec = asio::error::eof;
     return 0;
   }
-  ERR_clear_error();
-  const int r = SSL_read(ssl_, buf.data(), static_cast<int>(std::min<size_t>(buf.size(), INT_MAX)));
-  if (r <= 0) {  // asked before output(), whose user may use this thread's error queue
+  int r;
+  for (;;) {
+    ERR_clear_error();
+    r = SSL_read(ssl_, buf.data(), static_cast<int>(std::min<size_t>(buf.size(), INT_MAX)));
+    if (r > 0) break;
+    // Asked before output(), whose user may use this thread's error queue.
     const int err = SSL_get_error(ssl_, r);
+    if (err == SSL_ERROR_WANT_READ && tls_refill(ec)) continue;
+    if (ec) break;  // no memory to go on with what waits
     if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
       if (eof_) ec = asio::error::eof;  // the peer went without close_notify
     } else {
       ec = tls_error(r);
       if (ec == asio::error::eof) tls_eof_ = true;
     }
+    break;
   }
   // An alert, or what the engine did not keep for its next write. It never
   // grows with the input while the peer takes no output: the engine has one
   // answer to a KeyUpdate waiting at most, and an alert ends the connection.
   if (tls_pending()) flush_tls();
   return r > 0 ? static_cast<size_t>(r) : 0;
+}
+
+bool MemoryTransport::tls_refill(asio::error_code& ec) {
+  if (!rbio_ || rx_.empty()) return false;
+  // One block. The engine asks for more when it has taken all it was given: its buffer is empty,
+  // so nothing in it is moved, and it does not grow beyond a block.
+  const std::string_view part = rx_.front();
+  if (BIO_write(rbio_, part.data(), static_cast<int>(part.size())) <= 0) {
+    ec = asio::error::no_memory;
+    return false;
+  }
+  rx_.consume(part.size());
+  return true;
 }
 
 void MemoryTransport::input_taken() {
@@ -269,16 +373,24 @@ void MemoryTransport::feed(std::string_view data) {
   if (!open_ || eof_ || data.empty()) return;
   auto keep = shared_from_this();
   if (ssl_) {
-    // A memory BIO takes all of it or fails, for want of memory; a call takes
-    // INT_MAX bytes at most.
+    // All of it or nothing, for want of memory; a call takes INT_MAX bytes at most.
     // Never a part of it: the stream would go on with a hole.
-    if (data.size() > INT_MAX || BIO_write(rbio_, data.data(), static_cast<int>(data.size())) <= 0) return abort();
+    if (data.size() > INT_MAX) return abort();
+    // To the engine when it has read all it was given, which is the connection that keeps up.
+    // Whatever comes while its buffer holds something waits in blocks: a write to a memory BIO
+    // moves all the BIO holds (onto itself if nothing was read since; only some C libraries see
+    // that there is nothing to do), and the BIO grows by copying all of it. With a backlog either
+    // is a pause of this thread that grows with the backlog, for every feed.
+    if (rx_.empty() && data.size() <= kTlsAhead && !BIO_ctrl_pending(rbio_)) {
+      if (BIO_write(rbio_, data.data(), static_cast<int>(data.size())) <= 0) return abort();
+    } else if (!rx_.append(data)) {
+      return abort();
+    }
   } else if (rcb_ && rx_.empty() && !in_output_) {
     // Straight to the read that waits; the rest, if any, is kept.
     const size_t n = std::min(data.size(), rbuf_.size());
+    if (!rx_.append(data.substr(n))) throw std::bad_alloc();
     std::memcpy(rbuf_.data(), data.data(), n);
-    rx_.assign(data.substr(n));
-    rpos_ = 0;
     auto cb = std::move(rcb_);
     rcb_ = nullptr;
     if (!in_paused_ && rx_.size() > kInputHigh) {
@@ -287,12 +399,8 @@ void MemoryTransport::feed(std::string_view data) {
     }
     cb({}, n);
     return;
-  } else {
-    if (rpos_ && rpos_ == rx_.size()) {
-      rx_.clear();
-      rpos_ = 0;
-    }
-    rx_.append(data);
+  } else if (!rx_.append(data)) {
+    throw std::bad_alloc();
   }
   on_input();
   if (open_ && !lost_ && !in_paused_ && buffered() > kInputHigh) {
@@ -326,12 +434,11 @@ void MemoryTransport::peer_reset() {
   if (reset_by_peer_) return;
   auto keep = shared_from_this();
   reset_by_peer_ = lost_ = eof_ = told_ = true;
-  // The memory first, and without a step that could fail. The string's room goes with it, and so
-  // does the BIO: BIO_reset() would keep what it has allocated. Nothing reads from the engine after
+  // The memory first, and without a step that could fail. Every block goes, and so does the BIO:
+  // BIO_reset() would keep what it has allocated. Nothing reads from the engine after
   // this (take_input()), and it writes nothing once the connection is lost. What it sent and the
   // peer has not taken is left to flush_tls(), which may be handing a part of it over right now.
-  std::string().swap(rx_);
-  rpos_ = 0;
+  rx_.clear();
   if (ssl_) {
     SSL_set0_rbio(ssl_, nullptr);
     rbio_ = nullptr;
@@ -392,14 +499,18 @@ void MemoryTransport::flush_tls(bool closing) {
 }
 
 void MemoryTransport::advance_handshake() {
-  ERR_clear_error();
-  const int r = SSL_do_handshake(ssl_);
   asio::error_code ec;
   bool more = false;
-  if (r != 1) {
+  for (;;) {
+    ERR_clear_error();
+    const int r = SSL_do_handshake(ssl_);
+    if (r == 1) break;
     const int err = SSL_get_error(ssl_, r);  // before output(), as in take_input()
+    if (err == SSL_ERROR_WANT_READ && tls_refill(ec)) continue;
+    if (ec) break;
     more = err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE;
     if (!more) ec = tls_error(r);
+    break;
   }
   const bool ended = eof_;  // as it was for SSL_do_handshake(): what comes inside output() has its own turn
   if (tls_pending()) flush_tls();
@@ -500,8 +611,10 @@ void MemoryTransport::drain_output() {
     const int r = SSL_write(ssl_, p, static_cast<int>(n));
     if (r <= 0) {
       const int err = SSL_get_error(ssl_, r);
-      const bool more = err == SSL_ERROR_WANT_READ;
-      const asio::error_code ec = more ? asio::error_code() : tls_error(r);
+      asio::error_code ec;
+      if (err == SSL_ERROR_WANT_READ && tls_refill(ec)) continue;
+      const bool more = err == SSL_ERROR_WANT_READ && !ec;
+      if (!more && !ec) ec = tls_error(r);
       if (tls_pending()) flush_tls();
       if (more) {  // a renegotiation: goes on with the next input
         write_wants_input_ = true;

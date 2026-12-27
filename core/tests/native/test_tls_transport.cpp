@@ -5,6 +5,7 @@
 
 #include <thread>
 
+#include "test_alloc_fail.hpp"
 #include "test_h2_common.hpp"
 
 using namespace wh;
@@ -61,6 +62,11 @@ struct Pair {
   bool reading = true;           // the peer takes what arrives
   bool peer_eof = false;
   Result shaken;
+  // The loop's work without memory: its `fail_in`-th allocation from here on fails, and not the
+  // test's own. `escaped`: a handler let the exception out, to the loop.
+  size_t fail_in = 0;
+  bool failed = false, escaped = false;
+  size_t loop_allocations = 0;  // made by the loop's work so far
 
   explicit Pair(bool server = true, int version = TLS1_3_VERSION) {
     tcp::acceptor acceptor(peer_ctx, tcp::endpoint(asio::ip::address_v4::loopback(), 0));
@@ -124,7 +130,15 @@ struct Pair {
     (void)BIO_reset(out);
   }
   void turn() {
-    io->context().poll();
+    t_fail_in = fail_in;
+    const size_t before = t_allocations;
+    try {
+      io->context().poll();
+    } catch (const std::bad_alloc&) {
+      escaped = true;
+    }
+    loop_allocations += t_allocations - before;
+    if (fail_in && !(fail_in = std::exchange(t_fail_in, 0))) failed = true;
     io->context().restart();
     if (reading) {
       char buf[32768];
@@ -536,9 +550,95 @@ void test_the_loop_ends_with_operations_waiting() {
   c.io = std::make_unique<IoThread>();
 }
 
+// A write of several sends goes on from the callback of each of them, on the loop. Without memory
+// there the write ends, with an error and in its callback: whoever waits for it has nothing else.
+void test_a_write_goes_on_without_memory(bool server) {
+  const std::string data = pattern(1 << 20);
+  {  // What going on costs: two allocations for each send but the first, which write() makes.
+    Pair c(server);
+    Result w;
+    c.t->write({asio::buffer(data)}, w.cb());
+    const size_t before = c.loop_allocations;
+    CHECK(c.wait([&] { return w.calls == 1; }));
+    const size_t sends = (data.size() + 65535) / 65536;
+    std::fprintf(stderr, "a write of 1 MiB, %s: %zu allocations on the loop for %zu sends\n", server ? "server" : "client",
+                 c.loop_allocations - before, sends);
+    CHECK(c.loop_allocations - before <= 2 * (sends - 1));
+  }
+  int told = 0, whole = 0;
+  size_t n = 1;
+  for (; n < 200; ++n) {
+    Pair c(server);
+    Result w;
+    c.t->write({asio::buffer(data)}, w.cb());
+    c.fail_in = n;
+    CHECK(c.wait([&] { return w.calls != 0; }, 3000));
+    CHECK(!c.escaped);
+    CHECK_EQ(w.calls, 1);
+    if (w.ec) {
+      ++told;
+      CHECK(c.failed);
+      // Nothing follows what was lost: the next write fails as well, and says so.
+      c.fail_in = 0;
+      Result next;
+      c.t->write({asio::buffer(data, 10)}, next.cb());
+      CHECK(c.wait([&] { return next.calls == 1; }, 3000));
+      CHECK(next.ec);
+    } else {
+      ++whole;
+      CHECK_EQ(w.n, data.size());
+      CHECK(c.wait([&] { return c.plain.size() >= data.size(); }, 3000));
+      CHECK(c.plain == data);
+    }
+    if (!c.failed || w.calls != 1) break;  // the whole write made fewer allocations than n
+  }
+  // write() itself has its caller to tell: it throws, and its callback is dropped. Only the buffer
+  // of the records is asked for without an exception (which the harness reaches in a build without
+  // a sanitizer): the write then ends in its callback with an error. Either way, but one of them,
+  // and once; and nothing follows.
+  int threw = 0, broke = 0;
+  for (size_t k = 1; k < 50; ++k) {
+    Pair c(server);
+    Result w, next;
+    bool thrown = false;
+    t_fail_in = k;
+    try {
+      c.t->write({asio::buffer(data)}, w.cb());
+    } catch (const std::bad_alloc&) {
+      thrown = true;
+    }
+    const bool hit = std::exchange(t_fail_in, 0) == 0;
+    CHECK(hit || !thrown);
+    if (!hit) break;
+    ++threw;
+    if (!thrown) CHECK(c.wait([&] { return w.calls != 0; }, 3000));
+    c.settle(20);
+    CHECK_EQ(w.calls, thrown ? 0 : 1);
+    CHECK(thrown || w.ec);
+    c.t->write({asio::buffer(data, 10)}, next.cb());
+    CHECK(c.wait([&] { return next.calls == 1; }, 3000));
+    // Records that were made are lost with it, and no write may follow them. Before the first
+    // record nothing is: the next write is whole then, and nothing of the failed one is in it.
+    if (next.ec) {
+      ++broke;
+    } else {
+      CHECK(c.wait([&] { return c.plain.size() >= 10; }, 3000));
+      CHECK(c.plain == data.substr(0, 10));
+    }
+  }
+  CHECK(threw >= 3);
+  CHECK(broke >= 1);
+  std::fprintf(stderr, "a write of 1 MiB, %s: %d allocations failed in turn; %d writes ended with an error, %d were whole\n",
+               server ? "server" : "client", static_cast<int>(n) - 1, told, whole - 1);
+  CHECK(n < 200);
+  CHECK(told >= 3);
+}
+
 }  // namespace
 
 int main() {
+  test_a_write_goes_on_without_memory(true);
+  test_a_write_goes_on_without_memory(false);
   for (bool server : {true, false})
     for (int version : {TLS1_2_VERSION, TLS1_3_VERSION}) test_records_are_full(server, version);
   test_reads_join_records();
