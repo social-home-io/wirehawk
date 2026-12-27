@@ -14,7 +14,6 @@ import threading
 from collections.abc import Iterator
 
 import pytest
-
 from wirehawk import AsyncClient, SyncClient, WirehawkError
 from wirehawk.client import Client
 
