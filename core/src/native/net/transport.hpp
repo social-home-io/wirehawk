@@ -62,6 +62,16 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   // socket open (the caller may still half-close and read it); `done` runs
   // once it was written or failed. Plain TCP: `done` runs at once.
   virtual void send_close_notify(std::function<void()> done) { done(); }
+  // TLS: hands the sending side to the kernel (see kernel_tls.hpp), for good.
+  // Then what goes to socket() directly, with sendfile(), is encrypted as
+  // well. False: it didn't, and nothing has changed. Not while a write is in
+  // progress.
+  virtual bool start_kernel_tls() { return false; }
+  // Whether that has happened.
+  virtual bool kernel_tls() const noexcept { return false; }
+  // Kernel TLS: sendfile() goes on without an error when the connection has
+  // ended. So whoever uses it asks here from time to time. (write() does.)
+  virtual asio::error_code kernel_tls_error() { return {}; }
   // A write failed, but what the peer sent before may still be read. Ends our
   // side of the connection, so that a peer that is still there closes it too.
   void stop_sending() {
@@ -242,6 +252,9 @@ class TlsTransport final : public Transport {
   }
   void shutdown(std::function<void()> done) override;
   void send_close_notify(std::function<void()> done) override;
+  bool start_kernel_tls() override;
+  bool kernel_tls() const noexcept override { return kernel_; }
+  asio::error_code kernel_tls_error() override;
   tcp::socket& socket() override { return sock_; }
   SSL* ssl() override { return ssl_; }
   bool is_open() override { return sock_.is_open(); }
@@ -272,6 +285,10 @@ class TlsTransport final : public Transport {
   void send_some(std::shared_ptr<Sending> s);
   // `done` once nothing waits for the socket any more; at once if so already.
   void flushed(Done done);
+  // The same with kernel TLS, for a close_notify. Never calls `done` from inside.
+  void send_notify(Done done);
+  // Kernel TLS: nothing more is sent, by nobody. Tells the peer why, if there is room in the socket.
+  void stop_kernel_tls(const asio::error_code& why);
   // One read of the socket into `in_`, which the engine has emptied.
   void more_input(Done done);
   asio::error_code error_of(int result);
@@ -288,6 +305,12 @@ class TlsTransport final : public Transport {
   // Owned by the socket's operation, which a stopped loop destroys.
   std::weak_ptr<Sending> sending_;
   std::weak_ptr<Reading> reading_;
+  // Kernel TLS: the engine only reads. It believes that it has sent its
+  // close_notify, so it makes no alerts. The one record that it still can
+  // make, the answer to a KeyUpdate, is dropped and ends the connection.
+  bool kernel_ = false, kernel_tried_ = false;
+  bool notify_ = false;    // close_notify is to be sent
+  bool notified_ = false;  // or was
   asio::error_code broken_;  // a write to the socket failed, maybe inside a record: nothing may follow
 };
 

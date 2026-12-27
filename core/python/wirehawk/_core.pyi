@@ -695,10 +695,21 @@ class ServerConfig:
     def file_threads(self, arg: int, /) -> None: ...
 
     @property
+    def kernel_tls_min_file(self) -> int: ...
+
+    @kernel_tls_min_file.setter
+    def kernel_tls_min_file(self, arg: int, /) -> None: ...
+
+    @property
     def error_headers(self) -> list[tuple[str, str]]: ...
 
     @error_headers.setter
     def error_headers(self, arg: Sequence[tuple[str, str]], /) -> None: ...
+
+def kernel_tls_available() -> bool:
+    """
+    Whether this system has kernel TLS: Linux with its `tls` module loaded.
+    """
 
 class FileRange:
     """

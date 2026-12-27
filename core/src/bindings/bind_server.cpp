@@ -6,6 +6,7 @@
 #include <optional>
 #include <utility>
 #include "connector/host.hpp"
+#include "net/kernel_tls.hpp"
 #include "proxy/forward.hpp"
 #include "server/file_send.hpp"
 #include "server/find_file.hpp"
@@ -479,7 +480,11 @@ void init_server(nb::module_& m) {
       .def_rw("server_header", &wh::ServerConfig::server_header)
       .def_rw("date_header", &wh::ServerConfig::date_header)
       .def_rw("file_threads", &wh::ServerConfig::file_threads)
+      .def_rw("kernel_tls_min_file", &wh::ServerConfig::kernel_tls_min_file)
       .def_rw("error_headers", &wh::ServerConfig::error_headers);
+
+  m.def("kernel_tls_available", &wh::kernel_tls_available,
+        "Whether this system has kernel TLS: Linux with its `tls` module loaded.");
 
   nb::class_<FileRange>(m, "FileRange", "Part of a file for Exchange.respond_file(). The constructor duplicates `fd`.")
       .def("__init__", [](FileRange* self, int fd, int64_t offset, int64_t length, size_t chunk) {

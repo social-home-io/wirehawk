@@ -1,9 +1,13 @@
 #include <asio/ssl/error.hpp>
+#include <sys/socket.h>
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <climits>
 #include <cstring>
 
+#include "net/kernel_tls.hpp"
 #include "net/transport.hpp"
 
 namespace wh {
@@ -54,7 +58,7 @@ struct TlsTransport::Bio {
     BIO_clear_retry_flags(b);
     if (len <= 0) return 0;
     auto& t = of(b);
-    if (t.broken_) return len;  // nobody will get it
+    if (t.broken_ || t.kernel_) return len;  // nobody will get it
     auto& out = t.out_;
     const size_t n = static_cast<size_t>(len);
     if (out.size + n > out.cap && !out.reserve(std::max(out.size + n, 2 * out.cap))) {
@@ -189,12 +193,88 @@ void TlsTransport::send_some(std::shared_ptr<Sending> s) {
 }
 
 void TlsTransport::flushed(Done done) {
+  if (kernel_) return send_notify(std::move(done));
   if (auto s = sending_.lock()) {
     s->after.push_back([this, done = std::move(done)]() mutable { flushed(std::move(done)); });
     return;
   }
   if (out_.size) return send({}, 0, std::move(done));
   done(broken_);
+}
+
+// ---- Kernel TLS
+
+namespace {
+constexpr std::array<uint8_t, 2> kCloseNotify{SSL3_AL_WARNING, SSL_AD_CLOSE_NOTIFY};
+}  // namespace
+
+bool TlsTransport::start_kernel_tls() {
+  if (kernel_) return true;
+#if defined(__linux__)
+  if (kernel_tried_ || broken_ || !sending_.expired()) return false;
+  // Session tickets, or the answer to a KeyUpdate, may still wait in the
+  // engine for its next write. The kernel's records come after them.
+  ERR_clear_error();
+  if (SSL_write(ssl_, "", 0) < 0) {
+    ERR_clear_error();
+    return false;
+  }
+  if (out_.size) {
+    const ssize_t n = ::send(sock_.native_handle(), out_.data.get(), out_.size, MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (n < 0 || static_cast<size_t>(n) < out_.size) {  // later, perhaps
+      if (n > 0) {
+        out_.size -= static_cast<size_t>(n);
+        std::memmove(out_.data.get(), out_.data.get() + n, out_.size);
+      }
+      send({}, 0, {});
+      return false;
+    }
+    out_.size = 0;
+  }
+  kernel_tried_ = true;
+  if (!kernel_tls_start(sock_.native_handle(), ssl_)) return false;
+  kernel_ = true;
+  out_ = {};
+  SSL_set_shutdown(ssl_, SSL_SENT_SHUTDOWN);
+#endif
+  return kernel_;
+}
+
+void TlsTransport::send_notify(Done done) {
+  int error = 0;
+  if (notify_ && !broken_) error = kernel_tls_send_alert(sock_.native_handle(), kCloseNotify);
+  if (error == EAGAIN) {
+    sock_.async_wait(tcp::socket::wait_write, [this, done = std::move(done)](const asio::error_code& ec) mutable {
+      step([&] {
+        if (ec) return done(ec);
+        send_notify(std::move(done));
+      });
+    });
+    return;
+  }
+  notify_ = false;
+  if (error) broken_ = asio::error_code(error, asio::system_category());
+  asio::post(io_.context(), [this, keep = self(), done = std::move(done)] { step([&] { done(broken_); }); });
+}
+
+asio::error_code TlsTransport::kernel_tls_error() {
+  if (kernel_ && !broken_ && kernel_tls_lost(sock_.native_handle())) broken_ = asio::error::connection_reset;
+  return kernel_ ? broken_ : asio::error_code{};
+}
+
+void TlsTransport::stop_kernel_tls(const asio::error_code& why) {
+  if (broken_) return;
+  broken_ = why;
+  // The first error of a record that can't be decrypted is the cipher's.
+  const auto code = static_cast<uint32_t>(why.value());
+  if (why.category() != asio::error::get_ssl_category())
+    kernel_tls_send_alert(sock_.native_handle(), kCloseNotify);
+  else if (ERR_GET_LIB(code) != ERR_LIB_SSL || ERR_GET_REASON(code) == SSL_R_DECRYPTION_FAILED_OR_BAD_RECORD_MAC)
+    kernel_tls_send_alert(sock_.native_handle(), {SSL3_AL_FATAL, SSL_AD_BAD_RECORD_MAC});
+  else if (ERR_GET_REASON(code) < SSL_AD_REASON_OFFSET)  // else it is an alert of the peer's
+    kernel_tls_send_alert(sock_.native_handle(), {SSL3_AL_FATAL, SSL_AD_UNEXPECTED_MESSAGE});
+  // Also ends a sendfile() of another thread, on a duplicate of the socket.
+  stop_sending();
 }
 
 void TlsTransport::more_input(Done done) {
@@ -251,6 +331,17 @@ void TlsTransport::read_on(asio::mutable_buffer buf, IoCallback cb, bool first) 
       ec = error_of(r);
     break;
   }
+  if (kernel_) {
+    if (SSL_get_key_update_type(ssl_) != SSL_KEY_UPDATE_NONE) {
+      // The peer wants our next record under new keys. The kernel has the old
+      // ones, and many versions can't replace them: the connection is over.
+      ec = asio::error::operation_not_supported;
+      n = 0;
+      more = false;
+    }
+    if (ec == asio::error::operation_not_supported || ec.category() == asio::error::get_ssl_category())
+      stop_kernel_tls(ec);
+  }
   if (more) {
     if (out_.size && sending_.expired()) send({}, 0, {});  // the engine's own
     return more_input([this, buf, cb = std::move(cb)](const asio::error_code& e) mutable {
@@ -268,6 +359,7 @@ void TlsTransport::read_on(asio::mutable_buffer buf, IoCallback cb, bool first) 
 // ---- Writing
 
 void TlsTransport::write(const std::vector<asio::const_buffer>& bufs, IoCallback cb) {
+  if (kernel_ && !kernel_tls_error()) return Transport::write_on(sock_, bufs, std::move(cb));
   auto w = std::make_shared<Write>();
   w->bufs = bufs;
   w->cb = std::move(cb);
@@ -374,7 +466,7 @@ void TlsTransport::drive(int (*step)(SSL*), Done done, bool first) {
     more = r <= 0 && SSL_get_error(ssl_, r) == SSL_ERROR_WANT_READ;
     if (r <= 0 && !more) ec = error_of(r);
   }
-  if (out_.size || !sending_.expired())
+  if (out_.size || !sending_.expired() || notify_)
     return flushed([this, step, done = std::move(done), more, ec](const asio::error_code& e) mutable {
       if (ec || e || !more) return done(ec ? ec : e);
       drive(step, std::move(done), false);
@@ -406,6 +498,7 @@ int shutdown_step(SSL* s) {
 }  // namespace
 
 void TlsTransport::shutdown(std::function<void()> done) {
+  if (kernel_ && !std::exchange(notified_, true)) notify_ = true;
   auto keep = self();
   auto timer = std::make_shared<Timer>(io_);
   timer->expires_after(std::chrono::seconds(2));
@@ -420,6 +513,7 @@ void TlsTransport::shutdown(std::function<void()> done) {
 }
 
 void TlsTransport::send_close_notify(std::function<void()> done) {
+  if (kernel_ && !std::exchange(notified_, true)) notify_ = true;
   // Behave as if the peer's close_notify had arrived: SSL_shutdown() then
   // only writes ours and reports completion, so the shutdown operation ends
   // once it is written instead of reading (and waiting) for the peer's.

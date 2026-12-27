@@ -887,6 +887,7 @@ void H1ServerConn::send_file_part(std::shared_ptr<FileBody> file) {
 void H1ServerConn::on_file_part(std::shared_ptr<FileBody> file, FileProgress progress) {
   using State = FileProgress::State;
   if (phase_ == Phase::closed) return on_written(asio::error::operation_aborted);
+  if (const auto ec = t_->kernel_tls_error()) return on_written(ec);
   switch (progress.state) {
     case State::more:
       return send_file_part(std::move(file));
@@ -1177,7 +1178,8 @@ void H1ServerConn::close_after_output(bool graceful) {
   paused_ = true;
   if (graceful) graceful_close_ = true;
   if (writing_ || !outq_.empty()) return;  // on_written() comes back here
-  if (has_unread_input()) {
+  // The kernel may still hold a record that didn't fit into the socket (kernel TLS), and drops it with the connection.
+  if (has_unread_input() || (t_->kernel_tls() && t_->unacked())) {
     linger_close();
     return;
   }
@@ -1270,11 +1272,14 @@ void H1ServerConn::linger_read() {
 
 void H1ServerConn::linger_half_close() {
   if (!lingering_) return;  // ended (deadline, force_close) while close_notify was written
-  asio::error_code ec;
-  t_->socket().shutdown(tcp::socket::shutdown_send, ec);
-  if (ec) {
-    finish_linger();
-    return;
+  // With kernel TLS a FIN would overtake records that the kernel still holds. The client has close_notify.
+  if (!t_->kernel_tls()) {
+    asio::error_code ec;
+    t_->socket().shutdown(tcp::socket::shutdown_send, ec);
+    if (ec) {
+      finish_linger();
+      return;
+    }
   }
   linger_read();
 }
@@ -1282,6 +1287,8 @@ void H1ServerConn::linger_half_close() {
 void H1ServerConn::on_linger_read(const asio::error_code& ec, size_t n) {
   if (!lingering_) return;
   if (ec) {  // EOF (the client closed) or an error
+    // Closed for sending only, it may still read: on_linger_deadline() ends that.
+    if (ec == asio::error::eof && t_->kernel_tls() && t_->unacked()) return;
     finish_linger();
     return;
   }

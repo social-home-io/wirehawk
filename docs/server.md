@@ -118,6 +118,9 @@ of them. More threads help if many files come from a slow disk or a network file
 system. Files on a file system without `sendfile()` support are read and
 sent by the same threads, too.
 
+On Linux, the kernel can also encrypt large files for `sendfile()`: see
+[kernel TLS](kernel-tls), an experimental option.
+
 In `AUTO` mode, static files (`add_static()`, or a route with a `StaticFiles` handler) are
 found by native threads of their own, and the event loop sends the response. A static file
 takes no handler thread, and `on_response_prepare` hooks for it run on the event loop.
@@ -166,6 +169,71 @@ Use long public lifetimes only for public files whose URLs change with their
 contents. For user-specific files that must never be stored, use `no-store`.
 
 (runtime-routes)=
+(kernel-tls)=
+### Kernel TLS for large files (experimental)
+
+```{warning}
+This option is experimental and off by default. It may change or go away in any
+release. Measure with your own files, clients and kernel before you use it in production.
+```
+
+Over TLS, the server normally reads a file, encrypts it and sends the result. With kernel TLS
+it gives the key of the connection to the Linux kernel, and large files go from the page
+cache to the client with `sendfile()`, encrypted by the kernel. That can save CPU time when
+the server itself ends TLS and sends large files over HTTP/1.1. It works the same in both
+server forms and execution modes:
+
+```python
+from wirehawk.web import Application, HTTP2Config, KernelTLSConfig, ServerConfig
+
+config = ServerConfig(
+    kernel_tls=KernelTLSConfig(min_file_size=4 * 1024 * 1024),  # default: 1 MiB
+    http2=HTTP2Config(enabled=False),  # see below
+)
+app = Application(config=config)
+app.add_static("/downloads", "/srv/downloads")
+```
+
+The first `FileResponse` or static file of at least `min_file_size` bytes changes its
+connection. For a range request, the size of the range counts. From then on the kernel encrypts everything the server
+sends on that connection, small responses included; there is no way back within a
+connection. The server still decrypts what the client sends.
+
+**What keeps the server's own TLS**, without an error and with the same content:
+
+- connections on which no large file was sent, and files that are sent with their headers
+  (at most 256 KiB);
+- HTTP/2 and HTTP/3. A client that offers HTTP/2, as browsers do, gets it. To send files to such clients
+  with kernel TLS, disable HTTP/2 as above, best on a server of its own for downloads;
+- ciphers other than AES-GCM and ChaCha20-Poly1305 of TLS 1.2 and 1.3, or one that this kernel
+  doesn't have;
+- a large file that is requested while an earlier response is still being sent (pipelining);
+- listeners without TLS, Unix domain sockets and adopted streams;
+- every connection, if the system has no kernel TLS.
+
+**The system.** Kernel TLS needs Linux with the `tls` module. Load it before the server starts, because the
+server has no right to do so itself:
+
+```shell
+sudo modprobe tls
+echo tls | sudo tee /etc/modules-load.d/tls.conf  # after a restart, too
+```
+
+In a container, load it on the host. If the option is set and the system can't do it, the
+server logs a warning when it starts and serves all files as without the option.
+`/proc/net/tls_stat` shows whether it is in use: `TlsTxSw` counts the connections that
+changed (`TlsTxDevice` those that a network card encrypts).
+
+**Before you use it:**
+
+- Run a kernel with current stable updates. Kernel TLS has had security
+  fixes and corrections for damaged data, and a flaw there affects the kernel, not only the server process.
+- The kernel needs a copy of the connection's sending key. The private key of the
+  certificate stays in the server process.
+- If a client asks for new keys on such a connection (a TLS 1.3 `KeyUpdate` that requests one), the server
+  ends the connection, in the middle of a download if it notices then. Few clients ever do that, and only after very many
+  bytes. A client that only renews its own keys is served on.
+
 ### Changing routes while the server runs
 
 The routes are fixed once the server started: `add_route()` and the decorators

@@ -473,6 +473,31 @@ class CompressionConfig:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class KernelTLSConfig:
+    """Kernel TLS for large files (experimental, Linux only): ``ServerConfig(kernel_tls=KernelTLSConfig())``.
+
+    The first file response of at least ``min_file_size`` bytes on an HTTP/1.x
+    connection hands the encryption of what the server sends over to the
+    kernel, and the file goes out with ``sendfile()``. The connection stays
+    like that for its later responses. All else keeps the server's own TLS:
+    connections without such a file, HTTP/2 and HTTP/3, ciphers that the
+    kernel doesn't have, and every connection if the system has no kernel TLS,
+    which the server logs as a warning when it starts.
+    """
+
+    #: Files of this size (for a range: the part that is sent) or more change
+    #: the connection. Files of at most 256 KiB usually don't, whatever this
+    #: says: they are sent together with their headers.
+    min_file_size: int = 1024 * 1024
+
+    def __post_init__(self) -> None:
+        if isinstance(self.min_file_size, bool) or not isinstance(self.min_file_size, int):
+            raise TypeError(f"min_file_size must be an int, not {type(self.min_file_size).__name__}")
+        if not 0 < self.min_file_size < 2**63:
+            raise ValueError(f"min_file_size must be > 0 and < 2**63, got {self.min_file_size!r}")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class AccessLogConfig:
     """One log record per exchange on ``logger`` at ``level``.
 
@@ -622,6 +647,10 @@ class ServerConfig:
     #: Default bytes per file response chunk, including static files.
     file_chunk_size: int = DEFAULT_FILE_CHUNK_SIZE
 
+    #: Experimental: let the Linux kernel encrypt large files sent over TLS
+    #: with HTTP/1.x, see :class:`KernelTLSConfig`. ``None``: off.
+    kernel_tls: KernelTLSConfig | None = None
+
     #: What becomes of a handler whose client went away before it answered:
     #: see :class:`ClientDisconnect`. ``CANCEL`` cancels ``async def`` handlers
     #: only, so an application may have both kinds, and it changes nothing in
@@ -639,6 +668,11 @@ class ServerConfig:
         for i, spec in enumerate(self.listen):
             check_type(f"listen[{i}]", spec, ListenConfig)
         validate_chunk_size(self.file_chunk_size, "file_chunk_size")
+        if self.kernel_tls is not None:
+            if not isinstance(self.kernel_tls, KernelTLSConfig):
+                raise TypeError(f"kernel_tls must be a KernelTLSConfig or None, not {type(self.kernel_tls).__name__}")
+            if not self.http1.enabled:
+                raise ValueError("kernel_tls is for HTTP/1.x only, which http1 disables: remove one of them")
         object.__setattr__(self, "error_headers", _error_headers(self.error_headers))
         if self.security_headers is not None and not isinstance(self.security_headers, SecurityHeadersConfig):
             raise TypeError(f"security_headers must be a SecurityHeadersConfig or None, got {self.security_headers!r}")
@@ -718,6 +752,8 @@ class ServerConfig:
         n.server_header = self.server_header
         n.date_header = self.date_header
         n.file_threads = self.execution.file_threads
+        if self.kernel_tls is not None:
+            n.kernel_tls_min_file = self.kernel_tls.min_file_size
         errors = list(_error_headers(self.error_headers))
         if self.security_headers is not None:
             errors += self.security_headers._missing(errors)
