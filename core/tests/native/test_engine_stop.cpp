@@ -794,20 +794,35 @@ void test_the_engine_waits_for_the_handler_that_stopped_it() {
     go_on.set_value();
     CHECK(Engine::wait_deferred_deletes(Ms(5000)));
   }
-  {
-    // Another thread, which waits.
+  // Another thread, which waits: after a stop, after a halt (which is not meant for a handler, but
+  // leaves the same thread to be joined), and where a runtime lock is released for the wait, as the
+  // bindings do.
+  enum class By { stop, halt, stop_with_hook };
+  for (By by : {By::stop, By::halt, By::stop_with_hook}) {
+    static std::atomic<int> released;
+    released = 0;
+    if (by == By::stop_with_hook)
+      Engine::set_teardown_hooks({nullptr, [](void (*fn)(void*), void* arg) {
+                                    ++released;
+                                    fn(arg);
+                                  }});
     auto engine = Engine::create(1);
     std::promise<void> stopped;
     std::atomic<bool> over{false};
-    engine->at(0).submit([&] {
-      engine->stop();
+    engine->at(0).submit([&, engine = engine.get()] {
+      if (by == By::halt)
+        engine->halt();
+      else
+        engine->stop();
       stopped.set_value();
       std::this_thread::sleep_for(Ms(100));
       over = true;
     });
     CHECK(stopped.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
     engine.reset();
+    Engine::set_teardown_hooks({});
     CHECK(over.load());
+    CHECK_EQ(released.load(), by == By::stop_with_hook ? 1 : 0);
     while (!over) std::this_thread::sleep_for(Ms(1));  // it uses what is here
   }
 }

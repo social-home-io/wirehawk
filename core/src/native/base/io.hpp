@@ -356,7 +356,9 @@ class Engine : public std::enable_shared_from_this<Engine> {
   // destroyed when stop() returns. After a stop from one of the engine's own
   // threads its destruction waits for the handler that called stop(): on a
   // helper thread if the last reference went on a thread of the engine, or
-  // else on the thread that let go of it.
+  // else on the thread that let go of it. A handler without a reference of
+  // its own does not touch the engine again after its stop(), not even for
+  // another stop().
   // Returns when all of that is done. It waits for a handler that runs on a
   // loop, and for a name lookup of the system resolver that is in flight
   // (asio joins the thread that runs getaddrinfo when the loop is emptied,
@@ -417,7 +419,7 @@ class Engine : public std::enable_shared_from_this<Engine> {
   std::atomic<bool> stopped_{false};
   std::atomic<bool> halted_{false};
   std::atomic<bool> halting_{false};
-  std::mutex teardown_mu_;  // serializes stop() / halt() (never taken on I/O threads)
+  std::mutex teardown_mu_;  // serializes stop() / halt(); on an I/O thread only if a handler calls them
   std::atomic<std::thread::id> tearing_down_{};  // who holds teardown_mu_
 };
 

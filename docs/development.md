@@ -522,7 +522,8 @@ The destructors of what is dropped, and the callbacks of step 2, run on the
 thread that called `stop()`, under the engine's teardown lock. They may call
 `stop()` or `halt()` again, which return at once, and they may let go of the
 last reference to the engine: `stop()` holds one of its own, and the engine
-is destroyed when it returns. An exception from a callback of step 2 ends
+is destroyed when it returns (after a stop from one of its own threads, when
+the handler is over: see below). An exception from a callback of step 2 ends
 that callback and is dropped; the stop goes on. `Engine.stop()` in the
 bindings runs without the GIL; a Python object that a dropped handler held
 takes it for its release (`PyHandle`).
@@ -579,7 +580,9 @@ engine is destroyed, so a server with a connection on that thread keeps the
 engine. The handler may let go of the last reference: the engine is then
 destroyed on a helper thread, which joins the handler's thread first. If
 another thread lets go of it meanwhile, that thread waits for the handler, so
-the handler must not wait for it.
+the handler must not wait for it. Nor may a handler that holds no reference
+of its own use the engine after its `stop()`: a second `stop()` or `halt()`
+could wait for the thread that is waiting for the handler.
 
 A stop that follows a halt is as silent as the halt: nobody is told, and no
 connection is closed.
