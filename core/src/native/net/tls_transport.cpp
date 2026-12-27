@@ -57,7 +57,10 @@ struct TlsTransport::Bio {
     if (t.broken_) return len;  // nobody will get it
     auto& out = t.out_;
     const size_t n = static_cast<size_t>(len);
-    if (out.size + n > out.cap && !out.reserve(std::max(out.size + n, 2 * out.cap))) return -1;
+    if (out.size + n > out.cap && !out.reserve(std::max(out.size + n, 2 * out.cap))) {
+      t.broken_ = asio::error::no_memory;  // for error_of(): the engine only knows that it failed
+      return -1;
+    }
     std::memcpy(out.data.get() + out.size, from, n);
     out.size += n;
     return len;
@@ -121,6 +124,7 @@ asio::error_code TlsTransport::error_of(int result) {
   const int err = SSL_get_error(ssl_, result);
   const unsigned long code = ERR_get_error();
   ERR_clear_error();
+  if (broken_ == asio::error::no_memory) return broken_;
   if (err == SSL_ERROR_ZERO_RETURN) return asio::error::eof;
   if (code) return asio::error_code(static_cast<int>(code), asio::error::get_ssl_category());
   return asio::ssl::error::unexpected_result;

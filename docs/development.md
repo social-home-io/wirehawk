@@ -345,9 +345,7 @@ of a WebSocket, with and without TLS. These rules see to it:
   fail. HTTP/2 requests that were never sent go to another connection.
 - A transport can also tell a callback that there was no memory
   (`asio::error::no_memory`). `throw_if_no_memory()` makes that the same case,
-  so that the request doesn't fail with "write failed" or the like. The one
-  exception is the check of a certificate: the TLS library doesn't say why it
-  failed, so the request ends with a TLS error.
+  so that the request doesn't fail with "write failed" or the like.
 - `ClientConn::submit()` throws only with the connection as it was. The pool
   fails the request then.
 - What wakes requests that wait for a slot is a timer that was armed when they

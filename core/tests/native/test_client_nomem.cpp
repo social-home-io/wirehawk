@@ -161,11 +161,7 @@ CallPtr send(Pool& pool, uint16_t port, const Case& c, const char* target = "/",
   return call;
 }
 
-// The TLS library doesn't say that it had no memory to check the certificate: the check fails.
-bool tells_of_memory(const Error& e) {
-  return (e.kind == ErrorKind::internal && e.message == "out of memory") ||
-         (e.kind == ErrorKind::tls && e.message.find("certificate verify failed") != std::string::npos);
-}
+bool tells_of_memory(const Error& e) { return e.kind == ErrorKind::internal && e.message == "out of memory"; }
 
 void test_each_allocation(uint16_t port, uint16_t tls_port, Case c) {
   const bool secure = is_secure(c.kind);
