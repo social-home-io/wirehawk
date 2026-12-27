@@ -22,6 +22,7 @@ namespace srv {
 
 H3Listener::H3Listener(std::shared_ptr<ServerCore> c, IoThread& i, std::shared_ptr<TlsContext> t)
     : core(std::move(c)), io(i), tls(std::move(t)), sock_holder(std::make_shared<UdpSocket>(i)), sock(*sock_holder) {
+  rx_.reserve(UdpSocket::kBatch);
   random_bytes(reset_secret, sizeof(reset_secret));
   random_bytes(token_secret, sizeof(token_secret));
 }
@@ -53,15 +54,18 @@ void H3Listener::stop(std::shared_ptr<void> token) {
     self->stopping_ = true;
     self->stop_token_ = std::move(token);
     std::vector<std::shared_ptr<H3ServerConn>> live;
-    for (auto& [p, c] : self->conns) live.push_back(c);
+    try {
+      for (auto& [p, c] : self->conns) live.push_back(c);
+    } catch (const std::bad_alloc&) {  // the server's own round reaches the rest, or its deadline
+    }
     for (auto& c : live) c->graceful_shutdown();
     self->maybe_close_socket();
   });
 }
 
 void H3Listener::register_cid(const std::string& key, H3ServerConn* c) {
+  c->cids.push_back(key);  // first: conn_gone() undoes what is in there
   by_cid[key] = c;
-  c->cids.push_back(key);
 }
 
 void H3Listener::unregister_cid(const std::string& key, H3ServerConn* c) {
@@ -95,9 +99,10 @@ void H3Listener::conn_gone(H3ServerConn* c) {
 }
 
 void H3Listener::want_write(const std::shared_ptr<H3ServerConn>& c) {
-  blocked_.push_back(c);
-  if (write_armed_) return;
-  write_armed_ = true;
+  if (write_armed_) {
+    blocked_.push_back(c);
+    return;
+  }
   // Socket/asio handlers hold the listener weakly: the Server owns it, and a
   // handler left queued in a stopped io_context must not keep it alive.
   std::weak_ptr<H3Listener> w = shared();
@@ -109,8 +114,10 @@ void H3Listener::want_write(const std::shared_ptr<H3ServerConn>& c) {
     auto list = std::move(self->blocked_);
     self->blocked_.clear();
     for (auto& w : list)
-      if (auto c = w.lock()) c->on_writable();
+      if (auto c = w.lock()) c->step([&] { c->on_writable(); });
   });
+  write_armed_ = true;  // only now: there was memory for it
+  blocked_.push_back(c);
 }
 
 void H3Listener::send_raw(const RxPacket& p, const uint8_t* data, size_t len) {
@@ -126,15 +133,15 @@ void H3Listener::maybe_close_socket() {
 
 void H3Listener::arm_read() {
   if (read_armed_ || !sock.is_open()) return;
-  read_armed_ = true;
   std::weak_ptr<H3Listener> w = shared();
-  sock.wait_read([w](const asio::error_code& ec) {
+  sock.wait_read(read_room_, [w](const asio::error_code& ec) {
     auto self = w.lock();
     if (!self) return;
     self->read_armed_ = false;
     if (ec) return;
     self->on_readable();
   });
+  read_armed_ = true;
 }
 
 void H3Listener::on_readable() {
@@ -152,27 +159,29 @@ void H3Listener::on_readable() {
   }
   flush_dirty();
   std::weak_ptr<H3Listener> w = shared();
-  asio::post(io.context(), [w] {
+  asio::post(io.context(), read_room_.bind([w] {
     if (auto self = w.lock()) self->on_readable();
-  });
+  }));
 }
 
 void H3Listener::flush_dirty() {
-  auto list = std::move(dirty_);
-  dirty_.clear();
-  for (auto& c : list) {
+  flushing_.swap(dirty_);
+  for (auto& c : flushing_) {
     c->in_dirty = false;
-    c->flush();
+    c->step([&] { c->flush(); });
   }
+  flushing_.clear();
 }
 
 void H3Listener::mark_dirty(const std::shared_ptr<H3ServerConn>& c) {
   if (c->in_dirty || c->closed()) return;
-  c->in_dirty = true;
   dirty_.push_back(c);
+  c->in_dirty = true;
 }
 
-void H3Listener::on_packet(const RxPacket& p) {
+// Without memory only the connection ends that needed it, see QuicConnBase::step(). What has no
+// connection (yet) is dropped, as if the datagram was lost: a client sends its first one again.
+void H3Listener::on_packet(const RxPacket& p) try {
   ngtcp2_version_cid vc;
   int rv = ngtcp2_pkt_decode_version_cid(&vc, p.data, p.len, kScidLen);
   if (rv == NGTCP2_ERR_VERSION_NEGOTIATION) {
@@ -185,8 +194,11 @@ void H3Listener::on_packet(const RxPacket& p) {
     auto cit = conns.find(it->second);
     if (cit == conns.end()) return;
     auto c = cit->second;
-    c->on_datagram(p);
-    mark_dirty(c);
+    c->step([&] {
+      c->return_stream_credit();
+      c->on_datagram(p);
+      mark_dirty(c);
+    });
     return;
   }
   if (!(p.data[0] & 0x80)) {
@@ -194,6 +206,7 @@ void H3Listener::on_packet(const RxPacket& p) {
     return;
   }
   accept(p);
+} catch (const std::bad_alloc&) {
 }
 
 void H3Listener::accept(const RxPacket& p) {
@@ -226,36 +239,27 @@ void H3Listener::accept(const RxPacket& p) {
   // Without a token the address may be forged: such connections get at most
   // half of a client's slots, so nobody can use up the slots of another.
   ConnectionSlots slots;  // every return below gives back what it took
-  bool retry = false, refused = false;
-  try {
-    retry = !have_odcid && (handshaking >= retry_threshold() || !core->clients->acquire(peer, slots.client, true));
-    refused = !retry && ((have_odcid && !core->clients->acquire(peer, slots.client)) ||
-                         !core->connections->acquire(slots.total));
-  } catch (const std::bad_alloc&) {
-    return;  // as if the datagram was lost: the listener goes on, and the client sends it again
-  }
-  // Only up to here. Later the connection may be registered in part, which
-  // nothing undoes: a std::bad_alloc then ends the listener's reads (see "Out of
-  // memory" in docs/development.md).
-  if (retry) {
+  if (!have_odcid && (handshaking >= retry_threshold() || !core->clients->acquire(peer, slots.client, true))) {
     send_retry(hd, p);
     return;
   }
-  if (refused) {
+  if ((have_odcid && !core->clients->acquire(peer, slots.client)) || !core->connections->acquire(slots.total)) {
     send_close(hd, p, NGTCP2_CONNECTION_REFUSED);
     return;
   }
   auto c = std::make_shared<H3ServerConn>(shared(), core, io);
   c->bind_self(c);
-  if (!c->init(hd, have_odcid ? &odcid : nullptr, token, tokenlen, tt, p)) return;
-  conns.emplace(c.get(), c);
-  c->counted_handshake = true;
-  ++handshaking;
-  // Registered even if stop() just began: H3Listener::stop(), queued on this
-  // thread, shuts it down like every other connection in `conns`.
-  (void)core->add(c, std::move(slots), true);
-  c->on_datagram(p);
-  mark_dirty(c);
+  c->step([&] {  // its end undoes what is registered by then
+    if (!c->init(hd, have_odcid ? &odcid : nullptr, token, tokenlen, tt, p)) return;
+    conns.emplace(c.get(), c);
+    c->counted_handshake = true;
+    ++handshaking;
+    // Registered even if stop() just began: H3Listener::stop(), queued on this
+    // thread, shuts it down like every other connection in `conns`.
+    (void)core->add(c, std::move(slots), true);
+    c->on_datagram(p);
+    mark_dirty(c);
+  });
 }
 
 void H3Listener::send_version_negotiation(const ngtcp2_version_cid& vc, const RxPacket& p) {

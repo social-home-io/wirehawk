@@ -9,11 +9,13 @@
 #include <ngtcp2/ngtcp2.h>
 #include <openssl/ssl.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <memory>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "base/common.hpp"
@@ -89,6 +91,47 @@ struct RxPacket {
   uint8_t ecn = 0;
 };
 
+// Room for one handler that waits, so that its operation starts also when there is no memory left:
+// bind() the handler and hand it to asio. asio gives the room back before it calls the handler,
+// which may use it again. While it is taken, another handler gets ordinary memory.
+class HandlerRoom {
+  struct Block {
+    alignas(std::max_align_t) unsigned char bytes[256];
+    bool taken = false;
+  };
+
+ public:
+  template <class T>
+  struct Allocator {
+    using value_type = T;
+    std::shared_ptr<Block> block;  // outlives whoever waits: a stopped loop destroys the handler later
+    explicit Allocator(std::shared_ptr<Block> b) noexcept : block(std::move(b)) {}
+    template <class U>
+    Allocator(const Allocator<U>& o) noexcept : block(o.block) {}
+    T* allocate(size_t n) {
+      if (!block->taken && n * sizeof(T) <= sizeof(block->bytes) && alignof(T) <= alignof(std::max_align_t)) {
+        block->taken = true;
+        return reinterpret_cast<T*>(block->bytes);
+      }
+      return std::allocator<T>().allocate(n);
+    }
+    void deallocate(T* p, size_t n) noexcept {
+      if (reinterpret_cast<unsigned char*>(p) == block->bytes)
+        block->taken = false;
+      else
+        std::allocator<T>().deallocate(p, n);
+    }
+    template <class U>
+    bool operator==(const Allocator<U>& o) const noexcept { return block == o.block; }
+  };
+
+  template <class H>
+  auto bind(H handler) const { return asio::bind_allocator(Allocator<char>(block_), std::move(handler)); }
+
+ private:
+  std::shared_ptr<Block> block_ = std::make_shared<Block>();
+};
+
 // A non-blocking UDP socket used by exactly one I/O thread.
 class UdpSocket {
  public:
@@ -106,7 +149,7 @@ class UdpSocket {
 
   // Read up to kBatch datagrams without blocking. Returns the number read;
   // 0 with !ec means "would block". Packets point into internal buffers that
-  // stay valid until the next call.
+  // stay valid until the next call. With room for kBatch in `out` this needs no memory.
   size_t recv_batch(std::vector<RxPacket>& out, asio::error_code& ec);
 
   enum class SendResult { ok, blocked, error };
@@ -116,8 +159,23 @@ class UdpSocket {
   SendResult send(const SockAddr* local, const SockAddr& remote, unsigned ecn, const uint8_t* data,
                   size_t len, size_t gso, size_t& sent);
 
-  void wait_read(std::function<void(const asio::error_code&)> cb);
-  void wait_write(std::function<void(const asio::error_code&)> cb);
+  // (Not a std::function: asio copies the handler before it calls it, and one whose copy has no
+  // memory is destroyed uncalled.)
+  template <class H>
+  void wait_read(H handler) {
+    static_assert(std::is_nothrow_copy_constructible_v<H>);
+    sock_.async_wait(asio::socket_base::wait_read, std::move(handler));
+  }
+  template <class H>
+  void wait_read(const HandlerRoom& room, H handler) {
+    static_assert(std::is_nothrow_copy_constructible_v<H>);
+    sock_.async_wait(asio::socket_base::wait_read, room.bind(std::move(handler)));
+  }
+  template <class H>
+  void wait_write(H handler) {
+    static_assert(std::is_nothrow_copy_constructible_v<H>);
+    sock_.async_wait(asio::socket_base::wait_write, std::move(handler));
+  }
   void close();
   bool is_open() const { return sock_.is_open(); }
   bool gso_enabled() const noexcept { return gso_; }

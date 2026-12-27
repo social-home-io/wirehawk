@@ -70,13 +70,25 @@ void IoThread::leave() {
 }
 
 // The tasks are in the queue already, and the caller must not take them for lost.
-void IoThread::wake() {
+bool IoThread::wake() {
   try {
     wake_();
+    return true;
   } catch (const std::bad_alloc&) {
     std::lock_guard lk(mu_);
     scheduled_ = false;  // the next submission asks again
+    return false;
   }
+}
+
+bool IoThread::wake_again() {
+  if (!manual_ || !wake_) return true;
+  {
+    std::lock_guard lk(mu_);
+    if (scheduled_ || pending_.empty()) return true;
+    scheduled_ = true;
+  }
+  return wake();
 }
 
 bool IoThread::timers_due() const noexcept {
@@ -639,12 +651,11 @@ void CompletionQueue::push(Fn fn) {
   std::function<void()> sig;
   {
     std::lock_guard lk(mu_);
+    if (!signaled_ && signal_) sig = signal_;  // first: this may throw
     q_.push_back(std::move(fn));
     if (signaled_) return;
     signaled_ = true;
-    if (signal_) {
-      sig = signal_;
-    } else {
+    if (!sig) {
       // Under the lock, with the flags: close() cannot close (and the
       // process reuse) the descriptor in between, and take() never finds
       // the queue signalled before the descriptor is written, which would

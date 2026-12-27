@@ -94,18 +94,20 @@ class IoThread {
   // through this if it must not stay in the queue of a loop that was halted.
   bool try_submit(std::function<void()> fn);
   // submit() for a thread that may wait, never an I/O thread: without memory it tries again
-  // until there is some, for a task that nothing would replace.
+  // until there is some, for a task that nothing would replace, and to ask for a manual loop's enter().
   template <class F>
   void submit_patiently(F task) {
     std::function<void()> fn;
     for (;;) {
       try {
         if (!fn) fn = std::move(task);  // allocates before it moves
-        return submit_kept(fn);
+        submit_kept(fn);
+        break;
       } catch (const std::bad_alloc&) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
       }
     }
+    while (!wake_again()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   // In a fork() child of the process that made the loop: see submit().
   bool inherited() const noexcept { return fork_ != fork_generation(); }
@@ -211,7 +213,10 @@ class IoThread {
   bool enqueue(std::function<void()>& fn);
   // Asks for the thread that serves a manual loop. Without memory for that nothing is thrown: the
   // tasks stay queued until the loop is served for another reason (a stream, a timer) or asked for again.
-  void wake();
+  // The result is false then.
+  bool wake();
+  // Asks if tasks wait and nobody was asked. False: there is no memory for it.
+  bool wake_again();
   void drop_all();  // the end of stop(): queued tasks and the parked
   void drop_tasks(bool last);  // the queued tasks; `last`: and every later one where it is submitted
   bool entered();   // enter(), with serve_mu_ held

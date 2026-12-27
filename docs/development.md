@@ -218,8 +218,8 @@ A connection whose own work has no memory is closed, and the server's books
 stay right: the connection counts of its listener and of the server, and the
 client's place in `max_connections` and `max_connections_per_client`. This
 holds for HTTP/1.x, HTTP/2 and a WebSocket that was upgraded from HTTP/1.x,
-on sockets with and without TLS and on connections in memory. These places
-see to it:
+on sockets with and without TLS and on connections in memory.
+[HTTP/3](http3-out-of-memory) has rules of its own. These places see to it:
 
 - `ServerCore::add()` counts a connection only once its entry exists.
 - `ServerCore::begin()` catches what the connection's `start()` throws. With
@@ -245,7 +245,9 @@ see to it:
   temporary would drop it, and so call it, before the `catch`.
 - A task that a manual loop has taken stays queued if there is no memory to
   wake the thread that serves the loop. The call doesn't throw then, and the
-  task runs when the loop is next served.
+  task runs when the loop is next served: with the next event of the stream,
+  the next timer or the next submission. On a quiet connection that can take
+  long. `submit_patiently()` may wait, and asks again until there is memory.
 - A worker thread that sends a file, or reads one, has nobody to throw to. It
   tries again until the loop takes its result (`IoThread::submit_patiently()`,
   `FilePump`). A file that cannot be read on over HTTP/2 or HTTP/3 may end
@@ -301,13 +303,6 @@ A connection in memory that closes itself completes what waits in the same
 way: what cannot be posted is called at once, or after `Peer::output()` has
 returned.
 
-An HTTP/3 connection gives up in the same way when a call of an exchange has
-no memory: whoever waits is told, and the client gets a CONNECTION_CLOSE if
-there is memory for one. Otherwise the client finds out by its idle timeout.
-What HTTP/3 does with a packet or a timer has no such catch. An exception from
-there reaches the catch-all of the loop (`IoThread::drain()`,
-`IoThread::start()`), and what it interrupted is not covered.
-
 `tests/native/test_connection_nomem.cpp` makes every allocation of a request,
 of an answer of 1 MiB, of an upload, of a WebSocket handshake and of a
 WebSocket message fail in turn, and those of
@@ -319,9 +314,7 @@ their own (an answer, a streamed one, a file, an upload, a WebSocket) and checks
 that each call is answered exactly once and that the client gets its answer or
 an end. The same handlers run with the memory out on their own thread, where a
 call that throws must not call its callback too, and on the thread of a file
-worker. `tests/native/test_h3_accept_memory.cpp` has the forced close and the
-calls of a handler for HTTP/3.
-`tests/native/test_ws_keepalive.cpp` does the same for the frames and
+worker. `tests/native/test_ws_keepalive.cpp` does the same for the frames and
 fragments of a message.
 
 The end of a drain asks for no memory. It runs when the last hold of a
@@ -360,8 +353,8 @@ of a WebSocket, with and without TLS. These rules see to it:
 - A dial is counted in `open_connection()`, which takes that back if it throws.
   Otherwise the callback of `connect_transport()` comes and counts it out.
 - asio may run out of memory before it calls a handler, which it then only
-  destroys. The handlers of a dial notice that (`Connector::Handler`) and let
-  the dial's own timer report it. A `TlsTransport` calls what
+  destroys. The handlers of a dial notice that (`DialHandler`) and let the
+  dial's own timer report it. A `TlsTransport` calls what
   `set_on_lost()` was given.
 - `H1ClientConn` and `H2ClientConn` run each callback of a socket, a timer or
   an upload in `step()`. Without memory the connection closes and its requests
@@ -381,24 +374,65 @@ memory for it, the awaiting coroutine is not told. In these cases a request
 ends only with its timeouts, or a lookup with that of its caller:
 
 - a plain TCP write of several parts, if asio loses its callback between two,
-- the HTTP/3 connection and the native DNS resolver, which have no such catch.
+- the native DNS resolver, which has no such catch.
 
 `tests/native/test_client_nomem.cpp` makes every allocation on the I/O thread
 fail in turn, from the arrival of a request to its end, also with every later
 one failing. It checks that the request ends within two seconds, once, and
 that the only connection place of the pool is free for the next one.
 
-`H3Listener::accept()` catches `std::bad_alloc` while reserving connection
-slots (`max_connections` and `max_connections_per_client`). At that point
-it can release the slots and drop the datagram. The client can retry.
+(http3-out-of-memory)=
+#### HTTP/3
 
-A later allocation failure during registration or packet processing can
-interrupt `on_readable()` before it schedules the next read. The I/O thread
-keeps running, but that HTTP/3 listener may stop receiving packets for both
-new and existing connections until the server restarts. Extending the catch
-to cover registration would first require a way to undo partial changes to
-connection IDs, the listener's connection table, the handshake count and the
-server registry.
+Every HTTP/3 connection of a listener shares its socket. Without memory for a
+packet or a timer only the connection that it belongs to ends, on either
+side. Its peer gets a CONNECTION_CLOSE if there is memory for one, and finds
+out by its idle timeout otherwise. On the server whoever waits in a handler is
+told, and the counts and limit places are given back. On the client the
+requests fail with "out of memory", and those that were never sent go to
+another connection. These rules see to it:
+
+- Whatever a packet, a timer, the socket, a posted task or the application
+  begins runs in `QuicConnBase::step()`. A `std::bad_alloc` there ends the
+  connection (`give_up()`). So a function may throw with its work half done:
+  nothing goes on with it, and no flag has to be put back. One order counts:
+  what takes a request, a stream or a callback out of the books comes after the
+  last thing that can fail, since `give_up()` tells those that are still there.
+- ngtcp2 and nghttp3 are C libraries, and no exception may pass through them.
+  They get each callback as `FromC<callback>::call`. That catches what the
+  callback throws and returns the library's error. The library is called in
+  `in_lib()`, which throws `std::bad_alloc` once it has returned, so the
+  connection never ends below a library that still uses it. Wrap each new
+  callback, and pass the result of other calls through `checked()`, which
+  throws when the library itself had no memory.
+- The two libraries allocate through the connection (`quic_mem_`, `h3_mem_`),
+  which remembers a failure. In a callback of OpenSSL it would otherwise come
+  out as a failed TLS handshake.
+- asio copies the handler of a wait before it calls it. `UdpSocket::wait_read()`
+  and `wait_write()` accept only handlers whose copy cannot fail. A
+  `std::function` could be lost there, and with it all further reads.
+- The listener reads on without memory: the vector of received packets, the
+  wait for the next ones and the turn it takes after many (`HandlerRoom`) have
+  their place from the start.
+- `H3Listener::accept()` registers a new connection in its first `step()`. The
+  end of the connection undoes what is registered by then. A packet that has no
+  connection yet is dropped, as if it was lost, and the client sends it again.
+- An exchange that the application lets go of returns its place in the peer's
+  stream limit. It counts itself, so that the next one, or the next packet,
+  returns the place if there was no memory for the task.
+- `H3Dialer` uses `DialHandler` like the TCP dial.
+
+`tests/native/test_h3_server_nomem.cpp` and
+`tests/native/test_h3_client_nomem.cpp` make every allocation on the I/O
+thread fail in turn, those of ngtcp2 and nghttp3 included (on Linux), also with
+every later one failing. The server's cases are a handshake, answers, an
+upload, a reset, a refused request, the timers, a close and a stop. After each
+one a connection that was there before and a new one must be served, and the
+places must be free. The client's cases are new and kept connections, bodies in
+both directions, requests that wait, a cancellation, a timeout, a GOAWAY and a
+closed pool. Each program takes the number of a case and of the allocation to
+begin with, for the debugger. `tests/native/test_h3_accept_memory.cpp` has the
+forced close and the calls of a handler.
 
 ### Loops that an event loop serves
 

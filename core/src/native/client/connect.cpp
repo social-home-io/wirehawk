@@ -11,6 +11,7 @@
 #include <cstring>
 
 #include "client/connect.hpp"
+#include "client/dial_handler.hpp"
 
 namespace wh {
 
@@ -60,7 +61,7 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
   std::weak_ptr<TlsTransport> handshaking;
   bool done = false;
   ConnectCb cancelled;  // cancel(): still to be told
-  bool lost = false;    // see Handler
+  bool lost = false;    // see lose()
   bool resolving = false;
   std::string last_error;
   int last_errno = 0;  // of the system call behind it; 0 if there was none
@@ -110,40 +111,16 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
     give_up(nullptr);  // the deadline then tells it, from a later task, which needs no memory
   }
 
-  // The handler of an operation. If it runs out of memory, so does the connect. asio itself may do so before it gets
-  // to call it, and then only destroys it: the deadline, whose wait is there, tells of that from a later task. (A loop
-  // that has stopped destroys its handlers, too, but not on its thread.)
-  template <class F>
-  struct Handler {
-    std::shared_ptr<Connector> self;  // null: called, or moved from
-    F f;
-    Handler(std::shared_ptr<Connector> c, F fn) : self(std::move(c)), f(std::move(fn)) {}
-    Handler(Handler&&) = default;
-    Handler& operator=(Handler&&) = delete;
-    ~Handler() {
-      if (!self || self->done || !self->io.in_thread() || self->io.stopped()) return;
-      self->lost = true;
-      self->deadline.cancel();
-    }
-    template <class... Args>
-    void operator()(Args&&... args) {
-      auto c = std::move(self);
-      try {
-        f(std::forward<Args>(args)...);
-      } catch (const std::bad_alloc&) {
-        c->finish(nullptr, nullptr, no_memory_error());
-      }
-    }
-  };
+  // For its handlers, see DialHandler: the deadline, whose wait is there, tells of one that was lost.
+  bool over() const noexcept { return done; }
+  void lose() {
+    lost = true;
+    deadline.cancel();
+  }
+  void fail(Error e) { finish(nullptr, nullptr, std::move(e)); }
   template <class F>
   auto safely(F f) {
-    return Handler<F>(shared_from_this(), std::move(f));
-  }
-
-  // For a std::function, which wants to be able to copy it.
-  template <class H>
-  static auto shared(H h) {
-    return [p = std::make_shared<H>(std::move(h))](auto&&... args) { (*p)(std::forward<decltype(args)>(args)...); };
+    return DialHandler<Connector, F>(shared_from_this(), std::move(f));
   }
 
   // Fail from a later task: the caller never sees its callback run from
@@ -213,7 +190,7 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
       // The native resolver (no lookup thread); the deadline above bounds
       // the lookup and the connect together.
       auto dns = std::move(spec.dns.resolver);
-      dns_wait = dns->resolve(connect_host, 0, self->shared(self->safely([self](DnsAnswer a, Error e) {
+      dns_wait = dns->resolve(connect_host, 0, copyable(self->safely([self](DnsAnswer a, Error e) {
         if (self->done) return;
         self->dns_wait.reset();
         if (e) {
@@ -596,7 +573,7 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
     auto self = shared_from_this();
     handshaking = t;
     t->set_on_lost([] {});  // the handler says it
-    t->handshake(asio::ssl::stream_base::client, shared(self->safely([self, t](const asio::error_code& ec) {
+    t->handshake(asio::ssl::stream_base::client, copyable(self->safely([self, t](const asio::error_code& ec) {
       if (self->done) return;
       if (ec) {
         throw_if_no_memory(ec);  // the certificate may not have been looked at yet

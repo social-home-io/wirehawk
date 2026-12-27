@@ -1767,6 +1767,13 @@ void test_manual_loop_without_memory_to_wake() {
   CHECK_EQ(wakes, 2);
   serve();
   CHECK_EQ(ran, 4);
+  // Who may wait asks until there is memory: nothing else might come for long.
+  fail = 3;
+  loop.submit_patiently([&ran] { ++ran; });
+  CHECK_EQ(fail, 0);
+  CHECK_EQ(wakes, 3);
+  serve();
+  CHECK_EQ(ran, 5);
   engine->stop();
 }
 
