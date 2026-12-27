@@ -474,6 +474,7 @@ void H2ClientConn::on_read(const asio::error_code& ec, size_t n) {
   reading_ = false;
   if (closed_) return;
   if (ec) {
+    throw_if_no_memory(ec);
     close_now(write_error_ ? write_error_
                            : Error::make(ErrorKind::closed, "connection closed by peer: " + ec.message()));
     return;
@@ -519,6 +520,7 @@ void H2ClientConn::flush() {
 
 void H2ClientConn::on_written(const asio::error_code& ec) {
   writing_ = false;
+  throw_if_no_memory(ec);
   ++batch_no_;
   batch_start_ = t_->written();
   auto dones = batch_.take_dones();

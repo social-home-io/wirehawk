@@ -41,6 +41,12 @@ struct ListenerRef {
   std::shared_ptr<const void> tag;
 };
 
+// A transport without memory, or a kernel, tells a callback so. For the client, whose steps all end in the same way
+// then: as if an allocation of their own had failed.
+inline void throw_if_no_memory(const asio::error_code& ec) {
+  if (ec == asio::error::no_memory) throw std::bad_alloc();
+}
+
 class Transport : public ByteStream, public std::enable_shared_from_this<Transport> {
  public:
   // `peer`: its address, if known already (accept() reports it). Without it
@@ -101,7 +107,7 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   // TLS: called once, on the I/O thread, if a step between a call and its callback runs out of memory. That callback
   // was destroyed, uncalled, and the connection is of no use any more. Must not throw. Without it, the exception goes
   // to the loop. (Plain TCP has no such steps of its own.)
-  void set_on_lost(std::function<void()> fn) noexcept { lost_ = std::move(fn); }
+  void set_on_lost(std::function<void()> fn) noexcept { on_lost_ = std::move(fn); }
   // Bytes handed to the socket since set_write_progress() (TLS: before encryption).
   uint64_t written() const noexcept { return progress_ ? progress_->bytes : 0; }
   // Bytes in the socket that the peer's kernel has not acknowledged yet (0 if
@@ -145,7 +151,7 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   IoThread& io_;
   const std::optional<tcp::endpoint> peer_;
   std::shared_ptr<Progress> progress_;
-  std::function<void()> lost_;
+  std::function<void()> on_lost_;
   ListenerKind kind_ = ListenerKind::ip;
   uint32_t listener_ = 0;
   std::shared_ptr<const void> listener_tag_;

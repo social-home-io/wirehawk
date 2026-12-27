@@ -323,6 +323,7 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
       if (self->cur_ != pr_keep) return;
       self->step([&] {
         if (ec) {
+          throw_if_no_memory(ec);
           self->write_failed(Error::make(ErrorKind::closed, "write failed: " + ec.message()));
           return;
         }
@@ -357,6 +358,7 @@ void H1ClientConn::pull_upload() {
         if (s->cur_ != pr || pr->done()) return;
         s->step([&] {
           if (ec) {
+            throw_if_no_memory(ec);
             s->write_failed(Error::make(ErrorKind::closed, "upload failed: " + ec.message()));
           } else if (eof) {
             s->writing_ = false;
@@ -413,6 +415,7 @@ void H1ClientConn::on_read(const asio::error_code& ec, size_t n) {
   reading_ = false;
   if (closed_) return;
   if (ec) {
+    throw_if_no_memory(ec);
     if (!cur_) {
       shutdown(Error::make(ErrorKind::closed, "connection closed by peer"));
       return;
@@ -589,6 +592,7 @@ void read_answer(const std::shared_ptr<WsHs>& hs);
 void on_answer(const std::shared_ptr<WsHs>& hs, const asio::error_code& ec, size_t n) {
   if (hs->finished) return;
   if (ec && !hs->head_done) {
+    throw_if_no_memory(ec);
     hs->done(nullptr, nullptr, {}, Error::make(ErrorKind::closed, "connection closed during websocket handshake"));
     return;
   }
@@ -759,11 +763,14 @@ void h1_websocket_handshake(std::shared_ptr<Transport> t, std::shared_ptr<const 
 
   std::vector<asio::const_buffer> bufs{asio::buffer(hs->out)};
   hs->t->write(bufs, [hs](const asio::error_code& ec, size_t) {
-    if (ec) {
-      hs->done(nullptr, nullptr, {}, Error::make(ErrorKind::closed, "websocket handshake write failed"));
-      return;
-    }
-    hs->step([&] { read_answer(hs); });
+    hs->step([&] {
+      if (ec) {
+        throw_if_no_memory(ec);
+        hs->done(nullptr, nullptr, {}, Error::make(ErrorKind::closed, "websocket handshake write failed"));
+        return;
+      }
+      read_answer(hs);
+    });
   });
 }
 

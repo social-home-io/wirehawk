@@ -599,6 +599,7 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
     t->handshake(asio::ssl::stream_base::client, shared(self->safely([self, t](const asio::error_code& ec) {
       if (self->done) return;
       if (ec) {
+        throw_if_no_memory(ec);  // the certificate may not have been looked at yet
         std::string detail = ec.message();
         long vr = SSL_get_verify_result(t->ssl());
         if (vr != X509_V_OK) detail = std::string("certificate verify failed: ") + X509_verify_cert_error_string(vr);

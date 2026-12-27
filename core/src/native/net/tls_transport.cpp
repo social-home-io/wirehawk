@@ -132,8 +132,8 @@ void TlsTransport::step(F&& f) {
   try {
     f();
   } catch (const std::bad_alloc&) {
-    if (!lost_) throw;
-    std::exchange(lost_, nullptr)();
+    if (!on_lost_) throw;
+    std::exchange(on_lost_, nullptr)();
   }
 }
 
