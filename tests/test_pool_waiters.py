@@ -23,7 +23,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
@@ -277,12 +277,21 @@ async def test_idle_connection_of_another_origin_makes_room(serve, kind: str) ->
     assert results[1][1] < 3.0, results
 
 
-@pytest.mark.parametrize("http2", [False, True], ids=["h1", "h2"])
-@pytest.mark.parametrize("one_shard", [True, False], ids=["one-shard", "shards"])
-async def test_connection_nobody_waits_for_any_more_makes_room(
-    serve, pki, kind: str, one_shard: bool, http2: bool
-) -> None:
-    """Its request ended while it was being set up: once established it is idle, like any other."""
+@dataclass
+class HeldBack:
+    url: str
+    other: str  # of a server that answers at once
+    dials: list[asyncio.Event] = field(default_factory=list)  # to set for each
+
+    async def dialled(self, n: int) -> None:
+        async with asyncio.timeout(5):
+            while len(self.dials) < n:
+                await asyncio.sleep(0.005)
+
+
+@asynccontextmanager
+async def held_back(serve: Any, pki: Any) -> AsyncIterator[HeldBack]:
+    """An HTTPS server whose TLS handshakes wait until the test lets them go on."""
     app = Application()
 
     @app.get("/")
@@ -294,32 +303,152 @@ async def test_connection_nobody_waits_for_any_more_makes_room(
             writer.write(data)
         writer.close()
 
-    dialling, answer = asyncio.Event(), asyncio.Event()
-
     async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        dialling.set()
-        await answer.wait()  # holds the TLS handshake back
+        go_on = asyncio.Event()
+        held.dials.append(go_on)
+        peek = asyncio.create_task(reader.read(65536))
+        await go_on.wait()
         up_reader, up_writer = await asyncio.open_connection("127.0.0.1", int(tls.url().rsplit(":", 1)[1]))
+        up_writer.write(await peek)
         await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer), return_exceptions=True)
 
-    shards = 1 if one_shard else 2
     with serve(app, tls=pki.server_tls()) as tls, serve(app) as other:
         front = await asyncio.start_server(relay, "127.0.0.1", 0)
-        limits = Limits(max_connections=shards, pool_shards=shards)
-        config = {"tls": pki.client_tls(), "http2": http2, "io_threads": shards, "limits": limits}
-        async with front, driver(kind, one_shard=one_shard, **config, timeout=Timeout(pool=5)) as d:
-            url = f"https://localhost:{front.sockets[0].getsockname()[1]}/"
-            gone = [d.start(url, timeout=Timeout(total=0.5)) for _ in range(shards)]
-            await asyncio.wait_for(dialling.wait(), 5)
-            for call in gone:
-                with pytest.raises(TotalTimeout):
-                    await call
-            waits = [d.start(other.url()) for _ in range(shards)]
-            await asyncio.sleep(0.1)
-            assert not any(call.done() for call in waits)
-            answer.set()
-            for call in waits:
-                assert (await asyncio.wait_for(call, 3)).text == "ok"
+        held = HeldBack(f"https://localhost:{front.sockets[0].getsockname()[1]}/", other.url())
+        async with front:
+            try:
+                yield held
+            finally:
+                for dial in held.dials:  # what is closed waits for its handlers
+                    dial.set()
+
+
+async def give_up(call: asyncio.Task[Response]) -> None:
+    """The end of a request with ``Timeout(total=0.5)``."""
+    with pytest.raises(TotalTimeout):
+        await asyncio.wait_for(call, 5)
+
+
+SHORT = Timeout(connect=30, total=0.5)
+LONG = Timeout(connect=30, pool=30)
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+@pytest.mark.parametrize("one_shard", [True, False], ids=["one-shard", "shards"])
+async def test_dial_nobody_waits_for_gives_up_its_place(serve, pki, kind: str, one_shard: bool, when: str) -> None:
+    """Its request ended while the server left the handshake without an answer. A request for another origin gets the
+    place at once, whether it came before that end or after it."""
+    shards = 1 if one_shard else 2
+    limits = Limits(max_connections=shards, pool_shards=shards)
+    async with (
+        held_back(serve, pki) as srv,
+        driver(kind, one_shard=one_shard, io_threads=shards, tls=pki.client_tls(), limits=limits, timeout=LONG) as d,
+    ):
+        gone = [d.start(srv.url, timeout=SHORT, fresh_connection=True) for _ in range(shards)]
+        await srv.dialled(shards)
+        waits = [d.start(srv.other) for _ in range(shards)] if when == "before" else []
+        for call in gone:
+            await give_up(call)
+        waits = waits or [d.start(srv.other) for _ in range(shards)]
+        for call in waits:
+            assert (await asyncio.wait_for(call, 5)).text == "ok"
+
+
+async def test_websocket_dial_nobody_waits_for_gives_up_its_place(serve, pki) -> None:
+    """The same for a handshake that is cancelled."""
+    async with (
+        held_back(serve, pki) as srv,
+        AsyncClient(config=ClientConfig(trust_env=False, tls=pki.client_tls(), limits=Limits(max_connections=1))) as c,
+    ):
+        gone = asyncio.create_task(c.websocket(srv.url.replace("https", "wss")))
+        await srv.dialled(1)
+        waits = asyncio.create_task(c.get(srv.other, timeout=LONG))
+        await asyncio.sleep(0.05)
+        gone.cancel()
+        assert (await asyncio.wait_for(waits, 5)).text == "ok"
+
+
+async def test_http3_dial_nobody_waits_for_gives_up_its_place(serve, pki, kind: str) -> None:
+    app = Application()
+
+    @app.get("/")
+    async def index(request: AsyncRequest) -> WebResponse:
+        return WebResponse(text="ok")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent, serve(app) as other:
+        silent.bind(("127.0.0.1", 0))
+        config = {"tls": pki.client_tls(), "http3": True, "limits": Limits(max_connections=1)}
+        async with driver(kind, **config, timeout=LONG) as d:
+            url = f"https://127.0.0.1:{silent.getsockname()[1]}/"
+            gone = d.start(url, timeout=SHORT, http_version=HTTPVersion.HTTP_3)
+            assert await asyncio.to_thread(silent.recv, 2000)
+            waits = d.start(other.url())
+            await give_up(gone)
+            assert (await asyncio.wait_for(waits, 5)).text == "ok"
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+async def test_dial_nobody_waits_for_gives_up_its_place_at_the_host(serve, pki, kind: str, when: str) -> None:
+    """Under the limit of the host, for a request that can't use what is being dialled."""
+    limits = Limits(max_connections_per_host=1)
+    async with held_back(serve, pki) as srv, driver(kind, tls=pki.client_tls(), limits=limits, timeout=LONG) as d:
+        gone = d.start(srv.url, timeout=SHORT)
+        await srv.dialled(1)
+        waits = [d.start(srv.url, fresh_connection=True)] if when == "before" else []
+        await give_up(gone)
+        waits = waits or [d.start(srv.url, fresh_connection=True)]
+        await srv.dialled(2)
+        srv.dials[1].set()
+        assert (await asyncio.wait_for(waits[0], 5)).text == "ok"
+
+
+async def test_dial_goes_on_for_a_later_request(serve, pki, kind: str) -> None:
+    """While nobody needs its place: the next request for the origin gets it, and then others as an idle one."""
+    limits = Limits(max_connections=2)
+    async with held_back(serve, pki) as srv, driver(kind, tls=pki.client_tls(), limits=limits, timeout=LONG) as d:
+        gone = d.start(srv.url, timeout=SHORT)
+        await srv.dialled(1)
+        await give_up(gone)
+        assert (await asyncio.wait_for(d.start(srv.other), 5)).text == "ok"  # there is room for this one
+        later = d.start(srv.url)
+        await asyncio.sleep(0.1)
+        srv.dials[0].set()
+        assert (await asyncio.wait_for(later, 5)).text == "ok"
+        assert (await asyncio.wait_for(d.start(srv.url), 5)).text == "ok"
+        assert len(srv.dials) == 1
+
+
+async def test_dial_somebody_waits_for_keeps_its_place(serve, pki, kind: str) -> None:
+    """Of two dials for two requests one is given up when one of the requests ends. The other request keeps its own."""
+    limits = Limits(max_connections=2)
+    config = {"tls": pki.client_tls(), "http2": False, "limits": limits, "timeout": LONG}
+    async with held_back(serve, pki) as srv, driver(kind, **config) as d:
+        stays = d.start(srv.url)
+        await srv.dialled(1)
+        gone = d.start(srv.url, timeout=SHORT)
+        await srv.dialled(2)
+        others = [d.start(srv.other) for _ in range(3)]
+        await give_up(gone)
+        for call in others:
+            assert (await asyncio.wait_for(call, 5)).text == "ok"
+        for dial in srv.dials:
+            dial.set()
+        assert (await asyncio.wait_for(stays, 5)).text == "ok"
+        assert len(srv.dials) == 2
+
+
+async def test_connection_nobody_waits_for_any_more_makes_room(serve, pki, kind: str) -> None:
+    """Nobody needed its place until it was established: then it is idle, like any other."""
+    limits = Limits(max_connections=1)
+    async with held_back(serve, pki) as srv, driver(kind, tls=pki.client_tls(), limits=limits, timeout=LONG) as d:
+        gone = d.start(srv.url, timeout=SHORT)
+        await srv.dialled(1)
+        await give_up(gone)
+        srv.dials[0].set()
+        await asyncio.sleep(0.2)
+        assert (await asyncio.wait_for(d.start(srv.url), 5)).text == "ok"
+        assert len(srv.dials) == 1
+        assert (await asyncio.wait_for(d.start(srv.other), 5)).text == "ok"
 
 
 async def test_origin_with_a_backlog_does_not_starve_another(serve, kind: str) -> None:

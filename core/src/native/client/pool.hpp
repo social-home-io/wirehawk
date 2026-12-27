@@ -235,8 +235,15 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // connection of the same origin makes room.
   void start_race(Host& h, const Origin& dial, double timeout);
   // A request needs the slot of a background dial: give the dial up.
-  bool abandon_race(const std::string& key);
-  bool abandon_any_race(const std::string& first);  // `first`'s if it has one
+  bool abandon_race(const Host& h);
+  bool abandon_any_race(const Host& first);  // `first`'s if it has one
+  // More dials for `pin` than requests that wait for one: those were cancelled, have timed out or got another
+  // connection. Such a dial goes on, for a later request or as an idle connection, until somebody needs its place.
+  bool unwanted(const Host& h, const std::string& pin) const;
+  bool any_unwanted(const Host& h) const;
+  uint64_t find_unwanted(const Host* of) const;  // the oldest such dial, of any origin if null; 0: none
+  bool abandon_unwanted(const Host* of);
+  void abandon(uint64_t dial);  // its place is free at once, and on_connected() hears nothing of it
   void tell_slots(Host& h);
   void erase_host(std::unordered_map<std::string, Host>::iterator it);
   // requested: HTTP/3 if the request forces it, else TCP; advertised: HTTP/3
@@ -253,11 +260,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // `fresh`: the connection is for one request with fresh_connection.
   // If it throws (out of memory), there is no dial.
   void open_connection(Host& h, const Origin& dial, double timeout, int version, bool fresh, Dial mode);
-  // `dial_seq`: requests queued when the dial started; `dial_until`: its deadline;
-  // `alt_svc`: HTTP/3 that only Alt-Svc asked for, so TCP is left if it failed.
-  void on_connected(const std::string& key, const std::string& dial_pin, uint64_t dial_seq,
-                    Clock::time_point dial_until, std::shared_ptr<ClientConn> c, Error err, Dial mode,
-                    bool alt_svc);
+  // The end of a dial (a key of dials_).
+  void on_connected(uint64_t dial, std::shared_ptr<ClientConn> c, Error err);
   void uncount_dial(Host& h, const std::string& dial_pin) noexcept;
   // A dial now serves `pr`: its connect timeout replaces the pool timeout
   // (once per wait).
@@ -329,8 +333,20 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // Origins waiting for a slot under max_connections, by the queue_seq of
   // their oldest request that lacked one when marked.
   std::map<uint64_t, Host*> starved_;
-  // Background HTTP/3 dials (Host::h3_racing) by origin: what gives them up.
-  std::unordered_map<std::string, std::function<void()>> races_;
+  // A dial in flight.
+  struct Dialing {
+    Host* host;  // stays in hosts_ meanwhile, until the pool closes
+    std::string pin;
+    uint64_t seq;  // requests queued when it started
+    Clock::time_point until;  // its deadline
+    bool race;
+    bool alt_svc;  // HTTP/3 that only Alt-Svc asked for, so TCP is left if it failed
+    // What gives it up.
+    std::weak_ptr<ConnectAttempt> tcp;
+    std::function<void()> h3;
+  };
+  std::map<uint64_t, Dialing> dials_;  // the oldest first
+  uint64_t dial_no_ = 0;
   // Idle connections, least recently idle first: eviction candidates
   // (entries are re-checked when used).
   std::list<ClientConn*> idle_;

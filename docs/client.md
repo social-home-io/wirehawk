@@ -471,10 +471,11 @@ requests. **Open WebSockets don't count**, so they never keep a request waiting,
 a client can have more of them than `max_connections`. If your application needs a
 limit for those, count them where you open them.
 
-If you cancel a request or a handshake while its connection is still being set up, the
-connection counts at least until it is established or has failed, which
-`Timeout(connect=)` bounds. An established one that other requests can use stays in the
-pool as an idle connection.
+If a request or a handshake ends while its connection is still being set up, because you
+cancel it or by a timeout, the connection goes on: the next request for the same server
+can use it, and otherwise it stays in the pool as an idle connection. Once another request
+needs its place under a limit, it is given up. So a server that doesn't answer keeps no
+place from the others after you have given up on it.
 
 With both limits set, a request needs room under both on the same thread. With
 `Limits(max_connections=4, max_connections_per_host=2)` and two threads, each thread

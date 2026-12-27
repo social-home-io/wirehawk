@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #include "client/pool.hpp"
@@ -45,7 +46,9 @@ struct Case {
   double total = 0;
   bool upload = false;
   // The only connection goes to another origin: idle, or with a request that ends while this one waits.
-  enum class Other { none, idle, busy } other = Other::none;
+  // Or it is still being set up, to a server that says nothing, for a request that was cancelled before this one or
+  // while this one waits.
+  enum class Other { none, idle, busy, cancelled, cancels } other = Other::none;
   size_t more = 0;           // requests that are sent together with this one
   bool one_request = false;  // PoolOptions::force_close
   bool per_host = false;     // the limit is the one per origin
@@ -169,6 +172,8 @@ void test_each_allocation(uint16_t port, uint16_t tls_port, Case c) {
   const std::string what = std::string(name(c.kind)) + (c.upload ? ", upload" : "") + (c.large ? ", large body" : "") +
                            (c.other == Case::Other::idle   ? ", instead of another origin"
                             : c.other == Case::Other::busy ? ", after another origin"
+                            : c.other == Case::Other::cancelled ? ", instead of a dial for nobody"
+                            : c.other == Case::Other::cancels ? ", instead of a dial once that is for nobody"
                                                            : "") + (c.kept ? ", kept" : "") + (c.stream ? ", streamed" : "") +
                            (c.more ? ", with others" : "") + (c.one_request ? ", one per connection" : "") +
                            (c.per_host ? ", limit per origin" : "") + (c.closes ? ", closes the pool" : "") +
@@ -181,14 +186,30 @@ void test_each_allocation(uint16_t port, uint16_t tls_port, Case c) {
     PoolOptions o;
     (c.per_host ? o.max_connections_per_host : o.max_connections) = 1;
     o.force_close = c.one_request;
-    if (secure) o.tls = h2, o.tls_h1 = h1;
+    const bool dialling = c.other == Case::Other::cancelled || c.other == Case::Other::cancels;
+    if (secure || dialling) o.tls = h2, o.tls_h1 = h1;
     if (c.kind == Kind::tls) o.http2 = false;
     auto engine = Engine::create(1);
     IoThread& io = engine->at(0);
     auto pool = Pool::create(engine, o);
     if (c.kept) CHECK(send(*pool, to, c)->succeeds());
     CallPtr other;
-    if (c.other != Case::Other::none) {
+    asio::io_context silent_ctx;
+    std::optional<asio::ip::tcp::acceptor> silent;  // the system takes the connection, and nobody the handshake
+    if (dialling) {
+      silent.emplace(silent_ctx, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+      Case first;
+      first.kind = Kind::tls;
+      other = send(*pool, silent->local_endpoint().port(), first);
+      const auto until = std::chrono::steady_clock::now() + seconds(5);
+      while (!pool->connection_count() && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(milliseconds(1));
+      CHECK(pool->connection_count() == 1);
+      if (c.other == Case::Other::cancelled) {
+        other->handle->cancel();
+        CHECK(other->ends() && pool->connection_count() == 1);  // it goes on
+      }
+    } else if (c.other != Case::Other::none) {
       Case first = c;
       first.other = Case::Other::none;
       other = send(*pool, to, first, c.other == Case::Other::busy ? "/hold" : "/", "localhost");
@@ -211,11 +232,14 @@ void test_each_allocation(uint16_t port, uint16_t tls_port, Case c) {
     std::vector<CallPtr> others;
     for (size_t i = 0; i < c.more; ++i) others.push_back(send(*pool, to, c));
     go.set_value();
-    if (c.other == Case::Other::busy) {
+    if (c.other == Case::Other::busy || c.other == Case::Other::cancels) {
       std::promise<void> waits;
       io.submit([&] { waits.set_value(); });
       waits.get_future().wait();
-      g_held.answer();
+      if (c.other == Case::Other::cancels)
+        other->handle->cancel();
+      else
+        g_held.answer();
       if (!other->ends()) lost += " (other)" + std::to_string(k);
     }
     const bool ended = call->ends();
@@ -299,6 +323,8 @@ int main(int argc, char** argv) {
       more.push_back({.kind = kind, .kept = true, .stays = stays, .upload = true});
       more.push_back({.kind = kind, .stays = stays, .other = Case::Other::idle});
       more.push_back({.kind = kind, .stays = stays, .other = Case::Other::busy});
+      more.push_back({.kind = kind, .stays = stays, .other = Case::Other::cancelled});
+      more.push_back({.kind = kind, .stays = stays, .other = Case::Other::cancels});
       more.push_back({.kind = kind, .stays = stays, .more = 3});
       more.push_back({.kind = kind, .stays = stays, .more = 3, .per_host = true});
       more.push_back({.kind = kind, .stays = stays, .one_request = true});
