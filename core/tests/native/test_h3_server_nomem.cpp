@@ -208,6 +208,7 @@ bool run_one(const TempCert& cert, Kind kind, size_t nth, bool stays, Trouble& t
     // On a machine that stalls the connection may be gone before anything fails: that says nothing, so another one.
     bool ready = false;
     for (int tries = 0; !ready && tries < 5; ++tries) {
+      if (conn.conn) conn.conn->close();
       dial();
       if (!conn.conn) continue;
       began = std::chrono::steady_clock::now();
@@ -216,7 +217,7 @@ bool run_one(const TempCert& cert, Kind kind, size_t nth, bool stays, Trouble& t
       ready = ready && on_io(mine, [&] { return conn.conn->usable(); });
     }
     H3CHECK(ready);
-    if (!ready) std::exit(finish("test_h3_server_nomem"));
+    if (!ready) std::_Exit(finish("test_h3_server_nomem"));  // other cases still run
   }
   own = true;
   const auto arm = [&] {
