@@ -228,8 +228,9 @@ see to it:
 - A write on a socket with TLS that takes several sends goes on from the
   callback of each send. Without memory there it ends in its own callback,
   with `no_memory`, and no further write is sent: whoever waits for the write
-  has only that callback. `write()` itself throws, as it has its caller to
-  tell.
+  has only that callback. `write()` itself has its caller to tell and throws;
+  only when it is the buffer of the records that it does not get, it ends in
+  its callback with an error as well.
 - The read callbacks of `H1ServerConn` and `H2ServerSession` catch what the
   work in them throws, and so does the write callback of `H1ServerConn`,
   which does not read while a handler streams its answer.

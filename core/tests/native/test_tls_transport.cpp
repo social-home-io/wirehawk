@@ -592,7 +592,10 @@ void test_a_write_goes_on_without_memory(bool server) {
     }
     if (!c.failed || w.calls != 1) break;  // the whole write made fewer allocations than n
   }
-  // write() itself has its caller to tell: it throws, its callback is dropped, and nothing follows.
+  // write() itself has its caller to tell: it throws, and its callback is dropped. Only the buffer
+  // of the records is asked for without an exception (which the harness reaches in a build without
+  // a sanitizer): the write then ends in its callback with an error. Either way, but one of them,
+  // and once; and nothing follows.
   int threw = 0, broke = 0;
   for (size_t k = 1; k < 50; ++k) {
     Pair c(server);
@@ -605,11 +608,13 @@ void test_a_write_goes_on_without_memory(bool server) {
       thrown = true;
     }
     const bool hit = std::exchange(t_fail_in, 0) == 0;
-    CHECK_EQ(thrown, hit);
+    CHECK(hit || !thrown);
     if (!hit) break;
     ++threw;
+    if (!thrown) CHECK(c.wait([&] { return w.calls != 0; }, 3000));
     c.settle(20);
-    CHECK_EQ(w.calls, 0);
+    CHECK_EQ(w.calls, thrown ? 0 : 1);
+    CHECK(thrown || w.ec);
     c.t->write({asio::buffer(data, 10)}, next.cb());
     CHECK(c.wait([&] { return next.calls == 1; }, 3000));
     // Records that were made are lost with it, and no write may follow them. Before the first
