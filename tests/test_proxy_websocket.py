@@ -419,11 +419,9 @@ def test_a_plain_answer_is_no_websocket(serve, form, refusing, browser):
         assert refused(srv, browser, "/200/5").status_code == 502
 
 
-def test_no_upstream(serve, form, browser, caplog):
-    with socket.create_server(("127.0.0.1", 0)) as s:
-        port = s.getsockname()[1]
+def test_no_upstream(serve, form, refused_port, browser, caplog):
     caplog.set_level(logging.WARNING, "wirehawk.web")
-    with proxied(serve, form, f"http://127.0.0.1:{port}") as srv:
+    with proxied(serve, form, f"http://127.0.0.1:{refused_port}") as srv:
         assert refused(srv, browser, "/secret?token=1").status_code == 502
     assert "Proxying GET" in caplog.text and "secret" not in caplog.text
 
