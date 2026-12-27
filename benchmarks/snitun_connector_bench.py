@@ -271,8 +271,8 @@ class Caller:
             except (OSError, RuntimeError, asyncio.IncompleteReadError, ssl.SSLError) as error:
                 self.errors += 1
                 step = "open" if self.writer is None else "exchange"
-                kind = f"{step}: {type(error).__name__}: {str(error)[:60]}"
-                self.kinds[kind] = self.kinds.get(kind, 0) + 1
+                label = f"{step}: {type(error).__name__}: {str(error)[:60]}"
+                self.kinds[label] = self.kinds.get(label, 0) + 1
                 self.close()
                 if kind != "new":  # the other kinds have one connection, and it is gone
                     return

@@ -232,12 +232,13 @@ so their second number is close to the slowest one):
   it computes. The Python client stayed 0.3 to 0.5 ms behind the plugin, as it
   is with an idle loop; the plugin gains nothing more here.
 - Large bodies are where the client matters. With the plugin and with
-  `snitun_forward` an 8 MiB transfer took as long as with an idle loop. With
-  the Python client, which moves every byte on the loop, it took nearly twice
-  as long as with an idle loop, and five times as long as with the plugin
-  for a response.
+  `snitun_forward` an 8 MiB transfer took about as long as with an idle loop
+  (the one exception: request bodies with the plugin on v2, 41 instead of
+  34 ms). With the Python client, which moves every byte on the loop, it took
+  nearly twice as long as with an idle loop, and five times as long as with
+  the plugin for a response.
 - Between the plugin and `snitun_forward`, and between the two protocol
-  versions, no difference held over the rounds.
+  versions, there was no other clear difference.
 - Every variant carried the rate that was sent, and the reference server used
   less than a tenth of a core, so it is not the limit in these cells. One
   pattern of a busy loop was measured; a loop that blocks for longer delays
