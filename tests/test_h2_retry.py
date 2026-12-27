@@ -6,15 +6,17 @@ method, a bounded number of times; other resets are not."""
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections import Counter
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from typing import Any
 
 import pytest
 from wirehawk import WirehawkError
-from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, SyncClient
 
 h2_config = pytest.importorskip("h2.config")
 h2_connection = pytest.importorskip("h2.connection")
@@ -190,12 +192,138 @@ async def test_burst_beyond_an_unknown_stream_limit_sync(method: str) -> None:
 
     def burst(url: str) -> list[str]:
         config = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2)
+        together = threading.Barrier(n)
         with SyncClient(config=config) as client, ThreadPoolExecutor(n) as threads:
 
             def one(i: int) -> str:
+                together.wait(10)  # one burst, however long the threads take to start
                 return client.request(method, f"{url}/{i}", content=b"body" if method == "POST" else None).text
 
             return list(threads.map(one, range(n)))
 
     async with _limited_server() as (seen, url):
         _check_burst(seen, await asyncio.wait_for(asyncio.to_thread(burst, url), 20), n)
+
+
+class _Scripted:
+    """An HTTP/2 server whose connections say their limit when the test wants, and answer when it is over."""
+
+    def __init__(self) -> None:
+        self.paths: list[list[str]] = []  # requests of each connection, in the order the connections opened
+        self.conns: list[tuple[h2_connection.H2Connection, asyncio.StreamWriter]] = []
+        self.streams: list[tuple[int, int]] = []  # not answered yet: connection, stream
+        self.acks: list[int] = []  # SETTINGS of each connection that the client has taken in
+
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        conn = h2_connection.H2Connection(h2_config.H2Configuration(client_side=False))
+        conn.initiate_connection()  # sent by settle()
+        index = len(self.conns)
+        self.conns.append((conn, writer))
+        self.paths.append([])
+        self.acks.append(0)
+        try:
+            while data := await reader.read(65536):
+                for ev in conn.receive_data(data):
+                    if isinstance(ev, h2_events.RequestReceived):
+                        self.streams.append((index, ev.stream_id))
+                        self.paths[index].append(dict(ev.headers)[b":path"].decode())
+                    elif isinstance(ev, h2_events.SettingsAcknowledged):
+                        self.acks[index] += 1
+        except ConnectionError:
+            pass
+        finally:
+            writer.close()
+
+    async def settled(self, index: int, limit: int) -> None:
+        """settle(), and the client knows."""
+        self.settle(index, limit)
+        await self.until(lambda: self.acks[index] == 2)  # of initiate_connection() and update_settings()
+
+    def settle(self, index: int, limit: int) -> None:
+        """The first SETTINGS of the connection."""
+        conn, writer = self.conns[index]
+        conn.update_settings({h2_settings.SettingCodes.MAX_CONCURRENT_STREAMS: limit})
+        writer.write(conn.data_to_send())
+
+    def answer(self, index: int, stream: int) -> None:
+        conn, writer = self.conns[index]
+        conn.send_headers(stream, [(":status", "200"), ("content-length", "2")])
+        conn.send_data(stream, b"ok", end_stream=True)
+        writer.write(conn.data_to_send())
+
+    async def until(self, done: Callable[[], bool]) -> None:
+        async with asyncio.timeout(5):
+            while not done():
+                await asyncio.sleep(0.002)
+
+
+@asynccontextmanager
+async def _scripted_server() -> AsyncIterator[tuple[_Scripted, str]]:
+    seen = _Scripted()
+    srv = await asyncio.start_server(seen.handle, "127.0.0.1", 0)
+    try:
+        yield seen, f"http://127.0.0.1:{srv.sockets[0].getsockname()[1]}"
+    finally:
+        srv.close()
+
+
+@asynccontextmanager
+async def _getter(form: str, max_connections: int) -> AsyncIterator[Callable[..., Awaitable[str]]]:
+    """get(url, **options) of a client on one I/O thread, in either form."""
+    config = ClientConfig(
+        trust_env=False,
+        http_version=HTTPVersion.HTTP_2,
+        limits=Limits(max_connections=max_connections),
+        io_threads=1,
+    )
+    if form == "async":
+        async with AsyncClient(config=config) as client:
+
+            async def get(url: str, **options: Any) -> str:
+                return (await client.get(url, **options)).text
+
+            yield get
+        return
+    with SyncClient(config=config) as sync_client:
+
+        async def get_sync(url: str, **options: Any) -> str:
+            return await asyncio.to_thread(lambda: sync_client.get(url, **options).text)
+
+        yield get_sync
+
+
+@pytest.mark.parametrize("form", ["async", "sync"])
+async def test_a_higher_limit_lets_waiting_requests_go(form: str) -> None:
+    """A connection of its own says that the server takes more by now: a request that waits for one goes on."""
+    async with _scripted_server() as (seen, url), _getter(form, 3) as get:
+        requests = [asyncio.create_task(get(f"{url}/first"))]
+        await seen.until(lambda: seen.paths == [["/first"]])
+        await seen.settled(0, 1)
+        requests.append(asyncio.create_task(get(f"{url}/second")))  # no room on the first; this one says nothing yet
+        await seen.until(lambda: seen.paths == [["/first"], ["/second"]])
+        requests.append(asyncio.create_task(get(f"{url}/own", fresh_connection=True)))
+        await seen.until(lambda: len(seen.paths) == 3 and seen.paths[2] == ["/own"])
+        requests.append(asyncio.create_task(get(f"{url}/waits")))  # for one of the three connections
+        await asyncio.sleep(0.05)
+        assert sum(map(len, seen.paths)) == 3
+        seen.settle(2, 50)
+        await seen.until(lambda: seen.paths[1] == ["/second", "/waits"])
+        seen.settle(1, 50)
+        for index, stream in seen.streams:
+            seen.answer(index, stream)
+        assert await asyncio.wait_for(asyncio.gather(*requests), 5) == ["ok"] * 4
+
+
+@pytest.mark.parametrize("form", ["async", "sync"])
+async def test_a_limit_of_none_is_not_for_new_connections(form: str) -> None:
+    """A server that took no request on one connection gets one on the next, before it has said anything there."""
+    async with _scripted_server() as (seen, url), _getter(form, 2) as get:
+        first = asyncio.create_task(get(f"{url}/first"))
+        await seen.until(lambda: seen.paths == [["/first"]])
+        await seen.settled(0, 0)
+        second = asyncio.create_task(get(f"{url}/second"))
+        await seen.until(lambda: seen.paths == [["/first"], ["/second"]])
+        seen.settle(1, 50)
+        for index, stream in seen.streams:
+            seen.answer(index, stream)
+        assert await asyncio.wait_for(asyncio.gather(first, second), 5) == ["ok"] * 2

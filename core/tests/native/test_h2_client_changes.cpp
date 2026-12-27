@@ -1,7 +1,9 @@
 // HTTP/2 client: what a connection tells its owner when the server changes how
-// many requests it takes, and that a server can't make it do so without end.
+// many requests it takes, that a server can't make it do so without end, and
+// what the pool then counts on for its other connections.
 #include <thread>
 
+#include "client/pool.hpp"
 #include "test_h2_common.hpp"
 
 using namespace wh;
@@ -40,9 +42,8 @@ bool soon(const std::function<bool()>& ok) {
   for (int i = 0; i < 500 && !ok(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
   return ok();
 }
-}  // namespace
 
-int main() {
+void test_what_a_connection_tells() {
   auto engine = Engine::create(1);
   IoThread& io = engine->at(0);
   auto owner = std::make_shared<Counting>();
@@ -87,5 +88,45 @@ int main() {
 
   conn->close();
   CHECK(soon([&] { return owner->closed == 1; }));
+}
+
+// The limit that one connection states is also what the pool expects of those that have not stated theirs, and what it
+// tells the threads that look for room. A higher one and a lower one alike, the latter also from a connection whose
+// own room is as before: that one has nothing else to report.
+void test_what_the_pool_counts_on() {
+  auto engine = Engine::create(1);
+  PoolOptions options;
+  options.max_connections = 3;
+  auto pool = Pool::create(engine, options);
+  asio::io_context ctx;
+  tcp::acceptor acceptor{ctx, tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0)};
+  const Origin to{"http", "127.0.0.1", acceptor.local_endpoint().port(), {}, {}};
+  const auto connection_of_a_request = [&](bool own) {
+    ClientRequest req;
+    req.origin = to;
+    req.version = 2;
+    req.fresh_connection = own;
+    pool->request(std::move(req), [](std::shared_ptr<ClientResponse>, Error) {});
+    return acceptor.accept();
+  };
+  const auto becomes = [&](Shortage s) { return soon([&] { return pool->slots().shortage(to) == s; }); };
+
+  tcp::socket stated = connection_of_a_request(false);
+  asio::write(stated, asio::buffer(streams(1)));
+  CHECK(becomes(Shortage::opens));
+  tcp::socket silent = connection_of_a_request(false);
+  tcp::socket own = connection_of_a_request(true);
+  CHECK(becomes(Shortage::waits));  // each of the three has its request
+  asio::write(own, asio::buffer(streams(50)));
+  CHECK(becomes(Shortage::none));  // on the silent one
+  asio::write(stated, asio::buffer(streams(1)));
+  CHECK(becomes(Shortage::waits));
+  pool->close();
+}
+}  // namespace
+
+int main() {
+  test_what_a_connection_tells();
+  test_what_the_pool_counts_on();
   return finish_tests("test_h2_client_changes");
 }

@@ -422,12 +422,13 @@ closed after the response; pooled ones stay open for other requests.
 ### HTTP/2: how many requests share a connection
 
 An HTTP/2 server says how many requests it takes at once on a connection, but
-only after the connection is open. Until then the client assumes 100, so the
-server may refuse some requests of a first burst. The client sends these again
-itself, whatever their method, up to three times. It remembers the limit for
-new connections to the same server while it has any there. A request ends with
-`ConnectionClosedError` if the server keeps refusing it, or if it uploads an
-iterable or a stream of which a part was already read.
+only after the connection is open. Until then the client assumes 100, or the
+limit it remembers for that server if that is lower. So the server may refuse
+some requests of a first burst. The client sends these again itself, whatever
+their method, up to three times. Each I/O thread (see below) learns the limit by
+itself, and remembers what the server said last while it has a connection there.
+A request ends with `ConnectionClosedError` if the server keeps refusing it, or if
+it uploads an iterable or a stream of which a part was already read.
 
 ## I/O threads
 

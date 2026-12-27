@@ -25,9 +25,9 @@ class ConnOwner {
   // since, or the server changed how many it takes. `fewer`: only that number
   // went down, so nothing that waits can go on.
   virtual void conn_changed(ClientConn* /*c*/, bool /*fewer*/) {}
-  // HTTP/2: the server says how many requests this connection takes at once. Comes before conn_available() or
-  // conn_changed() for it.
-  virtual void conn_limit(ClientConn* /*c*/, size_t /*requests*/) noexcept {}
+  // HTTP/2: the server said how many requests this connection takes at once, maybe the same as before. If that is
+  // news for the connection, conn_available() or conn_changed() follows.
+  virtual void conn_limit(ClientConn* /*c*/, size_t /*requests*/) {}
   // The connection is gone (closed, GOAWAY drained, error).
   virtual void conn_closed(ClientConn* c) = 0;
   // Alt-Svc advertisement seen on a response (for HTTP/3 discovery).
