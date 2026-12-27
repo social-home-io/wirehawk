@@ -372,6 +372,46 @@ void test_a_close_is_told() {
     CHECK(f.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
     if (f.wait_for(Ms(0)) == std::future_status::ready) CHECK(f.get());
   }
+  {
+    // With the close, not with the tasks that the loop took beside it: one that comes behind the
+    // close finds `done` called.
+    auto engine = Engine::create(1);
+    auto pool = Pool::create(engine, {});
+    IoThread& io = pool->io();
+    std::promise<void> busy, go, told;
+    io.submit([&] {
+      busy.set_value();
+      go.get_future().wait();
+    });
+    busy.get_future().wait();
+    std::atomic<int> calls{0};
+    pool->close([&] {
+      if (++calls == 1) told.set_value();
+    });
+    std::promise<bool> behind;
+    io.submit([&] {
+      behind.set_value(told.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    });
+    go.set_value();
+    CHECK(behind.get_future().get());
+    pool.reset();
+    engine.reset();
+    CHECK_EQ(calls.load(), 1);  // and not again when the task goes
+  }
+  {
+    // From the pool's own thread the close runs in place.
+    auto engine = Engine::create(1);
+    auto pool = Pool::create(engine, {});
+    std::promise<int> seen;
+    pool->io().submit([&] {
+      int told = 0;
+      pool->close([&told] { ++told; });
+      seen.set_value(told);
+    });
+    auto f = seen.get_future();
+    CHECK(f.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    if (f.wait_for(Ms(0)) == std::future_status::ready) CHECK_EQ(f.get(), 1);
+  }
 #if !defined(_WIN32)
   {
     // In a fork() child nothing of the parent's is called: the task is leaked, and `done` with it.
@@ -513,6 +553,113 @@ void test_stop_drops_the_last_reference() {
     CHECK(returns([raw] { raw->stop(); }, "Engine::stop() that drops the last reference to its engine"));
     CHECK(weak.expired());
     ticket.release();
+  }
+}
+
+// A task that a loop refuses is destroyed where it was offered, with what it owns: a listener, a
+// connection's socket. Not while the stop empties the loop, which asio does without its locks: the
+// task is kept then and goes behind the emptying, like one that was queued before the stop.
+void test_a_refused_task_waits_for_the_emptying() {
+  {
+    auto engine = Engine::create(2);
+    IoThread& io = engine->at(0);
+    auto held = std::make_shared<int>(0);
+    long during = 0;
+    bool taken = true;
+    // A parked drop runs when the loop has stopped and before it is emptied.
+    auto ticket = io.park([&] {
+      taken = io.try_submit([held] {});
+      during = held.use_count();
+    });
+    engine->stop();
+    CHECK(!taken);
+    CHECK_EQ(during, 2L);
+    CHECK_EQ(held.use_count(), 1L);
+    // Afterwards, as ever: here.
+    CHECK(!io.try_submit([held] {}));
+    CHECK_EQ(held.use_count(), 1L);
+    ticket.release();
+  }
+  {
+    // A halt empties nothing, and what it refuses does not wait for a stop that may never come.
+    auto engine = Engine::create(1);
+    auto held = std::make_shared<int>(0);
+    engine->halt();
+    CHECK(!engine->at(0).try_submit([held] {}));
+    CHECK_EQ(held.use_count(), 1L);
+  }
+  {
+    // Nor does a loop that was stopped from its own thread: it is emptied with the engine only.
+    auto engine = Engine::create(1);
+    auto held = std::make_shared<int>(0);
+    std::promise<long> stopped;
+    engine->at(0).submit([&] {
+      engine->stop();
+      const bool taken = engine->at(0).try_submit([held] {});
+      stopped.set_value(taken ? -1 : held.use_count());
+    });
+    auto f = stopped.get_future();
+    CHECK(f.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    if (f.wait_for(Ms(0)) == std::future_status::ready) CHECK_EQ(f.get(), 1L);
+  }
+}
+
+bool port_is_free(uint16_t port) {
+  asio::io_context ctx;
+  tcp::acceptor probe(ctx);
+  asio::error_code ec;
+  probe.open(tcp::v4(), ec);
+  probe.bind(tcp::endpoint(asio::ip::make_address("127.0.0.1"), port), ec);
+  if (!ec) probe.listen(1, ec);
+  return !ec;
+}
+
+// A server that is destroyed on a halted engine closes its listeners itself, as nothing else will:
+// the port is free when the destructor returns.
+void test_a_server_goes_on_a_halted_engine() {
+  auto engine = Engine::create(1);
+  auto srv = std::make_unique<TestServer>(engine, ServerConfig{}, [](std::shared_ptr<Exchange>) {});
+  const uint16_t port = srv->port;
+  CHECK(!port_is_free(port));
+  engine->halt();
+  srv.reset();
+  CHECK(port_is_free(port));
+}
+
+// A server is destroyed on another thread while the engine stops. Its listeners cannot close on
+// their loops any more, and closing them beside the emptying of a loop would corrupt the reactor:
+// they go with the stop, and the ports are free when both have returned. (The sanitizers judge.)
+void test_a_server_goes_beside_the_stop() {
+  for (int round = 0; round < 40; ++round) {
+    auto engine = Engine::create(2);
+    auto server = std::make_unique<Server>(engine, ServerConfig{}, [](std::shared_ptr<Exchange>) {});
+    std::vector<uint16_t> ports;
+    for (int i = 0; i < 100; ++i) {
+      uint16_t bound = 0;
+      CHECK(!server->listen(ListenSpec{}, bound));
+      ports.push_back(bound);
+    }
+#if !defined(_WIN32)
+    UnixListenSpec spec;
+    const std::string name = "wh_beside_" + std::to_string(::getpid()) + ".sock";
+    spec.path = (std::filesystem::temp_directory_path() / name).string();
+    uint32_t id = 0;
+    CHECK(!server->listen_unix(spec, id));
+#endif
+    server->start();
+    std::atomic<bool> go{false};
+    std::thread other([&] {
+      while (!go.load()) std::this_thread::yield();
+      std::this_thread::sleep_for(std::chrono::microseconds(10 * round));
+      server.reset();
+    });
+    go.store(true);
+    engine->stop();
+    other.join();
+    for (const uint16_t port : ports) CHECK(port_is_free(port));
+    std::weak_ptr<Engine> weak = engine;
+    engine.reset();
+    CHECK(weak.expired());
   }
 }
 
@@ -664,6 +811,9 @@ int main() {
   test_the_loop_is_emptied();
   test_stop_from_what_it_runs();
   test_stop_drops_the_last_reference();
+  test_a_refused_task_waits_for_the_emptying();
+  test_a_server_goes_on_a_halted_engine();
+  test_a_server_goes_beside_the_stop();
   test_no_listener_on_a_stopped_engine();
   test_stop_after_a_halt_is_silent();
   test_stop_from_a_thread_of_the_engine();

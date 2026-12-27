@@ -488,8 +488,9 @@ client after its engine was stopped returns at once, in both forms.
 The destructors of what is dropped, and the callbacks of step 2, run on the
 thread that called `stop()`, under the engine's teardown lock. They may call
 `stop()` or `halt()` again, which return at once, and they may let go of the
-last reference to the engine: `stop()` holds one of its own, and the engine
-is destroyed when it returns. An exception from a callback of step 2 ends
+last reference to the engine: a `stop()` from a thread that is not the
+engine's holds one of its own, and the engine is destroyed when it returns.
+An exception from a callback of step 2 ends
 that callback and is dropped; the stop goes on. `Engine.stop()` in the
 bindings runs without the GIL; a Python object that a dropped handler held
 takes it for its release (`PyHandle`).
@@ -509,21 +510,45 @@ through `IoThread::submit()` is safe. Afterwards no socket is opened on
 these loops, because asio would give the reactor's record of an older socket
 away a second time.
 
-Nothing enforces this rule; the caller of `Engine::stop()` keeps it. Two
-things in wirehawk touch a loop from the caller's thread and must not run
-next to a stop: `Server::listen()` and `listen_unix()`, which open their
-sockets there, and the creation and destruction of a `Pool`, whose timers
-belong to a loop. `listen()` and `listen_unix()` refuse on an engine that is
-stopped, but they look first and open afterwards, with no lock between the
-two: a stop that begins in between meets the open. The engine's teardown
-lock cannot be that lock. It is held while the threads are joined and the
-callbacks of step 2 run, so a `listen()` that waited for it from one of
-them would never return, and it would cover only one of the two.
+The rule is about whatever owns a socket or a timer of the engine: a
+listener, a connection, a pool. None of them is opened or destroyed by a
+thread itself while `Engine::stop()` runs. wirehawk lets go of them through
+the loop: a task takes the object to its thread, with
+`IoThread::try_submit()` where a stopped loop must not keep it. A loop that
+refuses the task destroys it where it was offered, and the object with it.
+That is safe before the stop and after it, but not beside step 3, so a task
+that is refused while `Engine::stop()` is at the loop is kept and destroyed
+by that stop, behind step 3. A `Server` that is destroyed on another thread
+during a stop is safe by this: its listeners close with the stop, and their
+ports are free when both calls have returned. So is whatever else lets go
+of a socket in this way, and a `Pool::close()`, whose `done` the stop calls
+then.
+
+What does not go through the loop is the caller's to keep apart from a
+stop, and nothing enforces it:
+
+- `Server::listen()` and `listen_unix()` open their sockets on the calling
+  thread. They refuse on an engine that is stopped, but they look first and
+  open afterwards, with no lock between the two: a stop that begins in
+  between meets the open. The engine's teardown lock cannot be that lock. It
+  is held while the threads are joined and the callbacks of step 2 run, so a
+  `listen()` that waited for it from one of them would never return.
+- A `Pool` owns timers of its loop, which are made and destroyed with it on
+  whatever thread does that.
+- A stop that follows a halt: the halt keeps nothing for a later stop, so
+  what its loops refuse is destroyed on the spot, also if that stop has
+  begun meanwhile.
+- A task that cannot be handed over for lack of memory is destroyed where it
+  was offered.
 
 A stop from one of the engine's own threads returns without steps 2 and 3
 for that thread: its handler is still on the stack. They come when the
 engine is destroyed, so a server with a connection on that thread keeps the
-engine. A stop that follows a halt is as silent as the halt: nobody is told,
+engine. That thread is detached, not joined, and nothing waits for the
+handler: whoever stops an engine from its own thread keeps a reference to it
+until that handler has returned. The reference that `stop()` holds ends when
+it returns, and what the stop dropped on the other threads may have held the
+last other one. A stop that follows a halt is as silent as the halt: nobody is told,
 and no connection is closed.
 
 `tests/native/test_engine_stop.cpp` has the cases, and

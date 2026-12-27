@@ -1318,12 +1318,18 @@ void Pool::close(std::function<void()> done) {
   // for `done` would wait for nothing. (Shared: a task is copyable.)
   struct Told {
     explicit Told(std::function<void()> d) : done(std::move(d)) {}
-    ~Told() {
-      if (done) done();
+    ~Told() { tell(); }
+    void tell() {
+      if (auto d = std::exchange(done, {})) d();
     }
-    const std::function<void()> done;
+    std::function<void()> done;
   };
   std::function<void()> fn = [self = shared_from_this(), told = std::make_shared<Told>(std::move(done))] {
+    // With the close, also if that throws: not with the other tasks that the loop took beside it.
+    struct Now {
+      Told& told;
+      ~Now() { told.tell(); }
+    } now{*told};
     self->end_all(Error::make(ErrorKind::closed, "client closed"));
   };
   if (io_.in_thread()) {
