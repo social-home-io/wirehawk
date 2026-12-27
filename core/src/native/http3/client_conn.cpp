@@ -1158,17 +1158,23 @@ H3Dial connect_h3(IoThread& io, const Origin& origin, uint16_t port, std::shared
       bad = Error::make(ErrorKind::tls, "cannot configure TLS context for QUIC");
     auto d = std::make_shared<H3Dialer>(io, origin, port ? port : origin.port, std::move(tls), limits, timeout,
                                         std::move(owner), std::move(dns), std::move(cb));
-    if (bad)
-      asio::post(io.context(), [d, bad = std::move(bad)]() mutable { d->finish(nullptr, std::move(bad)); });
-    else
-      d->start();
     std::weak_ptr<H3Dialer> weak = d;
-    return {[weak] {
-              if (auto dialer = weak.lock()) dialer->give_up();
-            },
-            [weak](double seconds) {
-              if (auto dialer = weak.lock()) dialer->hurry(seconds);
-            }};
+    H3Dial dial{[weak] {
+                  if (auto dialer = weak.lock()) dialer->give_up();
+                },
+                [weak](double seconds) {
+                  if (auto dialer = weak.lock()) dialer->hurry(seconds);
+                }};
+    try {
+      if (bad)
+        asio::post(io.context(), [d, bad = std::move(bad)]() mutable { d->finish(nullptr, std::move(bad)); });
+      else
+        d->start();
+    } catch (const std::bad_alloc&) {
+      d->give_up();  // the caller has the exception, and `cb` is not called
+      throw;
+    }
+    return dial;
   };
   if (io.in_thread()) return run();
   io.submit([run = std::move(run)]() mutable { run(); });

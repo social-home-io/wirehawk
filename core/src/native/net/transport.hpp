@@ -98,6 +98,10 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   void set_write_progress(std::function<void()> fn) {
     progress_ = fn ? std::make_shared<Progress>(std::move(fn)) : nullptr;
   }
+  // TLS: called once, on the I/O thread, if a step between a call and its callback runs out of memory. That callback
+  // was destroyed, uncalled, and the connection is of no use any more. Must not throw. Without it, the exception goes
+  // to the loop. (Plain TCP has no such steps of its own.)
+  void set_on_lost(std::function<void()> fn) noexcept { lost_ = std::move(fn); }
   // Bytes handed to the socket since set_write_progress() (TLS: before encryption).
   uint64_t written() const noexcept { return progress_ ? progress_->bytes : 0; }
   // Bytes in the socket that the peer's kernel has not acknowledged yet (0 if
@@ -141,6 +145,7 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   IoThread& io_;
   const std::optional<tcp::endpoint> peer_;
   std::shared_ptr<Progress> progress_;
+  std::function<void()> lost_;
   ListenerKind kind_ = ListenerKind::ip;
   uint32_t listener_ = 0;
   std::shared_ptr<const void> listener_tag_;
@@ -264,6 +269,9 @@ class TlsTransport final : public Transport {
   void more_input(Done done);
   asio::error_code error_of(int result);
 
+  // A handler of the socket: see set_on_lost().
+  template <class F>
+  void step(F&& f);
   const std::shared_ptr<TlsContext> ctx_;
   tcp::socket sock_;
   SSL* ssl_ = nullptr;

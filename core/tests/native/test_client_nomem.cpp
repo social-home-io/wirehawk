@@ -1,0 +1,269 @@
+// A request of the client whose work on the I/O thread runs out of memory, at each allocation in turn: from its
+// arrival at the pool to the end of the response, on a new connection and on one that is there, with HTTP/1.1,
+// HTTP/2, TLS, an upload and a WebSocket, and if another origin has the only connection. Whatever fails, the request ends, once and soon, and the pool goes on: with a single
+// connection allowed, the next request gets one.
+#include <condition_variable>
+#include <future>
+#include <mutex>
+#include <thread>
+
+#include "client/pool.hpp"
+#include "test_alloc_fail.hpp"
+#include "test_h2_common.hpp"
+
+using namespace wh;
+using namespace wh::test;
+using std::chrono::milliseconds;
+using std::chrono::seconds;
+
+namespace {
+
+size_t first = 1;  // the allocation to begin with
+const std::string kAnswer(3000, 'a');
+
+enum class Kind { http1, tls, http2, websocket };
+const char* name(Kind k) {
+  switch (k) {
+    case Kind::http1: return "HTTP/1.1";
+    case Kind::tls: return "HTTP/1.1 with TLS";
+    case Kind::http2: return "HTTP/2";
+    default: return "WebSocket";
+  }
+}
+
+struct Case {
+  Kind kind = Kind::http1;
+  bool kept = false;    // on a connection that carried a request before
+  bool stream = false;  // the caller reads the body in parts
+  bool stays = false;   // memory stays out
+  double total = 0;
+  bool upload = false;
+  // The only connection goes to another origin: idle, or with a request that ends while this one waits.
+  enum class Other { none, idle, busy } other = Other::none;
+};
+
+// The request at /hold, until it is let go.
+struct Held {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::shared_ptr<Exchange> ex;
+
+  void put(std::shared_ptr<Exchange> e) {
+    {
+      std::lock_guard lk(mu);
+      ex = std::move(e);
+    }
+    cv.notify_all();
+  }
+  void wait() {
+    std::unique_lock lk(mu);
+    CHECK(cv.wait_for(lk, seconds(5), [&] { return ex != nullptr; }));
+  }
+  void answer() {
+    std::unique_lock lk(mu);
+    auto e = std::exchange(ex, nullptr);
+    lk.unlock();
+    if (e) e->respond(200, {}, Payload::from_string(kAnswer), nullptr);
+  }
+} g_held;
+
+struct Call {
+  std::promise<void> ended;
+  std::future<void> end = ended.get_future();
+  std::atomic<int> results{0};
+  Error error;  // before `ended`
+  std::string body;
+  RequestHandlePtr handle;
+
+  void finish(Error e) {
+    if (++results > 1) return;
+    error = std::move(e);
+    ended.set_value();
+  }
+  bool ends() { return end.wait_for(seconds(2)) == std::future_status::ready; }
+  bool succeeds() { return ends() && !error; }
+};
+using CallPtr = std::shared_ptr<Call>;
+
+// What the test does itself on the I/O thread never fails.
+struct Mine {
+  const size_t fail_in = std::exchange(t_fail_in, 0);
+  ~Mine() { t_fail_in = fail_in; }
+};
+
+// Three chunks, each from a later task.
+struct Chunks final : Upload {
+  int left = 3;
+  void pull(IoThread& io, std::function<void(Payload)> consume) override {
+    Mine mine;
+    io.submit([consume = std::move(consume), chunk = left-- > 0 ? Payload::from_string("chunk") : Payload{}] {
+      consume(chunk);
+    });
+  }
+  bool detach_for_retry() override { return false; }
+};
+
+void read_on(const CallPtr& call, const std::shared_ptr<ResponseBody>& body) {
+  body->read([call, body](Payload p, bool eof, Error e) {
+    Mine mine;
+    if (e || eof) return call->finish(std::move(e));
+    call->body.append(p.data, p.size);
+    read_on(call, body);
+  });
+}
+
+CallPtr send(Pool& pool, uint16_t port, const Case& c, const char* target = "/",
+             const char* host = nullptr) {
+  auto call = std::make_shared<Call>();
+  ClientRequest r = make_req(port, c.upload ? "POST" : "GET", target, c.kind == Kind::tls || c.kind == Kind::http2);
+  if (host) r.origin.host = host;
+  r.stream = c.stream;
+  r.total_timeout = c.total;
+  if (c.upload) {
+    r.upload = std::make_shared<Chunks>();
+    r.has_body = true;
+  }
+  if (c.kind == Kind::tls) r.version = 1;
+  if (c.kind == Kind::websocket) {
+    r.origin.scheme = "ws";
+    r.target = "/ws";
+    call->handle = pool.websocket(std::move(r), {}, [call](WsConnectResult ws, Error e) {
+      Mine mine;
+      if (ws.ws) ws.ws->abort();
+      call->finish(std::move(e));
+    });
+    return call;
+  }
+  call->handle = pool.request(std::move(r), [call](std::shared_ptr<ClientResponse> resp, Error e) {
+    Mine mine;
+    if (!e && resp->stream) return read_on(call, resp->stream);
+    if (!e) call->body = resp->body;
+    call->finish(std::move(e));
+  });
+  return call;
+}
+
+void test_each_allocation(uint16_t port, uint16_t tls_port, Case c) {
+  const bool secure = c.kind == Kind::tls || c.kind == Kind::http2;
+  const uint16_t to = secure ? tls_port : port;
+  const std::string what = std::string(name(c.kind)) + (c.upload ? ", upload" : "") +
+                           (c.other == Case::Other::idle   ? ", instead of another origin"
+                            : c.other == Case::Other::busy ? ", after another origin"
+                                                           : "") + (c.kept ? ", kept" : "") + (c.stream ? ", streamed" : "") +
+                           (c.stays ? ", memory stays out" : "") + (c.total ? ", total timeout" : "");
+  static const auto h2 = client_tls(), h1 = client_tls({"http/1.1"});
+  std::map<std::string, int> seen;
+  std::string lost, stuck, twice;
+  size_t k = first;
+  for (;; ++k) {
+    PoolOptions o;
+    o.max_connections = 1;
+    if (secure) o.tls = h2, o.tls_h1 = h1;
+    if (c.kind == Kind::tls) o.http2 = false;
+    auto engine = Engine::create(1);
+    IoThread& io = engine->at(0);
+    auto pool = Pool::create(engine, o);
+    if (c.kept) CHECK(send(*pool, to, c)->succeeds());
+    CallPtr other;
+    if (c.other != Case::Other::none) {
+      Case first = c;
+      first.other = Case::Other::none;
+      other = send(*pool, to, first, c.other == Case::Other::busy ? "/hold" : "/", "localhost");
+      if (c.other == Case::Other::busy)
+        g_held.wait();
+      else
+        CHECK(other->succeeds());
+    }
+    std::promise<void> held, go;
+    size_t before = 0;
+    io.submit([&, until = go.get_future().share()] {
+      held.set_value();
+      until.wait();
+      before = t_failed;
+      t_fail_in = k;
+      t_fail_stays = c.stays;
+    });
+    held.get_future().wait();
+    auto call = send(*pool, to, c);
+    go.set_value();
+    if (c.other == Case::Other::busy) {
+      std::promise<void> waits;
+      io.submit([&] { waits.set_value(); });
+      waits.get_future().wait();
+      g_held.answer();
+      if (!other->ends()) lost += " (other)" + std::to_string(k);
+    }
+    const bool ended = call->ends();
+    std::promise<bool> failed;
+    io.submit([&] {
+      t_fail_in = 0;
+      t_fail_stays = false;
+      failed.set_value(t_failed != before);
+    });
+    const bool more = failed.get_future().get();
+    if (ended) {
+      ++seen[call->error ? call->error.message : "as usual"];
+      if (!call->error && c.kind != Kind::websocket) CHECK(call->body == kAnswer);
+    } else {
+      lost += " " + std::to_string(k);
+    }
+    auto next = send(*pool, to, c);
+    if (!next->succeeds()) stuck += " " + std::to_string(k);
+    pool.reset();
+    if (ended && call->results != 1) twice += " " + std::to_string(k);
+    if (!more) break;
+  }
+  std::fprintf(stderr, "%s: %zu allocations\n", what.c_str(), k - 1);
+  for (auto& [message, n] : seen) std::fprintf(stderr, "    %4d  %s\n", n, message.c_str());
+  if (!lost.empty()) std::fprintf(stderr, "    no end:%s\n", lost.c_str());
+  if (!stuck.empty()) std::fprintf(stderr, "    nothing after it:%s\n", stuck.c_str());
+  if (!twice.empty()) std::fprintf(stderr, "    ended twice:%s\n", twice.c_str());
+  CHECK(lost.empty());
+  CHECK(stuck.empty());
+  CHECK(twice.empty());
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  TempCert cert;
+  auto tls = server_tls(cert);
+  auto engine = Engine::create(1);
+  const RequestHandler handler = [](std::shared_ptr<Exchange> ex) {
+    if (ex->head.target == "/hold") return g_held.put(ex);
+    if (ex->head.target == "/ws")
+      return ex->accept_websocket({{"Sec-WebSocket-Accept", ws::accept_key(header(ex->head.headers, "sec-websocket-key"))}},
+                                  {}, [](std::shared_ptr<WebSocket>, Error) {});
+    ex->respond(200, {}, Payload::from_string(kAnswer), nullptr);
+  };
+  TestServer plain(engine, {}, handler), secure(engine, {}, handler, tls);
+  // One case, from one of its allocations on: for the debugger.
+  const int only = argc > 1 ? std::atoi(argv[1]) : -1;
+  if (argc > 2) first = std::strtoul(argv[2], nullptr, 10);
+  int i = 0;
+  for (Kind kind : {Kind::http1, Kind::tls, Kind::http2, Kind::websocket})
+    for (bool stays : {false, true})
+      for (bool kept : {false, true})
+        for (bool stream : {false, true}) {
+          if (kind == Kind::websocket && (kept || stream)) continue;
+          if (only < 0 || only == i) test_each_allocation(plain.port, secure.port, {kind, kept, stream, stays});
+          ++i;
+        }
+  std::vector<Case> more;
+  for (bool stays : {false, true}) {
+    more.push_back({.stays = stays, .total = 1});
+    for (Kind kind : {Kind::http1, Kind::http2}) {
+      more.push_back({.kind = kind, .stays = stays, .upload = true});
+      more.push_back({.kind = kind, .kept = true, .stays = stays, .upload = true});
+      more.push_back({.kind = kind, .stays = stays, .other = Case::Other::idle});
+      more.push_back({.kind = kind, .stays = stays, .other = Case::Other::busy});
+    }
+  }
+  for (const Case& c : more) {
+    if (only < 0 || only == i) test_each_allocation(plain.port, secure.port, c);
+    ++i;
+  }
+  plain.stop();
+  secure.stop();
+  return finish_tests("test_client_nomem");
+}

@@ -75,7 +75,7 @@ void ResponseBody::pump() {
     chunks_.pop_front();
     bool was_full = queued_ >= high_water_;
     queued_ -= p.size;
-    cb(std::move(p), false, {});
+    tell(cb, std::move(p), false, Error{});
     if (was_full && queued_ < high_water_ && on_drain_) on_drain_();
     return;
   }
@@ -83,9 +83,9 @@ void ResponseBody::pump() {
     auto cb = std::move(waiter_);
     waiter_ = nullptr;
     if (err_)
-      cb({}, false, err_);
+      tell(cb, Payload{}, false, err_.copy());
     else
-      cb({}, true, {});
+      tell(cb, Payload{}, true, Error{});
   }
 }
 
@@ -93,7 +93,7 @@ void ResponseBody::read(ChunkCb cb) {
   auto self = shared_from_this();
   auto fn = [self, cb = std::move(cb)]() mutable {
     if (self->cancelled_) {
-      cb({}, false, Error::make(ErrorKind::cancelled, "response stream closed"));
+      tell(cb, Payload{}, false, Error::make(ErrorKind::cancelled, "response stream closed"));
       return;
     }
     if (self->waiter_) {
@@ -120,7 +120,7 @@ void ResponseBody::cancel() {
     if (self->waiter_) {
       auto cb = std::move(self->waiter_);
       self->waiter_ = nullptr;
-      cb({}, false, Error::make(ErrorKind::cancelled, "response stream closed"));
+      tell(cb, Payload{}, false, Error::make(ErrorKind::cancelled, "response stream closed"));
     }
     if (!self->eof_ && self->on_cancel_) {
       auto c = std::move(self->on_cancel_);
@@ -149,7 +149,7 @@ PendingRequest::~PendingRequest() {
   if (!fired_ && cb_) {
     // Never drop a callback: the caller (and Python) is waiting on it.
     auto cb = std::move(cb_);
-    cb(nullptr, Error::make(ErrorKind::cancelled, "request abandoned"));
+    tell(cb, nullptr, Error::make(ErrorKind::cancelled, "request abandoned"));
   }
 }
 
@@ -318,7 +318,7 @@ void PendingRequest::fail(Error err) {
     fired_ = true;
     auto cb = std::move(cb_);
     cb_ = nullptr;
-    if (cb) cb(nullptr, std::move(err));
+    if (cb) tell(cb, nullptr, std::move(err));
   } else if (resp_ && resp_->stream) {
     resp_->stream->finish(std::move(err));
   }
@@ -358,7 +358,7 @@ void PendingRequest::fire(Error err) {
   fired_ = true;
   auto cb = std::move(cb_);
   cb_ = nullptr;
-  if (cb) cb(err ? nullptr : resp_, std::move(err));
+  if (cb) tell(cb, err ? nullptr : resp_, std::move(err));
 }
 
 bool PendingRequest::wants_more() const {

@@ -115,6 +115,16 @@ struct ClientResponse {
   uint16_t remote_port = 0;
 };
 
+// Calls back a caller, whose own lack of memory in there is nothing that whoever calls could do something about: the
+// connection and the pool go on.
+template <class Cb, class... Args>
+void tell(Cb& cb, Args&&... args) {
+  try {
+    cb(std::forward<Args>(args)...);
+  } catch (const std::bad_alloc&) {
+  }
+}
+
 using ResponseCb = std::function<void(std::shared_ptr<ClientResponse>, Error)>;
 using ChunkCb = std::function<void(Payload chunk, bool eof, Error err)>;
 
@@ -261,6 +271,7 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   bool sent_any = false;
   int retries = 0;
   // ---- pool side, while the request waits for a connection (I/O thread)
+  std::string key;  // Origin::key() of `req`
   // Enqueue order (Pool::queue_seq_): a dial fails only requests that were
   // already waiting when it started.
   uint64_t queue_seq = 0;

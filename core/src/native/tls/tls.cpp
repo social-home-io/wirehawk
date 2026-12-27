@@ -35,6 +35,7 @@ namespace {
 
 struct BioDel { void operator()(BIO* b) const { BIO_free(b); } };
 struct X509Del { void operator()(X509* x) const { X509_free(x); } };
+struct DerDel { void operator()(uint8_t* p) const { OPENSSL_free(p); } };
 struct PkeyDel { void operator()(EVP_PKEY* k) const { EVP_PKEY_free(k); } };
 using BioPtr = std::unique_ptr<BIO, BioDel>;
 using X509Ptr = std::unique_ptr<X509, X509Del>;
@@ -516,10 +517,8 @@ TlsInfo TlsContext::info(SSL* ssl) {
     for (size_t k = 0; k < sk_X509_num(chain); ++k) {
       uint8_t* der = nullptr;
       int len = i2d_X509(sk_X509_value(chain, k), &der);
-      if (len > 0) {
-        i.peer_chain_der.emplace_back(reinterpret_cast<char*>(der), static_cast<size_t>(len));
-        OPENSSL_free(der);
-      }
+      const std::unique_ptr<uint8_t, DerDel> owner(der);  // also if there is no memory for the copy
+      if (len > 0) i.peer_chain_der.emplace_back(reinterpret_cast<char*>(der), static_cast<size_t>(len));
     }
   }
   if (!i.peer_chain_der.empty()) i.peer_cert_der = i.peer_chain_der.front();

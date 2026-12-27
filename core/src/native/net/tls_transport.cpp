@@ -126,6 +126,17 @@ asio::error_code TlsTransport::error_of(int result) {
   return asio::ssl::error::unexpected_result;
 }
 
+template <class F>
+void TlsTransport::step(F&& f) {
+  auto keep = self();  // what `f` holds goes first
+  try {
+    f();
+  } catch (const std::bad_alloc&) {
+    if (!lost_) throw;
+    std::exchange(lost_, nullptr)();
+  }
+}
+
 // ---- The socket
 
 void TlsTransport::send(std::shared_ptr<Progress> progress, size_t plain, Done done) {
@@ -143,31 +154,33 @@ void TlsTransport::send_some(std::shared_ptr<Sending> s) {
   auto& r = s->records;
   const auto rest = asio::buffer(r.data.get() + s->pos, r.size - s->pos);
   sock_.async_write_some(rest, [this, s = std::move(s)](const asio::error_code& ec, size_t n) mutable {
-    s->pos += n;
-    const bool more = !ec && s->pos < s->records.size;
-    if (s->progress && !ec) {
-      const size_t step = more ? std::min(n, s->plain) : s->plain;
-      s->plain -= step;
-      s->progress->bytes += step;
-      if (more) s->progress->fn();
-    }
-    if (more) return send_some(std::move(s));
-    if (ec) {
-      broken_ = ec;
-      out_ = {};
-    }
-    sending_.reset();
-    if (!out_.data && !ec) {  // for the next records of this write
-      out_ = std::move(s->records);
-      out_.size = 0;
-    }
-    if (s->done) s->done(ec);
-    for (auto& f : s->after) f();
-    if (!sending_.expired()) return;
-    if (out_.size && sock_.is_open())
-      send({}, 0, {});  // from the engine itself, meanwhile
-    else
-      out_ = {};
+    step([&] {
+      s->pos += n;
+      const bool more = !ec && s->pos < s->records.size;
+      if (s->progress && !ec) {
+        const size_t step = more ? std::min(n, s->plain) : s->plain;
+        s->plain -= step;
+        s->progress->bytes += step;
+        if (more) s->progress->fn();
+      }
+      if (more) return send_some(std::move(s));
+      if (ec) {
+        broken_ = ec;
+        out_ = {};
+      }
+      sending_.reset();
+      if (!out_.data && !ec) {  // for the next records of this write
+        out_ = std::move(s->records);
+        out_.size = 0;
+      }
+      if (s->done) s->done(ec);
+      for (auto& f : s->after) f();
+      if (!sending_.expired()) return;
+      if (out_.size && sock_.is_open())
+        send({}, 0, {});  // from the engine itself, meanwhile
+      else
+        out_ = {};
+    });
   });
 }
 
@@ -202,8 +215,10 @@ void TlsTransport::more_input(Done done) {
                           in_end_ = n;
                           if (ec == asio::error::eof && !(SSL_get_shutdown(ssl_) & SSL_RECEIVED_SHUTDOWN))
                             ec = asio::ssl::error::stream_truncated;
-                          done(ec);
-                          for (auto& f : r->after) f();
+                          step([&] {
+                            done(ec);
+                            for (auto& f : r->after) f();
+                          });
                         });
 }
 

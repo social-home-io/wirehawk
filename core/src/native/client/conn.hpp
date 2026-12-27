@@ -14,7 +14,8 @@ namespace wh {
 
 class ClientConn;
 
-// Implemented by the pool; connections report state changes through it.
+// Implemented by the pool; connections report state changes through it. A connection holds on to itself while it
+// calls: the pool may let go of it. Nothing here throws for want of memory.
 class ConnOwner {
  public:
   virtual ~ConnOwner() = default;
@@ -57,6 +58,8 @@ class ClientConn : public std::enable_shared_from_this<ClientConn> {
   virtual size_t active() const noexcept = 0;       // requests in flight
   virtual size_t capacity() const noexcept = 0;     // max concurrent requests
   virtual bool usable() const noexcept = 0;         // accepts new requests
+  // Out of memory: the request or the whole connection fails, or this throws with the connection as it was, and the
+  // caller fails the request.
   virtual void submit(std::shared_ptr<PendingRequest> pr) = 0;
   virtual void close() = 0;
 
@@ -84,8 +87,11 @@ class ClientConn : public std::enable_shared_from_this<ClientConn> {
   bool single_use = false;
   // Dialled for a ClientRequest::websocket, and single_use.
   bool websocket = false;
-  // The pool's list of idle connections, least recently idle first (I/O thread).
-  std::list<ClientConn*>::iterator idle_pos;
+  // Of its pool, on the I/O thread.
+  std::string pool_key;  // Origin::key(); empty: not in there yet
+  // Its place in the list of idle connections, which gives it back: no memory is needed to get into the list.
+  std::list<ClientConn*> idle_node{this};
+  const std::list<ClientConn*>::iterator idle_pos = idle_node.begin();
   bool idle_listed = false;
   std::weak_ptr<ConnOwner> owner;
 };
