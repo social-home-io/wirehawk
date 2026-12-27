@@ -394,12 +394,20 @@ void ServerCore::park() {
     }
     parked_ = std::move(made);
   }
-  if (stopped) give_up(stop_reason());
+  if (stopped) engine_gone();
 }
 
 void ServerCore::thread_stopped() {
   // Only the last one: what the others serve may still be in use while one runs.
-  if (running_.fetch_sub(1) == 1) give_up(stop_reason());
+  if (running_.fetch_sub(1) == 1) engine_gone();
+}
+
+void ServerCore::engine_gone() {
+  const auto why = stop_reason();
+  give_up(why);
+  if (!why) return;
+  // After the owners and the drains, which are over: what closes now completes none of them.
+  for (size_t i = 0; i < engine->size(); ++i) forsake(engine->at(i));
 }
 
 // A stop() of the engine that follows a halt drops what its threads kept, and is as silent as the halt.
@@ -1122,7 +1130,9 @@ struct Server::UnixListener : std::enable_shared_from_this<UnixListener> {
 };
 
 Server::Server(std::shared_ptr<Engine> engine, ServerConfig cfg, RequestHandler handler)
-    : core_(std::make_shared<ServerCore>(std::move(engine), std::move(cfg), std::move(handler))) {}
+    : core_(std::make_shared<ServerCore>(std::move(engine), std::move(cfg), std::move(handler))) {
+  core_->watch_engine();
+}
 
 Server::~Server() {
   // The owners are the parent's in a fork() child: none of them is called
@@ -1213,6 +1223,8 @@ Error Server::listen(const ListenSpec& spec, uint16_t& bound, std::vector<std::s
     if (std::find(addrs.begin(), addrs.end(), addr) == addrs.end()) addrs.push_back(addr);
   }
   if (addrs.empty()) return Error::make(ErrorKind::invalid, "no address to listen on");
+  // Also for what IoThread::drop_waiting() asks: no socket is opened on a loop that was emptied.
+  if (core_->engine_stopped()) return Error::make(ErrorKind::closed, "the engine is stopped");
   // Next to other addresses, "::" must leave the IPv4 ones to them.
   const bool v6_only = spec.ipv6_only || addrs.size() > 1;
   // With port 0, the first socket gets a port from the kernel that the others
@@ -1294,6 +1306,7 @@ Error Server::listen_unix(const UnixListenSpec& spec, uint32_t& id) {
   // stop() sets this under the lock: seeing it false here means stop() will
   // close this one, too.
   if (stopped_) return Error::make(ErrorKind::closed, "the server is stopped");
+  if (core_->engine_stopped()) return Error::make(ErrorKind::closed, "the engine is stopped");  // as listen()
   for (auto& l : unix_listeners_)
     if (l->path == spec.path)
       return Error{ErrorKind::bind, "bind " + spec.path + ": this server listens on the socket already",
