@@ -1036,13 +1036,19 @@ void Pool::conn_changed(ClientConn* c, bool fewer) {
     dispatch(it->second);
 }
 
-void Pool::conn_limit(ClientConn* c, size_t requests) noexcept {
+void Pool::conn_limit(ClientConn* c, size_t requests) {
   auto it = hosts_.find(c->pool_key);
   if (it == hosts_.end()) return;
   Host& h = it->second;
-  // Not 0, or a new connection would never get a request, and nobody would learn that this has changed.
-  h.h2_limit = std::max<size_t>(requests, 1);
+  // Not 0: the server may take a request on a new connection by now, and that connection gets one before it has said.
+  const size_t before = std::exchange(h.h2_limit, std::max<size_t>(requests, 1));
+  if (h.h2_limit == before) return;
   for (auto& other : h.conns) other->expected_capacity = h.h2_limit;
+  // Now, for the connections that have not said their own limit: `c` may have nothing more to report itself.
+  if (h.h2_limit > before)
+    dispatch(h);
+  else
+    tell_slots(h);
 }
 
 void Pool::conn_closed(ClientConn* c) {

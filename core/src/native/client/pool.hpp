@@ -165,7 +165,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // ConnOwner
   void conn_available(ClientConn* c) override;
   void conn_changed(ClientConn* c, bool fewer) override;
-  void conn_limit(ClientConn* c, size_t requests) noexcept override;
+  void conn_limit(ClientConn* c, size_t requests) override;
   void conn_closed(ClientConn* c) override;
   void alt_svc(const Origin& o, const std::string& value) override;
   bool retry(std::shared_ptr<PendingRequest> pr) override;
