@@ -1,12 +1,11 @@
 // wirehawk core: raw-deflate streams for permessage-deflate (zlib-ng).
 #pragma once
 
-#include <zlib-ng.h>
-
 #include <string>
 #include <string_view>
 
 #include "base/common.hpp"
+#include "codec/zlib.hpp"
 
 namespace wh::ws {
 

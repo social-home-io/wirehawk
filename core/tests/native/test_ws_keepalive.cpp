@@ -1216,6 +1216,33 @@ void test_a_callback_that_sends_starts_one_write() {
   on_loop([] {});
 }
 
+// The callback of a message that send() refuses at once runs inside of it. If it throws, so does send(), and the
+// message counts as sent off once, not twice: the count would be far beyond the bound for ever.
+void test_a_refused_message_counts_once_if_its_callback_throws() {
+  auto engine = Engine::create(1);
+  WsOptions opts;
+  opts.ping_interval = 0;
+  auto ws = WebSocket::create(std::make_shared<FakeStream>(engine->at(0)), opts, "");
+  bool threw = false, accepted = false;
+  std::promise<void> ran;
+  engine->at(0).submit([&] {
+    ws->start();
+    try {
+      ws->send(3, Payload::from_string("refused"), [](Error) { throw std::bad_alloc(); });
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    auto p = Payload::from_string("y");
+    accepted = ws->try_send(WsMessage::text, p);
+    ws->abort();
+    ran.set_value();
+  });
+  ran.get_future().wait();
+  CHECK(threw);
+  CHECK(accepted);
+  engine->stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1226,6 +1253,7 @@ int main() {
     for (bool behind : {false, true}) test_a_relay_that_stops_says_so_first(messages, behind);
   test_a_relay_that_stops_says_so_first(1, false, /*taken=*/false);
   test_a_bounded_amount_waits_to_be_written();
+  test_a_refused_message_counts_once_if_its_callback_throws();
   test_nothing_is_queued_after_a_failed_write();
   test_nothing_is_queued_after_a_failed_read();
   test_calls_keep_their_order_during_the_release();

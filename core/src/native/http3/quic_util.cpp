@@ -204,13 +204,6 @@ Error UdpSocket::open_connect(const asio::ip::udp::endpoint& remote) {
   return {};
 }
 
-void UdpSocket::wait_read(std::function<void(const asio::error_code&)> cb) {
-  sock_.async_wait(asio::socket_base::wait_read, std::move(cb));
-}
-void UdpSocket::wait_write(std::function<void(const asio::error_code&)> cb) {
-  sock_.async_wait(asio::socket_base::wait_write, std::move(cb));
-}
-
 #if !defined(_WIN32)
 namespace {
 void parse_cmsgs(msghdr& mh, RxPacket& p, const SockAddr& bound) {

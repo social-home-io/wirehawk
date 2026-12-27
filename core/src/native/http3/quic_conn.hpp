@@ -2,6 +2,14 @@
 // (server or client side): packet input, the nghttp3/ngtcp2 write loop with
 // UDP GSO batching, loss/idle timers and the closing/draining periods.
 // Everything runs on the connection's I/O thread.
+//
+// Out of memory: everything that a packet, a timer, the socket, a task or the
+// application begins runs in step(). A std::bad_alloc on the way ends the
+// connection there (give_up()), so a function may throw with its work half
+// done: nothing goes on with it. ngtcp2 and nghttp3 are C, and no exception may
+// pass through them: what they call back is a FromC<...>::call, and they are
+// called in in_lib() where they may call back. A failure in there ends the
+// connection too, but not before the library has returned.
 #pragma once
 
 #include <ngtcp2/ngtcp2.h>
@@ -10,8 +18,11 @@
 #include <openssl/ssl.h>
 
 #include <memory>
+#include <new>
+#include <type_traits>
 #include <vector>
 
+#include "base/unwind.hpp"
 #include "http3/quic_util.hpp"
 #include "tls/tls.hpp"
 
@@ -46,7 +57,76 @@ class QuicConnBase {
   // Must be called right after make_shared (timers hold weak references).
   void bind_self(std::weak_ptr<void> w) { weak_ = std::move(w); }
 
+  // Runs f(), a step that has nobody to throw to: without memory in it the connection gives up.
+  template <class F>
+  void step(F&& f) {
+    const auto keep = weak_.lock();
+    try {
+      f();
+    } catch (const std::bad_alloc&) {
+      out_of_memory();
+    }
+  }
+  // The end of a step without memory. Inside ngtcp2 or nghttp3 the connection must stay whole:
+  // in_lib() throws when the library has returned, and the step around it gets here again.
+  void out_of_memory() {
+    no_memory_ = true;
+    if (!in_lib_) give_up();
+  }
+
  protected:
+  // The connection ends now, and whoever waits for it is told. Not inside ngtcp2 or nghttp3.
+  // Must not throw.
+  virtual void give_up() = 0;
+
+  // What ngtcp2 and nghttp3 get as a callback in place of F: when F throws, the library's error
+  // for a failed callback comes back, and in_lib() throws std::bad_alloc.
+  template <auto F>
+  struct FromC;
+  template <class R, class Lib, class... A, R (*F)(Lib*, A...)>
+  struct FromC<F> {
+    static R call(Lib* lib, A... args) {
+      constexpr R kFailed = std::is_same_v<Lib, ngtcp2_conn> ? NGTCP2_ERR_CALLBACK_FAILURE : NGHTTP3_ERR_CALLBACK_FAILURE;
+      QuicConnBase* const conn = user(args...);
+      if (conn->no_memory_) return kFailed;  // it ends already
+      try {
+        return F(lib, args...);
+      }
+      WH_RETHROW_FORCED_UNWIND
+      catch (...) {
+        conn->no_memory_ = true;
+        return kFailed;
+      }
+    }
+
+   private:
+    // Their user data: the first void* of every callback.
+    template <class T, class... Rest>
+    static QuicConnBase* user(T first, Rest... rest) {
+      if constexpr (std::is_same_v<T, void*>)
+        return static_cast<QuicConnBase*>(first);
+      else
+        return user(rest...);
+    }
+  };
+  // Runs f(), a call of ngtcp2 or nghttp3 that may call back, and returns its result.
+  template <class F>
+  auto in_lib(F&& f) {
+    ++in_lib_;
+    const auto rv = f();
+    --in_lib_;
+    if (no_memory_) throw std::bad_alloc();
+    return rv;
+  }
+  // The result of ngtcp2 or nghttp3, unless that is their own lack of memory.
+  template <class R>
+  static R checked(R rv) {
+    if (rv == NGTCP2_ERR_NOMEM || rv == NGHTTP3_ERR_NOMEM) throw std::bad_alloc();
+    return rv;
+  }
+  // nghttp3 failed with `rv` in a callback of ngtcp2: the connection will close with its code.
+  int h3_failed(nghttp3_ssize rv);
+
   // ---- hooks for the derived (server / client) connection
   virtual UdpSocket& sock() = 0;
   // Arrange for on_writable() to be called once the socket can send again.
@@ -83,6 +163,10 @@ class QuicConnBase {
   // to another context meanwhile.
   std::shared_ptr<TlsContext> tls_;
   SSL* ssl_ = nullptr;
+  // For conn_ and h3_: malloc() as ever, and no_memory_ if it has none. The code between ngtcp2
+  // and OpenSSL would make a failed handshake of that.
+  const ngtcp2_mem quic_mem_;
+  const nghttp3_mem h3_mem_;
   ngtcp2_crypto_conn_ref conn_ref_{};
   ngtcp2_ccerr last_error_{};
   State state_ = State::handshaking;
@@ -92,6 +176,7 @@ class QuicConnBase {
   SockAddr local_;
   std::weak_ptr<void> weak_;
   int in_lib_ = 0;  // > 0 while inside ngtcp2/nghttp3 (callbacks may run)
+  bool no_memory_ = false;  // something had none: the connection ends, see step()
 
  private:
   static ngtcp2_ssize write_pkt_cb(ngtcp2_conn* conn, ngtcp2_path* path, ngtcp2_pkt_info* pi,

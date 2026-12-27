@@ -2,10 +2,11 @@
 
 #include <brotli/decode.h>
 #include <brotli/encode.h>
-#include <zlib-ng.h>
 #include <zstd.h>
 
 #include <algorithm>
+
+#include "codec/zlib.hpp"
 
 namespace wh {
 

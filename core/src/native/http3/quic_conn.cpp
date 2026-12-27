@@ -6,9 +6,27 @@ namespace wh::h3 {
 
 namespace {
 constexpr int kMaxWriteRounds = 32;  // aggregated sends per flush before yielding
-}
 
-QuicConnBase::QuicConnBase(IoThread& io) : io_(io), timer_(io.context()) {
+// The allocator of ngtcp2 or nghttp3 (default_mem()), which sets `*failed` when it fails.
+template <class Mem, const Mem* (*default_mem)()>
+Mem telling_mem(bool* failed) {
+  static constexpr auto seen = [](void* p, size_t n, void* told) {
+    if (!p && n) *static_cast<bool*>(told) = true;
+    return p;
+  };
+  return {failed,
+          [](size_t n, void* told) { return seen(default_mem()->malloc(n, nullptr), n, told); },
+          [](void* p, void*) { default_mem()->free(p, nullptr); },
+          [](size_t n, size_t size, void* told) { return seen(default_mem()->calloc(n, size, nullptr), n * size, told); },
+          [](void* p, size_t n, void* told) { return seen(default_mem()->realloc(p, n, nullptr), n, told); }};
+}
+}  // namespace
+
+QuicConnBase::QuicConnBase(IoThread& io)
+    : io_(io),
+      quic_mem_(telling_mem<ngtcp2_mem, ngtcp2_mem_default>(&no_memory_)),
+      h3_mem_(telling_mem<nghttp3_mem, nghttp3_mem_default>(&no_memory_)),
+      timer_(io.context()) {
   ngtcp2_ccerr_default(&last_error_);
   conn_ref_.get_conn = [](ngtcp2_crypto_conn_ref* ref) -> ngtcp2_conn* {
     return static_cast<QuicConnBase*>(ref->user_data)->conn_;
@@ -38,15 +56,13 @@ void QuicConnBase::on_datagram(const RxPacket& p) {
   ngtcp2_path path{p.local.ng(), p.remote.ng(), nullptr};
   ngtcp2_pkt_info pi{};
   pi.ecn = p.ecn;
-  ++in_lib_;
-  int rv = ngtcp2_conn_read_pkt(conn_, &path, &pi, p.data, p.len, now_ts());
-  --in_lib_;
+  const int rv = in_lib([&] { return ngtcp2_conn_read_pkt(conn_, &path, &pi, p.data, p.len, now_ts()); });
   if (rv != 0) handle_error(rv);
 }
 
 void QuicConnBase::handle_error(int rv) {
   if (state_ == State::closed || state_ == State::draining) return;
-  switch (rv) {
+  switch (checked(rv)) {
     case NGTCP2_ERR_DRAINING:
       start_draining();
       return;
@@ -85,6 +101,12 @@ void QuicConnBase::handle_error(int rv) {
     }
   }
   close_connection();
+}
+
+int QuicConnBase::h3_failed(nghttp3_ssize rv) {
+  ngtcp2_ccerr_set_application_error(
+      &last_error_, nghttp3_err_infer_quic_app_error_code(static_cast<int>(checked(rv))), nullptr, 0);
+  return NGTCP2_ERR_CALLBACK_FAILURE;
 }
 
 void QuicConnBase::close_application(uint64_t code, const char* reason) {
@@ -155,7 +177,7 @@ void QuicConnBase::arm_close_timer() {
     if (ec) return;
     auto keep = w.lock();
     if (!keep || gen != timer_gen_) return;
-    terminate(closing_error());
+    step([this] { terminate(closing_error()); });
   });
 }
 
@@ -199,20 +221,18 @@ void QuicConnBase::update_timer() {
     if (!keep || gen != timer_gen_) return;
     armed_ = UINT64_MAX;
     if (!usable_state()) return;
-    ++in_lib_;
-    int rv = ngtcp2_conn_handle_expiry(conn_, now_ts());
-    --in_lib_;
-    if (rv != 0) {
-      handle_error(rv);
-      return;
-    }
-    flush();
+    step([this] {
+      if (const int rv = in_lib([this] { return ngtcp2_conn_handle_expiry(conn_, now_ts()); }); rv != 0)
+        handle_error(rv);
+      else
+        flush();
+    });
   });
 }
 
 void QuicConnBase::consume(int64_t sid, size_t n) {
   if (!conn_ || !usable_state() || n == 0) return;
-  ngtcp2_conn_extend_max_stream_offset(conn_, sid, n);
+  checked(ngtcp2_conn_extend_max_stream_offset(conn_, sid, n));
   ngtcp2_conn_extend_max_offset(conn_, n);
 }
 
@@ -229,7 +249,7 @@ void QuicConnBase::schedule_flush() {
     auto keep = w.lock();
     if (!keep) return;
     flush_scheduled_ = false;
-    flush();
+    step([this] { flush(); });
   });
 }
 
@@ -268,10 +288,10 @@ bool QuicConnBase::write_loop() {
     ngtcp2_path_storage_zero(&ps);
     ngtcp2_pkt_info pi{};
     size_t gso = 0;
-    ++in_lib_;
-    auto n = ngtcp2_conn_write_aggregate_pkt(conn_, &ps.path, &pi, buf.data(), buflen, &gso, write_pkt_cb,
-                                             now_ts());
-    --in_lib_;
+    const auto n = in_lib([&] {
+      return ngtcp2_conn_write_aggregate_pkt(conn_, &ps.path, &pi, buf.data(), buflen, &gso,
+                                             FromC<write_pkt_cb>::call, now_ts());
+    });
     if (n < 0) {
       handle_error(static_cast<int>(n));
       return false;
@@ -314,11 +334,7 @@ ngtcp2_ssize QuicConnBase::write_pkt(ngtcp2_path* path, ngtcp2_pkt_info* pi, uin
     nghttp3_ssize sveccnt = 0;
     if (h3_ && ngtcp2_conn_get_max_data_left2(conn_)) {
       sveccnt = nghttp3_conn_writev_stream(h3_, &sid, &fin, vec.data(), vec.size());
-      if (sveccnt < 0) {
-        ngtcp2_ccerr_set_application_error(
-            &last_error_, nghttp3_err_infer_quic_app_error_code(static_cast<int>(sveccnt)), nullptr, 0);
-        return NGTCP2_ERR_CALLBACK_FAILURE;
-      }
+      if (sveccnt < 0) return h3_failed(sveccnt);
     }
     ngtcp2_ssize ndatalen = -1;
     uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE | NGTCP2_WRITE_STREAM_FLAG_PADDING;
@@ -327,7 +343,7 @@ ngtcp2_ssize QuicConnBase::write_pkt(ngtcp2_path* path, ngtcp2_pkt_info* pi, uin
                                             reinterpret_cast<const ngtcp2_vec*>(vec.data()),
                                             static_cast<size_t>(sveccnt), ts);
     if (nwrite < 0) {
-      switch (nwrite) {
+      switch (checked(nwrite)) {
         case NGTCP2_ERR_STREAM_DATA_BLOCKED:
           nghttp3_conn_block_stream(h3_, sid);
           continue;
@@ -336,11 +352,8 @@ ngtcp2_ssize QuicConnBase::write_pkt(ngtcp2_path* path, ngtcp2_pkt_info* pi, uin
           nghttp3_conn_shutdown_stream_write(h3_, sid);
           continue;
         case NGTCP2_ERR_WRITE_MORE:
-          if (int rv = nghttp3_conn_add_write_offset(h3_, sid, static_cast<uint64_t>(ndatalen)); rv != 0) {
-            ngtcp2_ccerr_set_application_error(&last_error_, nghttp3_err_infer_quic_app_error_code(rv),
-                                               nullptr, 0);
-            return NGTCP2_ERR_CALLBACK_FAILURE;
-          }
+          if (int rv = nghttp3_conn_add_write_offset(h3_, sid, static_cast<uint64_t>(ndatalen)); rv != 0)
+            return h3_failed(rv);
           if (ndatalen > 0) on_stream_written(sid);
           continue;
         default:
@@ -349,10 +362,8 @@ ngtcp2_ssize QuicConnBase::write_pkt(ngtcp2_path* path, ngtcp2_pkt_info* pi, uin
       }
     }
     if (ndatalen >= 0 && sid >= 0) {
-      if (int rv = nghttp3_conn_add_write_offset(h3_, sid, static_cast<uint64_t>(ndatalen)); rv != 0) {
-        ngtcp2_ccerr_set_application_error(&last_error_, nghttp3_err_infer_quic_app_error_code(rv), nullptr, 0);
-        return NGTCP2_ERR_CALLBACK_FAILURE;
-      }
+      if (int rv = nghttp3_conn_add_write_offset(h3_, sid, static_cast<uint64_t>(ndatalen)); rv != 0)
+        return h3_failed(rv);
       on_stream_written(sid);
     }
     return nwrite;

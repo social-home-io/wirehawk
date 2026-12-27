@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "client/dial_handler.hpp"
 #include "http3/h3_fields.hpp"
 #include "http3/quic_conn.hpp"
 
@@ -79,6 +80,7 @@ class H3ClientConn final : public QuicConnBase, public ClientConn {
   void on_closed(const Error& err) override;
   void on_closing() override;
   void on_stream_written(int64_t sid) override;
+  void give_up() override;
 
  private:
   static H3ClientConn* C(void* ud) { return static_cast<H3ClientConn*>(static_cast<QuicConnBase*>(ud)); }
@@ -97,6 +99,8 @@ class H3ClientConn final : public QuicConnBase, public ClientConn {
   static int cb_get_new_connection_id(ngtcp2_conn*, ngtcp2_cid* cid, ngtcp2_stateless_reset_token* token,
                                       size_t cidlen, void* ud);
   // nghttp3
+  static int h3_acked_stream_data(nghttp3_conn*, int64_t sid, uint64_t n, void* ud, void* sud);
+  static int h3_stream_close(nghttp3_conn*, uint32_t flags, int64_t sid, uint64_t rx, uint64_t, void* ud, void*);
   static int h3_recv_data(nghttp3_conn*, int64_t sid, const uint8_t* data, size_t len, void* ud, void* sud);
   static int h3_deferred_consume(nghttp3_conn*, int64_t sid, size_t n, void* ud, void*);
   static int h3_recv_header(nghttp3_conn*, int64_t sid, int32_t token, nghttp3_rcbuf* name, nghttp3_rcbuf* value,
@@ -113,8 +117,11 @@ class H3ClientConn final : public QuicConnBase, public ClientConn {
   bool setup_h3();
   void arm_read();
   void on_readable();
-  void do_submit(std::shared_ptr<PendingRequest> pr);
-  void open_stream(std::shared_ptr<PendingRequest> pr);
+  void submit_or_fail(const std::shared_ptr<PendingRequest>& pr);  // where nobody is there to be thrown at
+  // If one of these throws, `pr` is still the caller's, and the books are as they were. (Where it was ngtcp2 that had no
+  // memory, the connection ends with its next step.)
+  void do_submit(const std::shared_ptr<PendingRequest>& pr);
+  void open_stream(const std::shared_ptr<PendingRequest>& pr);
   void open_waiting();
   void reset_stream(int64_t sid, uint64_t code);
   void fail_stream(const std::shared_ptr<CStream>& cs, Error err);
@@ -124,7 +131,13 @@ class H3ClientConn final : public QuicConnBase, public ClientConn {
   void fail_everything(const Error& err);
   void notify_available();
   void maybe_finish_goaway();
-  // Re-queue through the owner when safe, else fail.
+  void start_stream(const std::shared_ptr<CStream>& cs, const FieldList& nv);
+  void drop_waiting(const Error& err);  // they go to another connection, or fail
+  // Runs f() from a task of its own, as a step.
+  template <class F>
+  void later(F&& f) {
+    asio::post(io_.context(), [s = self(), f = std::forward<F>(f)] { s->step(f); });
+  }
 
   ClientConnLimits limits_;
   UdpSocket sock_;
@@ -144,34 +157,33 @@ class H3ClientConn final : public QuicConnBase, public ClientConn {
   std::vector<RxPacket> rx_;
 };
 
-template <class F>
-void post(IoThread& io, F&& f) {
-  asio::post(io.context(), std::forward<F>(f));
-}
-
 // ------------------------------------------------------------- connecting
 void H3ClientConn::connect(const asio::ip::udp::endpoint& ep, double timeout, H3ConnectCb cb) {
   connect_cb_ = std::move(cb);
-  auto s = self();
-  if (timeout > 0) {
-    connect_timer_.expires_after(timer_duration(timeout));
-    std::weak_ptr<H3ClientConn> w = s;
-    connect_timer_.async_wait([w](const asio::error_code& ec) {
-      if (ec) return;
-      auto c = w.lock();
-      if (!c || !c->connect_cb_) return;
-      c->terminal_error_ = Error::make(ErrorKind::timeout, "HTTP/3 connect timed out", ErrorDetail::connect_timeout);
-      c->fire_connect(c->terminal_error_);
-      c->close();  // at once: no closing period
-    });
-  }
-  Error err;
-  if (!init_quic(ep, err)) {
-    terminate(err);
-    return;
-  }
-  arm_read();
-  flush();
+  step([&] {
+    if (timeout > 0) {
+      connect_timer_.expires_after(timer_duration(timeout));
+      std::weak_ptr<H3ClientConn> w = self();
+      connect_timer_.async_wait([w](const asio::error_code& ec) {
+        if (ec) return;
+        auto c = w.lock();
+        if (!c || !c->connect_cb_) return;
+        c->step([&] {
+          c->terminal_error_ =
+              Error::make(ErrorKind::timeout, "HTTP/3 connect timed out", ErrorDetail::connect_timeout);
+          c->fire_connect(c->terminal_error_);
+          c->close();  // at once: no closing period
+        });
+      });
+    }
+    Error err;
+    if (!init_quic(ep, err)) {
+      terminate(err);
+      return;
+    }
+    arm_read();
+    flush();
+  });
 }
 
 bool H3ClientConn::init_quic(const asio::ip::udp::endpoint& ep, Error& err) {
@@ -188,26 +200,26 @@ bool H3ClientConn::init_quic(const asio::ip::udp::endpoint& ep, Error& err) {
     ngtcp2_callbacks cb{};
     cb.client_initial = ngtcp2_crypto_client_initial_cb;
     cb.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
-    cb.handshake_completed = cb_handshake_completed;
+    cb.handshake_completed = FromC<cb_handshake_completed>::call;
     cb.encrypt = ngtcp2_crypto_encrypt_cb;
     cb.decrypt = ngtcp2_crypto_decrypt_cb;
     cb.hp_mask = ngtcp2_crypto_hp_mask_cb;
-    cb.recv_stream_data = cb_recv_stream_data;
-    cb.acked_stream_data_offset = cb_acked_stream_data_offset;
+    cb.recv_stream_data = FromC<cb_recv_stream_data>::call;
+    cb.acked_stream_data_offset = FromC<cb_acked_stream_data_offset>::call;
     cb.recv_retry = ngtcp2_crypto_recv_retry_cb;
-    cb.extend_max_local_streams_bidi = cb_extend_max_local_streams_bidi;
+    cb.extend_max_local_streams_bidi = FromC<cb_extend_max_local_streams_bidi>::call;
     cb.rand = ngtcp2_rand_cb;
     cb.update_key = ngtcp2_crypto_update_key_cb;
-    cb.stream_reset = cb_stream_reset;
-    cb.extend_max_stream_data = cb_extend_max_stream_data;
+    cb.stream_reset = FromC<cb_stream_reset>::call;
+    cb.extend_max_stream_data = FromC<cb_extend_max_stream_data>::call;
     cb.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
     cb.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
-    cb.stream_stop_sending = cb_stream_stop_sending;
-    cb.recv_stop_sending = cb_recv_stop_sending;
+    cb.stream_stop_sending = FromC<cb_stream_stop_sending>::call;
+    cb.recv_stop_sending = FromC<cb_recv_stop_sending>::call;
     cb.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
-    cb.get_new_connection_id2 = cb_get_new_connection_id;
+    cb.get_new_connection_id2 = FromC<cb_get_new_connection_id>::call;
     cb.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
-    cb.stream_close2 = cb_stream_close;
+    cb.stream_close2 = FromC<cb_stream_close>::call;
     return cb;
   }();
 
@@ -237,8 +249,8 @@ bool H3ClientConn::init_quic(const asio::ip::udp::endpoint& ep, Error& err) {
   params.max_udp_payload_size = UdpSocket::kSlot;
 
   ngtcp2_path path{local_.ng(), remote_.ng(), nullptr};
-  if (int rv = ngtcp2_conn_client_new(&conn_, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1, &callbacks, &settings,
-                                      &params, nullptr, static_cast<QuicConnBase*>(this));
+  if (int rv = checked(ngtcp2_conn_client_new(&conn_, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1, &callbacks, &settings,
+                                              &params, &quic_mem_, static_cast<QuicConnBase*>(this)));
       rv != 0) {
     err = Error::make(ErrorKind::internal, std::string("ngtcp2_conn_client_new: ") + ngtcp2_strerror(rv));
     return false;
@@ -262,34 +274,16 @@ bool H3ClientConn::setup_h3() {
   if (ngtcp2_conn_get_streams_uni_left2(conn_) < 3) return false;
   static constexpr nghttp3_callbacks callbacks = [] {
     nghttp3_callbacks cb{};
-    cb.recv_data = h3_recv_data;
-    cb.acked_stream_data = [](nghttp3_conn*, int64_t sid, uint64_t n, void* ud, void* sud) {
-      auto* cs = static_cast<CStream*>(sud);
-      if (cs && !cs->finished && cs->unacked) {
-        cs->unacked -= std::min<uint64_t>(n, cs->unacked);
-        if (!cs->unacked) {
-          cs->body = {};  // no retransmissions need this buffer after the final ACK
-          if (cs->pr->req.upload) {
-            C(ud)->pull_upload(sid);
-          } else {
-            cs->pr->request_sent();
-            cs->pr->arm_deadline();
-          }
-        }
-      }
-      return 0;
-    };
-    cb.deferred_consume = h3_deferred_consume;
-    cb.recv_header = h3_recv_header;
-    cb.end_headers = h3_end_headers;
-    cb.stop_sending = h3_stop_sending;
-    cb.end_stream = h3_end_stream;
-    cb.reset_stream = h3_reset_stream;
-    cb.stream_close2 = [](nghttp3_conn*, uint32_t flags, int64_t sid, uint64_t rx, uint64_t, void* ud, void*) {
-      C(ud)->on_stream_closed(sid, (flags & NGHTTP3_STREAM_CLOSE_FLAG_RX_APP_ERROR_CODE_SET) != 0, rx);
-      return 0;
-    };
-    cb.shutdown = h3_shutdown;
+    cb.recv_data = FromC<h3_recv_data>::call;
+    cb.acked_stream_data = FromC<h3_acked_stream_data>::call;
+    cb.deferred_consume = FromC<h3_deferred_consume>::call;
+    cb.recv_header = FromC<h3_recv_header>::call;
+    cb.end_headers = FromC<h3_end_headers>::call;
+    cb.stop_sending = FromC<h3_stop_sending>::call;
+    cb.end_stream = FromC<h3_end_stream>::call;
+    cb.reset_stream = FromC<h3_reset_stream>::call;
+    cb.stream_close2 = FromC<h3_stream_close>::call;
+    cb.shutdown = FromC<h3_shutdown>::call;
     cb.rand = nghttp3_rand_cb;
     return cb;
   }();
@@ -299,27 +293,25 @@ bool H3ClientConn::setup_h3() {
   settings.qpack_max_dtable_capacity = 4096;
   settings.qpack_encoder_max_dtable_capacity = 4096;
   settings.qpack_blocked_streams = 100;
-  if (nghttp3_conn_client_new(&h3_, &callbacks, &settings, nghttp3_mem_default(),
-                              static_cast<QuicConnBase*>(this)) != 0)
+  if (checked(nghttp3_conn_client_new(&h3_, &callbacks, &settings, &h3_mem_,
+                                      static_cast<QuicConnBase*>(this))) != 0)
     return false;
   int64_t ctrl, enc, dec;
-  if (ngtcp2_conn_open_uni_stream(conn_, &ctrl, nullptr) != 0 || nghttp3_conn_bind_control_stream(h3_, ctrl) != 0)
-    return false;
-  if (ngtcp2_conn_open_uni_stream(conn_, &enc, nullptr) != 0 || ngtcp2_conn_open_uni_stream(conn_, &dec, nullptr) != 0 ||
-      nghttp3_conn_bind_qpack_streams(h3_, enc, dec) != 0)
-    return false;
-  return true;
+  return checked(ngtcp2_conn_open_uni_stream(conn_, &ctrl, nullptr)) == 0 &&
+         checked(nghttp3_conn_bind_control_stream(h3_, ctrl)) == 0 &&
+         checked(ngtcp2_conn_open_uni_stream(conn_, &enc, nullptr)) == 0 &&
+         checked(ngtcp2_conn_open_uni_stream(conn_, &dec, nullptr)) == 0 &&
+         checked(nghttp3_conn_bind_qpack_streams(h3_, enc, dec)) == 0;
 }
 
 void H3ClientConn::arm_read() {
   if (reading_ || !sock_.is_open()) return;
-  reading_ = true;
-  auto s = self();
-  sock_.wait_read([s](const asio::error_code& ec) {
+  sock_.wait_read([s = self()](const asio::error_code& ec) {
     s->reading_ = false;
     if (ec) return;
-    s->on_readable();
+    s->step([&] { s->on_readable(); });
   });
+  reading_ = true;
 }
 
 void H3ClientConn::on_readable() {
@@ -345,15 +337,13 @@ void H3ClientConn::on_readable() {
     }
   }
   flush();
-  auto s = self();
-  asio::post(io_.context(), [s] { s->on_readable(); });
+  later([this] { on_readable(); });
 }
 
 void H3ClientConn::request_writable() {
-  auto s = self();
-  sock_.wait_write([s](const asio::error_code& ec) {
+  sock_.wait_write([s = self()](const asio::error_code& ec) {
     if (ec) return;
-    s->on_writable();
+    s->step([&] { s->on_writable(); });
   });
 }
 
@@ -392,10 +382,8 @@ int H3ClientConn::cb_handshake_completed(ngtcp2_conn*, void* ud) {
   c->tls_info_ = std::make_shared<TlsInfo>(TlsContext::info(c->ssl_));
   c->state_ = State::active;
   c->idle_since = Clock::now();
-  auto s = c->self();
-  post(c->io_, [s] {
-    if (s->state_ != State::active) return;
-    s->fire_connect({});
+  c->later([c] {
+    if (c->state_ == State::active) c->fire_connect({});
   });
   return 0;
 }
@@ -406,18 +394,14 @@ int H3ClientConn::cb_recv_stream_data(ngtcp2_conn* conn, uint32_t flags, int64_t
   if (!c->setup_h3()) return NGTCP2_ERR_CALLBACK_FAILURE;
   auto n = nghttp3_conn_read_stream2(c->h3_, sid, data, len, (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0,
                                      ngtcp2_conn_get_timestamp(conn));
-  if (n < 0) {
-    ngtcp2_ccerr_set_application_error(&c->last_error_, nghttp3_err_infer_quic_app_error_code(static_cast<int>(n)),
-                                       nullptr, 0);
-    return NGTCP2_ERR_CALLBACK_FAILURE;
-  }
+  if (n < 0) return c->h3_failed(n);
   c->consume(sid, static_cast<size_t>(n));
   return 0;
 }
 
 int H3ClientConn::cb_acked_stream_data_offset(ngtcp2_conn*, int64_t sid, uint64_t, uint64_t datalen, void* ud, void*) {
   auto* c = C(ud);
-  if (c->h3_ && nghttp3_conn_add_ack_offset(c->h3_, sid, datalen) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+  if (c->h3_ && checked(nghttp3_conn_add_ack_offset(c->h3_, sid, datalen)) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
   // Upload progress: the timeouts bound a stall, not the whole body. Header
   // ACKs must not extend the deadline before a part of it is handed off.
   if (auto it = c->streams_.find(sid); it != c->streams_.end()) {
@@ -434,10 +418,7 @@ int H3ClientConn::cb_stream_close(ngtcp2_conn*, uint32_t flags, int64_t sid, uin
   if (c->h3_) {
     // Calls on_stream_closed(), now or once the response is no longer blocked.
     rv = nghttp3_conn_close_stream2(c->h3_, flags, sid, rx, tx);
-    if (rv != 0 && rv != NGHTTP3_ERR_STREAM_NOT_FOUND) {
-      ngtcp2_ccerr_set_application_error(&c->last_error_, nghttp3_err_infer_quic_app_error_code(rv), nullptr, 0);
-      return NGTCP2_ERR_CALLBACK_FAILURE;
-    }
+    if (rv != 0 && rv != NGHTTP3_ERR_STREAM_NOT_FOUND) return c->h3_failed(rv);
   }
   if (!ngtcp2_conn_is_local_stream2(c->conn_, sid) && !ngtcp2_is_bidi_stream(sid))
     ngtcp2_conn_extend_max_streams_uni(c->conn_, 1);
@@ -450,13 +431,13 @@ int H3ClientConn::cb_stream_close(ngtcp2_conn*, uint32_t flags, int64_t sid, uin
 
 int H3ClientConn::cb_stream_reset(ngtcp2_conn*, int64_t sid, uint64_t, uint64_t, void* ud, void*) {
   auto* c = C(ud);
-  if (c->h3_ && nghttp3_conn_shutdown_stream_read(c->h3_, sid) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+  if (c->h3_ && checked(nghttp3_conn_shutdown_stream_read(c->h3_, sid)) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
   return 0;
 }
 
 int H3ClientConn::cb_stream_stop_sending(ngtcp2_conn*, int64_t sid, uint64_t, void* ud, void*) {
   auto* c = C(ud);
-  if (c->h3_ && nghttp3_conn_shutdown_stream_read(c->h3_, sid) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+  if (c->h3_ && checked(nghttp3_conn_shutdown_stream_read(c->h3_, sid)) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
   return 0;
 }
 
@@ -472,19 +453,19 @@ int H3ClientConn::cb_recv_stop_sending(ngtcp2_conn*, int64_t sid, uint64_t, void
 int H3ClientConn::cb_extend_max_local_streams_bidi(ngtcp2_conn*, uint64_t, void* ud) {
   auto* c = C(ud);
   if (c->state_ != State::active) return 0;
-  if (std::exchange(c->streams_added_, true)) return 0;  // once for all that were read together
-  auto s = c->self();
-  post(c->io_, [s] {
-    s->streams_added_ = false;
-    s->open_waiting();
-    s->notify_available();
+  if (c->streams_added_) return 0;  // once for all that were read together
+  c->later([c] {
+    c->streams_added_ = false;
+    c->open_waiting();
+    c->notify_available();
   });
+  c->streams_added_ = true;
   return 0;
 }
 
 int H3ClientConn::cb_extend_max_stream_data(ngtcp2_conn*, int64_t sid, uint64_t, void* ud, void*) {
   auto* c = C(ud);
-  if (c->h3_ && nghttp3_conn_unblock_stream(c->h3_, sid) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+  if (c->h3_ && checked(nghttp3_conn_unblock_stream(c->h3_, sid)) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
   return 0;
 }
 
@@ -497,6 +478,26 @@ int H3ClientConn::cb_get_new_connection_id(ngtcp2_conn*, ngtcp2_cid* cid, ngtcp2
 }
 
 // ---- nghttp3 callbacks
+int H3ClientConn::h3_acked_stream_data(nghttp3_conn*, int64_t sid, uint64_t n, void* ud, void* sud) {
+  auto* cs = static_cast<CStream*>(sud);
+  if (!cs || cs->finished || !cs->unacked) return 0;
+  cs->unacked -= std::min<uint64_t>(n, cs->unacked);
+  if (cs->unacked) return 0;
+  cs->body = {};  // no retransmissions need this buffer after the final ACK
+  if (cs->pr->req.upload) {
+    C(ud)->pull_upload(sid);
+  } else {
+    cs->pr->request_sent();
+    cs->pr->arm_deadline();
+  }
+  return 0;
+}
+
+int H3ClientConn::h3_stream_close(nghttp3_conn*, uint32_t flags, int64_t sid, uint64_t rx, uint64_t, void* ud, void*) {
+  C(ud)->on_stream_closed(sid, (flags & NGHTTP3_STREAM_CLOSE_FLAG_RX_APP_ERROR_CODE_SET) != 0, rx);
+  return 0;
+}
+
 int H3ClientConn::h3_recv_header(nghttp3_conn*, int64_t sid, int32_t token, nghttp3_rcbuf* name,
                                  nghttp3_rcbuf* value, uint8_t, void* ud, void* sud) {
   auto* c = C(ud);
@@ -513,11 +514,9 @@ int H3ClientConn::h3_recv_header(nghttp3_conn*, int64_t sid, int32_t token, nght
   if (cs->hdr_bytes > c->limits_.max_header_size || cs->headers.size() >= c->limits_.max_headers) {
     auto it = c->streams_.find(sid);
     if (it != c->streams_.end()) {
-      auto sp = it->second;
-      auto s = c->self();
-      post(c->io_, [s, sp] {
+      c->later([c, sp = it->second] {
         sp->pr->deliver_end(Error::make(ErrorKind::too_large, "response header section too large"));
-        s->reset_stream(sp->sid, NGHTTP3_H3_EXCESSIVE_LOAD);
+        c->reset_stream(sp->sid, NGHTTP3_H3_EXCESSIVE_LOAD);
       });
     }
     cs->finished = true;
@@ -547,8 +546,7 @@ int H3ClientConn::h3_end_headers(nghttp3_conn*, int64_t sid, int, void* ud, void
       if (k == "alt-svc") o->alt_svc(c->origin, v);
   if (!pr->deliver_head(cs->status, std::move(cs->headers), "3", c->tls_info_, c->remote_ip_, c->remote_port_)) {
     cs->finished = true;
-    auto s = c->self();
-    post(c->io_, [s, sid] { s->reset_stream(sid, NGHTTP3_H3_REQUEST_CANCELLED); });
+    c->later([c, sid] { c->reset_stream(sid, NGHTTP3_H3_REQUEST_CANCELLED); });
     return 0;
   }
   if (pr->req.stream) {
@@ -556,15 +554,13 @@ int H3ClientConn::h3_end_headers(nghttp3_conn*, int64_t sid, int, void* ud, void
     pr->set_on_cancel([w, sid] {
       auto s = w.lock();
       if (!s) return;
-      post(s->io_, [s, sid] {
-        auto it = s->streams_.find(sid);
-        if (it == s->streams_.end()) return;
-        auto sp = it->second;
-        if (!sp->finished) {
-          sp->finished = true;
-          sp->pr->deliver_end(Error::make(ErrorKind::cancelled, "response stream closed"));
-        }
-        s->reset_stream(sid, NGHTTP3_H3_REQUEST_CANCELLED);
+      s->step([&] {
+        s->later([c = s.get(), sid] {
+          auto it = c->streams_.find(sid);
+          if (it == c->streams_.end()) return;
+          c->fail_stream(it->second, Error::make(ErrorKind::cancelled, "response stream closed"));
+          c->reset_stream(sid, NGHTTP3_H3_REQUEST_CANCELLED);
+        });
       });
     });
   }
@@ -583,14 +579,13 @@ int H3ClientConn::h3_recv_data(nghttp3_conn*, int64_t sid, const uint8_t* data, 
   if (!pr->deliver_data(reinterpret_cast<const char*>(data), len)) {
     cs->finished = true;
     c->consume(sid, len);
-    auto s = c->self();
-    post(c->io_, [s, sid] { s->reset_stream(sid, NGHTTP3_H3_REQUEST_CANCELLED); });
+    c->later([c, sid] { c->reset_stream(sid, NGHTTP3_H3_REQUEST_CANCELLED); });
     return 0;
   }
   if (pr->wants_more()) {
     if (pr->release()) cs->pr->arm_deadline();
     c->consume(sid, len);
-    ngtcp2_conn_extend_max_stream_offset(c->conn_, sid, std::exchange(cs->credit_owed, 0));
+    checked(ngtcp2_conn_extend_max_stream_offset(c->conn_, sid, std::exchange(cs->credit_owed, 0)));
     return 0;
   }
   // The connection's window is shared: a stream whose caller is slow holds
@@ -610,13 +605,14 @@ int H3ClientConn::h3_recv_data(nghttp3_conn*, int64_t sid, const uint8_t* data, 
       auto it = s->streams_.find(sid);
       if (it == s->streams_.end()) return;
       auto& sp = it->second;
-      if (sp->credit_owed && sp->pr->wants_more()) {
-        if (s->conn_) ngtcp2_conn_extend_max_stream_offset(s->conn_, sid, sp->credit_owed);
+      if (!sp->credit_owed || !sp->pr->wants_more()) return;
+      s->step([&] {
+        if (s->conn_) checked(ngtcp2_conn_extend_max_stream_offset(s->conn_, sid, sp->credit_owed));
         sp->credit_owed = 0;
         sp->pr->release();
         if (!sp->pr->done()) sp->pr->arm_deadline();
         s->schedule_flush();
-      }
+      });
     });
   }
   return 0;
@@ -630,33 +626,32 @@ int H3ClientConn::h3_deferred_consume(nghttp3_conn*, int64_t sid, size_t n, void
 int H3ClientConn::h3_end_stream(nghttp3_conn*, int64_t sid, void* ud, void* sud) {
   auto* cs = static_cast<CStream*>(sud);
   if (!cs || cs->finished) return 0;
-  cs->finished = true;
   if (!cs->head_delivered)
     cs->pr->deliver_end(Error::make(ErrorKind::protocol, "HTTP/3 response ended without a final header section"));
   else
     cs->pr->deliver_end({});
+  cs->finished = true;  // only now: that may have had no memory, and then the request has yet to end
   if (cs->pr->req.upload && !cs->upload_eof) {
-    auto s = C(ud)->self();
-    post(s->io_, [s, sid] { s->reset_stream(sid, NGHTTP3_H3_REQUEST_CANCELLED); });
+    auto* c = C(ud);
+    c->later([c, sid] { c->reset_stream(sid, NGHTTP3_H3_REQUEST_CANCELLED); });
   }
   return 0;
 }
 
 int H3ClientConn::h3_stop_sending(nghttp3_conn*, int64_t sid, uint64_t code, void* ud, void*) {
-  if (ngtcp2_conn_shutdown_stream_read(C(ud)->conn_, 0, sid, code) != 0) return NGHTTP3_ERR_CALLBACK_FAILURE;
+  if (checked(ngtcp2_conn_shutdown_stream_read(C(ud)->conn_, 0, sid, code)) != 0) return NGHTTP3_ERR_CALLBACK_FAILURE;
   return 0;
 }
 
 int H3ClientConn::h3_reset_stream(nghttp3_conn*, int64_t sid, uint64_t code, void* ud, void*) {
-  if (ngtcp2_conn_shutdown_stream_write(C(ud)->conn_, 0, sid, code) != 0) return NGHTTP3_ERR_CALLBACK_FAILURE;
+  if (checked(ngtcp2_conn_shutdown_stream_write(C(ud)->conn_, 0, sid, code)) != 0) return NGHTTP3_ERR_CALLBACK_FAILURE;
   return 0;
 }
 
 int H3ClientConn::h3_shutdown(nghttp3_conn*, int64_t id, void* ud) {
   auto* c = C(ud);
   c->goaway_ = true;
-  auto s = c->self();
-  post(c->io_, [s, id] { s->on_goaway(id); });
+  c->later([c, id] { c->on_goaway(id); });
   return 0;
 }
 
@@ -687,54 +682,65 @@ void H3ClientConn::pull_upload(int64_t sid) {
     auto it = s->streams_.find(sid);
     if (it == s->streams_.end() || it->second->finished || it->second->stopped) return;
     auto& cs = *it->second;
-    cs.body = std::move(chunk);
-    cs.body_handed = false;
-    cs.upload_eof = cs.body.empty();
-    if (cs.upload_eof) {
-      cs.pr->producer_done();
-      cs.pr->arm_deadline();
-      cs.pr->upload_complete();
-    } else {
-      cs.pr->await_write();
-    }
-    nghttp3_conn_resume_stream(s->h3_, sid);
-    s->schedule_flush();
+    s->step([&] {
+      cs.body = std::move(chunk);
+      cs.body_handed = false;
+      cs.upload_eof = cs.body.empty();
+      if (cs.upload_eof) {
+        cs.pr->producer_done();
+        cs.pr->arm_deadline();
+        cs.pr->upload_complete();
+      } else {
+        cs.pr->await_write();
+      }
+      checked(nghttp3_conn_resume_stream(s->h3_, sid));
+      s->schedule_flush();
+    });
   });
 }
 
 // ---- requests
 void H3ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
   if (!io_.in_thread() || in_lib_) {  // in_lib_ is I/O-thread state: test the thread first
-    auto s = self();
-    post(io_, [s, pr = std::move(pr)]() mutable { s->do_submit(std::move(pr)); });
+    later([this, pr = std::move(pr)] {
+      submit_or_fail(pr);
+      notify_available();  // if it failed at once
+    });
     return;
   }
-  do_submit(std::move(pr));
+  do_submit(pr);
 }
 
-void H3ClientConn::do_submit(std::shared_ptr<PendingRequest> pr) {
+void H3ClientConn::do_submit(const std::shared_ptr<PendingRequest>& pr) {
   if (pr->done()) return;
   if (!usable()) {
     retry_or_fail(pr, Error::make(ErrorKind::closed, "HTTP/3 connection is closing"), true);
     return;
   }
   if (ngtcp2_conn_get_streams_bidi_left2(conn_) == 0) {
-    waiting_.push_back(std::move(pr));
+    waiting_.push_back(pr);
     return;
   }
-  open_stream(std::move(pr));
+  open_stream(pr);
+}
+
+void H3ClientConn::submit_or_fail(const std::shared_ptr<PendingRequest>& pr) {
+  try {
+    do_submit(pr);
+  } catch (const std::bad_alloc&) {
+    pr->fail(no_memory_error());
+  }
 }
 
 void H3ClientConn::open_waiting() {
   while (!waiting_.empty() && usable() && ngtcp2_conn_get_streams_bidi_left2(conn_) > 0) {
     auto pr = std::move(waiting_.front());
     waiting_.pop_front();
-    if (pr->done()) continue;
-    open_stream(std::move(pr));
+    submit_or_fail(pr);
   }
 }
 
-void H3ClientConn::open_stream(std::shared_ptr<PendingRequest> pr) {
+void H3ClientConn::open_stream(const std::shared_ptr<PendingRequest>& pr) {
   const auto& req = pr->req;
   FieldList nv;
   nv.add(":method", req.method);
@@ -760,29 +766,43 @@ void H3ClientConn::open_stream(std::shared_ptr<PendingRequest> pr) {
   (void)has_cl;
   if (req.has_body && !req.upload) nv.add("content-length", std::to_string(req.body.size));
 
+  auto cs = std::make_shared<CStream>();
+  cs->pr = pr;
+  if (req.has_body) cs->body = req.body;
+  // Its place among the streams before there is a stream: that needs no memory to get its id then.
+  streams_.emplace(-1, cs);
   int64_t sid = -1;
   int rv = ngtcp2_conn_open_bidi_stream(conn_, &sid, nullptr);
-  if (rv == NGTCP2_ERR_STREAM_ID_BLOCKED) {
-    waiting_.push_front(std::move(pr));
+  auto place = streams_.extract(-1);
+  if (checked(rv) == NGTCP2_ERR_STREAM_ID_BLOCKED) {
+    waiting_.push_front(pr);
     return;
   }
   if (rv != 0) {
     retry_or_fail(pr, Error::make(ErrorKind::closed, std::string("cannot open stream: ") + ngtcp2_strerror(rv)), true);
     return;
   }
-  auto cs = std::make_shared<CStream>();
   cs->sid = sid;
-  cs->pr = pr;
-  if (req.has_body) cs->body = req.body;
-  nghttp3_data_reader dr{h3_read_data};
-  rv = nghttp3_conn_submit_request(h3_, sid, nv.nv.data(), nv.nv.size(), cs->body.empty() && !req.upload ? nullptr : &dr, cs.get());
+  place.key() = sid;
+  streams_.insert(std::move(place));
+  step([&] { start_stream(cs, nv); });
+}
+
+void H3ClientConn::start_stream(const std::shared_ptr<CStream>& cs, const FieldList& nv) {
+  const int64_t sid = cs->sid;
+  const auto pr = cs->pr;
+  const auto& req = pr->req;
+  nghttp3_data_reader dr{FromC<h3_read_data>::call};
+  const int rv = checked(nghttp3_conn_submit_request(h3_, sid, nv.nv.data(), nv.nv.size(),
+                                                     cs->body.empty() && !req.upload ? nullptr : &dr, cs.get()));
   if (rv != 0) {
-    ngtcp2_conn_shutdown_stream(conn_, 0, sid, NGHTTP3_H3_REQUEST_CANCELLED);
-    pr->fail(Error::make(ErrorKind::invalid, std::string("cannot submit request: ") + nghttp3_strerror(rv)));
+    Error err = Error::make(ErrorKind::invalid, std::string("cannot submit request: ") + nghttp3_strerror(rv));
+    checked(ngtcp2_conn_shutdown_stream(conn_, 0, sid, NGHTTP3_H3_REQUEST_CANCELLED));
+    streams_.erase(sid);
+    pr->fail(std::move(err));
     schedule_flush();
     return;
   }
-  streams_.emplace(sid, cs);
   std::weak_ptr<H3ClientConn> w = self();
   pr->deadline.on_expire([w, sid] {
     auto s = w.lock();
@@ -791,8 +811,10 @@ void H3ClientConn::open_stream(std::shared_ptr<PendingRequest> pr) {
     if (it == s->streams_.end()) return;
     auto sp = it->second;
     if (sp->finished) return;
-    s->fail_stream(sp, sp->pr->timeout_error());
-    s->reset_stream(sid, NGHTTP3_H3_REQUEST_CANCELLED);
+    s->step([&] {
+      s->fail_stream(sp, sp->pr->timeout_error());
+      s->reset_stream(sid, NGHTTP3_H3_REQUEST_CANCELLED);
+    });
   });
   if (!cs->body.empty()) pr->request_starts();
   pr->arm_deadline();
@@ -802,7 +824,7 @@ void H3ClientConn::open_stream(std::shared_ptr<PendingRequest> pr) {
     auto it = s->streams_.find(sid);
     if (it == s->streams_.end() || it->second->finished) return;
     it->second->finished = true;  // the caller fails the request
-    s->reset_stream(sid, NGHTTP3_H3_REQUEST_CANCELLED);
+    s->step([&] { s->reset_stream(sid, NGHTTP3_H3_REQUEST_CANCELLED); });
   });
   if (req.upload) pull_upload(sid);
   idle_since = Clock::now();
@@ -824,21 +846,21 @@ void H3ClientConn::reset_stream(int64_t sid, uint64_t code) {
   if (!conn_ || !usable_state()) return;
   auto it = streams_.find(sid);
   if (it == streams_.end() || !it->second->quic_closed) {
-    ngtcp2_conn_shutdown_stream(conn_, 0, sid, code);
+    checked(ngtcp2_conn_shutdown_stream(conn_, 0, sid, code));
     if (h3_) nghttp3_conn_shutdown_stream_write(h3_, sid);
     schedule_flush();
   }
   // The response may wait for the QPACK encoder stream: without this nghttp3
   // would keep the stream until the missing entries arrive, maybe for ever.
   // Posted: this may run in one of its callbacks.
-  auto s = self();
-  post(io_, [s, sid] {
-    if (!s->h3_ || !s->usable_state()) return;
-    auto cs = s->streams_.find(sid);
-    if (cs == s->streams_.end()) return;
-    nghttp3_conn_shutdown_stream_read(s->h3_, sid);
-    if (cs->second->quic_closed) nghttp3_conn_close_stream2(s->h3_, 0, sid, 0, 0);  // only nghttp3 still knows it
-    s->schedule_flush();
+  later([this, sid] {
+    if (!h3_ || !usable_state()) return;
+    auto cs = streams_.find(sid);
+    if (cs == streams_.end()) return;
+    checked(nghttp3_conn_shutdown_stream_read(h3_, sid));
+    if (cs->second->quic_closed)  // only nghttp3 still knows it
+      checked(in_lib([&] { return nghttp3_conn_close_stream2(h3_, 0, sid, 0, 0); }));
+    schedule_flush();
   });
 }
 
@@ -846,17 +868,19 @@ void H3ClientConn::on_stream_closed(int64_t sid, bool rx_error, uint64_t rx_code
   auto it = streams_.find(sid);
   if (it == streams_.end()) return;
   auto cs = it->second;
+  // What needs memory comes first: until then the request is still one of the connection's.
+  const bool rejected = rx_error && rx_code == NGHTTP3_H3_REQUEST_REJECTED;
+  later([this, retry = rejected && !cs->finished ? cs->pr : nullptr] {
+    // The server guarantees it did not process the request.
+    if (retry) retry_or_fail(retry, Error::make(ErrorKind::closed, "request rejected by HTTP/3 server"), true);
+    open_waiting();
+    maybe_finish_goaway();
+    notify_available();
+  });
   streams_.erase(it);
   if (!cs->finished) {
     cs->finished = true;
-    if (rx_error && rx_code == NGHTTP3_H3_REQUEST_REJECTED) {
-      // The server guarantees it did not process the request.
-      auto pr = cs->pr;
-      auto s = self();
-      post(io_, [s, pr] {
-        s->retry_or_fail(pr, Error::make(ErrorKind::closed, "request rejected by HTTP/3 server"), true);
-      });
-    } else {
+    if (!rejected) {
       char buf[64];
       std::snprintf(buf, sizeof(buf), "HTTP/3 stream reset by peer (0x%llx)",
                     static_cast<unsigned long long>(rx_code));
@@ -865,12 +889,6 @@ void H3ClientConn::on_stream_closed(int64_t sid, bool rx_error, uint64_t rx_code
     }
   }
   if (streams_.empty()) idle_since = Clock::now();
-  auto s = self();
-  post(io_, [s] {
-    s->open_waiting();
-    s->maybe_finish_goaway();
-    s->notify_available();
-  });
 }
 
 void H3ClientConn::on_goaway(int64_t id) {
@@ -879,13 +897,12 @@ void H3ClientConn::on_goaway(int64_t id) {
   for (auto& [sid, cs] : streams_)
     if (sid >= id && !cs->finished) unprocessed.push_back(cs);
   for (auto& cs : unprocessed) {
+    if (cs->finished) continue;
     cs->finished = true;
-    reset_stream(cs->sid, NGHTTP3_H3_REQUEST_CANCELLED);
     retry_or_fail(cs->pr, Error::make(ErrorKind::closed, "HTTP/3 GOAWAY: request not processed"), true);
+    reset_stream(cs->sid, NGHTTP3_H3_REQUEST_CANCELLED);
   }
-  auto waiting = std::move(waiting_);
-  waiting_.clear();
-  for (auto& pr : waiting) retry_or_fail(pr, Error::make(ErrorKind::closed, "HTTP/3 GOAWAY"), true);
+  drop_waiting(Error::make(ErrorKind::closed, "HTTP/3 GOAWAY"));
   maybe_finish_goaway();
   notify_available();
 }
@@ -912,23 +929,44 @@ void H3ClientConn::close() {
   // ngtcp2 is single-threaded (and asserts monotonic timestamps per
   // connection): only ever drive it from this connection's I/O thread, and
   // never re-enter it from one of its own callbacks.
-  if (!io_.in_thread() || in_lib_) {  // in_lib_ is I/O-thread state: test the thread first
-    auto s = self();
-    post(io_, [s] { s->close(); });
-    return;
-  }
-  closing_req_ = true;
-  if (closed() || state_ == State::closing || state_ == State::draining) return;
-  if (!conn_) {
-    terminate(Error::make(ErrorKind::cancelled, "connection closed"));
-    return;
-  }
-  const bool established = state_ == State::active;
-  close_application(NGHTTP3_H3_NO_ERROR, "");
-  // Tell the server once; there is nothing yet that a closing period protects.
-  if (!established) terminate(closing_error());
+  if (!io_.in_thread()) return later([this] { close(); });
+  step([this] {
+    if (in_lib_) return later([this] { close(); });
+    closing_req_ = true;
+    if (!usable_state()) return;
+    if (!conn_) {
+      terminate(Error::make(ErrorKind::cancelled, "connection closed"));
+      return;
+    }
+    const bool established = state_ == State::active;
+    close_application(NGHTTP3_H3_NO_ERROR, "");
+    // Tell the server once; there is nothing yet that a closing period protects.
+    if (!established) terminate(closing_error());
+  });
 }
 
+void H3ClientConn::give_up() {
+  terminal_error_ = no_memory_error();
+  try {
+    if (usable_state()) close_application(NGHTTP3_H3_INTERNAL_ERROR, "");
+  } catch (const std::bad_alloc&) {  // the server finds out by its idle timeout, or by a packet that nobody takes
+  }
+  if (closed())
+    on_closed(no_memory_error());  // it may have been in there that there was no memory
+  else
+    terminate(no_memory_error());
+}
+
+void H3ClientConn::drop_waiting(const Error& err) {
+  while (!waiting_.empty()) {
+    const auto pr = std::move(waiting_.front());
+    waiting_.pop_front();
+    retry_or_fail(pr, err.copy(), true);
+  }
+}
+
+// Each is told once, and taken out of the books just before: if this runs out of memory, the next
+// time (give_up()) goes on with the rest.
 void H3ClientConn::fail_everything(const Error& err) {
   Error e = err ? err : Error::make(ErrorKind::closed, "HTTP/3 connection closed");
   if (connect_cb_) {
@@ -937,32 +975,33 @@ void H3ClientConn::fail_everything(const Error& err) {
       ce = Error::make(ErrorKind::connect, "HTTP/3 handshake failed: " + ce.message);
     fire_connect(ce);
   }
-  auto streams = std::move(streams_);
-  streams_.clear();
-  for (auto& [sid, cs] : streams) {
+  while (!streams_.empty()) {
+    const auto cs = std::move(streams_.begin()->second);
+    streams_.erase(streams_.begin());
     if (cs->finished) continue;
     cs->finished = true;
     if (!cs->pr->sent_any)
-      retry_or_fail(cs->pr, e, true);
+      retry_or_fail(cs->pr, e.copy(), true);
     else
-      cs->pr->deliver_end(e);
+      cs->pr->deliver_end(e.copy());
   }
-  auto waiting = std::move(waiting_);
-  waiting_.clear();
-  for (auto& pr : waiting) retry_or_fail(pr, e, true);
+  drop_waiting(e);
   if (handed_out_ && !closed_notified_) {
     closed_notified_ = true;
-    auto s = self();
-    post(io_, [s] {
+    const auto tell_owner = [s = self()] {
       if (auto o = s->owner.lock()) o->conn_closed(s.get());
-    });
+    };
+    try {
+      asio::post(io_.context(), tell_owner);
+    } catch (const std::bad_alloc&) {
+      tell_owner();  // the pool can take that, too
+    }
   }
 }
 
 void H3ClientConn::on_closing() {
   // Report outside of any library callback.
-  auto s = self();
-  post(io_, [s] { s->fail_everything(s->closing_error()); });
+  later([this] { fail_everything(closing_error()); });
 }
 
 void H3ClientConn::on_closed(const Error& err) {
@@ -986,11 +1025,13 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
   H3Dialer(IoThread& io_, Origin o, uint16_t p, std::shared_ptr<TlsContext> t, const ClientConnLimits& l,
            double timeout, std::weak_ptr<ConnOwner> ow, DnsUse d, H3ConnectCb c)
       : io(io_), origin(std::move(o)), port(p), tls(std::move(t)), limits(l), owner(std::move(ow)),
-        cb(std::move(c)), dns(std::move(d)), resolver(io_.context()), timer(io_.context()) {
+        cb(std::move(c)), dns(std::move(d)), resolver(io_.context()), timer(io_.context()),
+        hurry_timer(io_.context()) {
     if (timeout > 0)
       deadline = Clock::now() + timer_duration(timeout);
   }
 
+  static constexpr double kNoDeadline = 10 * 365 * 86400.0;
   static constexpr double kAttemptNoDeadline = 5.0;  // per non-final attempt without a caller timeout
 
   IoThread& io;
@@ -1003,7 +1044,9 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
   DnsUse dns;  // its resolver is released once the lookup starts (see Connector::dns_wait)
   std::weak_ptr<DnsWaiter> dns_wait;
   asio::ip::udp::resolver resolver;
-  asio::steady_timer timer;
+  asio::steady_timer timer;  // for the lookup: its time is up, or its handler was lost
+  bool lost = false;
+  asio::steady_timer hurry_timer;
   std::optional<Clock::time_point> deadline;
   std::vector<asio::ip::udp::endpoint> eps;
   size_t next = 0;
@@ -1011,35 +1054,58 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
 
   void finish(std::shared_ptr<ClientConn> c, Error e) {
     if (!cb) return;  // given up: its connection is closed
-    auto f = std::move(cb);
-    cb = nullptr;
-    timer.cancel();
-    if (auto w = dns_wait.lock()) w->cancel();
-    dns_wait.reset();
+    auto f = std::exchange(cb, {});
+    end_lookup();
     f(std::move(c), std::move(e));
+  }
+
+  // Must not throw: the callback is still to be told.
+  void end_lookup() {
+    timer.cancel();
+    hurry_timer.cancel();
+    try {
+      resolver.cancel();
+      if (auto w = dns_wait.lock()) w->cancel();
+    } catch (const std::bad_alloc&) {
+      // It goes on for nobody.
+    }
+    dns_wait.reset();
   }
 
   void give_up() {
     if (!cb) return;
     cb = nullptr;
-    timer.cancel();
-    resolver.cancel();
-    if (auto w = dns_wait.lock()) w->cancel();
+    end_lookup();
     if (auto c = dialing.lock()) c->close();
+  }
+
+  // For its handlers, see DialHandler.
+  bool over() const noexcept { return !cb; }
+  void lose() {
+    lost = true;
+    timer.cancel();
+  }
+  void fail(Error e) { finish(nullptr, std::move(e)); }
+  template <class F>
+  auto safely(F f) {
+    return DialHandler<H3Dialer, F>(shared_from_this(), std::move(f));
   }
 
   void hurry(double seconds) {
     const auto until = Clock::now() + timer_duration(seconds);
     if (!cb || (deadline && *deadline <= until)) return;
-    deadline = until;
-    auto self = shared_from_this();
-    timer.expires_at(until);  // also during an attempt, which has a timer for its first timeout
-    timer.async_wait([self](const asio::error_code& ec) {
-      if (ec || !self->cb) return;
-      auto f = self->cb;
-      self->give_up();
-      f(nullptr, timed_out());
-    });
+    try {
+      hurry_timer.expires_at(until);  // also during an attempt, which has a timer for its first timeout
+      hurry_timer.async_wait([self = shared_from_this()](const asio::error_code& ec) {
+        if (ec || !self->cb) return;
+        auto conn = self->dialing.lock();
+        self->finish(nullptr, timed_out());
+        if (conn) conn->close();
+      });
+      deadline = until;
+    } catch (const std::bad_alloc&) {
+      // It takes its own time then.
+    }
   }
 
   static Error timed_out() {
@@ -1053,14 +1119,13 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
 
   void start() {
     auto self = shared_from_this();
-    if (deadline) {
-      timer.expires_at(*deadline);
-      timer.async_wait([self](const asio::error_code& ec) {
-        if (ec || !self->eps.empty()) return;  // attempts carry their own timers
-        self->resolver.cancel();
-        self->finish(nullptr, timed_out());
-      });
-    }
+    // Also without a deadline: lose() needs it until the lookup is over. The attempts have timers of their own.
+    timer.expires_at(deadline ? *deadline : Clock::now() + timer_duration(kNoDeadline));
+    timer.async_wait([self](const asio::error_code& ec) {
+      if (self->lost) return self->finish(nullptr, no_memory_error());
+      if (ec || !self->eps.empty()) return;  // attempts carry their own timers
+      self->finish(nullptr, timed_out());
+    });
     if (!origin.pin.empty()) {
       // Pinned: exactly the vetted addresses, no DNS lookup.
       for (const auto& a : origin.pin) {
@@ -1076,13 +1141,13 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
         eps.emplace_back(addr, port);
       }
       timer.cancel();
-      asio::post(io.context(), [self] { self->attempt(); });
+      asio::post(io.context(), safely([self] { self->attempt(); }));
       return;
     }
     if (dns) {
       // The native resolver; the deadline timer above still bounds it.
       auto r = std::move(dns.resolver);
-      dns_wait = r->resolve(origin.host, deadline ? remaining() : 0, [self](DnsAnswer a, Error e) {
+      dns_wait = r->resolve(origin.host, deadline ? remaining() : 0, copyable(safely([self](DnsAnswer a, Error e) {
         if (!self->cb) return;
         self->dns_wait.reset();
         if (e) {
@@ -1092,11 +1157,11 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
         for (const auto& addr : a.addresses) self->eps.emplace_back(addr, self->port);
         self->timer.cancel();
         self->attempt();
-      }, dns.tag);
+      })), dns.tag);
       return;
     }
     resolver.async_resolve(origin.host, std::to_string(port),
-                           [self](const asio::error_code& ec, asio::ip::udp::resolver::results_type res) {
+                           safely([self](const asio::error_code& ec, asio::ip::udp::resolver::results_type res) {
                              if (!self->cb) return;
                              if (ec || res.empty()) {
                                self->finish(nullptr, Error::make(ErrorKind::connect,
@@ -1107,7 +1172,7 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
                              for (const auto& r : res) self->eps.push_back(r.endpoint());
                              self->timer.cancel();
                              self->attempt();
-                           });
+                           }));
   }
 
   void attempt() {
@@ -1132,15 +1197,15 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
     c->owner = owner;
     dialing = c;
     auto self = shared_from_this();
-    c->connect(ep, budget, [self](std::shared_ptr<ClientConn> conn, Error e) {
+    c->connect(ep, budget, copyable(safely([self](std::shared_ptr<ClientConn> conn, Error e) {
       bool retryable = e && (e.kind == ErrorKind::connect || e.kind == ErrorKind::timeout);
       if (retryable && self->next < self->eps.size() && (!self->deadline || self->remaining() > 0)) {
         // Leave the failed connection's callback stack before dialling again.
-        asio::post(self->io.context(), [self] { self->attempt(); });
+        asio::post(self->io.context(), self->safely([self] { self->attempt(); }));
         return;
       }
       self->finish(std::move(conn), std::move(e));
-    });
+    })));
   }
 };
 
@@ -1149,36 +1214,43 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
 H3Dial connect_h3(IoThread& io, const Origin& origin, uint16_t port, std::shared_ptr<TlsContext> tls,
                 const ClientConnLimits& limits, double timeout, std::weak_ptr<ConnOwner> owner,
                 DnsUse dns, H3ConnectCb cb) {
-  auto run = [&io, origin, port, tls = std::move(tls), limits, timeout, owner = std::move(owner), dns = std::move(dns),
-              cb = std::move(cb)]() mutable -> H3Dial {
-    Error bad;
-    if (!tls)
-      bad = Error::make(ErrorKind::invalid, "HTTP/3 needs a TLS context");
-    else if (!h3::configure_quic_ctx(tls->native(), false))
-      bad = Error::make(ErrorKind::tls, "cannot configure TLS context for QUIC");
-    auto d = std::make_shared<H3Dialer>(io, origin, port ? port : origin.port, std::move(tls), limits, timeout,
-                                        std::move(owner), std::move(dns), std::move(cb));
-    std::weak_ptr<H3Dialer> weak = d;
-    H3Dial dial{[weak] {
-                  if (auto dialer = weak.lock()) dialer->give_up();
-                },
-                [weak](double seconds) {
-                  if (auto dialer = weak.lock()) dialer->hurry(seconds);
-                }};
-    try {
-      if (bad)
-        asio::post(io.context(), [d, bad = std::move(bad)]() mutable { d->finish(nullptr, std::move(bad)); });
-      else
-        d->start();
-    } catch (const std::bad_alloc&) {
-      d->give_up();  // the caller has the exception, and `cb` is not called
-      throw;
-    }
-    return dial;
-  };
-  if (io.in_thread()) return run();
-  io.submit([run = std::move(run)]() mutable { run(); });
-  return {};
+  if (!io.in_thread()) {
+    const auto told = std::make_shared<H3ConnectCb>(std::move(cb));
+    io.submit([&io, origin, port, tls = std::move(tls), limits, timeout, owner = std::move(owner), dns = std::move(dns),
+               told] {
+      try {
+        connect_h3(io, origin, port, tls, limits, timeout, owner, dns,
+                   [told](std::shared_ptr<ClientConn> c, Error e) { (*told)(std::move(c), std::move(e)); });
+      } catch (const std::bad_alloc&) {
+        (*told)(nullptr, no_memory_error());
+      }
+    });
+    return {};
+  }
+  Error bad;
+  if (!tls)
+    bad = Error::make(ErrorKind::invalid, "HTTP/3 needs a TLS context");
+  else if (!h3::configure_quic_ctx(tls->native(), false))
+    bad = Error::make(ErrorKind::tls, "cannot configure TLS context for QUIC");
+  auto d = std::make_shared<H3Dialer>(io, origin, port ? port : origin.port, std::move(tls), limits, timeout,
+                                      std::move(owner), std::move(dns), std::move(cb));
+  std::weak_ptr<H3Dialer> weak = d;
+  H3Dial dial{[weak] {
+                if (auto dialer = weak.lock()) dialer->give_up();
+              },
+              [weak](double seconds) {
+                if (auto dialer = weak.lock()) dialer->hurry(seconds);
+              }};
+  try {
+    if (bad)
+      asio::post(io.context(), [d, bad = std::move(bad)]() mutable { d->finish(nullptr, std::move(bad)); });
+    else
+      d->start();
+  } catch (const std::bad_alloc&) {
+    d->give_up();  // the caller has the exception, and `cb` is not called
+    throw;
+  }
+  return dial;
 }
 
 }  // namespace wh

@@ -12,6 +12,7 @@ namespace wh::h3::srv {
 H3Exchange::H3Exchange(IoThread& io, std::shared_ptr<H3ServerConn> c, int64_t stream_id)
     : Exchange(io, c->core_engine()), conn(std::move(c)), sid(stream_id) {
   credit_conn = conn;
+  released = conn->released_streams;
 }
 
 H3Exchange::~H3Exchange() {
@@ -21,16 +22,19 @@ H3Exchange::~H3Exchange() {
   // drop its last reference and run ~H3ServerConn (asio timers, ngtcp2)
   // outside its I/O thread. The Engine reference keeps io_ alive while
   // submitting; the connection is only locked on its own thread.
-  std::weak_ptr<H3ServerConn> w = credit_conn;
-  auto give_back = [w] {
-    if (auto c = w.lock()) c->return_stream_credit();
+  released->fetch_add(1, std::memory_order_relaxed);
+  auto give_back = [w = credit_conn] {
+    if (auto c = w.lock()) c->step([&] { c->return_stream_credit(); });
   };
   auto engine = engine_.lock();
   if (!engine) return;  // the connection went with its engine
-  if (io_.in_thread())
-    give_back();
-  else
-    io_.submit(give_back);
+  try {
+    if (io_.in_thread())
+      give_back();
+    else
+      io_.submit(give_back);
+  } catch (const std::bad_alloc&) {  // the next exchange, or the next packet, gives it back
+  }
 }
 
 // The connection may close the stream (resetting `conn`) during a call:
@@ -85,7 +89,7 @@ void H3Exchange::do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
 
 void H3Exchange::on_out_of_memory() noexcept {
   auto c = conn;
-  c->give_up();
+  c->out_of_memory();
 }
 
 void H3Exchange::on_body_consumed(size_t n) {
@@ -132,7 +136,7 @@ void H3ServerConn::ex_respond(H3Exchange* ex, int status, Headers headers, Paylo
   ex->resp_started = true;
   ex->head_only = f.no_content;
   bool no_body = ex->head_only || body.empty();
-  nghttp3_data_reader dr{h3_read_data};
+  nghttp3_data_reader dr{FromC<h3_read_data>::call};
   int rv;
   if (no_body) {
     rv = nghttp3_conn_submit_response(h3_, ex->sid, nv.nv.data(), nv.nv.size(), nullptr);
@@ -143,7 +147,7 @@ void H3ServerConn::ex_respond(H3Exchange* ex, int status, Headers headers, Paylo
     ex->final_done = std::move(done);
     rv = nghttp3_conn_submit_response(h3_, ex->sid, nv.nv.data(), nv.nv.size(), &dr);
   }
-  if (rv != 0) {
+  if (checked(rv) != 0) {
     ex->outq.clear();
     auto d = no_body ? std::move(done) : std::move(ex->final_done);
     ex->final_done = nullptr;
@@ -171,9 +175,9 @@ Error H3ServerConn::submit_head(H3Exchange* ex, int status, const Headers& heade
   ex->resp_started = true;
   ex->head_only = f.no_content;
   ex->out_remaining = f.no_content ? -1 : f.content_length;
-  nghttp3_data_reader dr{h3_read_data};
+  nghttp3_data_reader dr{FromC<h3_read_data>::call};
   int rv = nghttp3_conn_submit_response(h3_, ex->sid, nv.nv.data(), nv.nv.size(), ex->head_only ? nullptr : &dr);
-  if (rv != 0) {
+  if (checked(rv) != 0) {
     ex_abort(ex, NGHTTP3_H3_INTERNAL_ERROR);
     return Error::make(ErrorKind::protocol, std::string("cannot submit response: ") + nghttp3_strerror(rv));
   }
@@ -213,7 +217,7 @@ void H3ServerConn::ex_write(H3Exchange* ex, Payload chunk, Exchange::DoneCb done
   if (ex->out_remaining >= 0) ex->out_remaining -= static_cast<int64_t>(chunk.size);
   if (ex->outq.empty() && ex->unacked == 0) ex->last_out = Clock::now();
   ex->outq.push_back({std::move(chunk), std::move(done), until_acked});
-  nghttp3_conn_resume_stream(h3_, ex->sid);
+  checked(nghttp3_conn_resume_stream(h3_, ex->sid));
   schedule_flush();
 }
 
@@ -240,7 +244,7 @@ void H3ServerConn::ex_finish(H3Exchange* ex, Headers trailers, Exchange::DoneCb 
     ex->trailers.emplace_back(std::move(name), std::string(v));
   });
   ex->final_done = std::move(done);
-  nghttp3_conn_resume_stream(h3_, ex->sid);
+  checked(nghttp3_conn_resume_stream(h3_, ex->sid));
   schedule_flush();
 }
 
@@ -255,7 +259,7 @@ nghttp3_ssize H3ServerConn::read_data(H3Exchange* ex, nghttp3_vec* vec, size_t v
     H3Exchange::Inflight inf{std::move(o.data), 0, nullptr};
     if (o.done) {
       if (!o.until_acked && ex->unacked <= kSendHighWater)
-        post(io_, [d = std::move(o.done)] { d({}); });
+        later([d = std::move(o.done)] { d({}); });
       else
         inf.done = std::move(o.done);
     }
@@ -268,18 +272,14 @@ nghttp3_ssize H3ServerConn::read_data(H3Exchange* ex, nghttp3_vec* vec, size_t v
     if (!ex->trailers.empty()) {
       FieldList tl;
       for (auto& [k, v] : ex->trailers) tl.add(k, v);
-      if (nghttp3_conn_submit_trailers(h3_, ex->sid, tl.nv.data(), tl.nv.size()) == 0)
+      if (checked(nghttp3_conn_submit_trailers(h3_, ex->sid, tl.nv.data(), tl.nv.size())) == 0)
         *pflags |= NGHTTP3_DATA_FLAG_NO_END_STREAM;
     }
     auto it = streams_.find(ex->sid);
     if (it != streams_.end()) {
-      auto sp = it->second;
-      std::weak_ptr<H3ServerConn> w = shared_from_this();
-      post(io_, [w, sp] {
-        if (auto c = w.lock()) c->stop_reading(sp.get());
-      });
+      later([this, sp = it->second] { stop_reading(sp.get()); });
       if (ex->inflight.empty() && n == 0 && ex->final_done) {
-        post(io_, [d = std::move(ex->final_done)] { d({}); });
+        later([d = std::move(ex->final_done)] { d({}); });
         ex->final_done = nullptr;
       }
     }
@@ -298,12 +298,12 @@ void H3ServerConn::on_acked(H3Exchange* ex, uint64_t n) {
     f.acked += take;
     n -= take;
     if (f.acked >= f.data.size) {
-      if (f.done) post(io_, [d = std::move(f.done)] { d({}); });
+      if (f.done) later([d = std::move(f.done)] { d({}); });
       ex->inflight.pop_front();
     }
   }
   if (ex->fin_read && ex->inflight.empty() && ex->outq.empty() && ex->final_done) {
-    post(io_, [d = std::move(ex->final_done)] { d({}); });
+    later([d = std::move(ex->final_done)] { d({}); });
     ex->final_done = nullptr;
   }
 }
@@ -311,7 +311,7 @@ void H3ServerConn::on_acked(H3Exchange* ex, uint64_t n) {
 void H3ServerConn::ex_abort(H3Exchange* ex, uint64_t code) {
   ex->aborted = true;
   if (ex->closed || !conn_ || !usable_state()) return;
-  ngtcp2_conn_shutdown_stream(conn_, 0, ex->sid, code);
+  checked(ngtcp2_conn_shutdown_stream(conn_, 0, ex->sid, code));
   if (h3_) nghttp3_conn_shutdown_stream_write(h3_, ex->sid);
   if (!ex->body_finished()) {
     ex->body_fail(closed_error("stream aborted"));

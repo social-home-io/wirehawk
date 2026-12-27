@@ -41,6 +41,7 @@
 //   ngtcp2/nghttp3 callback.
 #pragma once
 
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <string>
@@ -65,15 +66,6 @@ class H3Listener;
 class H3ServerConn;
 
 inline Error closed_error(const char* what = "connection closed") { return Error::make(ErrorKind::closed, what); }
-
-// Deferred work goes through IoThread::submit rather than asio::post: tasks
-// still queued when the I/O thread stops are dropped by IoThread::stop(), so
-// captured exchanges/connections (which reach ServerCore and thus the Engine)
-// cannot keep the Engine alive through its own io_context.
-template <class F>
-void post(IoThread& io, F&& f) {
-  io.submit(std::forward<F>(f));
-}
 
 // ----------------------------------------------------------------- exchange
 class H3Exchange final : public Exchange {
@@ -100,6 +92,7 @@ class H3Exchange final : public Exchange {
   // stream limit until the application drops the exchange; otherwise a
   // request-then-reset loop would start unbounded handlers.
   std::weak_ptr<H3ServerConn> credit_conn;
+  std::shared_ptr<std::atomic<uint32_t>> released;  // the connection's, see return_stream_credit()
   bool owes_credit = false;
   bool dispatched = false;
   bool inline_body = false;
@@ -169,19 +162,6 @@ class H3ServerConn final : public QuicConnBase,
 
   void graceful_shutdown() override;
   void force_close() override;
-  // A step had no memory: the peer is told if there is memory for that, and the connection ends now.
-  void give_up();
-  void end_untold();
-  // Runs f(), a step that has nobody to throw to: as H1ServerConn::step().
-  template <class F>
-  void step(F&& f) {
-    auto self = shared_from_this();
-    try {
-      f();
-    } catch (const std::bad_alloc&) {
-      give_up();
-    }
-  }
   std::weak_ptr<Engine> core_engine() const { return core_->engine; }
   const std::shared_ptr<FileWorkers>& file_workers() const noexcept { return core_->file_workers; }
 
@@ -204,8 +184,10 @@ class H3ServerConn final : public QuicConnBase,
   // The body is over the exchange's committed cap, or a read of it timed out:
   // take no more of it. The handler answers, unless its response started.
   void ex_body_rejected(H3Exchange* ex);
-  // An exchange that held back its stream credit was released.
+  // Gives the peer the stream credit of the exchanges that were released meanwhile. They count
+  // themselves in released_streams, so that none is lost if there is no memory to say it.
   void return_stream_credit();
+  const std::shared_ptr<std::atomic<uint32_t>> released_streams = std::make_shared<std::atomic<uint32_t>>(0);
   // Nobody will read the queued request bytes: return their credit.
   void release_body_credit(H3Exchange* ex);
 
@@ -218,8 +200,20 @@ class H3ServerConn final : public QuicConnBase,
   void request_writable() override;
   void on_closed(const Error& err) override;
   void on_closing() override;
+  // The peer is told if there is memory for that, and the connection ends now.
+  void give_up() override;
 
  private:
+  void end_untold();
+  // Runs f() on the I/O thread later, as a step of its own.
+  // Deferred work goes through IoThread::submit rather than asio::post: tasks
+  // still queued when the I/O thread stops are dropped by IoThread::stop(), so
+  // captured exchanges/connections (which reach ServerCore and thus the Engine)
+  // cannot keep the Engine alive through its own io_context.
+  template <class F>
+  void later(F&& f) {
+    io_.submit([self = shared_from_this(), f = std::forward<F>(f)] { self->step(f); });
+  }
   static H3ServerConn* S(void* ud) { return static_cast<H3ServerConn*>(static_cast<QuicConnBase*>(ud)); }
   // ngtcp2 callbacks
   static int cb_handshake_completed(ngtcp2_conn*, void* ud);
@@ -342,7 +336,7 @@ class H3Listener final : public Http3Listener {
  private:
   void maybe_close_socket();
   void arm_read();
-  void on_readable();
+  void on_readable();  // needs no memory of its own: nothing else would read from the socket again
   void flush_dirty();
   void mark_dirty(const std::shared_ptr<H3ServerConn>& c);
   void on_packet(const RxPacket& p);
@@ -360,9 +354,11 @@ class H3Listener final : public Http3Listener {
   bool stopping_ = false;
   std::shared_ptr<void> stop_token_;  // see stop(); released when the socket is closed
   bool read_armed_ = false;
+  HandlerRoom read_room_;  // for the wait, or for the next turn of on_readable()
   bool write_armed_ = false;
   std::vector<std::weak_ptr<H3ServerConn>> blocked_;
   std::vector<std::shared_ptr<H3ServerConn>> dirty_;
+  std::vector<std::shared_ptr<H3ServerConn>> flushing_;  // flush_dirty()'s; both keep their capacity
   std::vector<RxPacket> rx_;
   Clock::time_point sr_epoch_{};
   unsigned sr_count_ = 0;

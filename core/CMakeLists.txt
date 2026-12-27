@@ -150,6 +150,10 @@ if(WIREHAWK_NATIVE_TESTS)
     target_link_options(test_unix_listener PRIVATE -Wl,--wrap=fchmodat)
     # Counts the system calls on the wakeup descriptor.
     target_link_options(test_completion_queue PRIVATE -Wl,--wrap=read -Wl,--wrap=write)
+    # Lets the allocations of the QUIC libraries fail (test_quic_alloc_fail.hpp).
+    foreach(name test_h3_server_nomem test_h3_client_nomem)
+      target_link_options(${name} PRIVATE -Wl,--wrap=ngtcp2_mem_default -Wl,--wrap=nghttp3_mem_default)
+    endforeach()
   endif()
 endif()
 

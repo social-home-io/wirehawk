@@ -862,21 +862,36 @@ void WebSocket::put_back(WsMessage m) {
   cb(std::move(m));
 }
 
+namespace {
+// Counts a message in, and out once: by out(), or at the latest when it is destroyed. (A copy, which std::function wants to be
+// able to make, counts nothing.)
+class Counted {
+ public:
+  Counted(std::atomic<size_t>& total, size_t n) noexcept : total_(&total), n_(n) {
+    total.fetch_add(n, std::memory_order_relaxed);
+  }
+  Counted(Counted&& o) noexcept : total_(std::exchange(o.total_, nullptr)), n_(o.n_) {}
+  Counted(const Counted&) noexcept {}
+  Counted& operator=(const Counted&) = delete;
+  ~Counted() { out(); }
+  void out() noexcept {
+    if (auto* total = std::exchange(total_, nullptr)) total->fetch_sub(n_, std::memory_order_relaxed);
+  }
+
+ private:
+  std::atomic<size_t>* total_ = nullptr;
+  size_t n_ = 0;
+};
+}  // namespace
+
 void WebSocket::send(int opcode, Payload data, DoneCb done) {
-  const size_t n = data.size + kMessageCost;
   // The session outlives its callbacks: it calls each of them itself, or drops it.
-  done = [this, n, done = std::move(done)](Error e) {
-    unsent_.fetch_sub(n, std::memory_order_relaxed);
+  done = [counted = Counted(unsent_, data.size + kMessageCost), done = std::move(done)](Error e) mutable {
+    counted.out();
     if (done) done(std::move(e));
   };
-  Told* const told = tell_once(done);  // around the count, so that a message that is dropped is counted out as well
-  unsent_.fetch_add(n, std::memory_order_relaxed);
-  try {
-    post_message(opcode, std::move(data), std::move(done), told);
-  } catch (...) {  // no memory
-    unsent_.fetch_sub(n, std::memory_order_relaxed);
-    throw;
-  }
+  Told* const told = tell_once(done);
+  post_message(opcode, std::move(data), std::move(done), told);
 }
 
 void WebSocket::post_message(int opcode, Payload data, DoneCb done, Told* told) {

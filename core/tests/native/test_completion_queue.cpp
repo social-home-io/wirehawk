@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -391,6 +392,39 @@ void test_race_close(WakeFd kind) {
   }
 }
 
+// A push that has no memory to call the signal function leaves the queue as it was: the next one signals.
+void test_signal_without_memory(WakeFd kind) {
+  struct Signal {
+    int* signals;
+    int* fail;  // so many copies
+    std::array<char, 32> pad{};
+    Signal(int* s, int* f) : signals(s), fail(f) {}
+    Signal(Signal&&) = default;
+    Signal(const Signal& o) : signals(o.signals), fail(o.fail) {
+      if (*fail && (*fail)--) throw std::bad_alloc();
+    }
+    void operator()() const { ++*signals; }
+  };
+  int signals = 0, fail = 0;
+  CompletionQueue q(kind);
+  watch(q, kind);
+  q.set_signal(Signal(&signals, &fail));
+  fail = 1;
+  bool threw = false;
+  try {
+    q.push([] {});
+  } catch (const std::bad_alloc&) {
+    threw = true;
+  }
+  CHECK(threw);
+  CHECK_EQ(signals, 0);
+  std::vector<CompletionQueue::Fn> out;
+  q.push([] {});
+  CHECK_EQ(signals, 1);
+  q.take(out);
+  CHECK_EQ(out.size(), size_t{1});
+}
+
 }  // namespace
 
 int main() {
@@ -402,6 +436,7 @@ int main() {
     std::fprintf(stderr, "wake fd: %s\n", name(kind));
     test_counts(kind);
     test_signal(kind);
+    test_signal_without_memory(kind);
     test_close(kind);
     test_race_take(kind);
     test_race_signal(kind);
