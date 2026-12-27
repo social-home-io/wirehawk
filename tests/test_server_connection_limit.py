@@ -67,10 +67,10 @@ def refused(srv) -> bool:
             return True
 
 
-def wait_until(check: Callable[[], bool]) -> None:
+def wait_until(check: Callable[[], bool], explain: Callable[[], str] | None = None) -> None:
     end = time.monotonic() + 8
     while not check():
-        assert time.monotonic() < end, "timed out"
+        assert time.monotonic() < end, "timed out" + (f": {explain()}" if explain else "")
         time.sleep(0.02)
 
 
@@ -80,12 +80,26 @@ def config(pki, version: HTTPVersion) -> ClientConfig:
     )
 
 
-def served(srv, cfg: ClientConfig) -> bool:
+def served(srv, cfg: ClientConfig, failures: list[str] | None = None) -> bool:
+    """Whether a new client gets its request through. ``failures`` takes why not, and after how long."""
+    start = time.monotonic()
     try:
         with SyncClient(config=cfg) as c:
             return c.get(srv.url(host="localhost") + "/").status_code == 200
-    except TransportError:
+    except TransportError as exc:
+        if failures is not None:
+            failures.append(f"{type(exc).__name__}: {exc} (after {time.monotonic() - start:.3f} s)")
         return False
+
+
+def told(srv, failures: list[str]) -> str:
+    """What a wait for ``served()`` that timed out has to say: who had the slot, and how each attempt ended.
+
+    ``connection_count`` 1: a connection that is registered has it (a QUIC connection, also in its
+    handshake); 0: a TLS handshake that is pending, or nobody.
+    """
+    shown = failures if len(failures) <= 8 else [*failures[:4], f"... {len(failures) - 8} more ...", *failures[-4:]]
+    return f"connection_count={srv.server.connection_count}; {len(failures)} attempts failed: " + "; ".join(shown)
 
 
 class QuicPeer:
@@ -132,7 +146,8 @@ def test_pending_tls_handshake_counts_for_http3(serve, pki, mode):
             with QuicPeer(srv) as peer:
                 assert peer.close_code() == CONNECTION_REFUSED
             assert srv.server.connection_count == 0
-        wait_until(lambda: served(srv, config(pki, HTTPVersion.HTTP_3)))
+        failures: list[str] = []
+        wait_until(lambda: served(srv, config(pki, HTTPVersion.HTTP_3), failures), lambda: told(srv, failures))
 
 
 def test_quic_handshake_counts_for_tcp(serve, pki):

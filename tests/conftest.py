@@ -21,7 +21,15 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from wirehawk.client import ClientConfig
 from wirehawk.tls import ClientAuth, TLSConfig
-from wirehawk.web import Application, ExecutionConfig, ExecutionMode, ListenConfig, ServerConfig, SyncServer
+from wirehawk.web import (
+    Application,
+    BoundAddress,
+    ExecutionConfig,
+    ExecutionMode,
+    ListenConfig,
+    ServerConfig,
+    SyncServer,
+)
 
 
 @dataclass(frozen=True)
@@ -142,6 +150,23 @@ def pki(tmp_path_factory: pytest.TempPathFactory) -> PKI:
     return PKI(ca_path, *paths["server"], *paths["client"], *paths["other"], *paths["foreign"])
 
 
+def _quic_on_localhost_is_another(address: BoundAddress) -> bool:
+    """Whether another program has the UDP port of an HTTP/3 server on ``::1``.
+
+    The servers of the tests listen on 127.0.0.1, and a client asks ``localhost`` on ``::1`` first.
+    The kernel picks a port that is free on 127.0.0.1 only: a program of macOS answers QUIC on one of
+    these ports on IPv6, and every request over HTTP/3 then goes to that program.
+    """
+    if not address.http3 or address.host != "127.0.0.1":
+        return False
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as probe:
+            probe.bind(("::1", address.port))
+    except OSError as exc:
+        return exc.errno == errno.EADDRINUSE
+    return False
+
+
 class ServerThread:
     """Runs an application on a :class:`SyncServer` (usable from sync and async tests)."""
 
@@ -158,8 +183,12 @@ class ServerThread:
         return loop_thread.loop if loop_thread is not None else None
 
     def __enter__(self) -> ServerThread:
-        self.server = SyncServer(self.app, self.config)
-        self.server.start()
+        for attempts_left in reversed(range(16)):
+            self.server = SyncServer(self.app, self.config)
+            self.server.start()
+            if not attempts_left or not any(map(_quic_on_localhost_is_another, self.server.addresses)):
+                break
+            self.server.stop()
         return self
 
     def __exit__(self, *exc: object) -> None:
