@@ -336,6 +336,15 @@ class Engine : public std::enable_shared_from_this<Engine> {
   // threads meanwhile): nothing of a stopped engine keeps it alive but the
   // references that somebody holds. Idempotent, also from a callback that
   // it runs itself (an owner that is told, a destructor of what it drops).
+  // Such a callback may let go of the last reference to the engine: it is
+  // destroyed when stop() returns.
+  // Returns when all of that is done. It waits for a handler that runs on a
+  // loop, and for a name lookup of the system resolver that is in flight
+  // (asio joins the thread that runs getaddrinfo when the loop is emptied,
+  // as it does when the engine is destroyed).
+  // Nothing keeps another thread from the loops meanwhile: see "Stopping an
+  // engine that is in use" in docs/development.md for what must not run
+  // next to it (Server::listen(), and making or destroying a Pool).
   // From one of the engine's own threads, that thread's queued tasks, what
   // is parked on it (IoThread::park) and what waits in its loop are dropped
   // only when the engine is destroyed. Whatever keeps the engine alive until

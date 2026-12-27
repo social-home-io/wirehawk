@@ -542,6 +542,9 @@ void Engine::stop() {
   if (inherited()) return;
   // From what this very call runs: it is at it already, and the lock is its own.
   if (tearing_down_.load(std::memory_order_relaxed) == std::this_thread::get_id()) return;
+  // What is dropped below may hold the last reference to the engine: it goes when this call is
+  // over and has let go of the lock. (None to take in the destructor, and none is needed.)
+  const std::shared_ptr<Engine> alive = weak_from_this().lock();
   std::lock_guard lk(teardown_mu_);
   if (stopped_.exchange(true)) return;
   TearingDown mine(tearing_down_);

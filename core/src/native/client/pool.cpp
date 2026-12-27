@@ -1314,20 +1314,23 @@ void Pool::fail_waiting(Host& h, const Error& e) {
 }
 
 void Pool::close(std::function<void()> done) {
-  auto self = shared_from_this();
-  auto fn = [self, done = std::move(done)] {
-    struct Notify {
-      const std::function<void()>& d;
-      ~Notify() {
-        if (d) d();
-      }
-    } notify{done};
+  // Called when the task goes, run or not: a stopped loop refuses it or drops it, and whoever waits
+  // for `done` would wait for nothing. (Shared: a task is copyable.)
+  struct Told {
+    explicit Told(std::function<void()> d) : done(std::move(d)) {}
+    ~Told() {
+      if (done) done();
+    }
+    const std::function<void()> done;
+  };
+  std::function<void()> fn = [self = shared_from_this(), told = std::make_shared<Told>(std::move(done))] {
     self->end_all(Error::make(ErrorKind::closed, "client closed"));
   };
-  if (io_.in_thread())
+  if (io_.in_thread()) {
     fn();
-  else
-    io_.try_submit(fn);
+    return;
+  }
+  io_.try_submit(std::move(fn));  // the only one that has it: `done` is called with the task, not here
 }
 
 void Pool::end_all(const Error& why) {
@@ -1353,6 +1356,8 @@ void Pool::end_all(const Error& why) {
   for (auto& [k, h] : hosts) {
     total_conns_ -= h.conns.size();
     if (h.told != Host::Told{}) slots_->connections(k, 0, 0);
+    // From Engine::stop() this is another thread than the loop's, and close() only queues a task
+    // there, which the stop drops: the connection then ends with what the loop held for it.
     for (auto& c : h.conns) end(*c);
   }
 }

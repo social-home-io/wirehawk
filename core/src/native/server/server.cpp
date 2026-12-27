@@ -1245,6 +1245,9 @@ Error Server::listen(const ListenSpec& spec, uint16_t& bound, std::vector<std::s
   }
   if (addrs.empty()) return Error::make(ErrorKind::invalid, "no address to listen on");
   // Also for what IoThread::drop_waiting() asks: no socket is opened on a loop that was emptied.
+  // Not a guard against a stop that begins after this line: the sockets are opened below, on this
+  // thread, and nothing holds the stop off meanwhile. The caller keeps the two apart (see "Stopping
+  // an engine that is in use" in docs/development.md).
   if (core_->engine_stopped()) return Error::make(ErrorKind::closed, "the engine is stopped");
   // Next to other addresses, "::" must leave the IPv4 ones to them.
   const bool v6_only = spec.ipv6_only || addrs.size() > 1;

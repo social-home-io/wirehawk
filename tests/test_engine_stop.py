@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import socket
 import threading
+import time
 from collections.abc import Iterator
 
 import pytest
@@ -51,6 +52,11 @@ def stop_engine_of(client: Client) -> None:
     engine.stop()
 
 
+# A close waits for the I/O thread to say that it is done, for a few seconds at most. A
+# stopped engine has no thread that would say so: the close is told at once.
+CLOSE_IS_TOLD = 2.0
+
+
 def test_sync_request_ends_when_its_engine_stops() -> None:
     with silent_server() as port:
         client = SyncClient(io_threads=1, timeout=30)
@@ -64,7 +70,9 @@ def test_sync_request_ends_when_its_engine_stops() -> None:
             with pytest.raises(WirehawkError):
                 client.get(f"http://127.0.0.1:{port}/")
         finally:
+            began = time.monotonic()
             client.close()
+            assert time.monotonic() - began < CLOSE_IS_TOLD
 
 
 async def test_async_request_ends_when_its_engine_stops() -> None:
@@ -79,4 +87,6 @@ async def test_async_request_ends_when_its_engine_stops() -> None:
             with pytest.raises(WirehawkError):
                 await asyncio.wait_for(client.get(f"http://127.0.0.1:{port}/"), 10)
         finally:
+            began = time.monotonic()
             await asyncio.wait_for(client.close(), 10)
+            assert time.monotonic() - began < CLOSE_IS_TOLD

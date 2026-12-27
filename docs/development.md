@@ -479,21 +479,46 @@ engine alive. In this order:
    through the server for ever.
 
 From then on a task that is submitted to one of the loops is destroyed where
-it is submitted, as on a manual loop that was stopped.
+it is submitted, as on a manual loop that was stopped. `Pool::close(done)`
+calls `done` all the same, so that nobody waits for a close that no thread
+will run: on the caller's thread when the loop refuses the close, and on the
+stopping thread when step 1 drops one that the loop had taken. Closing a
+client after its engine was stopped returns at once, in both forms.
 
 The destructors of what is dropped, and the callbacks of step 2, run on the
 thread that called `stop()`, under the engine's teardown lock. They may call
-`stop()` or `halt()` again, which return at once. `Engine.stop()` in the
+`stop()` or `halt()` again, which return at once, and they may let go of the
+last reference to the engine: `stop()` holds one of its own, and the engine
+is destroyed when it returns. An exception from a callback of step 2 ends
+that callback and is dropped; the stop goes on. `Engine.stop()` in the
 bindings runs without the GIL; a Python object that a dropped handler held
 takes it for its release (`PyHandle`).
+
+`stop()` returns when all of this is done, and it waits for two things that
+it cannot cut short: a handler that runs on a loop at that moment, and a
+name lookup of the system resolver (`getaddrinfo`) that is in flight. asio
+runs these lookups on a thread of its own, and step 3 joins it, as the
+destructor of the engine always did: a lookup that takes eight seconds holds
+`stop()` for as long.
 
 Step 3 uses `asio::execution_context::shutdown()`, which asio also runs when
 an `io_context` is destroyed, and twice then. It takes no locks for the
 reactor's lists. So while `Engine::stop()` runs, no other thread opens,
 closes or uses a socket or a timer of the engine by itself; what goes
 through `IoThread::submit()` is safe. Afterwards no socket is opened on
-these loops (`Server::listen()` and `listen_unix()` refuse), because asio
-would give the reactor's record of an older socket away a second time.
+these loops, because asio would give the reactor's record of an older socket
+away a second time.
+
+Nothing enforces this rule; the caller of `Engine::stop()` keeps it. Two
+things in wirehawk touch a loop from the caller's thread and must not run
+next to a stop: `Server::listen()` and `listen_unix()`, which open their
+sockets there, and the creation and destruction of a `Pool`, whose timers
+belong to a loop. `listen()` and `listen_unix()` refuse on an engine that is
+stopped, but they look first and open afterwards, with no lock between the
+two: a stop that begins in between meets the open. The engine's teardown
+lock cannot be that lock. It is held while the threads are joined and the
+callbacks of step 2 run, so a `listen()` that waited for it from one of
+them would never return, and it would cover only one of the two.
 
 A stop from one of the engine's own threads returns without steps 2 and 3
 for that thread: its handler is still on the stack. They come when the
