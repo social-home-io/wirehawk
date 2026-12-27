@@ -85,6 +85,13 @@ class IoThread {
   // unrun, and the result is false. For a task that owns the engine (in the
   // queue of a stopped loop it would keep it alive) or that somebody waits for.
   // Throws like submit().
+  // While Engine::stop() is at this loop, from the moment it refuses until
+  // drop_waiting() has emptied it, a refused `fn` is destroyed by that stop
+  // instead, behind the emptying and on the stopping thread, like a task that
+  // was queued before the stop: what `fn` owns may be a socket or a timer of
+  // the loop, which must not end beside drop_waiting(). So whoever lets go of
+  // such a thing on another thread hands it to the loop in a task, and
+  // through this if it must not stay in the queue of a loop that was halted.
   bool try_submit(std::function<void()> fn);
   // submit() for a thread that may wait, never an I/O thread: without memory it tries again
   // until there is some, for a task that nothing would replace.
@@ -172,7 +179,8 @@ class IoThread {
 
   // A manual loop: waits for the thread that serves it to leave. From that
   // thread itself, its leave() does what is left to do.
-  void stop();
+  // `emptied_after`: the caller follows up with drop_waiting(), see try_submit().
+  void stop(bool emptied_after = false);
   // Stop the loop and join the thread without dropping queued tasks (they
   // may own objects that must be released elsewhere, see Engine teardown).
   void halt();
@@ -190,15 +198,15 @@ class IoThread {
   //
   // While it runs, no other thread opens, closes or uses a socket or timer of
   // this loop by itself (asio empties its lists without their locks, as it
-  // does when an io_context is destroyed); what comes through submit() waits
-  // for it. And no socket is opened on the loop afterwards while an older
+  // does when an io_context is destroyed); what comes through submit() or
+  // try_submit() waits for it. And no socket is opened on the loop afterwards while an older
   // one is alive: asio gives its place in the reactor away a second time.
   void drop_waiting();
 
  private:
   friend class Timer;
   void drain();
-  void refuse_tasks();
+  void refuse_tasks(bool emptied_after = false);
   // With mu_ held; takes `fn` unless it throws. True: a manual loop needs its wake().
   bool enqueue(std::function<void()>& fn);
   // Asks for the thread that serves a manual loop. Without memory for that nothing is thrown: the
@@ -231,6 +239,8 @@ class IoThread {
   std::vector<std::function<void()>> running_;
   bool scheduled_ = false;
   bool refusing_ = false;  // the loop was told to stop, see try_submit()
+  bool emptying_ = false;  // under mu_: by a stop() that drop_waiting() follows
+  std::vector<std::function<void()>> refused_;  // under mu_: what try_submit() refused since, for drop_waiting()
   const std::shared_ptr<Parked> parked_ = std::make_shared<Parked>();
   bool dropped_ = false;           // under mu_: stop() dropped the queued tasks
   bool emptied_ = false;           // under mu_: a task that comes now is destroyed, see submit()
@@ -336,6 +346,19 @@ class Engine : public std::enable_shared_from_this<Engine> {
   // threads meanwhile): nothing of a stopped engine keeps it alive but the
   // references that somebody holds. Idempotent, also from a callback that
   // it runs itself (an owner that is told, a destructor of what it drops).
+  // Such a callback may let go of the last reference to the engine: it is
+  // destroyed when stop() returns, if that was called from a thread that is
+  // not the engine's. After a stop from one of its own threads the caller
+  // keeps the engine until the handler that called it has returned: that
+  // thread is detached, and nothing else waits for it.
+  // Returns when all of that is done. It waits for a handler that runs on a
+  // loop, and for a name lookup of the system resolver that is in flight
+  // (asio joins the thread that runs getaddrinfo when the loop is emptied,
+  // as it does when the engine is destroyed).
+  // Nothing keeps another thread from the loops meanwhile: see "Stopping an
+  // engine that is in use" in docs/development.md for what must not run
+  // next to it (whatever opens or destroys a socket or timer of the engine
+  // by itself, as Server::listen() does, and a Pool with its timers).
   // From one of the engine's own threads, that thread's queued tasks, what
   // is parked on it (IoThread::park) and what waits in its loop are dropped
   // only when the engine is destroyed. Whatever keeps the engine alive until

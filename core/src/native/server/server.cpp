@@ -1159,11 +1159,16 @@ Server::~Server() {
   // The owners are the parent's in a fork() child: none of them is called
   // there, and the lock that guards them may have been held at the fork.
   if (!core_->engine->inherited()) core_->forsake_owners();
-  // If the I/O thread is stopped, the sockets close with listeners_ instead.
-  // The same without memory to ask the thread: a destructor has nobody to tell.
-  for (auto& l : listeners_) {
+  // Each listener goes with its task, which is all that has it: closed on its thread, or with the
+  // task where that is destroyed unrun. If the thread is stopped that is here, where
+  // IoThread::try_submit() refuses it, but for a stop of the engine that is at the loop right now:
+  // closing a socket beside that is not safe, and the stop destroys the task, taken or refused.
+  // (A listener that the server kept besides would close here in any case.)
+  // Without memory to hand it over, a listener does close here: a destructor has nobody to tell.
+  h3_listeners_.clear();  // each is its TCP listener's, and goes with that
+  for (auto& l : std::exchange(listeners_, {})) {
     try {
-      l->io.try_submit([lp = l] {
+      l->io.try_submit([lp = std::move(l)] {
         asio::error_code e;
         lp->acceptor.close(e);
       });
@@ -1171,10 +1176,10 @@ Server::~Server() {
     }
   }
 #if defined(ASIO_HAS_LOCAL_SOCKETS)
-  for (auto& l : unix_listeners_) {
+  for (auto& l : std::exchange(unix_listeners_, {})) {
     l->remove_file();
     try {
-      l->io.try_submit([lp = l] {
+      l->io.try_submit([lp = std::move(l)] {
         asio::error_code e;
         lp->acceptor.close(e);
       });
@@ -1245,6 +1250,9 @@ Error Server::listen(const ListenSpec& spec, uint16_t& bound, std::vector<std::s
   }
   if (addrs.empty()) return Error::make(ErrorKind::invalid, "no address to listen on");
   // Also for what IoThread::drop_waiting() asks: no socket is opened on a loop that was emptied.
+  // Not a guard against a stop that begins after this line: the sockets are opened below, on this
+  // thread, and nothing holds the stop off meanwhile. The caller keeps the two apart (see "Stopping
+  // an engine that is in use" in docs/development.md).
   if (core_->engine_stopped()) return Error::make(ErrorKind::closed, "the engine is stopped");
   // Next to other addresses, "::" must leave the IPv4 ones to them.
   const bool v6_only = spec.ipv6_only || addrs.size() > 1;

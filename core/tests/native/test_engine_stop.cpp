@@ -5,17 +5,27 @@
 // the application holds (HTTP/1.1, HTTP/2 with TLS, a WebSocket), a drain that waits, and a client on
 // the same engine, whose requests in flight get their result. And what comes to a stopped loop
 // afterwards is destroyed, not kept.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <functional>
 #include <future>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #include "client/pool.hpp"
+#include "client/shards.hpp"
 #include "websocket/websocket.hpp"
 #include "test_h2_common.hpp"
 
@@ -37,6 +47,20 @@ bool eventually(F f, int ms = 5000) {
     std::this_thread::sleep_for(Ms(1));
   }
   return f();
+}
+
+// Runs `fn` when the calling thread is over. A thread that has stopped its own engine is joined by
+// nobody and uses the engine until then. (Not std::promise's set_value_at_thread_exit(): the thread
+// sanitizer does not see into the library that keeps it.)
+void at_thread_exit(std::function<void()> fn) {
+  struct AtExit {
+    std::function<void()> fn;
+    ~AtExit() {
+      if (fn) fn();
+    }
+  };
+  thread_local AtExit last;
+  last.fn = std::move(fn);
 }
 
 // What the application keeps of its requests.
@@ -189,6 +213,28 @@ void server_round(What what, Late late, const TempCert& cert, const char* name) 
 
 // A server and a client on one engine: the requests in flight, and one that waits for a
 // connection, get their result when the engine stops, and nothing is left of either.
+// Calls `fn` on a thread of its own and gives it five seconds: what hangs here would hang the test.
+template <class F>
+bool returns(F fn, const char* what) {
+  auto done = std::make_shared<std::promise<void>>();
+  auto f = done->get_future();
+  std::thread t([fn = std::move(fn), done]() mutable {
+    fn();
+    done->set_value();
+  });
+  if (f.wait_for(std::chrono::seconds(5)) == std::future_status::ready) {
+    t.join();
+    return true;
+  }
+  std::fprintf(stderr, "%s never returned\n", what);
+  std::fflush(stderr);
+  std::_Exit(1);
+}
+
+bool stopped_engine(const Error& e) {
+  return e.kind == ErrorKind::cancelled && e.message == "the engine was stopped";
+}
+
 void test_a_client_on_the_engine() {
   auto kept = std::make_shared<Kept>();
   auto engine = Engine::create(2);
@@ -217,6 +263,8 @@ void test_a_client_on_the_engine() {
     std::lock_guard lk(mu);
     CHECK_EQ(errors.size(), size_t{3});
     for (auto& e : errors) CHECK(e);
+    // The one that waited for a connection of its host is told why, like one in the queue of a group.
+    CHECK_EQ(std::count_if(errors.begin(), errors.end(), stopped_engine), 1L);
   }
   CHECK_EQ(answered.load(), 0);
   CHECK_EQ(srv->server->connection_count(), size_t{0});
@@ -238,6 +286,166 @@ void test_a_client_on_the_engine() {
   CHECK(weak.expired());
   std::lock_guard lk(mu);
   CHECK_EQ(errors.size(), size_t{3});  // and none of them twice
+}
+
+// The pools of a group share a queue for the requests that no pool has room for. It lives as long
+// as any of them, and nothing serves it once the engine is stopped: the first pool that hears of the
+// stop ends those that wait in it, during the stop.
+void test_the_queue_of_a_group() {
+  auto kept = std::make_shared<Kept>();
+  auto engine = Engine::create(2);
+  std::weak_ptr<Engine> weak = engine;
+  auto srv = std::make_unique<TestServer>(engine, ServerConfig{}, handler(kept));
+  std::vector<std::shared_ptr<Pool>> pools;
+  for (int i = 0; i < 2; ++i) {
+    PoolOptions opts;
+    opts.max_connections = 1;
+    pools.push_back(Pool::create(engine, opts));
+  }
+  auto shards = std::make_unique<PoolShards>(pools);
+  std::mutex mu;
+  std::vector<Error> errors;
+  std::vector<RequestHandlePtr> handles;
+  const auto send = [&](size_t shard) {
+    ClientRequest r = make_req(srv->port, "GET", "/held");
+    r.version = 1;
+    handles.push_back(pools[shard]->request(std::move(r), [&](std::shared_ptr<ClientResponse>, Error e) {
+      std::lock_guard lk(mu);
+      errors.push_back(std::move(e));
+    }));
+  };
+  send(0);
+  send(1);
+  CHECK(eventually([&] { return kept->count() == 2; }));
+  send(0);
+  CHECK(eventually([&] { return shards->waiting() == 1; }));
+  engine->stop();
+  {
+    std::lock_guard lk(mu);
+    CHECK_EQ(errors.size(), size_t{3});
+    CHECK_EQ(std::count_if(errors.begin(), errors.end(), stopped_engine), 1L);
+  }
+  CHECK_EQ(shards->waiting(), size_t{0});
+  handles.clear();
+  shards.reset();
+  pools.clear();
+  srv.reset();
+  kept->clear();
+  engine.reset();
+  CHECK(weak.expired());
+  std::lock_guard lk(mu);
+  CHECK_EQ(errors.size(), size_t{3});
+}
+
+// Pool::close(done): whoever waits for `done` hears when nothing more comes of the close. On a
+// stopped engine no thread runs it: `done` is called where that is found out, by close() itself
+// after a stop or a halt, and by the stop that drops a close which was taken before it.
+void test_a_close_is_told() {
+  {
+    auto engine = Engine::create(1);
+    auto pool = Pool::create(engine, {});
+    engine->stop();
+    std::atomic<int> told{0};
+    pool->close([&told] { ++told; });
+    CHECK_EQ(told.load(), 1);
+  }
+  {
+    auto engine = Engine::create(1);
+    auto pool = Pool::create(engine, {});
+    engine->halt();
+    std::atomic<int> told{0};
+    pool->close([&told] { ++told; });
+    CHECK_EQ(told.load(), 1);
+  }
+  {
+    // Taken, and then dropped unrun: the loop is busy until it is stopped.
+    auto engine = Engine::create(1);
+    auto pool = Pool::create(engine, {});
+    IoThread& io = pool->io();
+    std::promise<void> busy;
+    io.submit([&] {
+      busy.set_value();
+      while (!io.context().stopped()) std::this_thread::yield();
+    });
+    busy.get_future().wait();
+    std::atomic<int> told{0};
+    std::atomic<bool> on_loop{false};
+    pool->close([&] {
+      on_loop = io.in_thread();
+      ++told;
+    });
+    CHECK_EQ(told.load(), 0);
+    CHECK(returns([&] { engine->stop(); }, "Engine::stop() with a close that waits in the loop"));
+    CHECK_EQ(told.load(), 1);
+    CHECK(!on_loop.load());
+  }
+  {
+    // As ever on an engine that runs: on the I/O thread, when the pool has ended.
+    auto engine = Engine::create(1);
+    auto pool = Pool::create(engine, {});
+    std::promise<bool> told;
+    pool->close([&] { told.set_value(pool->io().in_thread()); });
+    auto f = told.get_future();
+    CHECK(f.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    if (f.wait_for(Ms(0)) == std::future_status::ready) CHECK(f.get());
+  }
+  {
+    // With the close, not with the tasks that the loop took beside it: one that comes behind the
+    // close finds `done` called.
+    auto engine = Engine::create(1);
+    auto pool = Pool::create(engine, {});
+    IoThread& io = pool->io();
+    std::promise<void> busy, go, told;
+    io.submit([&] {
+      busy.set_value();
+      go.get_future().wait();
+    });
+    busy.get_future().wait();
+    std::atomic<int> calls{0};
+    pool->close([&] {
+      if (++calls == 1) told.set_value();
+    });
+    std::promise<bool> behind;
+    io.submit([&] {
+      behind.set_value(told.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    });
+    go.set_value();
+    CHECK(behind.get_future().get());
+    pool.reset();
+    engine.reset();
+    CHECK_EQ(calls.load(), 1);  // and not again when the task goes
+  }
+  {
+    // From the pool's own thread the close runs in place.
+    auto engine = Engine::create(1);
+    auto pool = Pool::create(engine, {});
+    std::promise<int> seen;
+    pool->io().submit([&] {
+      int told = 0;
+      pool->close([&told] { ++told; });
+      seen.set_value(told);
+    });
+    auto f = seen.get_future();
+    CHECK(f.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    if (f.wait_for(Ms(0)) == std::future_status::ready) CHECK_EQ(f.get(), 1);
+  }
+#if !defined(_WIN32)
+  {
+    // In a fork() child nothing of the parent's is called: the task is leaked, and `done` with it.
+    auto engine = Engine::create(1);
+    auto pool = Pool::create(engine, {});
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+      ::alarm(10);
+      bool told = false;
+      pool->close([&told] { told = true; });
+      ::_exit(told ? 1 : 0);
+    }
+    int status = 0;
+    CHECK(::waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  }
+#endif
 }
 
 // A drain that waits for a request ends with the engine: its waiter hears once, and the request
@@ -300,24 +508,6 @@ void test_the_loop_is_emptied() {
   CHECK(weak.expired());
 }
 
-// Calls `fn` on a thread of its own and gives it five seconds: what hangs here would hang the test.
-template <class F>
-bool returns(F fn, const char* what) {
-  auto done = std::make_shared<std::promise<void>>();
-  auto f = done->get_future();
-  std::thread t([fn = std::move(fn), done]() mutable {
-    fn();
-    done->set_value();
-  });
-  if (f.wait_for(std::chrono::seconds(5)) == std::future_status::ready) {
-    t.join();
-    return true;
-  }
-  std::fprintf(stderr, "%s never returned\n", what);
-  std::fflush(stderr);
-  std::_Exit(1);
-}
-
 // What stop() runs may stop the engine again, or halt it: a parked drop, and the destructor of
 // something that a dropped handler held. Both are under the lock of the stop that runs them.
 void test_stop_from_what_it_runs() {
@@ -337,10 +527,15 @@ void test_stop_from_what_it_runs() {
       ++count;
     }
   };
-  asio::post(engine->at(1).context(), [] { std::this_thread::sleep_for(Ms(100)); });
-  // Behind the sleeper, so that it still waits when the loop stops.
-  asio::post(engine->at(1).context(), [again = std::make_shared<Again>(engine.get(), destroyed)] {});
-  std::this_thread::sleep_for(Ms(20));
+  // Behind a handler that only returns when the loop is stopped, so that it still waits then.
+  asio::io_context& loop = engine->at(1).context();
+  std::promise<void> busy;
+  asio::post(loop, [&] {
+    busy.set_value();
+    while (!loop.stopped()) std::this_thread::yield();
+  });
+  asio::post(loop, [again = std::make_shared<Again>(engine.get(), destroyed)] {});
+  busy.get_future().wait();
   CHECK(returns([&] { engine->stop(); }, "Engine::stop() that is called again from what it runs"));
   CHECK_EQ(parked.load(), 1);
   CHECK_EQ(destroyed.load(), 1);
@@ -348,6 +543,149 @@ void test_stop_from_what_it_runs() {
   std::weak_ptr<Engine> weak = engine;
   engine.reset();
   CHECK(weak.expired());
+}
+
+// What stop() runs may let go of the last reference to the engine: a parked drop that owns it, or
+// the destructor of something dropped. The engine then lives until that stop() has returned.
+void test_stop_drops_the_last_reference() {
+  for (const bool parked : {true, false}) {
+    auto engine = Engine::create(2);
+    std::weak_ptr<Engine> weak = engine;
+    Engine* raw = engine.get();
+    IoThread::Ticket ticket;
+    if (parked) {
+      // On the first loop: the stop still has the second one to go.
+      ticket = raw->at(0).park([owned = std::move(engine)]() mutable { owned.reset(); });
+    } else {
+      asio::io_context& loop = raw->at(0).context();
+      std::promise<void> busy;
+      asio::post(loop, [&] {
+        busy.set_value();
+        while (!loop.stopped()) std::this_thread::yield();
+      });
+      asio::post(loop, [owned = std::move(engine)] {});
+      busy.get_future().wait();
+    }
+    CHECK(!weak.expired());
+    CHECK(returns([raw] { raw->stop(); }, "Engine::stop() that drops the last reference to its engine"));
+    CHECK(weak.expired());
+    ticket.release();
+  }
+}
+
+// A task that a loop refuses is destroyed where it was offered, with what it owns: a listener, a
+// connection's socket. Not while the stop empties the loop, which asio does without its locks: the
+// task is kept then and goes behind the emptying, like one that was queued before the stop.
+void test_a_refused_task_waits_for_the_emptying() {
+  {
+    auto engine = Engine::create(2);
+    IoThread& io = engine->at(0);
+    auto held = std::make_shared<int>(0);
+    long during = 0;
+    bool taken = true;
+    // A parked drop runs when the loop has stopped and before it is emptied.
+    auto ticket = io.park([&] {
+      taken = io.try_submit([held] {});
+      during = held.use_count();
+    });
+    engine->stop();
+    CHECK(!taken);
+    CHECK_EQ(during, 2L);
+    CHECK_EQ(held.use_count(), 1L);
+    // Afterwards, as ever: here.
+    CHECK(!io.try_submit([held] {}));
+    CHECK_EQ(held.use_count(), 1L);
+    ticket.release();
+  }
+  {
+    // A halt empties nothing, and what it refuses does not wait for a stop that may never come.
+    auto engine = Engine::create(1);
+    auto held = std::make_shared<int>(0);
+    engine->halt();
+    CHECK(!engine->at(0).try_submit([held] {}));
+    CHECK_EQ(held.use_count(), 1L);
+  }
+  {
+    // Nor does a loop that was stopped from its own thread: it is emptied with the engine only.
+    auto engine = Engine::create(1);
+    auto held = std::make_shared<int>(0);
+    std::promise<long> stopped;
+    engine->at(0).submit([&] {
+      engine->stop();
+      const bool taken = engine->at(0).try_submit([held] {});
+      at_thread_exit([&, count = taken ? -1 : held.use_count()] { stopped.set_value(count); });
+    });
+    auto f = stopped.get_future();
+    CHECK(f.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    if (f.wait_for(Ms(0)) == std::future_status::ready) CHECK_EQ(f.get(), 1L);
+  }
+}
+
+// The descriptors of this process: a listener that is closed is not among them. (Whether its port is
+// free again depends on every other program, too.)
+size_t open_descriptors() {
+#if defined(_WIN32)
+  return 0;
+#else
+  const std::filesystem::directory_iterator all("/dev/fd");
+  return static_cast<size_t>(std::distance(begin(all), end(all)));
+#endif
+}
+
+// The same before the engine has a socket: a loop opens its own descriptors for its first one.
+size_t descriptors_of_idle(Engine& engine) {
+  for (size_t i = 0; i < engine.size(); ++i) tcp::acceptor first(engine.at(i).context());
+  return open_descriptors();
+}
+
+// A server that is destroyed on a halted engine closes its listeners itself, as nothing else will:
+// it is closed when the destructor returns.
+void test_a_server_goes_on_a_halted_engine() {
+  auto engine = Engine::create(1);
+  const size_t before = descriptors_of_idle(*engine);
+  auto srv = std::make_unique<TestServer>(engine, ServerConfig{}, [](std::shared_ptr<Exchange>) {});
+  engine->halt();
+#if !defined(_WIN32)
+  CHECK(open_descriptors() > before);
+#endif
+  srv.reset();
+  CHECK_EQ(open_descriptors(), before);
+}
+
+// A server is destroyed on another thread while the engine stops. Its listeners cannot close on
+// their loops any more, and closing them beside the emptying of a loop would corrupt the reactor:
+// they go with the stop, and are closed when both have returned. (The sanitizers judge.)
+void test_a_server_goes_beside_the_stop() {
+  for (int round = 0; round < 40; ++round) {
+    auto engine = Engine::create(2);
+    const size_t before = descriptors_of_idle(*engine);
+    auto server = std::make_unique<Server>(engine, ServerConfig{}, [](std::shared_ptr<Exchange>) {});
+    for (int i = 0; i < 100; ++i) {
+      uint16_t bound = 0;
+      CHECK(!server->listen(ListenSpec{}, bound));
+    }
+#if !defined(_WIN32)
+    UnixListenSpec spec;
+    const std::string name = "wh_beside_" + std::to_string(::getpid()) + ".sock";
+    spec.path = (std::filesystem::temp_directory_path() / name).string();
+    uint32_t id = 0;
+    CHECK(!server->listen_unix(spec, id));
+#endif
+    server->start();
+    std::atomic<bool> go{false};
+    std::thread other([&] {
+      while (!go.load()) std::this_thread::yield();
+      std::this_thread::sleep_for(std::chrono::microseconds(10 * round));
+      server.reset();
+    });
+    go.store(true);
+    engine->stop();
+    other.join();
+    CHECK_EQ(open_descriptors(), before);
+    std::weak_ptr<Engine> weak = engine;
+    engine.reset();
+    CHECK(weak.expired());
+  }
 }
 
 // Nothing is begun on a stopped engine: a listener there would wait for ever.
@@ -419,12 +757,12 @@ void test_stop_from_a_thread_of_the_engine() {
     });
     armed[i].get_future().wait();
   }
-  CHECK_EQ(own.use_count(), 2L);
-  CHECK_EQ(other.use_count(), 2L);
+  // The loop still has the task that armed the timer for a moment, with a reference of its own.
+  CHECK(eventually([&] { return own.use_count() == 2 && other.use_count() == 2; }));
   std::promise<void> stopped;
   engine->at(0).submit([&] {
     engine->stop();
-    stopped.set_value();
+    at_thread_exit([&] { stopped.set_value(); });
   });
   CHECK(stopped.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
   CHECK_EQ(own.use_count(), 2L);
@@ -492,9 +830,15 @@ int main() {
       server_round(what, late, cert, name);
     }
   test_a_client_on_the_engine();
+  test_the_queue_of_a_group();
+  test_a_close_is_told();
   test_a_drain_ends_once();
   test_the_loop_is_emptied();
   test_stop_from_what_it_runs();
+  test_stop_drops_the_last_reference();
+  test_a_refused_task_waits_for_the_emptying();
+  test_a_server_goes_on_a_halted_engine();
+  test_a_server_goes_beside_the_stop();
   test_no_listener_on_a_stopped_engine();
   test_stop_after_a_halt_is_silent();
   test_stop_from_a_thread_of_the_engine();

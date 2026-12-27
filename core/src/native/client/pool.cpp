@@ -4,6 +4,7 @@
 #include <cassert>
 #include <charconv>
 
+#include "base/told.hpp"
 #include "client/shards.hpp"
 #include "http1/client_conn.hpp"
 #include "http2/client_conn.hpp"
@@ -1314,20 +1315,24 @@ void Pool::fail_waiting(Host& h, const Error& e) {
 }
 
 void Pool::close(std::function<void()> done) {
-  auto self = shared_from_this();
-  auto fn = [self, done = std::move(done)] {
-    struct Notify {
-      const std::function<void()>& d;
-      ~Notify() {
-        if (d) d();
+  // Also if the task goes unrun: a stopped loop refuses it or drops it, and whoever waits for `done`
+  // would wait for nothing.
+  tell_once<>(done, [](std::function<void()>& untold) { untold(); });
+  std::function<void()> fn = [self = shared_from_this(), done = std::move(done)] {
+    // With the close, also if that throws: not with the other tasks that the loop took beside it.
+    struct Now {
+      const std::function<void()>& done;
+      ~Now() {
+        if (done) done();
       }
-    } notify{done};
+    } now{done};
     self->end_all(Error::make(ErrorKind::closed, "client closed"));
   };
-  if (io_.in_thread())
+  if (io_.in_thread()) {
     fn();
-  else
-    io_.try_submit(fn);
+    return;
+  }
+  io_.try_submit(std::move(fn));  // the only one that has it: `done` is called with the task, not here
 }
 
 void Pool::end_all(const Error& why) {
@@ -1353,6 +1358,8 @@ void Pool::end_all(const Error& why) {
   for (auto& [k, h] : hosts) {
     total_conns_ -= h.conns.size();
     if (h.told != Host::Told{}) slots_->connections(k, 0, 0);
+    // From Engine::stop() this is another thread than the loop's, and close() only queues a task
+    // there, which the stop drops: the connection then ends with what the loop held for it.
     for (auto& c : h.conns) end(*c);
   }
 }

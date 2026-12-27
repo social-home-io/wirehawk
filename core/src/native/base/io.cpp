@@ -221,8 +221,13 @@ void IoThread::abandon() {
   if (thread_.joinable()) thread_.detach();
 }
 
-void IoThread::stop() {
-  refuse_tasks();
+void IoThread::stop(bool emptied_after) {
+#if defined(_WIN32)
+  emptied_after = false;  // drop_waiting() does nothing there
+#endif
+  // From its own thread, and for a manual loop, no drop_waiting() follows.
+  const bool own = thread_.joinable() && std::this_thread::get_id() == thread_.get_id();
+  refuse_tasks(emptied_after && !own && !manual_);
   stopped_.store(true);
   guard_.reset();
   ctx_.stop();
@@ -261,10 +266,11 @@ void IoThread::drop_waiting() {
 // What a destructor of a task submits comes behind it, and goes in the next round.
 void IoThread::drop_tasks(bool last) {
   for (;;) {
-    std::vector<std::function<void()>> dropped;
+    std::vector<std::function<void()>> dropped, refused;
     std::lock_guard lk(mu_);
     dropped.swap(pending_);
-    if (!dropped.empty()) continue;  // destroyed unlocked, at the end of the round
+    if (last) refused.swap(refused_);
+    if (!dropped.empty() || !refused.empty()) continue;  // destroyed unlocked, at the end of the round
     if (last) emptied_ = true;
     return;
   }
@@ -346,7 +352,12 @@ bool IoThread::try_submit(std::function<void()> fn) {
   bool wake_manual;
   {
     std::lock_guard lk(mu_);
-    if (refusing_) return false;
+    if (refusing_) {
+      // Destroyed with the caller's `fn`, here, but not beside drop_waiting(): what it owns may be a
+      // socket of the loop. Not among the tasks either, which a loop that still runs would run.
+      if (emptying_ && !emptied_) refused_.push_back(std::move(fn));
+      return false;
+    }
     wake_manual = enqueue(fn);
   }
   if (wake_manual) wake();
@@ -368,9 +379,10 @@ bool IoThread::enqueue(std::function<void()>& fn) {
   return wake_manual;
 }
 
-void IoThread::refuse_tasks() {
+void IoThread::refuse_tasks(bool emptied_after) {
   std::lock_guard lk(mu_);
   refusing_ = true;
+  if (emptied_after) emptying_ = true;
 }
 
 void IoThread::drain() {
@@ -542,10 +554,13 @@ void Engine::stop() {
   if (inherited()) return;
   // From what this very call runs: it is at it already, and the lock is its own.
   if (tearing_down_.load(std::memory_order_relaxed) == std::this_thread::get_id()) return;
+  // What is dropped below may hold the last reference to the engine: it goes when this call is
+  // over and has let go of the lock. (None to take in the destructor, and none is needed.)
+  const std::shared_ptr<Engine> alive = weak_from_this().lock();
   std::lock_guard lk(teardown_mu_);
   if (stopped_.exchange(true)) return;
   TearingDown mine(tearing_down_);
-  for (auto& t : threads_) t->stop();
+  for (auto& t : threads_) t->stop(true);
   for (auto* t : manual_loops()) t->stop();
   // Only now: every thread is joined, and whoever was parked has been told and has ended what it
   // had on the loops. What that left waiting goes with the rest.

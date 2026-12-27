@@ -146,7 +146,13 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // the handle cancels the lookup. Closing the pool fails it.
   RequestHandlePtr resolve(std::string host, double timeout, DnsCb cb);
   // Fails waiters and WebSocket connects and closes all connections; `done` runs (on the I/O thread)
-  // once that has happened, or not at all if the engine was stopped.
+  // once that has happened. On an engine that was stopped or halted nothing runs the close: `done`
+  // is then called where that is found out, on this thread before close() returns, or by an
+  // Engine::stop() that is at the loop, on the thread that stops the engine (a close that the loop
+  // had taken, or one that it refused meanwhile, see IoThread::try_submit()). So `done` takes no
+  // lock that either of them holds. It is called once; if close() throws for lack of memory, once
+  // or not at all. Never in a fork() child (nothing of the parent's is called there), and not while
+  // a halt keeps a close that it found in the queue.
   // Engine::stop() does the same for the pool, on the thread that stops the engine: a request that
   // waits or is in flight gets its result then, and no later one is taken. Not after a halt.
   void close(std::function<void()> done = {});
