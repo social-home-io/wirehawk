@@ -39,7 +39,7 @@ class H2ClientConn final : public ClientConn {
   bool multiplexed() const noexcept override { return true; }
   size_t active() const noexcept override { return streams_.size(); }
   size_t capacity() const noexcept override {
-    if (!peer_settings_ || !ng_) return kDefaultCapacity;
+    if (!peer_settings_ || !ng_) return std::min(kDefaultCapacity, expected_capacity);
     uint32_t v = nghttp2_session_get_remote_settings(ng_, NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS);
     return std::min<size_t>(v, 1u << 20);
   }
@@ -1003,6 +1003,7 @@ void H2ClientConn::on_settings() {
   defer([this] {
     settings_due_ = false;
     const size_t before = std::exchange(told_capacity_, capacity());
+    if (auto o = owner.lock()) o->conn_limit(this, told_capacity_);
     if (!std::exchange(peer_settings_told_, true))
       notify_available();
     else if (told_capacity_ != before)

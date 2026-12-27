@@ -6,17 +6,20 @@ method, a bounded number of times; other resets are not."""
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
 import pytest
 from wirehawk import WirehawkError
-from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 
 h2_config = pytest.importorskip("h2.config")
 h2_connection = pytest.importorskip("h2.connection")
 h2_events = pytest.importorskip("h2.events")
+h2_settings = pytest.importorskip("h2.settings")
 h2_errors = pytest.importorskip("h2.errors")
 h2_exceptions = pytest.importorskip("h2.exceptions")
 
@@ -107,3 +110,92 @@ async def test_cancelled_post_is_not_replayed() -> None:
         with pytest.raises(WirehawkError):
             await asyncio.wait_for(client.post(url, content=b"body"), 10)
     assert [m for _, _, m in state.requests] == ["POST"]
+
+
+@dataclass
+class _Limited:
+    """What a server saw that allows one stream per connection, and says so only once requests are there."""
+
+    attempts: Counter[bytes] = field(default_factory=Counter)  # by path
+    refused: int = 0
+
+
+async def _handle_limited(seen: _Limited, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    conn = h2_connection.H2Connection(h2_config.H2Configuration(client_side=False))
+    conn.initiate_connection()
+    conn.update_settings({h2_settings.SettingCodes.MAX_CONCURRENT_STREAMS: 1})
+    answering: asyncio.Task[None] | None = None
+
+    async def answer(stream: int) -> None:
+        await asyncio.sleep(0.01)
+        conn.send_headers(stream, [(":status", "200"), ("content-length", "2")])
+        conn.send_data(stream, b"ok", end_stream=True)
+        writer.write(conn.data_to_send())
+
+    try:
+        while data := await reader.read(65536):
+            # (Once the client has acknowledged the limit, this raises if it ignores it.)
+            for ev in conn.receive_data(data):
+                if not isinstance(ev, h2_events.RequestReceived):
+                    continue
+                seen.attempts[dict(ev.headers)[b":path"]] += 1
+                if answering is not None and not answering.done():
+                    seen.refused += 1
+                    conn.reset_stream(ev.stream_id, h2_errors.ErrorCodes.REFUSED_STREAM)
+                else:
+                    answering = asyncio.create_task(answer(ev.stream_id))
+            if seen.attempts:
+                writer.write(conn.data_to_send())
+                await writer.drain()
+    except ConnectionError:
+        pass
+    finally:
+        writer.close()
+
+
+@asynccontextmanager
+async def _limited_server() -> AsyncIterator[tuple[_Limited, str]]:
+    seen = _Limited()
+    srv = await asyncio.start_server(lambda r, w: _handle_limited(seen, r, w), "127.0.0.1", 0, backlog=512)
+    try:
+        yield seen, f"http://127.0.0.1:{srv.sockets[0].getsockname()[1]}"
+    finally:
+        srv.close()
+
+
+def _check_burst(seen: _Limited, answers: list[str], n: int) -> None:
+    assert answers == ["ok"] * n
+    assert len(seen.attempts) == n
+    assert seen.refused > 0  # the first connection couldn't know
+    # Once the server has told its limit, no other connection has to find out by itself.
+    assert max(seen.attempts.values()) <= 2
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+async def test_burst_beyond_an_unknown_stream_limit(method: str) -> None:
+    n = 200
+    async with _limited_server() as (seen, url), _client() as client:
+
+        async def one(i: int) -> str:
+            r = await client.request(method, f"{url}/{i}", content=b"body" if method == "POST" else None)
+            return r.text
+
+        answers = await asyncio.wait_for(asyncio.gather(*(one(i) for i in range(n))), 20)
+        _check_burst(seen, answers, n)
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+async def test_burst_beyond_an_unknown_stream_limit_sync(method: str) -> None:
+    n = 200
+
+    def burst(url: str) -> list[str]:
+        config = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2)
+        with SyncClient(config=config) as client, ThreadPoolExecutor(n) as threads:
+
+            def one(i: int) -> str:
+                return client.request(method, f"{url}/{i}", content=b"body" if method == "POST" else None).text
+
+            return list(threads.map(one, range(n)))
+
+    async with _limited_server() as (seen, url):
+        _check_burst(seen, await asyncio.wait_for(asyncio.to_thread(burst, url), 20), n)

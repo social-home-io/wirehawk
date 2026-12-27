@@ -912,6 +912,7 @@ void Pool::on_connected(const std::string& key, const std::string& dial_pin, uin
   if (c && !closed_) {
     try {
       c->pool_key = key;
+      c->expected_capacity = h.h2_limit;
       h.conns.push_back(c);
     } catch (const std::bad_alloc&) {
       end(*c);
@@ -1026,6 +1027,15 @@ void Pool::conn_changed(ClientConn* c, bool fewer) {
     tell_slots(it->second);
   else
     dispatch(it->second);
+}
+
+void Pool::conn_limit(ClientConn* c, size_t requests) noexcept {
+  auto it = hosts_.find(c->pool_key);
+  if (it == hosts_.end()) return;
+  Host& h = it->second;
+  // Not 0, or a new connection would never get a request, and nobody would learn that this has changed.
+  h.h2_limit = std::max<size_t>(requests, 1);
+  for (auto& other : h.conns) other->expected_capacity = h.h2_limit;
 }
 
 void Pool::conn_closed(ClientConn* c) {

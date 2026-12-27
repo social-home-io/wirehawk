@@ -163,6 +163,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // ConnOwner
   void conn_available(ClientConn* c) override;
   void conn_changed(ClientConn* c, bool fewer) override;
+  void conn_limit(ClientConn* c, size_t requests) noexcept override;
   void conn_closed(ClientConn* c) override;
   void alt_svc(const Origin& o, const std::string& value) override;
   bool retry(std::shared_ptr<PendingRequest> pr) override;
@@ -186,6 +187,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
     // Advertised HTTP/3 dials in flight by pin_id: to shorten one for a request that joins it.
     std::unordered_map<std::string, std::function<void(double seconds)>> h3_dials;
     bool h2_known = false;  // previous ALPN said h2: don't open parallel conns
+    size_t h2_limit = SIZE_MAX;  // requests at once on one connection, as the server said last
     bool h3_racing = false;  // Alt-Svc upgrade dialling next to a TCP connection
     // No new one before this, after requests took the slot of the last ones.
     Clock::time_point race_after{};

@@ -419,6 +419,16 @@ connection setup, counts towards `max_connections` and
 `max_connections_per_host`, and applies to redirects too. The connection is
 closed after the response; pooled ones stay open for other requests.
 
+### HTTP/2: how many requests share a connection
+
+An HTTP/2 server says how many requests it takes at once on a connection, but
+only after the connection is open. Until then the client assumes 100, so the
+server may refuse some requests of a first burst. The client sends these again
+itself, whatever their method, up to three times. It remembers the limit for
+new connections to the same server while it has any there. A request ends with
+`ConnectionClosedError` if the server keeps refusing it, or if it uploads an
+iterable or a stream of which a part was already read.
+
 ## I/O threads
 
 A client's connections are spread over up to four native I/O threads
