@@ -40,6 +40,10 @@ struct Case {
   bool upload = false;
   // The only connection goes to another origin: idle, or with a request that ends while this one waits.
   enum class Other { none, idle, busy } other = Other::none;
+  size_t more = 0;           // requests that are sent together with this one
+  bool one_request = false;  // PoolOptions::force_close
+  bool per_host = false;     // the limit is the one per origin
+  bool closes = false;       // the first request that fails closes the pool from its callback
 };
 
 // The request at /hold, until it is let go.
@@ -74,9 +78,11 @@ struct Call {
   Error error;  // before `ended`
   std::string body;
   RequestHandlePtr handle;
+  Pool* closes = nullptr;
 
   void finish(Error e) {
     if (++results > 1) return;
+    if (closes && e) closes->close();
     error = std::move(e);
     ended.set_value();
   }
@@ -115,6 +121,7 @@ void read_on(const CallPtr& call, const std::shared_ptr<ResponseBody>& body) {
 CallPtr send(Pool& pool, uint16_t port, const Case& c, const char* target = "/",
              const char* host = nullptr) {
   auto call = std::make_shared<Call>();
+  if (c.closes) call->closes = &pool;
   ClientRequest r = make_req(port, c.upload ? "POST" : "GET", target, c.kind == Kind::tls || c.kind == Kind::http2);
   if (host) r.origin.host = host;
   r.stream = c.stream;
@@ -150,14 +157,17 @@ void test_each_allocation(uint16_t port, uint16_t tls_port, Case c) {
                            (c.other == Case::Other::idle   ? ", instead of another origin"
                             : c.other == Case::Other::busy ? ", after another origin"
                                                            : "") + (c.kept ? ", kept" : "") + (c.stream ? ", streamed" : "") +
+                           (c.more ? ", with others" : "") + (c.one_request ? ", one per connection" : "") +
+                           (c.per_host ? ", limit per origin" : "") + (c.closes ? ", closes the pool" : "") +
                            (c.stays ? ", memory stays out" : "") + (c.total ? ", total timeout" : "");
   static const auto h2 = client_tls(), h1 = client_tls({"http/1.1"});
   std::map<std::string, int> seen;
-  std::string lost, stuck, twice;
+  std::string lost, stuck, twice, open;
   size_t k = first;
   for (;; ++k) {
     PoolOptions o;
-    o.max_connections = 1;
+    (c.per_host ? o.max_connections_per_host : o.max_connections) = 1;
+    o.force_close = c.one_request;
     if (secure) o.tls = h2, o.tls_h1 = h1;
     if (c.kind == Kind::tls) o.http2 = false;
     auto engine = Engine::create(1);
@@ -185,6 +195,8 @@ void test_each_allocation(uint16_t port, uint16_t tls_port, Case c) {
     });
     held.get_future().wait();
     auto call = send(*pool, to, c);
+    std::vector<CallPtr> others;
+    for (size_t i = 0; i < c.more; ++i) others.push_back(send(*pool, to, c));
     go.set_value();
     if (c.other == Case::Other::busy) {
       std::promise<void> waits;
@@ -194,6 +206,8 @@ void test_each_allocation(uint16_t port, uint16_t tls_port, Case c) {
       if (!other->ends()) lost += " (other)" + std::to_string(k);
     }
     const bool ended = call->ends();
+    for (auto& o : others)
+      if (!o->ends()) lost += " (one of the others)" + std::to_string(k);
     std::promise<bool> failed;
     io.submit([&] {
       t_fail_in = 0;
@@ -207,10 +221,18 @@ void test_each_allocation(uint16_t port, uint16_t tls_port, Case c) {
     } else {
       lost += " " + std::to_string(k);
     }
-    auto next = send(*pool, to, c);
-    if (!next->succeeds()) stuck += " " + std::to_string(k);
+    if (c.one_request) {
+      const auto until = std::chrono::steady_clock::now() + seconds(2);
+      while (pool->connection_count() && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(milliseconds(1));
+      if (pool->connection_count()) open += " " + std::to_string(k);
+    }
+    if (!c.closes && !send(*pool, to, c)->succeeds()) stuck += " " + std::to_string(k);
     pool.reset();
-    if (ended && call->results != 1) twice += " " + std::to_string(k);
+    engine.reset();  // nothing calls back any more
+    others.push_back(call);
+    for (auto& o : others)
+      if (o->results > 1) twice += " " + std::to_string(k);
     if (!more) break;
   }
   std::fprintf(stderr, "%s: %zu allocations\n", what.c_str(), k - 1);
@@ -218,6 +240,8 @@ void test_each_allocation(uint16_t port, uint16_t tls_port, Case c) {
   if (!lost.empty()) std::fprintf(stderr, "    no end:%s\n", lost.c_str());
   if (!stuck.empty()) std::fprintf(stderr, "    nothing after it:%s\n", stuck.c_str());
   if (!twice.empty()) std::fprintf(stderr, "    ended twice:%s\n", twice.c_str());
+  if (!open.empty()) std::fprintf(stderr, "    connection left open:%s\n", open.c_str());
+  CHECK(open.empty());
   CHECK(lost.empty());
   CHECK(stuck.empty());
   CHECK(twice.empty());
@@ -257,6 +281,10 @@ int main(int argc, char** argv) {
       more.push_back({.kind = kind, .kept = true, .stays = stays, .upload = true});
       more.push_back({.kind = kind, .stays = stays, .other = Case::Other::idle});
       more.push_back({.kind = kind, .stays = stays, .other = Case::Other::busy});
+      more.push_back({.kind = kind, .stays = stays, .more = 3});
+      more.push_back({.kind = kind, .stays = stays, .more = 3, .per_host = true});
+      more.push_back({.kind = kind, .stays = stays, .one_request = true});
+      more.push_back({.kind = kind, .stays = stays, .more = 3, .closes = true});
     }
   }
   for (const Case& c : more) {
