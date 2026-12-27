@@ -226,7 +226,10 @@ void Impl::start(std::string initial) {
 
   std::weak_ptr<H2ServerSession> weak = self();
   timer.on_expire([weak] {
-    if (auto s = weak.lock()) s->impl_->on_timer();
+    if (auto s = weak.lock()) s->impl_->step([&] { s->impl_->on_timer(); });
+  });
+  t->set_on_lost([weak] {
+    if (auto s = weak.lock()) s->give_up();
   });
   update_timer();
   if (!initial.empty())
@@ -314,7 +317,7 @@ void Impl::flush() {
     write_started = Clock::now();
     if (streams.empty() && batch.has_dones()) update_timer();  // a handler still waits for this write
     auto keep = self();
-    t->write(batch.buffers(), [this, keep](const asio::error_code& ec, size_t) { on_written(ec); });
+    t->write(batch.buffers(), [this, keep](const asio::error_code& ec, size_t) { step([&] { on_written(ec); }); });
   } else if (batch.has_dones()) {
     for (auto& d : batch.take_dones()) d({});
   }
@@ -330,7 +333,7 @@ void Impl::on_written(const asio::error_code& ec) {
   Error err = !ec               ? Error{}
               : closed_for_write_timeout ? Error::make(ErrorKind::closed, loss_text(Loss::write_timeout))
                                 : Error::make(ErrorKind::closed, "write failed: " + ec.message());
-  for (auto& d : dones) d(err);
+  for (auto& d : dones) d(err.copy());
   if (closed) return;
   if (ec) {
     close_now(err, Loss::client);  // the socket took no more
@@ -344,13 +347,16 @@ void Impl::on_written(const asio::error_code& ec) {
 
 void Impl::run_pending() {
   if (running_pending) return;
-  running_pending = true;
+  struct Scope {  // also if a callback throws
+    bool& flag;
+    ~Scope() { flag = false; }
+  } scope{running_pending = true};
   while (!pending.empty()) {
     auto work = std::move(pending);
     pending.clear();
-    for (auto& fn : work) fn();
+    // Without memory in one of them the session is over, but the others still tell what they have to.
+    for (auto& fn : work) step(fn);
   }
-  running_pending = false;
 }
 
 void Impl::maybe_finish() {
@@ -359,24 +365,19 @@ void Impl::maybe_finish() {
 }
 
 void Impl::finish_streams(Error why, Loss loss) {
-  auto ss = std::move(streams);
-  streams.clear();
+  // One by one, so that give_up() finds those that this had no memory for.
   std::vector<h2::DoneFn> dones;
-  for (auto& [id, s] : ss) {
+  while (!streams.empty()) {
+    const auto s = std::move(streams.extract(streams.begin()).mapped());
+    if (auto ex = s->ex) {
+      ex->lost_to(loss);
+      release(ex, why);
+    }
     s->out.fail_all(dones);
     if (s->head_done) dones.push_back(std::move(s->head_done));
     if (s->finish_done) dones.push_back(std::move(s->finish_done));
-    if (auto ex = s->ex) {
-      ex->lost_to(loss);
-      ex->release_body(why);
-      ex->detach();
-      defer_pump(ex);
-    }
   }
-  for (auto& d : dones) {
-    Error e = why;
-    defer([d = std::move(d), e]() mutable { d(e); });
-  }
+  for (auto& d : dones) defer([d = std::move(d), e = why.copy()]() mutable { d(std::move(e)); });
 }
 
 void Impl::close_now(Error why, Loss loss) {
@@ -404,13 +405,33 @@ void Impl::give_up() {
   catch (...) {  // again without memory, for what the close tells: the rest of it follows here
   }
   closed = true;
-  // Streams that the close did not reach: their exchanges hold the session, which holds them. Nobody
-  // is told (that is what had no memory); an application that still has an exchange finds it detached.
-  for (auto& [id, s] : streams)
-    if (s->ex) s->ex->detach();
-  streams.clear();
+  lingering = false;
   t->close();
   remove_once();
+  // Streams that the close did not reach: their exchanges hold the session, which holds them.
+  // Whoever waits is told, for the rest of what a stream had by the end of its callbacks (Told).
+  while (!streams.empty()) {
+    const auto s = std::move(streams.extract(streams.begin()).mapped());
+    if (!s->ex) continue;
+    s->ex->detach();
+    s->ex->abandon();
+  }
+  try {
+    run_pending();  // (or the call of it that this one is inside of)
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {
+  }
+  // Of the write in flight only the callbacks, as in H1ServerConn::give_up().
+  while (batch.has_dones()) {
+    const auto done = batch.take_done();
+    try {
+      done(Error::make(ErrorKind::closed, "connection closed"));
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {
+    }
+  }
 }
 
 void Impl::close_graceful() {
@@ -437,7 +458,7 @@ void Impl::close_graceful() {
 
 void Impl::linger_notify() {
   auto keep = self();
-  t->send_close_notify([this, keep] { linger_half_close(); });
+  t->send_close_notify([this, keep] { step([&] { linger_half_close(); }); });
 }
 
 void Impl::linger_half_close() {
@@ -461,7 +482,7 @@ bool Impl::stop_linger() {
 void Impl::linger_read() {
   auto keep = self();
   t->socket().async_read_some(asio::buffer(rbuf.get(), std::min(kReadBuf, linger_left)),
-                              [this, keep](const asio::error_code& ec, size_t n) { on_linger_read(ec, n); });
+                              [this, keep](const asio::error_code& ec, size_t n) { step([&] { on_linger_read(ec, n); }); });
 }
 
 void Impl::on_linger_read(const asio::error_code& ec, size_t n) {
@@ -801,19 +822,22 @@ void Impl::on_stream_close(int32_t id, uint32_t code) {
   // The stream is gone: its queued bytes no longer hold connection credit
   // (the application may still read them from the detached exchange).
   if (s->conn_owed) nghttp2_session_consume_connection(ng, s->conn_owed);
-  std::vector<h2::DoneFn> dones;
-  s->out.fail_all(dones);
-  if (s->head_done) dones.push_back(std::move(s->head_done));
-  if (s->finish_done) dones.push_back(std::move(s->finish_done));
-  Error err = code == NGHTTP2_NO_ERROR ? h2_closed_error("stream closed")
-                                       : Error::make(ErrorKind::closed, "stream reset (" +
-                                                                            std::string(nghttp2_http2_strerror(code)) + ")");
-  for (auto& d : dones) defer([d = std::move(d), err]() mutable { d(err); });
-  if (auto ex = s->ex) {
-    ex->release_body(err);
-    ex->detach();
-    defer_pump(ex);
+  Error err = h2_closed_error("stream closed");
+  try {
+    if (code != NGHTTP2_NO_ERROR) err.message = "stream reset (" + std::string(nghttp2_http2_strerror(code)) + ")";
+    std::vector<h2::DoneFn> dones;
+    s->out.fail_all(dones);
+    if (s->head_done) dones.push_back(std::move(s->head_done));
+    if (s->finish_done) dones.push_back(std::move(s->finish_done));
+    for (auto& d : dones) defer([d = std::move(d), err]() mutable { d(err); });
+  } catch (const std::bad_alloc&) {  // the session is over, and no longer knows this stream
+    if (s->ex) {
+      s->ex->detach();
+      s->ex->abandon();
+    }
+    throw;
   }
+  if (s->ex) release(s->ex, err);
   if (streams.empty()) {
     if (shutting) defer([this] { maybe_finish(); });
     update_timer();
@@ -858,7 +882,9 @@ H2ServerSession::H2ServerSession(std::shared_ptr<ServerCore> core, std::shared_p
 H2ServerSession::~H2ServerSession() = default;
 
 void H2ServerSession::start(std::string initial) { impl_->start(std::move(initial)); }
-void H2ServerSession::graceful_shutdown() { impl_->graceful_shutdown(); }
+void H2ServerSession::graceful_shutdown() {
+  impl_->step([this] { impl_->graceful_shutdown(); });
+}
 void H2ServerSession::force_close() {
   try {
     impl_->close_now(h2_closed_error("server shutdown"), Loss::stopped);

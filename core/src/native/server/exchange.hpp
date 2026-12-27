@@ -6,11 +6,13 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <new>
 #include <string>
 #include <type_traits>
 
 #include "base/common.hpp"
 #include "base/io.hpp"
+#include "base/told.hpp"
 #include "tls/tls.hpp"
 #include "websocket/options.hpp"
 
@@ -92,6 +94,10 @@ inline Error short_response_error() {
 // connection, and through it the Engine, alive; a detached one must not
 // extend the life of a server's dedicated I/O threads.
 //
+// Every callback given to these calls runs once, unless the call throws: an
+// operation that is lost on its way (out of memory) fails with
+// ErrorKind::closed, and the exchange has lost its connection then.
+//
 // Request bodies that are not delivered inline (body_complete == false) go
 // through the body queue below, shared by HTTP/1.1, HTTP/2 and HTTP/3: the
 // protocol appends received bytes (coalesced into chunks of up to
@@ -118,7 +124,9 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   template <class F>
   class OnceTask {
    public:
-    explicit OnceTask(F f) : st_(std::make_shared<State>(std::move(f))) {}
+    // Without memory `f` is as it was.
+    explicit OnceTask(F& f) : st_(std::make_shared<State>(std::move(f))) {}
+    void forget() noexcept { st_->ran = true; }  // whoever submits it tells its caller
     void operator()() {
       st_->ran = true;
       st_->f(true);
@@ -126,7 +134,7 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
 
    private:
     struct State {
-      explicit State(F fn) : f(std::move(fn)) {}
+      explicit State(F&& fn) : f(std::move(fn)) {}
       ~State() {
         if (ran) return;
         try {
@@ -233,8 +241,9 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   virtual bool attached() const noexcept = 0;
 
   IoThread& io() noexcept { return io_; }
-  // Any thread. Dropped if the Engine is gone or being torn down.
-  void run_on_io(std::function<void()> f);
+  // Any thread. Dropped if the Engine is gone or being torn down. Without
+  // memory this throws and `f` stays with the caller. Taken, `f` is empty.
+  void run_on_io(std::function<void()>& f);
 
   // ---- body queue: protocol side, I/O thread only
   void body_append(const char* data, size_t n);
@@ -249,6 +258,10 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   void release_body(Error why);
   // Hand queued chunks / the error / EOF to a waiting reader.
   void pump();
+  // For an exchange that has left its connection, instead of release_body() and pump() where
+  // these may not have come to their end: whoever waits is told. Outside any protocol-library
+  // callback if possible; never throws.
+  void abandon() noexcept;
 
   // ---- timeouts of this exchange in seconds, <= 0: none; thread-safe. The
   // protocols start with the server's (ServerTimeouts).
@@ -324,32 +337,64 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // answers, unless a response started. May run again for later reads of an
   // inline body.
   virtual void on_body_rejected() {}
+  // A step of the exchange had no memory, while it was attached: end the connection. (A step of
+  // the connection in one of the hooks above ends it by itself.)
+  virtual void on_out_of_memory() noexcept {}
 
   // Run f(live) on the I/O thread: live == true. When the Engine owning
   // that thread is gone, or the task is dropped unrun because the Engine is
   // being torn down, f(false) runs instead, on the calling (or tearing-down)
   // thread: it must then only fail the operation's callback.
+  // Without memory for the task this throws, and `told` (the operation's
+  // callback, null: none) is not called. Without memory in f() itself the
+  // connection ends, also if f() was called from here.
   template <class F>
-  void on_io(F&& f) {
+  void on_io(F&& f, Told* told = nullptr) {
+    static_assert(!std::is_lvalue_reference_v<F>);
     auto engine = engine_.lock();  // keeps io_ alive while submitting
     if (!engine) {
       f(false);
       return;
     }
     if (io_.in_thread()) {
-      f(true);
+      const auto self = shared_from_this();
+      run_step([&f] { f(true); });
       return;
     }
-    io_.submit(OnceTask<std::decay_t<F>>(std::forward<F>(f)));
+    auto step = [self = shared_from_this(), f = std::move(f)](bool live) mutable {
+      if (!live) return f(false);
+      self->run_step([&f] { f(true); });
+    };
+    using Task = OnceTask<decltype(step)>;
+    std::function<void()> task;
+    try {
+      task = Task(step);
+      io_.submit_kept(task);
+    } catch (...) {
+      if (told) told->forget();
+      if (auto* t = task.target<Task>()) t->forget();
+      throw;
+    }
+  }
+  // Runs f(). std::bad_alloc is not for its caller, which is the loop or an application that was
+  // promised a callback: the connection ends, and whoever waits is told.
+  template <class F>
+  void run_step(F&& f) {
+    try {
+      f();
+    } catch (const std::bad_alloc&) {
+      out_of_memory();
+    }
   }
   IoThread& io_;
   const std::weak_ptr<Engine> engine_;
 
  private:
+  void out_of_memory() noexcept;
   void seal();
   void arm_body_deadline();
-  void drop_deadline(std::unique_ptr<Deadline>& deadline);
-  void drop_deadlines() {
+  void drop_deadline(std::unique_ptr<Deadline>& deadline) noexcept;
+  void drop_deadlines() noexcept {
     if (deadline_) drop_deadline(deadline_);
     if (abort_deadline_) drop_deadline(abort_deadline_);
   }

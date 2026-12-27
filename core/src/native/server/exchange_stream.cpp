@@ -32,16 +32,22 @@ void ExchangeStream::read_some(asio::mutable_buffer buf, IoCallback cb) {
   auto self = shared_from_this();
   auto cbp = std::make_shared<IoCallback>(std::move(cb));
   ex_->read_body([self, buf, cbp](Payload p, bool eof, Error err) {
+    asio::error_code ec;
+    size_t n = 0;
     if (err || eof || p.size == 0) {
       self->eof_ = true;
-      auto ec = err ? asio::error_code(asio::error::connection_reset) : asio::error_code(asio::error::eof);
-      self->io().submit([cbp, ec] { (*cbp)(ec, 0); });
-      return;
+      ec = err ? asio::error_code(asio::error::connection_reset) : asio::error_code(asio::error::eof);
+    } else {
+      self->cur_ = std::move(p);
+      self->off_ = 0;
+      n = self->take(buf);
     }
-    self->cur_ = std::move(p);
-    self->off_ = 0;
-    size_t n = self->take(buf);
-    self->io().submit([cbp, n] { (*cbp)({}, n); });
+    try {
+      self->io().submit([cbp, ec, n] { (*cbp)(ec, n); });
+    } catch (const std::bad_alloc&) {  // nothing else would tell the reader: from here, that the stream has ended
+      self->eof_ = true;
+      (*cbp)(asio::error::no_memory, 0);
+    }
   });
 }
 
@@ -68,9 +74,13 @@ void ExchangeStream::close() {
   if (!open_) return;
   open_ = false;
   auto ex = ex_;
-  ex->finish({}, [ex](Error e) {
-    if (e) ex->abort();
-  });
+  try {
+    ex->finish({}, [ex](Error e) {
+      if (e) ex->abort();
+    });
+  } catch (const std::bad_alloc&) {
+    ex->abort();
+  }
 }
 
 void ExchangeStream::abort() {

@@ -231,9 +231,22 @@ see to it:
   has only that callback. `write()` itself has its caller to tell and throws;
   only when it is the buffer of the records that it does not get, it ends in
   its callback with an error as well.
-- The read callbacks of `H1ServerConn` and `H2ServerSession` catch what the
-  work in them throws, and so does the write callback of `H1ServerConn`,
-  which does not read while a handler streams its answer.
+- `H1ServerConn`, `H2ServerSession` and `WebSocket` run their reads, writes,
+  timers and the calls of an exchange in `step()`, or catch in the callback
+  itself. A `std::bad_alloc` there gives the connection up.
+- An operation of an `Exchange` or a `WebSocket` that was given a callback
+  answers it once, or throws. `tell_once()` (`base/told.hpp`) wraps the
+  callback: when its last copy is dropped without a call, the drop itself
+  calls it with `ErrorKind::closed`. So a handler that waits on another thread
+  is told, wherever on the way the memory ran out. Wrap the callback of every
+  new operation.
+- A worker thread that sends a file, or reads one, has nobody to throw to. It
+  tries again until the loop takes its result (`IoThread::submit_patiently()`,
+  `FilePump`). A file that cannot be read on over HTTP/2 or HTTP/3 may end
+  with its stream; the connection goes on then.
+- asio may run out of memory before it calls a handler, which it then only
+  destroys. A server connection gives `set_on_lost()` a function for that,
+  and a transport that drops a callback calls it.
 - A `WebSocket` tells an exception of the application from its own. When the
   function that takes a message throws, the message was whole and the session
   goes on with the next `receive()`; it keeps reading meanwhile, since only a
@@ -278,10 +291,16 @@ its own call: the end then waits until `output()` has returned, and what
 waits is completed there, whoever called. Nothing is thrown for it: the
 caller may be the application, sending on a WebSocket it holds.
 
-One case is left: a connection in memory that closes itself while a write
-has no memory to complete drops that write's callback. Whoever waits for it
-alone, such as the callback of `accept_websocket()` during the handshake's
-write, is not told.
+A connection in memory that closes itself completes what waits in the same
+way: what cannot be posted is called at once, or after `Peer::output()` has
+returned.
+
+An HTTP/3 connection gives up in the same way when a call of an exchange has
+no memory: whoever waits is told, and the client gets a CONNECTION_CLOSE if
+there is memory for one. Otherwise the client finds out by its idle timeout.
+What HTTP/3 does with a packet or a timer has no such catch. An exception from
+there reaches the catch-all of the loop (`IoThread::drain()`,
+`IoThread::start()`), and what it interrupted is not covered.
 
 `tests/native/test_connection_nomem.cpp` makes every allocation of a request,
 of an answer of 1 MiB, of an upload, of a WebSocket handshake and of a
@@ -289,8 +308,11 @@ WebSocket message fail in turn, and those of
 a completion that waits for the peer, also with every later allocation
 failing. It covers a peer that goes while the application holds the session,
 and one that loses the connection from inside `output()`, and the forced
-close of a connection with a request open. `tests/native/test_h3_accept_memory.cpp`
-has the forced close of an HTTP/3 connection.
+close of a connection with a request open. It also runs handlers on a thread of
+their own (an answer, a streamed one, a file, an upload, a WebSocket) and checks
+that each call is answered exactly once and that the client gets its answer or
+an end. `tests/native/test_h3_accept_memory.cpp` has the forced close and the
+calls of a handler for HTTP/3.
 `tests/native/test_ws_keepalive.cpp` does the same for the frames and
 fragments of a message.
 
@@ -318,13 +340,6 @@ fail: a listening socket whose thread could not be asked to close it is
 closed with the server. `tests/native/test_drain_nomem.cpp` fails each
 allocation in turn where a drain begins, and all of them where it ends, at
 the deadline, when the engine stops and when the server is destroyed.
-
-The write callbacks of `H2ServerSession` and `WebSocket`, timers and a
-response that comes from a handler's thread have no catch. An
-exception from one of them reaches the catch-all of the loop
-(`IoThread::drain()`, `IoThread::start()`). The connection still has its
-pending read or write as a rule, which ends it in the ordinary way; one that
-has neither is not covered.
 
 The client keeps the same promise: a request that a pool has taken ends once,
 at the latest with an "out of memory" error (`ErrorKind::internal`), and the

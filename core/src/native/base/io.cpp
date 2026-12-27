@@ -127,7 +127,11 @@ size_t IoThread::timer_cancel(Timer& timer) {
                       std::memory_order_release);
   }
   // Told later, as asio does; a loop that has stopped destroys it instead.
-  submit([handler = std::move(handler)] { handler(asio::error::operation_aborted); });
+  // Also without memory for that: a cancelled wait does nothing, and this may be a destructor.
+  try {
+    submit([handler = std::move(handler)] { handler(asio::error::operation_aborted); });
+  } catch (const std::bad_alloc&) {
+  }
   return 1;
 }
 

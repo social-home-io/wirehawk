@@ -116,6 +116,7 @@ class H2Exchange final : public Exchange {
   void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) override;
   void on_body_consumed(size_t n) override;
   void on_body_rejected() override;
+  void on_out_of_memory() noexcept override;
 
  private:
   std::shared_ptr<H2ServerSession> owner_;
@@ -187,6 +188,27 @@ struct H2ServerSession::Impl {
   // Deliver body state to the application after nghttp2 returned.
   void defer_pump(const std::shared_ptr<H2Exchange>& ex) {
     defer([ex] { ex->pump(); });
+  }
+  // The exchange leaves its stream, whatever has no memory here.
+  void release(const std::shared_ptr<H2Exchange>& ex, const Error& why) {
+    ex->release_body(why.copy());
+    ex->detach();
+    try {
+      defer_pump(ex);
+    } catch (const std::bad_alloc&) {
+      ex->abandon();
+      throw;
+    }
+  }
+  // Runs f(), a step that has nobody to throw to: as H1ServerConn::step().
+  template <class F>
+  void step(F&& f) {
+    auto keep = self();
+    try {
+      f();
+    } catch (const std::bad_alloc&) {
+      give_up();
+    }
   }
 
   // ---- lifecycle (server_session.cpp)

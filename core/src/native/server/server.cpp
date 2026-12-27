@@ -691,27 +691,47 @@ void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, const tcp::endpoint& 
 
 template <class T>
 void ServerCore::serve_tls(std::shared_ptr<T> t, ConnectionSlots slots) {
-  auto timer = std::make_shared<Timer>(t->io());
-  timer->expires_after(timer_duration(config.timeouts.tls_handshake));
-  timer->async_wait([t](const asio::error_code& e) {
-    if (!e) t->close();
-  });
-  auto self = shared_from_this();
-  t->handshake(asio::ssl::stream_base::server, [self, t, timer, slots](const asio::error_code& e) {
-    timer->cancel();
-    // stop() may have run during the handshake: it never saw this socket.
-    if (e || self->draining.load()) {
-      t->close();
-      return;
-    }
-    auto info = std::make_shared<TlsInfo>(TlsContext::info(t->ssl()));
-    if (info->alpn == "h2" && self->config.http2.enabled)
-      self->start_h2(t, info, {}, slots);
-    else if (self->config.http1.enabled)
-      self->start_h1(t, info, {}, slots);
-    else
-      t->close();
-  });
+  // Without memory on the way to its HTTP connection nobody else would end this one.
+  const auto lost = [t] {
+    t->reset_on_close();
+    t->close();
+  };
+  try {
+    auto timer = std::make_shared<Timer>(t->io());
+    timer->expires_after(timer_duration(config.timeouts.tls_handshake));
+    timer->async_wait([t](const asio::error_code& e) {
+      if (!e) t->close();
+    });
+    t->set_on_lost([weak = std::weak_ptr<Transport>(t), timer] {
+      timer->cancel();
+      if (auto open = weak.lock()) {
+        open->reset_on_close();
+        open->abort();
+      }
+    });
+    auto self = shared_from_this();
+    t->handshake(asio::ssl::stream_base::server, [self, t, timer, slots, lost](const asio::error_code& e) {
+      timer->cancel();
+      // stop() may have run during the handshake: it never saw this socket.
+      if (e || self->draining.load()) {
+        t->close();
+        return;
+      }
+      try {
+        auto info = std::make_shared<TlsInfo>(TlsContext::info(t->ssl()));
+        if (info->alpn == "h2" && self->config.http2.enabled)
+          self->start_h2(t, info, {}, slots);
+        else if (self->config.http1.enabled)
+          self->start_h1(t, info, {}, slots);
+        else
+          t->close();
+      } catch (const std::bad_alloc&) {
+        lost();
+      }
+    });
+  } catch (const std::bad_alloc&) {
+    lost();
+  }
 }
 
 void ServerCore::serve_fd(IoThread& io, int fd, ListenerRef listener, std::optional<tcp::endpoint> peer,

@@ -31,6 +31,17 @@ class H1ServerConn final : public ServerConnection,
   // nothing may be left that only this step would have gone on with. The connection is closed
   // and the server forgets it, whatever state it is in. Never throws.
   void give_up();
+  // Runs f(), a step that has nobody to throw to: without memory in it the connection gives up.
+  // (Other exceptions are the application's, from one of its callbacks.)
+  template <class F>
+  void step(F&& f) {
+    auto keep = shared_from_this();
+    try {
+      f();
+    } catch (const std::bad_alloc&) {
+      give_up();
+    }
+  }
 
   // ---- called by H1Exchange on the I/O thread
   void send_full(H1Exchange* ex, int status, Headers headers, Payload body, Exchange::DoneCb done);
@@ -186,52 +197,58 @@ class H1Exchange final : public Exchange {
   // call runs: each hook keeps its own reference.
   void do_respond(int status, Headers headers, Payload body, DoneCb done, bool /*notify_head*/) override {
     auto c = conn_;
-    c->send_full(this, status, std::move(headers), std::move(body), std::move(done));
+    c->step([&] { c->send_full(this, status, std::move(headers), std::move(body), std::move(done)); });
   }
   void do_start_response(int status, Headers headers, DoneCb done) override {
     auto c = conn_;
-    c->send_head(this, status, std::move(headers), std::move(done));
+    c->step([&] { c->send_head(this, status, std::move(headers), std::move(done)); });
   }
   void do_write(Payload chunk, DoneCb done) override {
     auto c = conn_;
-    c->send_chunk(this, std::move(chunk), std::move(done));
+    c->step([&] { c->send_chunk(this, std::move(chunk), std::move(done)); });
   }
   void do_finish(Headers trailers, DoneCb done) override {
     auto c = conn_;
-    c->send_end(this, std::move(trailers), std::move(done));
+    c->step([&] { c->send_end(this, std::move(trailers), std::move(done)); });
   }
   void do_abort(bool) override {  // HTTP/1.x: the connection is the exchange's
     auto c = conn_;
-    c->abort_exchange(this);
+    c->step([&] { c->abort_exchange(this); });
   }
   void do_respond_file(int status, Headers headers, std::shared_ptr<FileBody> file, DoneCb done) override {
     auto c = conn_;
     file_ = file;
     file_conn_ = c;
-    if (c->can_send_file())
-      c->send_file(this, status, std::move(headers), std::move(file), std::move(done));
-    else
-      Exchange::do_respond_file(status, std::move(headers), std::move(file), std::move(done));
+    c->step([&] {
+      if (c->can_send_file())
+        c->send_file(this, status, std::move(headers), std::move(file), std::move(done));
+      else
+        Exchange::do_respond_file(status, std::move(headers), std::move(file), std::move(done));
+    });
   }
   std::shared_ptr<FileWorkers> file_workers() const override { return conn_->file_workers(); }
   void do_abort_detached() override {
-    if (auto c = file_conn_.lock()) c->abort_file(file_);
+    if (auto c = file_conn_.lock()) c->step([&] { c->abort_file(file_); });
   }
   void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) override {
     auto c = conn_;
-    c->upgrade_websocket(this, std::move(headers), opts, std::move(cb));
+    c->step([&] { c->upgrade_websocket(this, std::move(headers), opts, std::move(cb)); });
   }
   void on_body_read() override {
     auto c = conn_;
-    c->body_wanted(this);
+    c->step([&] { c->body_wanted(this); });
   }
   void on_watch_peer() override {
     auto c = conn_;
-    c->watch_peer(this);
+    c->step([&] { c->watch_peer(this); });
   }
   void on_body_rejected() override {
     auto c = conn_;
     c->body_rejected(this);
+  }
+  void on_out_of_memory() noexcept override {
+    auto c = conn_;
+    c->give_up();
   }
 
  private:

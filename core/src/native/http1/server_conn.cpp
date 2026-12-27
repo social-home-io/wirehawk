@@ -40,6 +40,8 @@ class H1ResumedStream final : public ByteStream, public std::enable_shared_from_
   void close() override { t_->close(); }
   void abort() override { t_->abort(); }
   void shutdown(std::function<void()> done) override { t_->shutdown(std::move(done)); }
+  void reset_on_close() override { t_->reset_on_close(); }
+  void set_on_lost(std::function<void()> fn) noexcept override { t_->set_on_lost(std::move(fn)); }
   bool is_open() override { return t_->is_open(); }
   IoThread& io() noexcept override { return t_->io(); }
 
@@ -364,7 +366,15 @@ H1ServerConn::H1ServerConn(std::shared_ptr<ServerCore> core, std::shared_ptr<Tra
   rbuf_ = std::make_unique_for_overwrite<char[]>(rcap_);
 }
 
-H1ServerConn::~H1ServerConn() = default;
+H1ServerConn::~H1ServerConn() {
+  // The read that the session waits for went without its callback (Transport::set_on_lost()): it
+  // would wait for good, and hold itself with that.
+  if (!resumed_ || t_->io().stopped()) return;
+  try {
+    resumed_->arrived(asio::error::operation_aborted, {});
+  } catch (...) {
+  }
+}
 
 void H1ServerConn::resize_buffer(size_t cap) {
   // Only called while no read is pending (the buffer is not in use by asio).
@@ -381,16 +391,20 @@ void H1ServerConn::resize_buffer(size_t cap) {
 void H1ServerConn::start(std::string initial) {
   std::weak_ptr<H1ServerConn> weak = shared_from_this();
   deadline_.on_expire([weak] {
-    if (auto s = weak.lock()) s->on_deadline();
+    if (auto s = weak.lock()) s->step([&] { s->on_deadline(); });
   });
   write_deadline_.on_expire([weak] {
-    if (auto s = weak.lock()) s->on_write_deadline();
+    if (auto s = weak.lock()) s->step([&] { s->on_write_deadline(); });
+  });
+  t_->set_on_lost([weak] {
+    if (auto s = weak.lock()) s->give_up();
   });
   // The write timeout bounds a stall, not a whole (possibly huge) gathered
   // write: every bit of progress re-arms it.
   t_->set_write_progress([weak] {
     auto s = weak.lock();
-    if (s && s->writing_ && s->phase_ != Phase::upgraded) s->write_deadline_.expire_after(s->write_timeout_);
+    if (s && s->writing_ && s->phase_ != Phase::upgraded)
+      s->step([&] { s->write_deadline_.expire_after(s->write_timeout_); });
   });
   set_deadline(cfg_.timeouts.keepalive);
   if (!initial.empty()) {
@@ -857,14 +871,15 @@ void H1ServerConn::send_file_part(std::shared_ptr<FileBody> file) {
     auto progress = wh::send_file_part(*file, kBudget);
     auto engine = self->core_->engine;  // keeps the I/O thread while submitting
     auto& thread = self->t_->io();
-    thread.submit([self = std::move(self), file = std::move(file), progress]() mutable {
-      self->on_file_part(std::move(file), progress);
+    // The write waits for this answer, and the connection for the write.
+    thread.submit_patiently([self = std::move(self), file = std::move(file), progress]() mutable {
+      self->step([&] { self->on_file_part(std::move(file), progress); });
     });
   });
   if (!queued) {
     // Not from here: flush() runs inside send_file().
     t_->io().submit([self = shared_from_this()] {
-      self->on_output(Error::make(ErrorKind::internal, "cannot start a file worker thread"));
+      self->step([&] { self->on_output(Error::make(ErrorKind::internal, "cannot start a file worker thread")); });
     });
   }
 }
@@ -891,9 +906,11 @@ void H1ServerConn::on_file_part(std::shared_ptr<FileBody> file, FileProgress pro
   write_deadline_.expire_after(write_timeout_);
   t_->socket().async_wait(tcp::socket::wait_write,
                           [self = shared_from_this(), file = std::move(file)](const asio::error_code& ec) mutable {
-                            if (ec || self->phase_ == Phase::closed)
-                              return self->on_written(ec ? ec : asio::error::operation_aborted);
-                            self->send_file_part(std::move(file));
+                            self->step([&] {
+                              if (ec || self->phase_ == Phase::closed)
+                                return self->on_written(ec ? ec : asio::error::operation_aborted);
+                              self->send_file_part(std::move(file));
+                            });
                           });
 }
 
@@ -1013,7 +1030,7 @@ void H1ServerConn::on_output(const Error& err) {
   }
   size_t finished = 0;
   for (auto& it : done_items) {
-    if (it.done) it.done(err);
+    if (it.done) it.done(err.copy());
     if (it.last) ++finished;
   }
   if (err) {
@@ -1240,14 +1257,14 @@ void H1ServerConn::linger_read() {
     auto self = shared_from_this();
     // close_notify first (TLS); the half-close and drain follow whatever
     // its outcome. The deadline bounds a peer that does not read it.
-    t_->send_close_notify([self] { self->linger_half_close(); });
+    t_->send_close_notify([self] { self->step([&] { self->linger_half_close(); }); });
     return;
   }
   reading_ = true;
   auto self = shared_from_this();
   t_->socket().async_read_some(asio::buffer(rbuf_.get(), rcap_), [self](const asio::error_code& ec, size_t n) {
     self->reading_ = false;
-    self->on_linger_read(ec, n);
+    self->step([&] { self->on_linger_read(ec, n); });
   });
 }
 
@@ -1337,11 +1354,12 @@ void H1ServerConn::close_now(Loss why) {
 
 void H1ServerConn::graceful_shutdown() {
   shutting_down_ = true;
-  if (lingering_) {  // once the response is out, stop() need not wait for the drain
-    on_linger_deadline();
-    return;
-  }
-  if (phase_ == Phase::idle) close_after_output();
+  step([this] {
+    if (lingering_)  // once the response is out, stop() need not wait for the drain
+      on_linger_deadline();
+    else if (phase_ == Phase::idle)
+      close_after_output();
+  });
 }
 
 void H1ServerConn::force_close() {
@@ -1368,8 +1386,31 @@ void H1ServerConn::give_up() {
   catch (...) {  // again without memory, for what the close tells: the rest of it follows here
   }
   phase_ = Phase::closed;
+  lingering_ = false;
   t_->close();
   core_->remove(id);
+  // Whoever still waits is told. Each callback leaves its place first: it may come back here.
+  if (auto ex = std::exchange(cur_, nullptr)) {
+    ex->detach();
+    ex->abandon();
+  }
+  // Of the write in flight only the callbacks: it may still refer to the bytes, or it was lost with
+  // the memory and will never end.
+  const auto tell = [](Exchange::DoneCb& done) {
+    if (!done) return;
+    try {
+      std::exchange(done, nullptr)(Error::make(ErrorKind::closed, "connection closed"));
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {
+    }
+  };
+  for (auto& it : inflight_) tell(it.done);
+  while (!outq_.empty()) {
+    OutItem it = std::move(outq_.front());
+    outq_.pop_front();
+    tell(it.done);
+  }
 }
 
 void H1ServerConn::upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions opts,

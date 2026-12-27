@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <thread>
 #include <unordered_map>
@@ -82,6 +83,20 @@ class IoThread {
   // queue of a stopped loop it would keep it alive) or that somebody waits for.
   // Throws like submit().
   bool try_submit(std::function<void()> fn);
+  // submit() for a thread that may wait, never an I/O thread: without memory it tries again
+  // until there is some, for a task that nothing would replace.
+  template <class F>
+  void submit_patiently(F task) {
+    std::function<void()> fn;
+    for (;;) {
+      try {
+        if (!fn) fn = std::move(task);  // allocates before it moves
+        return submit_kept(fn);
+      } catch (const std::bad_alloc&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+    }
+  }
   // In a fork() child of the process that made the loop: see submit().
   bool inherited() const noexcept { return fork_ != fork_generation(); }
   // Relaxed is enough: only the I/O thread itself can observe its own id

@@ -9,6 +9,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <csignal>
 #include <future>
@@ -18,6 +19,7 @@
 #include <thread>
 #include <vector>
 
+#include "server/file_send.hpp"
 #include "test_alloc_fail.hpp"
 #include "websocket/websocket.hpp"
 #include "test_h2_common.hpp"
@@ -56,6 +58,12 @@ const std::string kWs = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nCo
                         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
 const std::string kWsMessage("\x81\x82\x00\x00\x00\x00hi", 8);
 const std::string kWsWatched = "GET /ws-watched" + kWs.substr(kWs.find(" HTTP/1.1"));
+// Requests that the application answers from a thread of its own. POST with its body still to come: kUpBody.
+const std::string kLater = "GET /later HTTP/1.1\r\nHost: x\r\n\r\n";
+const std::string kHttp2Later = kHttp2Wide.substr(0, kHttp2Wide.size() - 15) +
+                                std::string("\x00\x00\x0d\x01\x05\x00\x00\x00\x01\x82\x86\x44\x06/later\x41\x01\x78", 22);
+const std::string kUpLater = "POST /later HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+const std::string kUpBody = "5\r\nhello\r\n0\r\n\r\n";
 // A text message of 40 bytes: more than a string keeps without an allocation.
 const std::string kWsLong = std::string("\x81\xa8\x00\x00\x00\x00", 6) + std::string(40, 'x');
 
@@ -177,7 +185,7 @@ struct Rig {
     ServerConfig cfg;
     cfg.limits.max_connections_per_client = 1;
     srv = std::make_unique<TestServer>(engine, cfg, [this](std::shared_ptr<Exchange> ex) {
-      if (ex->head.target == "/ws-later") {  // the test accepts it, from a task of its own
+      if (ex->head.target == "/ws-later" || ex->head.target == "/later") {  // the test accepts it, from a task of its own
         held = ex;
         return;
       }
@@ -423,23 +431,20 @@ void test_every_allocation(Kind kind, const std::string& request, const char* wh
   CHECK(kept.empty());
   CHECK(refused.empty());
   // A connection that the server gave up is told as broken, not as ended: what the client got is not whole.
-  // (A WebSocket session aborts its stream, which a connection in memory reports as a close.)
-  if (kind == Kind::memory && next != kWsMessage && next != kWsLong) {
+  if (kind == Kind::memory) {
     std::fprintf(stderr, "%s: %d of them were told as a reset\n", what, resets);
     CHECK(resets >= 1);
   }
   CHECK(failed >= 5);
   CHECK(n < 600);
-  // Whoever asked for a WebSocket was told of one, or that there is none. (Not yet on a connection
-  // in memory that is closed while the handshake's write has no memory to complete: the transport
-  // drops the callback of a write that its own connection's close cannot post.)
+  // Whoever asked for a WebSocket was told of one, or that there is none.
   int asked = 0, told = 0;
   on_io(rig.io, [&] {
     asked = rig.ws_asked;
     told = rig.ws_told;
   });
   if (asked != told) std::fprintf(stderr, "%s: %d asked for a WebSocket, %d were told\n", what, asked, told);
-  if (kind != Kind::memory) CHECK_EQ(told, asked);
+  CHECK_EQ(told, asked);
   // The listener has nothing left to wait for.
   std::promise<void> closed;
   auto done = closed.get_future();
@@ -909,10 +914,227 @@ void test_forced_without_memory(Kind kind, const std::string& request, const cha
   rig.srv->stop(0.0);
 }
 
+// What a handler on a thread of its own does, one step after the other: each waits until it is told how the one
+// before ended, as Python code does that awaits it.
+enum class Answer { whole, large, streamed, file, upload, websocket };
+const char* name(Answer a) {
+  switch (a) {
+    case Answer::whole: return "answer";
+    case Answer::large: return "answer of 1 MiB";
+    case Answer::streamed: return "streamed answer";
+    case Answer::file: return "file";
+    case Answer::upload: return "upload";
+    default: return "WebSocket";
+  }
+}
+
+struct Handler {
+  // One step: `op` gets the callback to call. False: the handler is over.
+  template <class Op>
+  bool step(Op op) {
+    struct Told {
+      std::atomic<int> times{0};
+      std::promise<bool> ok;
+    };
+    auto told = std::make_shared<Told>();
+    ++steps;
+    try {
+      op([told](bool ok) {
+        MemoryPeer::Mine mine;
+        if (++told->times == 1) told->ok.set_value(ok);
+      });
+    } catch (const std::bad_alloc&) {
+      return false;  // that is an answer, too
+    }
+    auto ok = told->ok.get_future();
+    if (ok.wait_for(Ms(2000)) != std::future_status::ready) {
+      ++untold;
+      return false;
+    }
+    all.push_back([told] { return told->times.load(); });
+    return ok.get();
+  }
+  static auto done(std::function<void(bool)> cb) {
+    return [cb = std::move(cb)](Error e) { cb(!e); };
+  }
+
+  void run(const std::shared_ptr<Exchange>& ex, Answer how) {
+    const auto text = [](size_t n) { return Payload::from_string(std::string(n, 'b') + std::string(kAnswer)); };
+    switch (how) {
+      case Answer::whole:
+      case Answer::large:
+        step([&](auto cb) { ex->respond(200, {}, text(how == Answer::large ? 1 << 20 : 0), done(cb)); });
+        return;
+      case Answer::streamed:
+        (void)(step([&](auto cb) { ex->start_response(200, {}, done(cb)); }) &&
+               step([&](auto cb) { ex->write(text(10), done(cb)); }) &&
+               step([&](auto cb) { ex->write(text(200'000), done(cb)); }) &&
+               step([&](auto cb) { ex->finish({}, done(cb)); }));
+        return;
+      case Answer::file: {
+        char path[] = "/tmp/wh-nomem-XXXXXX";
+        const int fd = ::mkstemp(path);
+        CHECK(fd >= 0);
+        ::unlink(path);
+        const std::string data(300'000, 'f');
+        CHECK(::write(fd, (data + kAnswer).data(), data.size() + kAnswer.size()) ==
+              static_cast<ssize_t>(data.size() + kAnswer.size()));
+        auto file = std::make_shared<FileBody>(fd, 0, data.size() + kAnswer.size(), size_t{65536});
+        // (Without its length no file is sent.)
+        const Headers head{{"Content-Length", std::to_string(data.size() + kAnswer.size())}};
+        step([&](auto cb) { ex->respond_file(200, head, std::move(file), done(cb)); });
+        return;
+      }
+      case Answer::upload: {
+        const auto more = std::make_shared<std::atomic<bool>>(true);
+        while (*more)
+          if (!step([&](auto cb) {
+                ex->read_body([cb, more](Payload, bool eof, Error e) {
+                  *more = !eof;
+                  cb(!e);
+                });
+              }))
+            return;
+        step([&](auto cb) { ex->respond(200, {}, text(0), done(cb)); });
+        return;
+      }
+      case Answer::websocket: {
+        const auto got = std::make_shared<std::shared_ptr<WebSocket>>();
+        if (!step([&](auto cb) {
+              ex->accept_websocket({}, WsOptions{}, [cb, got](std::shared_ptr<WebSocket> w, Error) {
+                *got = std::move(w);
+                cb(*got != nullptr);
+              });
+            }))
+          return;
+        const auto ws = *got;
+        (void)(step([&](auto cb) { ws->send(WsMessage::text, text(0), done(cb)); }) &&
+               step([&](auto cb) { ws->send(WsMessage::binary, text(200'000), done(cb)); }) &&
+               step([&](auto cb) { ws->close(1000, "bye", done(cb)); }));
+        ws->abort();
+        return;
+      }
+    }
+  }
+  bool twice() const {
+    return std::any_of(all.begin(), all.end(), [](auto& times) { return times() != 1; });
+  }
+
+  int steps = 0, untold = 0;
+  std::vector<std::function<int()>> all;
+};
+
+// Memory runs out on the I/O thread at each allocation in turn while such a handler answers. Each of its steps is
+// told how it ended, once: a handler that waits for one is never left behind. And its client, which stays, gets the
+// whole answer or sees the connection or its stream end.
+void test_whoever_waits_is_told(Kind kind, bool http2, Answer how, bool stays) {
+  Rig rig(kind);
+  const char* alpn = http2 ? "h2" : "http/1.1";
+  const std::string what = std::string(kind == Kind::socket ? "socket" : kind == Kind::tls ? "TLS" : "memory") +
+                           (http2 ? ", HTTP/2, " : ", HTTP/1.1, ") + name(how) + " from another thread" +
+                           (stays ? ", memory stays out" : "");
+  const std::string request = how == Answer::websocket ? "GET /later" + kWs.substr(kWs.find(" HTTP/1.1"))
+                              : how == Answer::upload  ? kUpLater
+                              : http2                  ? kHttp2Later
+                                                       : kLater;
+  CHECK(served(rig, kind, http2 ? kHttp2 : kHttp1, alpn));
+  int failed = 0;
+  std::string untold, twice, kept, refused, silent;
+  size_t n = 1;
+  for (; n < 600; ++n) {
+    bool hit = false;
+    Handler handler;
+    {
+      Client c(rig, kind, alpn);
+      c.settle();
+      c.send(request, 0);
+      std::shared_ptr<Exchange> ex;
+      CHECK(wait_for([&] {
+        on_io(rig.io, [&] { ex = std::exchange(rig.held, nullptr); });
+        return ex != nullptr;
+      }, 3000));
+      c.settle();
+      size_t before = 0;
+      on_io(rig.io, [&] { before = t_failed; });
+      on_io(rig.io, [&] {
+        t_fail_stays = stays;
+        t_fail_in = n;
+      });
+      std::thread app([&] { handler.run(ex, how); });
+      if (how == Answer::upload) {
+        c.settle();
+        if (kind == Kind::memory) {
+          on_io(rig.io, [&] {
+            if (!c.t) return;
+            try {
+              c.t->feed(kUpBody);
+            } catch (const std::exception&) {
+              c.t->abort();
+            }
+          });
+        } else if (kind == Kind::tls) {
+          (void)SSL_write(c.ssl, kUpBody.data(), static_cast<int>(kUpBody.size()));
+        } else {
+          (void)::send(c.fd, kUpBody.data(), kUpBody.size(), MSG_NOSIGNAL);
+        }
+      }
+      // (A file that cannot be read on ends the stream of an HTTP/2 connection, not the connection.)
+      const std::string reset("\0\0\4\3\0\0\0\0\1", 9);  // the head of RST_STREAM
+      if (!wait_for([&] { return c.answered_or_closed() || (http2 && c.got.find(reset) != std::string::npos); }, 2500))
+        silent += " " + std::to_string(n);
+      // (It must take all of the answer, or a write waits for it.)
+      std::atomic<bool> over{false};
+      std::thread reader([&] {
+        while (!over) {
+          c.got.clear();
+          (void)c.answered_or_closed();
+          std::this_thread::sleep_for(Ms(1));
+        }
+      });
+      app.join();
+      over = true;
+      reader.join();
+      on_io(rig.io, [&] {
+        t_fail_in = 0;
+        t_fail_stays = false;
+        hit = t_failed != before;
+      });
+      if (handler.untold) untold += " " + std::to_string(n);
+      if (handler.twice()) twice += " " + std::to_string(n);
+      ex.reset();
+      c.leave();
+    }
+    failed += hit;
+    if (!wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, 2000)) {
+      kept += " " + std::to_string(n);
+      break;
+    }
+    if (!served(rig, kind, http2 ? kHttp2 : kHttp1, alpn)) {
+      refused += " " + std::to_string(n);
+      break;
+    }
+    if (!hit) break;
+  }
+  std::fprintf(stderr, "%s: %d allocations failed in turn\n", what.c_str(), failed);
+  if (!untold.empty()) std::fprintf(stderr, "%s: the handler waits for good after allocation%s failed\n", what.c_str(), untold.c_str());
+  if (!silent.empty()) std::fprintf(stderr, "%s: the client waits for good after allocation%s failed\n", what.c_str(), silent.c_str());
+  if (!twice.empty()) std::fprintf(stderr, "%s: told more than once after allocation%s failed\n", what.c_str(), twice.c_str());
+  if (!kept.empty()) std::fprintf(stderr, "%s: a connection was still counted after allocation%s failed\n", what.c_str(), kept.c_str());
+  if (!refused.empty()) std::fprintf(stderr, "%s: the client was refused after allocation%s failed\n", what.c_str(), refused.c_str());
+  CHECK(untold.empty());
+  CHECK(silent.empty());
+  CHECK(twice.empty());
+  CHECK(kept.empty());
+  CHECK(refused.empty());
+  CHECK(failed >= 1);
+  CHECK(n < 600);
+  rig.srv->stop(0.0);
+}
+
 }  // namespace
 
 // An argument: only the cases whose group has it in its name ("sweep", "peergoes", "watched",
-// "lostinside", "task", "completion").
+// "lostinside", "task", "completion", "told").
 int main(int argc, char** argv) {
   ::signal(SIGPIPE, SIG_IGN);
   const auto wanted = [&](std::string_view group) { return argc < 2 || group == argv[1]; };
@@ -981,6 +1203,13 @@ int main(int argc, char** argv) {
     test_upgrade_from_a_task(Kind::socket, "socket, WebSocket accepted from a task");
     test_upgrade_from_a_task(Kind::memory, "memory, WebSocket accepted from a task");
   }
+  for (const auto& [kind, name] : kinds)
+    for (const bool http2 : {false, true})
+      for (const Answer how : {Answer::whole, Answer::large, Answer::streamed, Answer::file, Answer::upload, Answer::websocket})
+        for (const bool stays : {false, true}) {
+          if (http2 && (how == Answer::upload || how == Answer::websocket)) continue;
+          if (wanted("told")) test_whoever_waits_is_told(kind, http2, how, stays);
+        }
   for (const bool stays : {false, true})
     for (const Waits waits : {Waits::answer, Waits::held, Waits::held_h2, Waits::websocket}) {
       if (!wanted("completion")) break;
