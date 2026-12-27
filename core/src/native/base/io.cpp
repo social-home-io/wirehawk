@@ -27,6 +27,8 @@ IoThread::IoThread(Wake wake) : ctx_(1), guard_(asio::make_work_guard(ctx_)), ma
 
 IoThread::~IoThread() {
   stop();
+  // Destroyed on its own thread, which Engine::create() rules out: nobody can wait for that.
+  if (thread_.joinable()) thread_.detach();
   if (manual_) drop_timers();  // halt() kept them: their handlers end here, while the loop is whole
 }
 
@@ -216,12 +218,9 @@ void IoThread::halt() {
   stopped_.store(true);
   guard_.reset();
   ctx_.stop();
-  if (thread_.joinable()) {
-    if (std::this_thread::get_id() == thread_.get_id())
-      thread_.detach();
-    else
-      thread_.join();
-  }  // A manual loop: the thread that serves it leaves first, as a thread of its own is joined.
+  // From its own thread: whoever destroys the loop joins it, as after stop().
+  if (thread_.joinable() && std::this_thread::get_id() != thread_.get_id()) thread_.join();
+  // A manual loop: the thread that serves it leaves first, as a thread of its own is joined.
   if (manual_ && !in_thread()) std::lock_guard sl(serve_mu_);
 }
 
@@ -243,13 +242,8 @@ void IoThread::stop(bool emptied_after) {
   stopped_.store(true);
   guard_.reset();
   ctx_.stop();
-  if (thread_.joinable()) {
-    if (std::this_thread::get_id() == thread_.get_id()) {
-      thread_.detach();
-      return;
-    }
-    thread_.join();
-  }
+  if (own) return;  // the handler that called this goes on in the loop: the destructor waits for it
+  if (thread_.joinable()) thread_.join();
   if (manual_) {
     if (in_thread()) {  // from the thread that serves it: pump() ends at its next step, leave() drops
       std::lock_guard lk(mu_);

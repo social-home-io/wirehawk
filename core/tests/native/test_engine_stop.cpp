@@ -739,7 +739,7 @@ void test_stop_after_a_halt_is_silent() {
   CHECK(weak.expired());
 }
 
-// From one of the engine's own threads the stop does what it did: it returns, and what waits in
+// From one of the engine's own threads the stop returns, and what waits in
 // that thread's loop ends with the engine (a handler of the loop is on the stack). The other
 // loops are emptied.
 void test_stop_from_a_thread_of_the_engine() {
@@ -771,6 +771,45 @@ void test_stop_from_a_thread_of_the_engine() {
   engine.reset();
   CHECK(eventually([&] { return weak.expired(); }));
   CHECK(Engine::wait_deferred_deletes(Ms(5000)));
+}
+
+// The engine outlives the handler that stopped it, whoever lets go of the last reference meanwhile:
+// the loop goes on when the handler returns, and so must be there.
+void test_the_engine_waits_for_the_handler_that_stopped_it() {
+  {
+    // The handler itself.
+    auto engine = Engine::create(2);
+    std::weak_ptr<Engine> weak = engine;
+    IoThread& io = engine->at(0);
+    std::promise<void> gone, go_on;
+    io.submit([&, engine = std::move(engine), go = go_on.get_future().share()]() mutable {
+      engine->stop();
+      engine.reset();
+      gone.set_value();
+      go.wait();
+    });
+    CHECK(gone.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    CHECK(weak.expired());
+    CHECK(!Engine::wait_deferred_deletes(Ms(100)));
+    go_on.set_value();
+    CHECK(Engine::wait_deferred_deletes(Ms(5000)));
+  }
+  {
+    // Another thread, which waits.
+    auto engine = Engine::create(1);
+    std::promise<void> stopped;
+    std::atomic<bool> over{false};
+    engine->at(0).submit([&] {
+      engine->stop();
+      stopped.set_value();
+      std::this_thread::sleep_for(Ms(100));
+      over = true;
+    });
+    CHECK(stopped.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    engine.reset();
+    CHECK(over.load());
+    while (!over) std::this_thread::sleep_for(Ms(1));  // it uses what is here
+  }
 }
 
 // Other threads submit to the loops while the engine stops: tasks, and tasks that own a socket of
@@ -842,6 +881,7 @@ int main() {
   test_no_listener_on_a_stopped_engine();
   test_stop_after_a_halt_is_silent();
   test_stop_from_a_thread_of_the_engine();
+  test_the_engine_waits_for_the_handler_that_stopped_it();
   test_submits_meet_the_stop();
   return finish_tests("test_engine_stop");
 }
