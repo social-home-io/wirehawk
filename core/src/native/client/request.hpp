@@ -157,17 +157,23 @@ class ResponseBody : public std::enable_shared_from_this<ResponseBody> {
     std::function<void()> task = std::forward<F>(f);
     if (!submit(task)) task();
   }
+  // On the I/O thread, while the body is not over(); from elsewhere, post().
   IoThread& io() noexcept { return io_; }
 
  private:
   // Queues `task` on the I/O thread. False, and `task` is as before: the body is over.
   bool submit(std::function<void()>& task);
+  // In a fork() child of the process that made the body.
+  bool inherited() const noexcept { return fork_ != fork_generation(); }
   // Whether the caller is on the I/O thread, and the body still uses that.
   bool in_thread();
   void pump();
   void tell_end(ChunkCb& cb) const;
   void release_if_over();
-  std::mutex mu_;                    // guards the two fields below, never held while a callback runs
+  const unsigned fork_ = fork_generation();
+  // Guards the two fields below, never held while a callback runs. A loop that was stopped destroys a
+  // task under it: whoever submits one keeps what it holds, so that nothing ends there.
+  std::mutex mu_;
   std::shared_ptr<void> keepalive_;  // null: whoever made the body sees to it (or it is released)
   bool released_ = false;            // the body is over: no use of io_ from now on
   IoThread& io_;

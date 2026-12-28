@@ -443,6 +443,11 @@ responses may be large. Over HTTP/2 and HTTP/3, too, that means one connection
 per thread. Large responses of `get()` and the like that start at the same
 moment may share a thread: use `stream()` for parallel downloads.
 
+The threads of `io_threads` belong to the client and end with it. A streamed
+response that you keep after closing the client still gives you what had arrived,
+then its end or an error. Until you have read, closed or dropped that response,
+the threads stay.
+
 `max_connections` and `max_connections_per_host` hold for all threads together
 (with proxies: for each proxy) and are split between the threads. A request
 goes to a thread that has a connection to spare. Once a thread's share is used up, also by idle

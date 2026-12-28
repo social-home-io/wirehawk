@@ -82,7 +82,7 @@ void ResponseBody::release_if_over() {
     try {
       io_.try_submit([k = keepalive_] {});
     } catch (const std::bad_alloc&) {
-      return;  // the body keeps it
+      return;  // the body keeps it until it is destroyed
     }
   }
   released_ = true;
@@ -90,6 +90,10 @@ void ResponseBody::release_if_over() {
 }
 
 bool ResponseBody::submit(std::function<void()>& task) {
+  if (inherited()) {  // before the lock: a thread of the parent may have held it. As IoThread::submit()
+    new std::function<void()>(std::exchange(task, {}));
+    return true;
+  }
   std::lock_guard lk(mu_);  // to be queued before release_if_over() lets go of the loop
   if (released_) return false;
   io_.submit_kept(task);
@@ -97,6 +101,7 @@ bool ResponseBody::submit(std::function<void()>& task) {
 }
 
 bool ResponseBody::in_thread() {
+  if (inherited()) return false;
   std::lock_guard lk(mu_);
   return !released_ && io_.in_thread();
 }
