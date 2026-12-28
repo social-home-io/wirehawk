@@ -65,6 +65,8 @@ enum class ErrorDetail : int {
   // ErrorKind::connect: the name was not resolved, so nothing was dialled.
   // For native callers; Python has no type of its own for it and maps the kind.
   resolve = 7,
+  // ErrorKind::internal: the client has as many WebSockets open as it may (PoolOptions::websocket_limit).
+  websocket_limit = 8,
 };
 
 struct Error {

@@ -30,6 +30,8 @@ struct PoolOptions {
   std::shared_ptr<TlsContext> quic_tls;  // TLS 1.3 context for HTTP/3
   size_t max_connections = 100;
   size_t max_connections_per_host = 0;  // 0 = no per-host limit
+  // Null: none. All pools with the same one count together.
+  std::shared_ptr<WebSocketLimit> websocket_limit;
   double keepalive_expiry = 30.0;  // idle connections close after this (0 = never)
   // No keep-alive: every connection carries one request and is closed once
   // its response ended (HTTP/1.1 also sends "Connection: close").
@@ -86,6 +88,9 @@ class RequestHandle : public std::enable_shared_from_this<RequestHandle> {
   // I/O thread only.
   std::weak_ptr<PendingRequest> pr_;
   std::weak_ptr<DnsWaiter> dns_;         // Pool::resolve() in progress
+  // Of a WebSocket under a limit: cancel() gives it back on the calling thread, unless the handshake is over. Set
+  // before anybody can call that.
+  std::shared_ptr<WebSocketPlace> place_;
   bool cancelled_ = false;
 };
 using RequestHandlePtr = std::shared_ptr<RequestHandle>;

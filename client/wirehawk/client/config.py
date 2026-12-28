@@ -161,9 +161,17 @@ class Limits:
     #: 0 = no idle timeout of the client's own (the server's still applies).
     h3_idle_timeout: float = 30.0
     pool_shards: int = 0  # native pools (one per I/O thread); 0 = one per engine thread
+    #: WebSockets that may be open at once, from the start of the handshake until the session has ended; 0 =
+    #: unlimited. One more raises WebSocketLimitError at once. Of the client, or of all clients of a shared
+    #: ConnectionPool. Next to ``max_connections``, which counts a WebSocket during its handshake only.
+    max_websockets: int = 0
 
     def __post_init__(self) -> None:
         check_duration("h3_idle_timeout", self.h3_idle_timeout, allow_zero=True)
+        if isinstance(self.max_websockets, bool) or not isinstance(self.max_websockets, int):
+            raise TypeError(f"max_websockets must be an int, not {type(self.max_websockets).__name__}")
+        if self.max_websockets < 0:
+            raise ValueError(f"max_websockets must be >= 0 (0: no limit), got {self.max_websockets}")
 
 
 @dataclass(frozen=True, slots=True)

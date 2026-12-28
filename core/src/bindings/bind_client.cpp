@@ -276,6 +276,10 @@ void init_client(nb::module_& m) {
       .def_rw("tries", &wh::DnsOptions::tries)
       .def_rw("rotate", &wh::DnsOptions::rotate);
 
+  nb::class_<wh::WebSocketLimit>(m, "WebSocketLimit")
+      .def(nb::new_([](size_t max) { return std::make_shared<wh::WebSocketLimit>(max); }), nb::arg("max"))
+      .def_prop_ro("open", &wh::WebSocketLimit::open);
+
   nb::class_<wh::PoolOptions>(m, "PoolOptions")
       .def(nb::init<>())
       .def_prop_rw("tls", [](const wh::PoolOptions& o) { return o.tls; },
@@ -295,6 +299,11 @@ void init_client(nb::module_& m) {
                    nb::for_setter(nb::sig("def quic_tls(self, value: TlsContext | None, /) -> None")))
       .def_rw("max_connections", &wh::PoolOptions::max_connections)
       .def_rw("max_connections_per_host", &wh::PoolOptions::max_connections_per_host)
+      .def_prop_rw("websocket_limit", [](const wh::PoolOptions& o) { return o.websocket_limit; },
+                   [](wh::PoolOptions& o, std::shared_ptr<wh::WebSocketLimit> v) { o.websocket_limit = std::move(v); },
+                   nb::for_getter(nb::sig("def websocket_limit(self, /) -> WebSocketLimit | None")),
+                   nb::for_setter(nb::arg("value").none()),
+                   nb::for_setter(nb::sig("def websocket_limit(self, value: WebSocketLimit | None, /) -> None")))
       .def_rw("keepalive_expiry", &wh::PoolOptions::keepalive_expiry)
       .def_rw("force_close", &wh::PoolOptions::force_close)
       .def_rw("http1", &wh::PoolOptions::http1)
@@ -463,10 +472,17 @@ void init_client(nb::module_& m) {
         auto req = build("GET", scheme, host, port, target, headers, nb::none(), o, connect_to);
         auto slot = std::make_shared<wh::SyncSlot<WsResult>>();
         auto h = pool->websocket(std::move(req), ws, [slot](wh::WsConnectResult r, wh::Error e) {
-          slot->set(WsResult{std::move(r), std::move(e)});
+          WsResult result{std::move(r), std::move(e)};
+          if (!slot->offer(result) && result.r.ws) result.r.ws->abort();
         });
         if (forward) forward->bind(h);
-        WsResult r = wait_or_cancel(slot, h);
+        WsResult r;
+        try {
+          r = wait_or_cancel(slot, h);
+        } catch (...) {  // a signal: nobody else ends a session that came just now, or comes yet
+          if (auto late = slot->close(); late && late->r.ws) late->r.ws->abort();
+          throw;
+        }
         if (r.err && (!r.r.response || r.r.response->status == 101)) raise_error(r.err);
         return ws_result_to_py(r.r);
       }, nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"), nb::arg("headers"),

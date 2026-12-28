@@ -161,9 +161,96 @@ void test_one_after_the_other(size_t shards) {
   CHECK(soon([&] { return connections() == 0; }));
 }
 
+// The places of a limit, from many threads: never more than there are, and each comes back once.
+void test_places() {
+  auto limit = std::make_shared<WebSocketLimit>(3);
+  std::atomic<size_t> taken{0}, most{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 8; ++t)
+    threads.emplace_back([&] {
+      for (int i = 0; i < 5000; ++i) {
+        auto place = limit->take();
+        if (!place) continue;
+        const size_t n = ++taken;
+        for (size_t m = most; m < n && !most.compare_exchange_weak(m, n);) {
+        }
+        --taken;
+        if (i % 2) place->leave();  // and once more by the destructor
+      }
+    });
+  for (auto& t : threads) t.join();
+  CHECK(most.load() <= 3);
+  CHECK_EQ(limit->open(), size_t{0});
+  auto a = limit->take(), b = limit->take(), c = limit->take();
+  CHECK(a && b && c && !limit->take());
+  b->leave();
+  b->leave();
+  CHECK_EQ(limit->open(), size_t{2});
+  CHECK(limit->take() != nullptr);  // (gone at once)
+  CHECK(a->opened());
+  a->abandon();  // a late cancel(): the session has it
+  CHECK_EQ(limit->open(), size_t{2});
+  c->abandon();
+  CHECK(!c->opened());
+  c->leave();
+  CHECK_EQ(limit->open(), size_t{1});
+  a->leave();
+  CHECK_EQ(limit->open(), size_t{0});
+  std::weak_ptr<WebSocketLimit> alive = limit;
+  limit.reset();
+  CHECK(!alive.expired());  // the places keep it
+  a.reset(), b.reset(), c.reset();
+  CHECK(alive.expired());
+}
+
+// Whatever ends the handshake, also without a word to the caller, its place is free again.
+void test_a_handshake_gives_its_place_back(End how) {
+  using asio::ip::tcp;
+  asio::io_context ctx;
+  tcp::acceptor listener(ctx, {asio::ip::address_v4::loopback(), 0});
+  tcp::socket peer(ctx);
+  auto engine = Engine::create(1);
+  PoolOptions options;
+  options.websocket_limit = std::make_shared<WebSocketLimit>(1);
+  auto& limit = *options.websocket_limit;
+  auto pool = Pool::create(engine, options);
+  const auto open = [&](WsConnectCb cb) {
+    ClientRequest req;
+    req.origin = {"ws", "127.0.0.1", listener.local_endpoint().port(), {}, {}};
+    return pool->websocket(std::move(req), {}, std::move(cb));
+  };
+  auto handle = open([&](WsConnectResult, Error) {});
+  listener.accept(peer);
+  CHECK_EQ(limit.open(), size_t{1});
+  bool told = false;
+  auto refused = open([&](WsConnectResult r, Error e) {  // on this thread, before websocket() returns
+    told = true;
+    CHECK(!r.ws && e.detail == ErrorDetail::websocket_limit);
+  });
+  CHECK(told);
+  refused->cancel();  // nothing to cancel
+  CHECK_EQ(limit.open(), size_t{1});
+  if (how == End::cancel) {
+    handle->cancel();
+    CHECK_EQ(limit.open(), size_t{0});  // at once
+    handle->cancel();
+    CHECK_EQ(limit.open(), size_t{0});
+  }
+  if (how == End::close) pool->close();
+  if (how == End::stop) engine->stop();
+  if (how == End::halt) engine->halt();
+  handle.reset();
+  pool.reset();
+  if (how != End::close) engine.reset();
+  for (int i = 0; i < 5000 && limit.open(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  CHECK_EQ(limit.open(), size_t{0});
+}
+
 }  // namespace
 
 int main() {
+  test_places();
+  for (End how : {End::close, End::cancel, End::drop, End::stop, End::halt}) test_a_handshake_gives_its_place_back(how);
   for (size_t shards : {1, 2}) test_one_after_the_other(shards);
   for (End how : {End::close, End::cancel, End::drop}) test_a_handshake_that_ends_leaves_nothing(how, false);
   for (End how : {End::stop, End::halt})

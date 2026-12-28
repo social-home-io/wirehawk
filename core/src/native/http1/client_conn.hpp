@@ -95,6 +95,7 @@ struct WsConnectResult {
 // ClientRequest::websocket
 struct WebSocketOpening {
   WsOptions opts;
+  std::shared_ptr<WebSocketPlace> place;  // null: there is no limit
   WsConnectResult result;  // set before the request ends: also of a handshake that was answered, but failed
 };
 
