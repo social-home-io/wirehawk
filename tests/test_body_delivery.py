@@ -12,14 +12,17 @@ import time
 from typing import Any
 
 import pytest
-from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     Application,
     AsyncMiddleware,
     AsyncRequest,
+    AsyncView,
     AuthConfig,
     BodyDelivery,
+    ClientDisconnect,
     ExecutionMode,
+    ProxyResponse,
     Request,
     RequestKey,
     Response,
@@ -28,6 +31,7 @@ from wirehawk.web import (
     SyncMiddleware,
     SyncRequest,
     SyncView,
+    current_request,
 )
 
 COMPLETE = BodyDelivery.COMPLETE
@@ -345,6 +349,261 @@ async def test_a_websocket_on_a_view_does_not_wait_for_an_end(serve, pki, versio
             async with await c.websocket(url + "/") as ws:
                 assert (await asyncio.wait_for(ws.receive(), 5)).data == "hello"
             assert (await c.post(url + "/", content=b"x" * 400_000)).text == "400000"
+
+
+@FORMS
+@pytest.mark.parametrize("touch", ["nothing", "some", "all"])
+async def test_a_proxy_response_passes_the_body_on(serve, sync, mode, touch) -> None:
+    """The collected body still belongs to the connection, unless a login read a part of it before."""
+    upstream = Application()
+
+    @upstream.post("/")
+    async def size(request: AsyncRequest) -> Response:
+        return Response(text=str(len(await request.read())))
+
+    def reads(request: SyncRequest) -> str:
+        if touch == "some":
+            request.content.readexactly(3)
+        elif touch == "all":
+            request.read()
+        return "ann"
+
+    app = Application(auth=AuthConfig(principal=USER, verify=reads, challenges=["Test"]))
+    with serve(upstream) as up, SyncClient(trust_env=False) as blocking:
+        async with AsyncClient(trust_env=False) as client:
+            if sync:
+
+                @app.post("/", body=COMPLETE)
+                def forward(request: SyncRequest) -> ProxyResponse:
+                    return ProxyResponse(blocking, up.url())
+
+            else:
+
+                @app.post("/", body=COMPLETE)
+                async def forward_async(request: AsyncRequest) -> ProxyResponse:
+                    return ProxyResponse(client, up.url())
+
+            async def body() -> Any:
+                for _ in range(4):
+                    yield b"x" * 100_000
+
+            with serve(app, mode=mode) as srv:
+                for content in (b"x" * 400_000, body()):
+                    r = await client.post(srv.url(), content=content)
+                    if touch == "some":  # never a part as the whole
+                        assert r.status_code == 500
+                    else:
+                        assert (r.status_code, r.text) == (200, "400000")
+
+
+@pytest.mark.parametrize("then", ["read", "content", "chunks", "handler", "late"])
+async def test_a_middleware_goes_on_after_a_cancelled_wait(serve, then) -> None:
+    """The wait goes on without its caller: the next read, or the handler, takes up the whole body."""
+
+    class Impatient(AsyncMiddleware):
+        async def __call__(self, request, handler):
+            assert not request.content.at_eof()
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(0.05):
+                    return await handler(request)
+            match then:
+                case "content":
+                    size = len(await request.content.readexactly(500_000))
+                case "chunks":
+                    size = sum([len(c) async for c in request.iter_chunks()])
+                case "handler":
+                    return await handler(request)
+                case "late":  # the body is complete by now
+                    await asyncio.sleep(0.5)
+                    size = len(await request.read())
+                case _:
+                    with contextlib.suppress(TimeoutError):  # cancelled once more
+                        async with asyncio.timeout(0.05):
+                            await request.read()
+                    size = len(await request.read())
+            if then in ("content", "chunks"):
+                assert await request.content.read() == b""
+            return Response(text=str(size))
+
+    app = Application(middlewares=[Impatient()])
+
+    @app.post("/", body=COMPLETE)
+    async def handler(request: AsyncRequest) -> Response:
+        return Response(text=str(len(await request.read())))
+
+    async def body() -> Any:
+        for _ in range(5):
+            yield b"x" * 100_000
+            await asyncio.sleep(0.05)
+
+    with serve(app) as srv:
+        async with AsyncClient(base_url=srv.url()) as c:
+            r = await c.post("/", content=body(), timeout=10)
+            assert (r.status_code, r.text) == (200, "500000")
+
+
+async def test_two_reads_after_a_cancelled_wait(serve) -> None:
+    """No chunk reaches both: the second finds the end."""
+
+    class Twice(AsyncMiddleware):
+        async def __call__(self, request, handler):
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(0.05):
+                    return await handler(request)
+            channel = request._channel
+            first, second = await asyncio.gather(channel.read(), channel.read())
+            return Response(text=f"{len(first)} {len(second)}")
+
+    app = Application(middlewares=[Twice()])
+    app.post("/", body=COMPLETE)(handler)
+
+    async def body() -> Any:
+        for _ in range(3):
+            yield b"x" * 100_000
+            await asyncio.sleep(0.05)
+
+    with serve(app) as srv:
+        async with AsyncClient(base_url=srv.url()) as c:
+            assert (await c.post("/", content=body(), timeout=10)).text == "300000 0"
+
+
+@SYNC
+@MIDDLEWARE
+async def test_a_login_that_reads_a_part(serve, mode, middleware) -> None:
+    """The handler reads on where the login stopped, as without ``body=``."""
+
+    def reads(request: SyncRequest) -> str:
+        assert request.content.readexactly(3) == b"abc"
+        return "ann"
+
+    mw: Any = PassSync() if mode is ExecutionMode.THREADED else PassAsync()
+    app = Application(
+        middlewares=[mw] if middleware else [], auth=AuthConfig(principal=USER, verify=reads, challenges=["Test"])
+    )
+
+    @app.post("/", body=COMPLETE)
+    def handler(request: SyncRequest) -> Response:
+        body = request.content.read()
+        return Response(text=f"{len(body)} {body[:2].decode()}")
+
+    async def body() -> Any:
+        yield b"abcde"
+        for _ in range(4):
+            await asyncio.sleep(0.02)
+            yield b"x" * 100_000
+
+    with serve(app, mode=mode) as srv:
+        async with AsyncClient(base_url=srv.url()) as c:
+            assert (await c.post("/", content=body())).text == "400002 de"
+            assert (await c.post("/", content=b"abcde" + b"x" * 400_000)).text == "400002 de"
+
+
+@pytest.mark.parametrize("middleware", [False, True], ids=["direct", "middleware"])
+def test_a_client_that_leaves_cancels_the_wait(serve, caplog, middleware) -> None:
+    """``ClientDisconnect.CANCEL``; and a timeout of the server's is still a 408, not a cancellation."""
+    app, started = make_app(False, ExecutionMode.AUTO, middleware=middleware)
+    timeouts = ServerTimeouts(body_read=0.3)
+    with (
+        caplog.at_level(logging.WARNING),
+        serve(app, client_disconnect=ClientDisconnect.CANCEL, timeouts=timeouts) as srv,
+    ):
+        head = b"POST /upload HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: "
+        with connect(srv) as s:
+            s.sendall(head + b"1000000\r\n\r\nabc")
+            time.sleep(0.05)
+        with connect(srv) as s:
+            s.sendall(head + b"1000000\r\n\r\nabc")
+            assert rest(s).startswith(b"HTTP/1.1 408 ")
+        assert started == []
+        with connect(srv) as s:
+            s.sendall(head + b"300000\r\n\r\n" + b"x" * 300_000)
+            assert b"\r\n\r\n300000 " in rest(s)
+    assert not caplog.records
+
+
+@SYNC
+def test_the_current_request_ends_with_the_request(serve, mode) -> None:
+    """Also for code that a login started, in a copy of its context."""
+    contexts: list[contextvars.Context] = []
+    seen: list[bool] = []
+
+    def keeps(request: SyncRequest) -> str:
+        contexts.append(contextvars.copy_context())
+        return "ann"
+
+    app = Application(auth=AuthConfig(principal=USER, verify=keeps, challenges=["Test"]), request_context=True)
+
+    @app.post("/", body=COMPLETE)
+    def handler(request: SyncRequest) -> Response:
+        contexts.append(contextvars.copy_context())
+        seen.append(current_request() is request)
+        return Response(text=str(len(request.read())))
+
+    with serve(app, mode=mode) as srv, connect(srv) as s:
+        s.sendall(b"POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 300000\r\n\r\n" + b"x" * 300_000)
+        assert rest(s).endswith(b"300000")
+        time.sleep(0.1)
+        assert seen == [True]
+        assert len(contexts) == 2
+        for ctx in contexts:
+            with pytest.raises(RuntimeError, match="no current request"):
+                ctx.run(current_request)
+
+
+@FORMS
+@MIDDLEWARE
+@LOGIN
+def test_a_view_refuses_a_method_before_the_body(serve, sync, mode, middleware, login) -> None:
+    mw: Any = PassSync() if mode is ExecutionMode.THREADED else PassAsync()
+    auth = AuthConfig(principal=USER, verify=verify, challenges=["Test"])
+    app = Application(middlewares=[mw] if middleware else [], auth=auth if login else None)
+
+    if sync:
+
+        @app.view("/", body=COMPLETE)
+        class Post(SyncView):
+            def post(self) -> Response:
+                return Response()
+
+    else:
+
+        @app.view("/", body=COMPLETE)
+        class PostAsync(AsyncView):
+            async def post(self) -> Response:
+                return Response()
+
+    with serve(app, mode=mode) as srv, connect(srv) as s:
+        s.sendall(b"PUT / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 1000000\r\n\r\n")
+        assert s.recv(65536).startswith(b"HTTP/1.1 405 ")
+
+
+@SYNC
+def test_a_route_that_changes_during_the_wait(serve, mode) -> None:
+    """The request keeps the route it was admitted with."""
+    app = Application(runtime_routes=True)
+
+    @app.post("/upload", body=COMPLETE)
+    def old(request: SyncRequest) -> Response:
+        return Response(text=f"old {len(request.read())}")
+
+    def new(request: SyncRequest) -> Response:
+        return Response(text=f"new {len(request.read())}")
+
+    route = app.router._table.resolve("POST", "/upload").route
+    assert route is not None
+    request = b"POST /upload HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 300000\r\n\r\n"
+    with serve(app, mode=mode) as srv:
+        with connect(srv) as s:
+            s.sendall(request)
+            time.sleep(0.1)
+            with app.update_routes() as update:
+                update.remove(route)
+                update.add_route("POST", "/upload", new, body=COMPLETE)
+            s.sendall(b"x" * 300_000)
+            assert rest(s).endswith(b"old 300000")
+        with connect(srv) as s:
+            s.sendall(request + b"x" * 300_000)
+            assert rest(s).endswith(b"new 300000")
 
 
 # ------------------------------------------------------------------ setup

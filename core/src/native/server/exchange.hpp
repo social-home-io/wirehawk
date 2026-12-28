@@ -207,7 +207,21 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // call `done`: nobody waits in a thread for it meanwhile. It is a reader like read_body(): it
   // commits the cap, its timeouts apply, and there can't be another one. If it fails, `done` gets
   // the error, what had arrived is dropped, and later reads fail with the same error.
+  //
+  // Until `done`, `body` and `body_complete` belong to the I/O thread: other threads ask
+  // collecting() first.
   void collect_body(DoneCb done);
+  bool collecting() const noexcept { return collect_.load(std::memory_order_acquire) == Collect::running; }
+  // Whether anything read (part of) the body. A collected body that nobody took is as good as one
+  // that came with the request.
+  bool body_touched() const noexcept {
+    return body_limit_committed() && collect_.load(std::memory_order_acquire) != Collect::whole;
+  }
+  // The body is handed out.
+  void body_taken() noexcept {
+    auto whole = Collect::whole;
+    collect_.compare_exchange_strong(whole, Collect::over, std::memory_order_acq_rel);
+  }
   // A nonblocking EOF probe from the application thread. Only publish an
   // empty stream: nonempty chunks may still be queued or in flight.
   bool empty_stream() const noexcept { return empty_stream_.load(std::memory_order_relaxed); }
@@ -457,6 +471,10 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   uint64_t received_ = 0;  // bytes appended to the queue, in total
   std::atomic<uint64_t> body_limit_{0};
   std::atomic<bool> limit_committed_{false};
+  // collect_body(): whole: `body` is all of the body, and nobody took it yet; over: it failed, a part
+  // was read before, or the body was taken.
+  enum class Collect : uint8_t { none, running, whole, over };
+  std::atomic<Collect> collect_{Collect::none};
   std::atomic<bool> empty_stream_{false};
   bool eof_ = false;
   bool pumping_ = false;

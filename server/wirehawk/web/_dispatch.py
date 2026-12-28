@@ -245,15 +245,16 @@ class _DispatchBase:
 
         A method that a view does not implement is a 405 before that, as one
         without a route. The cheap check comes first: a client that it
-        refuses costs no login attempt.
+        refuses costs no login attempt. Nor is a body received for it first.
         """
-        if not self.guards(route) and route.signed is None:
+        guards = self.guards(route)
+        if not guards and route.signed is None and route.body is not _COMPLETE:
             return None
         if _view_methods(route) is not None:
             cast("type[View]", route.handler)._handler_name(request)
         if route.signed is not None:
             route.signed.check(request)
-        return self.auth if self.guards(route) else None
+        return self.auth if guards else None
 
     def in_networks(self, request: Request, networks: CheckedNetworks) -> bool:
         """Whether the client is in one of ``networks``; warns if one passes that may be an unlisted proxy."""
@@ -444,11 +445,13 @@ class AsyncDispatcher(_DispatchBase):
             await auth._check_async(request, permissions, optional)
             auth = None
         ctx: contextvars.Context | None = None
+        sreq: SyncRequest | None = None
         waits = _waits_for_body(request, route)
         if route.is_async or route._static is not None or waits:
             if (login := auth) is not None:
                 ctx = contextvars.copy_context()
-                await self._in_thread(request, lambda sreq: login._check_sync(sreq, permissions, optional), ctx)
+                sreq = _sync_view(request)
+                await self._in_thread(request, lambda r: login._check_sync(r, permissions, optional), ctx, sreq)
                 auth = None
             if waits:  # only now: strangers don't fill the memory
                 await request._channel.collect()
@@ -460,7 +463,8 @@ class AsyncDispatcher(_DispatchBase):
                 return _route_response(await cast("AsyncRouteHandler", route.call)(request))
         sync_handler = cast("SyncRouteHandler", route.call)
         if auth is None:
-            return _route_response(await self._in_thread(request, sync_handler, ctx))  # it sees what the login set
+            # In the login's context and with its view: it sees what the login set, and reads on where that stopped.
+            return _route_response(await self._in_thread(request, sync_handler, ctx, sreq))
 
         def guarded(sreq: SyncRequest) -> StreamResponse | HTTPException | None:
             auth._check_sync(sreq, permissions, optional)
@@ -469,10 +473,18 @@ class AsyncDispatcher(_DispatchBase):
         return _route_response(await self._in_thread(request, guarded))
 
     async def _in_thread[R](
-        self, request: AsyncRequest, function: Callable[[SyncRequest], R], ctx: contextvars.Context | None = None
+        self,
+        request: AsyncRequest,
+        function: Callable[[SyncRequest], R],
+        ctx: contextvars.Context | None = None,
+        sreq: SyncRequest | None = None,
     ) -> R:
-        """Run blocking code for ``request`` in the executor (in ``ctx``, or a copy of this task's context)."""
-        sreq = _sync_view(request)
+        """Run blocking code for ``request`` in the executor.
+
+        In ``ctx``, or a copy of this task's context, and with ``sreq``, or a new blocking view.
+        """
+        if sreq is None:
+            sreq = _sync_view(request)
         # copy_context(): the code sees the request's context variables (JSON codec, user vars).
         if ctx is None:
             ctx = contextvars.copy_context()
@@ -756,8 +768,10 @@ class ThreadedDispatcher(_DispatchBase):
         else:
             request, _, start = admitted
         response: StreamResponse | None = None
-        token = request_json_codec.set(self.codec) if self.codec is not None else None
-        scope = enter_request(request) if self.request_context else None
+        token = scope = None
+        if admitted is None:  # otherwise this runs in the context of the first part, where both are set
+            token = request_json_codec.set(self.codec) if self.codec is not None else None
+            scope = enter_request(request) if self.request_context else None
         try:
             result: object
             # One table for the whole request: routes that change meanwhile (runtime_routes) don't split it.

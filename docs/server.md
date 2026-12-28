@@ -490,8 +490,9 @@ async def add_note(request: AsyncRequest) -> Response:
   its 413 or 408, and if the client leaves, nothing is sent. The handler doesn't run then;
   a middleware sees the error as if the handler had raised it.
 - All ways to read the body work as usual: `read()`, `json()`, `post()`, `content`,
-  `multipart()`. If a login's `verify` or a middleware reads the body itself, it waits for
-  the client as before: a `def` function in its thread.
+  `multipart()`, and a `ProxyResponse` passes it on. If a login's `verify` or a
+  middleware reads the body itself, it waits for the client as before: a `def` function
+  in its thread.
 - In `AUTO` mode, middlewares wait on the event loop and take no thread. In threaded mode
   they run around the handler in the same thread, so with `Application(middlewares=...)`
   that thread does wait for the body.
