@@ -149,6 +149,7 @@ VERIFIED = (Kind.AUTHENTICATION, Outcome.ALLOWED, Reason.VERIFIED)
                 "invalid_link",
                 "login_failed",
                 "login_succeeded",
+                "many_bans",
                 "network_limit",
                 "outside_networks",
                 "permitted",

@@ -55,6 +55,7 @@ class SecurityEventReason(StrEnum):
     INVALID_LINK = "invalid_link"
     LOGIN_FAILED = "login_failed"
     LOGIN_SUCCEEDED = "login_succeeded"
+    MANY_BANS = "many_bans"
     NETWORK_LIMIT = "network_limit"
     OUTSIDE_NETWORKS = "outside_networks"
     PERMITTED = "permitted"
@@ -85,6 +86,7 @@ class SecurityEvent:
     #: The pattern of the route as registered, such as ``/join/{token}``; ``None``: no route matched.
     route: str | None
     #: ``request.client_network``: the client's address, or its network for IPv6.
+    #: For ``MANY_BANS`` the larger network that is banned now.
     client: IPv4Network | IPv6Network
 
 
@@ -105,7 +107,12 @@ class SecurityEvents:
         self.errors = _ErrorRateLimit(ERROR_INTERVAL, source="on_security_event, event dropped")
 
     def emit(
-        self, request: Request, kind: SecurityEventKind, outcome: SecurityEventOutcome, reason: SecurityEventReason
+        self,
+        request: Request,
+        kind: SecurityEventKind,
+        outcome: SecurityEventOutcome,
+        reason: SecurityEventReason,
+        client: IPv4Network | IPv6Network | None = None,
     ) -> None:
         handled = sys.exception()
         try:
@@ -119,7 +126,7 @@ class SecurityEvents:
                 reason=reason,
                 method=method,
                 route=None if route is None else route._label,
-                client=request.client_network,
+                client=request.client_network if client is None else client,
             )
             result: Any = self.callback(event)  # Any: typed as None, but nobody checks that at runtime
             if inspect.isawaitable(result):
@@ -131,11 +138,17 @@ class SecurityEvents:
             self.errors.report(exc)
 
 
-def emit(request: Request, kind: SecurityEventKind, outcome: SecurityEventOutcome, reason: SecurityEventReason) -> None:
+def emit(
+    request: Request,
+    kind: SecurityEventKind,
+    outcome: SecurityEventOutcome,
+    reason: SecurityEventReason,
+    client: IPv4Network | IPv6Network | None = None,
+) -> None:
     """Report a decision that has taken effect. Not under a lock: the callback is the application's code."""
     events = request.app._security_events
     if events is not None:
-        events.emit(request, kind, outcome, reason)
+        events.emit(request, kind, outcome, reason, client)
 
 
 def _detach(exc: BaseException, handled: BaseException | None) -> None:

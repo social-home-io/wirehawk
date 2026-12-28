@@ -61,6 +61,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Unix domain sockets](unix-listeners) | None is opened; one you start is owner-only (`0o600`) | `start_unix_listener()`, `request.listener` |
 | [Adopted connections](adopted-listeners) and [streams](adopted-streams) | None is taken; the address you declare for one is believed | `start_adopted_listener()`, `adopt_connection(..., remote_address=...)`, `adopt_stream(..., remote_address=...)` |
 | [Login limits and bans](login-protection) | **Guesses are not limited** | `Application(login_protection=LoginProtection(...))` with [`identify`](limiting-guesses) or `request.login_attempt()` |
+| [Bans of larger networks](wider-bans) | A client with many IPv6 networks goes on from the next after a ban | `BanList(widen=True)` |
 | [Cancelling on disconnect](client-disconnects) | A handler runs to its end after its client left | `client_disconnect=ClientDisconnect.CANCEL`, once the handlers shield the steps they must finish |
 | [WebSockets passed on](client-websocket-limit) by a [`ProxyResponse`](proxying.md) | **Visitors can open any number to the upstream** that the server's connection limits allow | `Limits(max_websockets=...)` of the client that sends to the upstream |
 | [Logins by WebSocket message](websocket-login) | A stranger may send messages up to `websocket.max_message_size`, for as long as it likes | A deadline and a small `max_message_size` in the handler, `ws.set_max_message_size()` after the login |

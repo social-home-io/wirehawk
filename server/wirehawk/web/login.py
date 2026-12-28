@@ -160,6 +160,15 @@ class LoginAttempt:
                 SecurityEventOutcome.IMPOSED,
                 SecurityEventReason.TOO_MANY_FAILURES,
             )
+            wider = bans._widened_by(self._network) if bans is not None else None
+            if wider is not None:
+                emit(
+                    self._request,
+                    SecurityEventKind.BAN,
+                    SecurityEventOutcome.IMPOSED,
+                    SecurityEventReason.MANY_BANS,
+                    wider,
+                )
         return banned
 
     def succeeded(self) -> None:
