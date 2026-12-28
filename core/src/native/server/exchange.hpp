@@ -215,7 +215,8 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // Whether anything read (part of) the body. A collected body that nobody took is as good as one
   // that came with the request.
   bool body_touched() const noexcept {
-    return body_limit_committed() && collect_.load(std::memory_order_acquire) != Collect::whole;
+    const Collect c = collect_.load(std::memory_order_acquire);
+    return c == Collect::running || (body_limit_committed() && c != Collect::whole);
   }
   // The body is handed out.
   void body_taken() noexcept {
