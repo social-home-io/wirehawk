@@ -482,8 +482,8 @@ void init_client(nb::module_& m) {
         try {
           r = wait_or_cancel(slot, h);
         } catch (...) {  // a signal: nobody else ends a session that came just now, or comes yet
-          h->discard();
           if (auto late = slot->close(); late && late->r.ws) late->r.ws->abort();
+          h->discard();  // last: it may throw for lack of memory
           throw;
         }
         if (r.err && (!r.r.response || r.r.response->status == 101)) raise_error(r.err);
