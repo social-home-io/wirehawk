@@ -105,6 +105,19 @@ class _RunningListener:
     tls: TLSConfig | None = None
 
 
+@dataclass(slots=True, eq=False)
+class _LoopRun:
+    """What serves an application on an event loop (AUTO mode), from the start to the end of the stop."""
+
+    bridge: LoopBridge
+    #: That of ``bridge`` while the loop is open.
+    queue: _core.Bridge
+    native: _core.Server
+    executor: ThreadPoolExecutor
+    workers: _core.WorkerPool
+    dispatcher: AsyncDispatcher
+
+
 class Server:
     """The common base of :class:`AsyncServer` and :class:`SyncServer`: serves one application.
 
@@ -130,6 +143,7 @@ class Server:
         self.addresses: list[BoundAddress] = []
         self._native: _core.Server | None = None
         self._bridge: LoopBridge | None = None
+        self._loop_run: _LoopRun | None = None
         self._executor: ThreadPoolExecutor | None = None
         self._workers: _core.WorkerPool | None = None
         self._dispatcher: AsyncDispatcher | ThreadedDispatcher | None = None
@@ -144,6 +158,8 @@ class Server:
         self._stop_requested = False
         #: A start() is in progress (it awaits or blocks before the server runs).
         self._starting = False
+        #: The loop of an AUTO start() in progress: once that is closed, the start never goes on.
+        self._start_loop: asyncio.AbstractEventLoop | None = None
         #: A stop() (or the undo of a failed start) is in progress: its hooks run.
         self._stopping = False
         #: The thread running a SyncServer start()/stop() (it holds the lifecycle lock).
@@ -163,6 +179,8 @@ class Server:
         #: The event loops whose threads serve adopted streams, each with the native server it serves them for
         #: and what makes it one of that server's I/O threads. Under _listeners_lock.
         self._stream_loops: dict[asyncio.AbstractEventLoop, tuple[_core.Server, _core.StreamLoop]] = {}
+        #: Ends what a closed event loop left of the server (see _loop_closed(), which sets it under _listeners_lock).
+        self._ending: threading.Thread | None = None
         _servers.add(self)
 
     def _after_fork(self) -> None:
@@ -185,11 +203,14 @@ class Server:
             self._stop_event,
             self._listeners,
             self._stream_loops,
+            self._loop_run,
+            self._ending,
         )
         self._native = self._bridge = self._executor = self._workers = self._dispatcher = None
         self._loop_thread = self._stop_event = self._stop_loop = None
         self._stop_requested = self._starting = self._stopping = False
-        self._lifecycle_thread = self._lifecycle_task = None
+        self._start_loop = None
+        self._lifecycle_thread = self._lifecycle_task = self._loop_run = self._ending = None
         self._tls_lock = threading.Lock()
         self._tls_reload_pending = self._tls_reload_queued = False
         self._listeners, self._listeners_lock, self._stream_loops = {}, threading.Lock(), {}
@@ -450,14 +471,15 @@ class Server:
             if router._check == self._check_routes:
                 router._check = None
 
-    def _begin_start(self) -> None:
+    def _begin_start(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
         """Claim the start (one at a time, never twice); :meth:`_end_start` releases the claim."""
         if self._native is not None or self._starting:
             raise RuntimeError("server already started")
-        self._starting = True
+        self._stopping = False  # a stop() that a closed event loop cut short leaves it set
+        self._starting, self._start_loop = True, loop
 
     def _end_start(self) -> None:
-        self._starting = False
+        self._starting, self._start_loop = False, None
 
     def _listen(self, native: _core.Server) -> None:
         self.addresses.clear()
@@ -737,18 +759,18 @@ class Server:
     async def _start_on_loop(self) -> None:
         """Run startup hooks, bind the listeners and start accepting (AUTO mode, on the running loop)."""
         self._claim_routes()
+        loop = asyncio.get_running_loop()
         executor: ThreadPoolExecutor | None = None
         workers: _core.WorkerPool | None = None
         try:
             await self.app.startup()
-            loop = asyncio.get_running_loop()
             self._bridge = LoopBridge.for_loop(loop)
             threads = self.config.execution.resolved_handler_threads
             executor = self._executor = ThreadPoolExecutor(
                 threads, thread_name_prefix="wirehawk-handler", initializer=self._mark_handler_thread
             )
             workers = self._workers = _core.WorkerPool(threads)
-            self._dispatcher = AsyncDispatcher(self.app, self._bridge, executor, workers)
+            dispatcher = self._dispatcher = AsyncDispatcher(self.app, self._bridge, executor, workers)
             native = _core.Server(
                 self._engine(),
                 self._native_config(),
@@ -759,6 +781,8 @@ class Server:
             self._listen(native)
             native.start()
         except BaseException:
+            if loop.is_closed():  # in a startup hook, and this is collected; see _end_if_lost()
+                raise
             if executor is not None:
                 executor.shutdown(wait=False)
             if workers is not None:
@@ -768,51 +792,104 @@ class Server:
             try:
                 await _undo_startup(self.app.shutdown, self.app.cleanup)
             finally:
-                self._stopping = False
-                self._release_routes()
+                if not loop.is_closed():
+                    self._stopping = False
+                    self._release_routes()
             raise
         self._native = native
+        self._loop_run = _LoopRun(self._bridge, self._bridge.native, native, executor, workers, dispatcher)
+        self._bridge.users.add(self)
         for addr in self.addresses:
             log.info("listening on %s%s", addr.url, " (+HTTP/3)" if addr.http3 else "")
         self._run_pending_tls_reload()
 
     async def _stop_on_loop(self) -> None:
-        """Graceful stop of an AUTO server, on its loop (see :meth:`AsyncServer.stop`)."""
-        native, self._native = self._native, None
-        if native is None:  # pragma: no cover - both callers check first (no await in between, or a lock)
+        """Graceful stop of an AUTO server, on its loop (see :meth:`AsyncServer.stop`).
+
+        The loop may be closed before this is done. Then ``_loop_closed()`` ends the server, which
+        may run again when the rest of this is called, by the garbage collector and on any thread:
+        it does nothing any more.
+        """
+        run, self._native = self._loop_run, None
+        if run is None:  # pragma: no cover - both callers check first (no await in between, or a lock)
             return
         self._forget_listeners()
-        assert self._bridge is not None
-        loop = self._bridge.loop
+        bridge = run.bridge
+        loop = bridge.loop
         grace = self.config.timeouts.shutdown_grace
         deadline = loop.time() + grace
         fut = loop.create_future()
-        if isinstance(self._dispatcher, AsyncDispatcher):
-            self._dispatcher.stopping()
-        native.stop(grace, self._bridge.native, fut)  # closes the listeners now
+        run.dispatcher.stopping()
+        run.native.stop(grace, bridge.native, fut)  # closes the listeners now
         try:
             try:
                 await self.app.shutdown()
             finally:
-                await fut  # connections done, or force-closed after the grace period
-                if isinstance(self._dispatcher, AsyncDispatcher):
-                    await self._dispatcher.drain(max(0.0, deadline - loop.time()))
-                    await self._dispatcher.cancel_all(_CANCEL_WAIT)
-                if self._executor is not None:
-                    self._executor.shutdown(wait=False, cancel_futures=True)
-                if self._workers is not None:
+                if not bridge.closed:
+                    await fut  # connections done, or force-closed after the grace period
+                    await run.dispatcher.drain(max(0.0, deadline - loop.time()))
+                    await run.dispatcher.cancel_all(_CANCEL_WAIT)
+                    run.executor.shutdown(wait=False, cancel_futures=True)
                     # Let queued/in-flight sync handlers finish (they hold exchanges).
-                    await asyncio.to_thread(self._workers.stop)
-                if self._dispatcher is not None:
-                    self._dispatcher.close()
+                    await asyncio.to_thread(run.workers.stop)
+                    run.dispatcher.close()
         finally:
+            if not bridge.closed:
+                self._stop_requested = False
+                self._retire_stream_loops()
+                try:
+                    await self.app.cleanup()
+                finally:
+                    if not bridge.closed:
+                        bridge.users.discard(self)
+                        self._loop_run = None
+                        self._release_routes()
+                        self._wake()  # a serve_forever() waiting for a stop request: the server is stopped
+
+    def _lost(self) -> bool:
+        """Was the event loop that this server runs on closed without (or during) a ``stop()``?"""
+        run = self._loop_run
+        return run is not None and run.bridge.closed
+
+    def _loop_closed(self, bridge: LoopBridge) -> None:
+        """End a server whose event loop was closed: nothing can serve its requests or run its hooks.
+
+        On any thread, maybe that of another event loop. So it only begins here;
+        ``_ending`` waits for the connections and for ``def`` handlers that still run.
+        """
+        with self._listeners_lock:
+            run = self._loop_run
+            if run is None or run.bridge is not bridge:  # another thread was first
+                return
+            # Before anything is taken apart: there may be no more threads.
+            ending = threading.Thread(target=self._end_lost, args=(run,), name="wirehawk-server-end", daemon=True)
+            ending.start()
+            self._ending = ending
+            bridge.users.discard(self)
+            self._loop_run = self._native = self._bridge = None
+            self._executor = self._workers = self._dispatcher = None
+            self._listeners.clear()
             self._stop_requested = False
-            self._retire_stream_loops()
-            try:
-                await self.app.cleanup()
-            finally:
-                self._release_routes()
-                self._wake()  # a serve_forever() waiting for a stop request: the server is stopped
+            if self._stop_loop is not None and self._stop_loop.is_closed():
+                self._stop_event = self._stop_loop = None
+            self._release_routes()
+        log.warning(
+            "the event loop of the server on %s was closed without `await server.stop()`: the server ends, and its "
+            "shutdown and cleanup hooks don't run",
+            ", ".join(str(addr.url) for addr in self.addresses) or "no address",
+        )
+
+    def _end_lost(self, run: _LoopRun) -> None:
+        with contextlib.suppress(ConnectionClosedError):  # the process exits: that has stopped the native server
+            run.native.stop_sync(0)
+        run.executor.shutdown(wait=False, cancel_futures=True)
+        run.workers.stop()
+        run.dispatcher.abandon()
+        run.dispatcher.close()
+        self._retire_stream_loops()
+        # What ended with the connections (a WebSocket's receive()) went to the closed queue. It holds
+        # the handlers, which hold the queue: Python's garbage collector can't see that.
+        run.queue.close()
 
     # ------------------------------------------------------------ THREADED mode (blocking)
     def _start_threaded(self, timeout: float | None = None) -> None:
@@ -944,27 +1021,71 @@ class AsyncServer(Server):
     @contextlib.asynccontextmanager
     async def _lifecycle(self) -> AsyncIterator[None]:
         loop = asyncio.get_running_loop()
-        if self._lock is None or self._lock_loop is not loop:
-            self._lock, self._lock_loop = asyncio.Lock(), loop
-        async with self._lock:
-            self._lifecycle_task = asyncio.current_task()
+        lock = self._lock
+        if lock is None or self._lock_loop is not loop:
+            lock = asyncio.Lock()
+            self._lock, self._lock_loop = lock, loop
+        async with lock:
+            task = self._lifecycle_task = asyncio.current_task()
             try:
                 yield
             finally:
-                self._lifecycle_task = None
+                if self._lifecycle_task is task:  # not one that a closed loop left, after a new start()
+                    self._lifecycle_task = None
+
+    def _loop_closed(self, bridge: LoopBridge) -> None:
+        super()._loop_closed(bridge)
+        if self._lock_loop is not None and self._lock_loop.is_closed():  # the closed loop is not kept
+            self._lock = self._lock_loop = self._lifecycle_task = None
+
+    async def _end_if_lost(self) -> None:
+        """If the server's event loop was closed, wait until the server has ended.
+
+        The same for a ``start()`` that never got further than the hooks: it gives up its claims.
+        """
+        with self._listeners_lock:
+            left = self._start_loop is not None and self._start_loop.is_closed()
+            if left:
+                self._end_start()
+                self._release_routes()
+        if left:
+            log.warning(
+                "an event loop was closed before `await server.start()` was done: that start is given up, and the "
+                "shutdown and cleanup hooks for it don't run"
+            )
+        run = self._loop_run
+        if run is not None and self._lost():
+            self._loop_closed(run.bridge)
+        with self._listeners_lock:  # another thread may be at it: then it is done
+            ending = self._ending
+        if ending is not None:
+            await asyncio.to_thread(ending.join)
+            if self._ending is ending:
+                self._ending = None
 
     async def start(self) -> None:
         """Run startup hooks, bind the listeners and start accepting."""
         self._guard("start")
         async with self._lifecycle():
-            self._begin_start()
+            await self._end_if_lost()
+            if self.mode is ExecutionMode.THREADED:
+                self._begin_start()
+
+                def start() -> None:
+                    try:
+                        self._start_threaded()
+                    finally:  # here: the loop may be closed meanwhile
+                        self._end_start()
+
+                await _in_thread(start, undo=self._stop_threaded)
+                return
+            loop = asyncio.get_running_loop()
+            self._begin_start(loop)
             try:
-                if self.mode is ExecutionMode.THREADED:
-                    await _in_thread(self._start_threaded, undo=self._stop_threaded)
-                else:
-                    await self._start_on_loop()
+                await self._start_on_loop()
             finally:
-                self._end_start()
+                if not loop.is_closed():  # else that is left to the next start() or stop(), with the routes
+                    self._end_start()
 
     async def stop(self) -> None:
         """Shut down gracefully.
@@ -982,20 +1103,27 @@ class AsyncServer(Server):
         The native server is always stopped and the cleanup hooks always run,
         even if a shutdown hook raises. Does nothing if the server is not
         running. A concurrent second call waits until the server is stopped.
+
+        Call it on the event loop that the server runs on, before that is
+        closed. Otherwise the server just ends, without grace period and
+        hooks, once another loop uses wirehawk or this is called there.
         """
         if self._guard("stop"):
             return
         async with self._lifecycle():
+            await self._end_if_lost()
             if self._native is None:
                 return
             self._stopping = True
+            loop = asyncio.get_running_loop()
             try:
                 if self.mode is ExecutionMode.THREADED:
                     await _in_thread(self._stop_threaded)
                 else:
                     await self._stop_on_loop()
             finally:
-                self._stopping = False
+                if not loop.is_closed():  # else a new run may be at it
+                    self._stopping = False
 
     async def start_unix_listener(self, config: UnixListenConfig) -> Listener:
         """Listen on a Unix domain socket as well, on the running server.
@@ -1197,19 +1325,23 @@ class AsyncServer(Server):
 
     async def serve_forever(self) -> None:
         """Start (if needed) and serve until :meth:`request_stop`, :meth:`stop` or cancellation, then stop."""
-        if self._native is None:
+        with self._listeners_lock:  # another thread may be ending a server whose loop was closed
+            runs = self._native is not None and not self._lost()
+        if not runs:
             await self.start()
+        loop = asyncio.get_running_loop()
         event = asyncio.Event()
-        self._stop_loop = asyncio.get_running_loop()
+        self._stop_loop = loop
         self._stop_event = event
         if self._stop_requested:  # requested before the event existed
             event.set()
         try:
             await event.wait()
         finally:
-            self._stop_event = None
-            self._stop_loop = None
-            await self.stop()
+            if not loop.is_closed():  # else the server has ended, and may run again in another loop
+                self._stop_event = None
+                self._stop_loop = None
+                await self.stop()
 
     async def run(self) -> None:
         """Serve until SIGINT/SIGTERM (or :meth:`request_stop`): :meth:`serve_forever` with signal handlers.
@@ -1808,6 +1940,8 @@ class _LoopSignalHandlers:
     def __exit__(self, *exc: object) -> None:
         loop = self._loop
         assert loop is not None
+        if loop.is_closed():  # which removed its handlers; those that are installed now are not ours
+            return
         for sig, previous, handle in reversed(self._installed):
             if handle is not None:
                 loop.add_signal_handler(sig, _loop_callback(handle))  # replaces ours

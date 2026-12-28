@@ -702,6 +702,16 @@ class AsyncDispatcher(_DispatchBase):
         """The server begins to stop: from now on only the shutdown cancels handlers, once."""
         self.cancellable.stopping = True
 
+    def abandon(self) -> None:
+        """The event loop was closed with handlers waiting on it: they never go on.
+
+        Those that can be cancelled hold this dispatcher, and it holds them through
+        the native hook, which Python's garbage collector can't see through.
+        """
+        self.cancellable.stopping = True
+        self.cancellable.tasks.clear()
+        self.cancellable.ended.clear()
+
     async def drain(self, timeout: float) -> None:
         """Wait up to ``timeout`` seconds for the running handler tasks."""
         if self.tasks and timeout > 0:

@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import threading
 import weakref
 from collections.abc import Callable
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Protocol
 
 from .. import _core
 from .engine import abandon_after_fork, on_fork_child
 
 __all__ = ["LoopBridge", "wait_kept"]
+
+log = logging.getLogger("wirehawk")
 
 _LoopRef = Callable[[], asyncio.AbstractEventLoop | None]
 
@@ -75,6 +78,14 @@ def _release_native(native: _core.Bridge) -> None:
         native.close()
 
 
+class LoopUser(Protocol):
+    """What runs on an event loop until it is told to stop (a server)."""
+
+    def _loop_closed(self, bridge: LoopBridge) -> None:
+        """The loop was closed without that. Called once the bridge is closed, on any thread, maybe that of
+        another loop: must not block."""
+
+
 class LoopBridge:
     """One native completion queue attached to one event loop.
 
@@ -95,7 +106,7 @@ class LoopBridge:
     _fallback: ClassVar[dict[int, LoopBridge]] = {}
     _lock: ClassVar[threading.Lock] = threading.Lock()
 
-    __slots__ = ("__weakref__", "_closed", "_finalizer", "_loop_ref", "_reader", "_shared", "native")
+    __slots__ = ("__weakref__", "_closed", "_finalizer", "_loop_ref", "_reader", "_shared", "native", "users")
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         loop_ref: _LoopRef
@@ -108,6 +119,8 @@ class LoopBridge:
         # The native reference that every operation of this loop shares. Without it each call
         # would own one and give it back on an I/O thread, which has to take the GIL for that.
         self._shared = self.native.share()
+        #: Those to tell if the loop is found closed.
+        self.users: weakref.WeakSet[LoopUser] = weakref.WeakSet()
         self._closed = False
         self._reader = False
         self._finalizer: weakref.finalize[[_core.Bridge], asyncio.AbstractEventLoop] | None = None
@@ -211,9 +224,10 @@ class LoopBridge:
             self._finalizer.detach()
             self._finalizer = None
         loop = self._loop_ref()
+        lost = loop is None or loop.is_closed()
         native = self.native
         try:
-            if loop is not None and not loop.is_closed():
+            if loop is not None and not lost:
                 if self._reader:
                     with contextlib.suppress(RuntimeError, ValueError):
                         loop.remove_reader(native.fd)
@@ -231,6 +245,12 @@ class LoopBridge:
                     key = id(loop)
                     if self._fallback.get(key) is self:
                         del self._fallback[key]
+        if lost:
+            for user in tuple(self.users):
+                try:
+                    user._loop_closed(self)
+                except Exception:  # the caller only wants a bridge for its own loop
+                    log.exception("cannot end %r, whose event loop was closed", user)
 
 
 def _reset_bridges_after_fork() -> None:

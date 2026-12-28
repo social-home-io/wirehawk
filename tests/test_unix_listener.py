@@ -1052,7 +1052,7 @@ def test_dropped_server_removes_the_socket(sock_dir: Path) -> None:
     server.start_unix_listener(UnixListenConfig(path=path))
     assert path.exists()
     native = server._native
-    server._native = None  # as if the server object were abandoned
+    server._native = server._loop_run = None  # as if the server object were abandoned
     server._dispatcher = None
     del native
     gc.collect()

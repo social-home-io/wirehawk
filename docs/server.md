@@ -1569,6 +1569,20 @@ port can stay open until the process ends. Stop the server before interpreter
 exit. The exit hook stops the I/O threads without a grace period and pending
 callbacks and futures may never complete.
 
+In `AUTO` mode an `AsyncServer` needs the event loop that started it, so await
+`stop()` there, before the loop is closed. If you forget it (`asyncio.run()`
+returns while the server still runs), nothing can answer requests or run the
+hooks any more. The server then ends as soon as an event loop uses wirehawk for
+the first time, or when you call `start()`, `stop()`, `serve_forever()`
+or `run()` in another loop. It closes its port and its connections without a
+grace period and logs a warning. `on_shutdown` and `on_cleanup` hooks that have
+not run by then don't run. Until the server ends, its port accepts connections
+that nobody answers. You can start it again in the new loop; `start()` waits for
+plain `def` handlers that still run. If the loop was closed while `start()` was
+in a hook, the next `start()` or `stop()` of the server gives that start up,
+also with a warning. A server in `THREADED` mode and a `SyncServer` have threads
+of their own, so neither is affected.
+
 Size connection and body limits for the available memory. After an allocation
 failure, an HTTP/3 listener may stop receiving packets until the server
 restarts. See [the limits of the native engine](native-engine-limits).

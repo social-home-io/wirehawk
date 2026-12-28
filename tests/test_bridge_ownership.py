@@ -133,7 +133,8 @@ async def test_a_server_holds_the_reference_its_operations_share() -> None:
     server = AsyncServer(ws_app(waiting), ServerConfig(listen=[ListenConfig(host="127.0.0.1", port=0)]))
     await server.start()
     try:
-        assert refs(native) == before  # the server shares it, too
+        serving = before + 1  # the server keeps the Python object, too, and shares the native reference
+        assert refs(native) == serving
         address = server.addresses[0]
         async with AsyncClient(config=CFG) as client:
             socks = [await client.websocket(f"ws://127.0.0.1:{address.port}/ws", config=WS) for _ in range(8)]
@@ -144,7 +145,7 @@ async def test_a_server_holds_the_reference_its_operations_share() -> None:
             channels = [x for x in gc.get_referrers(native) if isinstance(x, AsyncChannel)]
             assert len(channels) == 8
             del channels
-            held = before + 8
+            held = serving + 8
             pending = [asyncio.create_task(sock.receive_text()) for sock in socks]
             await asyncio.sleep(0.05)
             assert refs(native) == held
@@ -161,7 +162,7 @@ async def test_a_server_holds_the_reference_its_operations_share() -> None:
                 await sock.close()
             assert (await client.get(f"http://127.0.0.1:{address.port}/")).text == "ok"
             waiting.clear()
-            assert await settles(native, before)  # the handlers ended
+            assert await settles(native, serving)  # the handlers ended
     finally:
         await server.stop()
     del server, waiting, socks, pending
@@ -307,18 +308,16 @@ def test_requests_of_a_closed_loop_are_not_served_by_the_next(form: str) -> None
         loop.run_until_complete(server.start())
         address = ("127.0.0.1", server.addresses[0].port)
         wakeup = os.dup(LoopBridge.for_loop(loop).native.fd)  # this one stays open
-        with socket.create_connection(address, 5) as before, socket.create_connection(address, 5) as after:
-            before.sendall(b"GET /before HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n")
+        with socket.create_connection(address, 5) as peer:
+            peer.sendall(b"GET /a HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n")
             print("queued", len(select.select([wakeup], [], [], 5)[0]))
             loop.close()
             asyncio.run(uses_a_bridge())
-            print("before", before.recv(100))  # nobody will answer
-            after.sendall(b"GET /after HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n")
-            print("after", after.recv(100), flush=True)
+            print("answer", peer.recv(100), flush=True)
         """.replace("HANDLER", form)
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines() == ["queued 1", "before b''", "after b''"], result.stderr
+    assert result.stdout.splitlines() == ["queued 1", "answer b''"], result.stderr
 
 
 def test_a_result_for_a_closed_loop_does_not_keep_it() -> None:

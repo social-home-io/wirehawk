@@ -598,6 +598,9 @@ async def test_loop_that_hides_its_handler_keeps_it(monkeypatch, caplog):
 
         def remove_signal_handler(self, sig: int) -> None: ...
 
+        def is_closed(self) -> bool:
+            return False
+
     server = AsyncServer(make_app(), ServerConfig(listen=(listen(None),)))
     loop = Loop()
     previous = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
