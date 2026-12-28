@@ -520,7 +520,7 @@ void init_client(nb::module_& m) {
         // Waits until every connection was told to close (bounded wait).
         auto slot = std::make_shared<wh::SyncSlot<bool>>();
         pool->close([slot] { slot->set(true); });
-        nb::gil_scoped_release r;
+        GilRelease r;
         slot->wait_for(std::chrono::seconds(5));
       })
       .def_prop_ro("connection_count", &wh::Pool::connection_count)

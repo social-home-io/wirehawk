@@ -145,7 +145,7 @@ class StreamLoop : public std::enable_shared_from_this<StreamLoop> {
     if (std::this_thread::get_id() == thread_) {
       entered = io->enter();
     } else {
-      nb::gil_scoped_release release;
+      GilRelease release;
       entered = io->enter_wait();
     }
     if (entered) {
@@ -158,7 +158,7 @@ class StreamLoop : public std::enable_shared_from_this<StreamLoop> {
       retired_ = true;
       if (io->stopped()) forget();
     }
-    nb::gil_scoped_release release;  // the engine may end with `engine`, which waits for its threads
+    GilRelease release;  // the engine may end with `engine`, which waits for its threads
     engine.reset();
   }
 
@@ -251,7 +251,7 @@ class StreamLoop : public std::enable_shared_from_this<StreamLoop> {
     if (timer_handle_ && std::this_thread::get_id() == thread_) LoopPeer::call(cancel_of(timer_handle_), nullptr);
     timer_handle_ = call_soon_ = call_later_ = call_threadsafe_ = run_ = timer_ = nullptr;
     io_ = nullptr;
-    nb::gil_scoped_release release;
+    GilRelease release;
     engine_.reset();
   }
 
@@ -473,7 +473,7 @@ void wait_for(std::condition_variable& cv, std::unique_lock<std::mutex>& lk, Pre
   while (!pred()) {
     lk.unlock();
     {
-      nb::gil_scoped_release release;
+      GilRelease release;
       lk.lock();
       cv.wait_for(lk, std::chrono::milliseconds(200), pred);
       lk.unlock();
@@ -495,7 +495,7 @@ struct BlockingStream {
   // end here, and what is refused is destroyed here.
   template <class F>
   void submit(F&& task) {
-    nb::gil_scoped_release release;
+    GilRelease release;
     if (auto alive = engine.lock()) t->io().try_submit(std::forward<F>(task));
   }
 
@@ -601,7 +601,7 @@ nb::object adopt_blocking_stream(wh::Server& server, uint32_t listener, const as
   std::shared_ptr<wh::MemoryTransport> t;
   wh::Adopted result;
   {
-    nb::gil_scoped_release release;
+    GilRelease release;
     result = server.adopt_memory(listener, wh::tcp::endpoint(peer, 0), std::make_unique<BlockingPeer>(pipe), nullptr, t);
   }
   if (!wh::took_descriptor(result)) return nb::bool_(false);  // no listener for it

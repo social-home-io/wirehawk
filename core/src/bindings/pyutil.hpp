@@ -9,6 +9,8 @@
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
+#include <unistd.h>
+
 #include <chrono>
 #include <memory>
 #include <string>
@@ -28,6 +30,31 @@ namespace nb = nanobind;
 namespace whpy {
 
 class WorkerPool;
+
+// Releases the GIL for a scope that blocks. Use this, never nb::gil_scoped_release: CPython 3.12 and 3.13
+// pthread_exit() a thread that takes the GIL back once the interpreter shuts down (base/unwind.hpp). That
+// would unwind through a destructor, which aborts the process. Such a thread stops here instead, as 3.14
+// does it by itself: the process is about to exit, and nothing waits for a daemon thread.
+class GilRelease {
+ public:
+  GilRelease() noexcept : state_(PyEval_SaveThread()) {}
+  ~GilRelease() {
+#if defined(__GLIBC__)
+    try {
+      PyEval_RestoreThread(state_);
+    } catch (abi::__forced_unwind&) {
+      for (;;) ::pause();  // never leaves the handler: that would abort, too
+    }
+#else
+    PyEval_RestoreThread(state_);
+#endif
+  }
+  GilRelease(const GilRelease&) = delete;
+  GilRelease& operator=(const GilRelease&) = delete;
+
+ private:
+  PyThreadState* const state_;
+};
 
 // ---- interpreter state, safe to query from any thread
 inline bool py_finalizing() noexcept {
@@ -221,7 +248,7 @@ T wait_slot(const std::shared_ptr<wh::SyncSlot<T>>& slot) {
   for (;;) {
     bool ready;
     {
-      nb::gil_scoped_release r;
+      GilRelease r;
       ready = slot->wait_for(std::chrono::milliseconds(200));
     }
     if (ready) return slot->take();

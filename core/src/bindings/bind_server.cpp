@@ -149,7 +149,7 @@ class PyServer {
     srv_ = std::make_unique<wh::Server>(std::move(engine), std::move(cfg), std::move(native));
   }
   ~PyServer() {
-    nb::gil_scoped_release r;
+    GilRelease r;
     if (pool_) pool_->stop();
   }
 
@@ -171,7 +171,7 @@ class PyServer {
     std::vector<std::string> skipped;
     wh::Error e;
     {
-      nb::gil_scoped_release r;
+      GilRelease r;
       e = srv_->listen(spec, bound, &skipped);
     }
     if (e) raise_error(e);
@@ -185,7 +185,7 @@ class PyServer {
     for (auto& [tcp, quic] : tls) contexts.push_back({tcp, quic});
     wh::Error e;
     {
-      nb::gil_scoped_release r;
+      GilRelease r;
       e = srv_->set_tls(contexts, adopted);
       contexts.clear();
       adopted.clear();
@@ -203,7 +203,7 @@ class PyServer {
     srv_->stop(grace, [slot] { slot->set(true); });
     wait_slot(slot);
     if (pool_) {
-      nb::gil_scoped_release r;
+      GilRelease r;
       pool_->stop();
     }
   }
@@ -224,7 +224,7 @@ class PyServer {
     uint32_t id = 0;
     wh::Error e;
     {
-      nb::gil_scoped_release r;
+      GilRelease r;
       e = srv_->listen_unix(spec, id);
     }
     if (e) raise_error(e);
@@ -245,7 +245,7 @@ class PyServer {
     uint32_t id = 0;
     wh::Error e;
     {
-      nb::gil_scoped_release r;
+      GilRelease r;
       e = srv_->open_adopted(spec, id);
       spec = {};
     }
@@ -267,7 +267,7 @@ class PyServer {
     if (fd < 0) throw nb::value_error("the socket is closed");
     wh::Adopted result;
     {
-      nb::gil_scoped_release r;
+      GilRelease r;
       result = srv_->adopt(id, fd, wh::tcp::endpoint(peer, 0));
     }
     if (!wh::took_descriptor(result)) return false;
@@ -528,7 +528,7 @@ void init_server(nb::module_& m) {
       .def_prop_ro("is_open", [](const FoundFile& f) { return static_cast<bool>(f.file); })
       .def("close", [](FoundFile& f) {
         wh::Fd file(std::move(f.file));
-        nb::gil_scoped_release release;  // it may block
+        GilRelease release;  // it may block
         file = wh::Fd();
       }, "Close the file if it is still open.")
       .def("range", [](FoundFile& f, int64_t offset, int64_t length, size_t chunk) {
@@ -539,7 +539,7 @@ void init_server(nb::module_& m) {
   m.def("find_file", [](nb::bytes root, nb::bytes path, std::optional<nb::bytes> index, int64_t max_read) {
     FileQuery q(root, path, index, max_read);
     {
-      nb::gil_scoped_release release;
+      GilRelease release;
       q.run();
     }
     return q.result();
@@ -595,7 +595,7 @@ void init_server(nb::module_& m) {
       }, nb::arg("fn"), nb::arg("args"),
          nb::sig("def submit(self, fn: collections.abc.Callable[..., object], /, *args: object) -> None"))
       .def("stop", [](WorkerPool& p) {
-        nb::gil_scoped_release r;
+        GilRelease r;
         p.stop();
       });
 

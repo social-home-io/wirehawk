@@ -180,7 +180,7 @@ void quiesce_native() {
   for (auto& p : pools) p->cancel();
   std::vector<bool> joined(pools.size(), true);
   {
-    nb::gil_scoped_release r;
+    GilRelease r;
     auto deadline = std::chrono::steady_clock::now() + kPoolGrace;
     for (size_t i = 0; i < pools.size(); ++i) {
       auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
