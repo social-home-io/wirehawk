@@ -1569,12 +1569,18 @@ port can stay open until the process ends. Stop the server before interpreter
 exit. The exit hook stops the I/O threads without a grace period and pending
 callbacks and futures may never complete.
 
-In `AUTO` mode an `AsyncServer` needs the event loop that started it, so await `stop()` there, before the loop is
-closed. If you forget it (`asyncio.run()` returns while the server still runs), nothing can answer requests or run the
-hooks any more. The server then ends as soon as another event loop uses wirehawk, or when you call `start()`,
-`stop()`, `serve_forever()` or `run()` in another loop: it closes its port and its connections without a grace period, doesn't run the `on_shutdown` and
-`on_cleanup` hooks (or those that a `stop()` cut short had left), and logs a warning. Until then its port accepts connections that nobody answers. You can start it
-again in the new loop. A server in `THREADED` mode and a `SyncServer` have threads of their own, so neither is affected.
+In `AUTO` mode an `AsyncServer` needs the event loop that started it, so await
+`stop()` there, before the loop is closed. If you forget it (`asyncio.run()`
+returns while the server still runs), nothing can answer requests or run the
+hooks any more. The server then ends as soon as an event loop uses wirehawk for
+the first time, or when you call `start()`, `stop()`, `serve_forever()`
+or `run()` in another loop. It closes its port and its connections without a
+grace period and logs a warning. `on_shutdown` and `on_cleanup` hooks that have
+not run by then don't run. Until the server ends, its port accepts connections
+that nobody answers. A `start()` that the closed loop left in a startup hook is
+given up in the same way. You can start the server again in the new loop; `start()` waits for
+plain `def` handlers that still run. A server in `THREADED` mode and a
+`SyncServer` have threads of their own, so neither is affected.
 
 Size connection and body limits for the available memory. After an allocation
 failure, an HTTP/3 listener may stop receiving packets until the server

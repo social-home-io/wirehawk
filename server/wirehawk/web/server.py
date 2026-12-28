@@ -118,6 +118,14 @@ class _LoopRun:
     dispatcher: AsyncDispatcher
 
 
+@dataclass(slots=True, eq=False)
+class _Start:
+    """The claim of a ``start()`` in progress."""
+
+    #: The event loop that it runs on. None: it runs on a thread, which finishes it in any case.
+    loop: asyncio.AbstractEventLoop | None
+
+
 class Server:
     """The common base of :class:`AsyncServer` and :class:`SyncServer`: serves one application.
 
@@ -157,7 +165,7 @@ class Server:
         # its stop event (e.g. SIGTERM while startup hooks run).
         self._stop_requested = False
         #: A start() is in progress (it awaits or blocks before the server runs).
-        self._starting = False
+        self._starting: _Start | None = None
         #: A stop() (or the undo of a failed start) is in progress: its hooks run.
         self._stopping = False
         #: The thread running a SyncServer start()/stop() (it holds the lifecycle lock).
@@ -177,7 +185,7 @@ class Server:
         #: The event loops whose threads serve adopted streams, each with the native server it serves them for
         #: and what makes it one of that server's I/O threads. Under _listeners_lock.
         self._stream_loops: dict[asyncio.AbstractEventLoop, tuple[_core.Server, _core.StreamLoop]] = {}
-        #: Ends what a closed event loop left of the server (see _loop_closed()). Under _listeners_lock.
+        #: Ends what a closed event loop left of the server (see _loop_closed(), which sets it under _listeners_lock).
         self._ending: threading.Thread | None = None
         _servers.add(self)
 
@@ -206,7 +214,8 @@ class Server:
         )
         self._native = self._bridge = self._executor = self._workers = self._dispatcher = None
         self._loop_thread = self._stop_event = self._stop_loop = None
-        self._stop_requested = self._starting = self._stopping = False
+        self._stop_requested = self._stopping = False
+        self._starting = None
         self._lifecycle_thread = self._lifecycle_task = self._loop_run = self._ending = None
         self._tls_lock = threading.Lock()
         self._tls_reload_pending = self._tls_reload_queued = False
@@ -468,14 +477,17 @@ class Server:
             if router._check == self._check_routes:
                 router._check = None
 
-    def _begin_start(self) -> None:
+    def _begin_start(self, loop: asyncio.AbstractEventLoop | None = None) -> _Start:
         """Claim the start (one at a time, never twice); :meth:`_end_start` releases the claim."""
-        if self._native is not None or self._starting:
+        if self._native is not None or self._starting is not None:
             raise RuntimeError("server already started")
-        self._starting = True
+        self._stopping = False  # a stop() that a closed event loop cut short leaves it set
+        claim = self._starting = _Start(loop)
+        return claim
 
-    def _end_start(self) -> None:
-        self._starting = False
+    def _end_start(self, claim: _Start) -> None:
+        if self._starting is claim:  # not that of a new start(), after a closed event loop left this one
+            self._starting = None
 
     def _listen(self, native: _core.Server) -> None:
         self.addresses.clear()
@@ -755,11 +767,11 @@ class Server:
     async def _start_on_loop(self) -> None:
         """Run startup hooks, bind the listeners and start accepting (AUTO mode, on the running loop)."""
         self._claim_routes()
+        loop = asyncio.get_running_loop()
         executor: ThreadPoolExecutor | None = None
         workers: _core.WorkerPool | None = None
         try:
             await self.app.startup()
-            loop = asyncio.get_running_loop()
             self._bridge = LoopBridge.for_loop(loop)
             threads = self.config.execution.resolved_handler_threads
             executor = self._executor = ThreadPoolExecutor(
@@ -777,6 +789,8 @@ class Server:
             self._listen(native)
             native.start()
         except BaseException:
+            if loop.is_closed():  # in a startup hook, and this is collected; see _end_if_lost()
+                raise
             if executor is not None:
                 executor.shutdown(wait=False)
             if workers is not None:
@@ -786,8 +800,9 @@ class Server:
             try:
                 await _undo_startup(self.app.shutdown, self.app.cleanup)
             finally:
-                self._stopping = False
-                self._release_routes()
+                if not loop.is_closed():
+                    self._stopping = False
+                    self._release_routes()
             raise
         self._native = native
         self._loop_run = _LoopRun(self._bridge, self._bridge.native, native, executor, workers, dispatcher)
@@ -862,7 +877,7 @@ class Server:
             self._loop_run = self._native = self._bridge = None
             self._executor = self._workers = self._dispatcher = None
             self._listeners.clear()
-            self._stop_requested = self._stopping = False
+            self._stop_requested = False
             if self._stop_loop is not None and self._stop_loop.is_closed():
                 self._stop_event = self._stop_loop = None
             self._release_routes()
@@ -1032,9 +1047,23 @@ class AsyncServer(Server):
             self._lock = self._lock_loop = self._lifecycle_task = None
 
     async def _end_if_lost(self) -> None:
-        """If the server's event loop was closed, wait until the server has ended."""
+        """If the server's event loop was closed, wait until the server has ended.
+
+        The same for a ``start()`` that never got further than the hooks: it gives up its claims.
+        """
+        with self._listeners_lock:
+            claim = self._starting
+            left = claim is not None and claim.loop is not None and claim.loop.is_closed()
+            if left:
+                self._starting = None
+                self._release_routes()
+        if left:
+            log.warning(
+                "an event loop was closed before `await server.start()` was done: that start is given up, and the "
+                "shutdown and cleanup hooks for it don't run"
+            )
         run = self._loop_run
-        if run is not None and run.bridge.closed:
+        if run is not None and self._lost():
             self._loop_closed(run.bridge)
         with self._listeners_lock:  # another thread may be at it: then it is done
             ending = self._ending
@@ -1048,14 +1077,22 @@ class AsyncServer(Server):
         self._guard("start")
         async with self._lifecycle():
             await self._end_if_lost()
-            self._begin_start()
+            if self.mode is ExecutionMode.THREADED:
+                claim = self._begin_start()
+
+                def start() -> None:
+                    try:
+                        self._start_threaded()
+                    finally:  # here: the loop may be closed meanwhile
+                        self._end_start(claim)
+
+                await _in_thread(start, undo=self._stop_threaded)
+                return
+            claim = self._begin_start(asyncio.get_running_loop())
             try:
-                if self.mode is ExecutionMode.THREADED:
-                    await _in_thread(self._start_threaded, undo=self._stop_threaded)
-                else:
-                    await self._start_on_loop()
+                await self._start_on_loop()
             finally:
-                self._end_start()
+                self._end_start(claim)
 
     async def stop(self) -> None:
         """Shut down gracefully.
@@ -1403,7 +1440,7 @@ class SyncServer(Server):
         """Run startup hooks, bind the listeners and start accepting (returns once it accepts)."""
         self._guard("start")
         with self._lifecycle():
-            self._begin_start()
+            claim = self._begin_start()
             try:
                 if self.mode is ExecutionMode.THREADED:
                     self._start_threaded(self._start_timeout)
@@ -1415,7 +1452,7 @@ class SyncServer(Server):
                     self._close_loop_thread()
                     raise
             finally:
-                self._end_start()
+                self._end_start(claim)
 
     def stop(self) -> None:
         """Shut down gracefully (the steps of :meth:`AsyncServer.stop`); does nothing if not running.
@@ -1602,11 +1639,11 @@ class SyncServer(Server):
                 event.set()
             try:
                 with self._lifecycle():
-                    self._begin_start()
+                    claim = self._begin_start()
                     try:
                         await self._start_on_loop()
                     finally:
-                        self._end_start()
+                        self._end_start(claim)
                     run_stopped = self._run_stopped = threading.Event()
                     self._run_wake = functools.partial(_wake_loop_event, asyncio.get_running_loop(), event)
                 try:
@@ -1910,6 +1947,8 @@ class _LoopSignalHandlers:
     def __exit__(self, *exc: object) -> None:
         loop = self._loop
         assert loop is not None
+        if loop.is_closed():  # which removed its handlers; those that are installed now are not ours
+            return
         for sig, previous, handle in reversed(self._installed):
             if handle is not None:
                 loop.add_signal_handler(sig, _loop_callback(handle))  # replaces ours

@@ -6,11 +6,13 @@ import asyncio
 import contextlib
 import gc
 import logging
+import signal
 import socket
 import threading
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Iterator
+from dataclasses import replace
 from types import MethodType
 
 import pytest
@@ -25,6 +27,7 @@ from wirehawk.web import (
     ListenConfig,
     Response,
     ServerConfig,
+    ServerTimeouts,
 )
 
 GET = b"GET /%s HTTP/1.1\r\nHost: a\r\n\r\n"
@@ -202,7 +205,7 @@ async def times_out(waits: Awaitable[object]) -> bool:
     return False
 
 
-@pytest.mark.parametrize("hangs_in", ["hook", "grace period"])
+@pytest.mark.parametrize("hangs_in", ["shutdown hook", "grace period", "cleanup hook"])
 def test_a_stop_that_the_closed_loop_left_unfinished(hangs_in: str, warnings: Callable[[], int]) -> None:
     """The server ends all the same, and what is left of that ``stop()`` does nothing to the next run."""
     site = Site()
@@ -210,19 +213,23 @@ def test_a_stop_that_the_closed_loop_left_unfinished(hangs_in: str, warnings: Ca
     release: list[asyncio.Event] = []
 
     async def hangs(app: Application) -> None:
-        if hangs_in == "hook" and asyncio.get_running_loop() is site.loop:
+        if asyncio.get_running_loop() is site.loop:
             release.append(asyncio.Event())
             await release[0].wait()
 
-    server.app.on_shutdown.append(hangs)
+    if hangs_in == "shutdown hook":
+        server.app.on_shutdown.append(hangs)
+    elif hangs_in == "cleanup hook":
+        server.app.on_cleanup.append(hangs)
+        server.config = replace(server.config, timeouts=ServerTimeouts(shutdown_grace=0))
     with site.connect() as peer:
         peer.sendall(GET % b"waits")
         loop.run_until_complete(asyncio.to_thread(site.began.wait, 5))
 
         async def begins() -> weakref.ref[object]:
             stop = asyncio.ensure_future(server.stop())
-            while not (release if hangs_in == "hook" else "shutdown" in site.hooks):
-                await asyncio.sleep(0)
+            while not ("shutdown" in site.hooks if hangs_in == "grace period" else release):
+                await asyncio.sleep(0.001)
             return weakref.ref(stop)
 
         stop = loop.run_until_complete(begins())
@@ -231,7 +238,7 @@ def test_a_stop_that_the_closed_loop_left_unfinished(hangs_in: str, warnings: Ca
         async def main() -> None:
             await server.start()
             try:
-                assert warnings() == 1
+                assert warnings() == 1 and not server._stopping
                 serving = asyncio.ensure_future(server.serve_forever())
                 await asyncio.sleep(0)
                 site.hooks.clear()
@@ -281,6 +288,198 @@ def test_a_serve_forever_that_the_closed_loop_left() -> None:
 
     asyncio.run(asyncio.wait_for(main(), 8))
     assert site.hooks == ["shutdown", "cleanup"]
+
+
+def test_the_next_stop_goes_on_as_the_last_one_is_collected() -> None:
+    """Its hooks may still call ``stop()``, which does nothing."""
+    site = Site()
+    server, loop = site.server, site.loop
+    stops: list[weakref.ref[object]] = []
+    waiting: list[asyncio.Event] = []
+
+    async def hook(app: Application) -> None:
+        if not waiting:
+            waiting.append(asyncio.Event())
+            await waiting[0].wait()
+        waiting.append(asyncio.Event())
+        waiting[0] = waiting[1]  # lets go of the first run
+        while stops[0]() is not None:
+            gc.collect()
+            await asyncio.sleep(0.01)
+        await server.stop()
+        site.hooks.append("stop() returned")
+
+    server.app.on_shutdown.append(hook)
+
+    async def begins() -> None:
+        stop = asyncio.ensure_future(server.stop())
+        stops.append(weakref.ref(stop))
+        while not waiting:
+            await asyncio.sleep(0)
+
+    loop.run_until_complete(begins())
+    loop.close()
+    site.hooks.clear()
+
+    async def main() -> None:
+        await server.start()
+        await server.stop()
+
+    asyncio.run(asyncio.wait_for(main(), 8))
+    assert site.hooks == ["shutdown", "stop() returned", "cleanup"]
+
+
+def test_a_server_that_is_kept_does_not_keep_the_loop() -> None:
+    site = Site()
+    server, loop = site.server, site.loop
+
+    async def begins() -> None:
+        asyncio.ensure_future(server.serve_forever())  # noqa: RUF006
+        await asyncio.sleep(0)
+
+    loop.run_until_complete(begins())
+    loop.close()
+    asyncio.run(uses_a_bridge())
+    old = weakref.ref(loop)
+    del loop, site.loop
+    until(collected(old))
+    assert not server.running
+
+
+@pytest.mark.skipif(not hasattr(asyncio.SelectorEventLoop, "add_signal_handler"), reason="needs signal handlers")
+def test_the_next_run_keeps_its_signal_handlers() -> None:
+    site = Site()
+    server, loop = site.server, site.loop
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+
+    async def begins() -> weakref.ref[object]:
+        running = asyncio.ensure_future(server.run())
+        await asyncio.sleep(0)
+        return weakref.ref(running)
+
+    async def main() -> None:
+        running = asyncio.ensure_future(server.run())
+        while not server.running or server._stop_loop is not asyncio.get_running_loop():
+            await asyncio.sleep(0.01)
+        installed = {sig: signal.getsignal(sig) for sig in before}
+        assert all(installed[sig] != before[sig] for sig in (signal.SIGINT, signal.SIGTERM))
+        while old() is not None:
+            gc.collect()
+            await asyncio.sleep(0.01)
+        assert {sig: signal.getsignal(sig) for sig in before} == installed
+        signal.raise_signal(signal.SIGTERM)
+        await running
+
+    try:
+        old = loop.run_until_complete(begins())
+        loop.close()
+        del loop, site.loop
+        asyncio.run(asyncio.wait_for(main(), 8))
+        assert site.hooks == ["shutdown", "cleanup"]
+    finally:
+        for sig, handler in before.items():
+            signal.signal(sig, handler)
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["startup", "undo"])
+@pytest.mark.parametrize("next_call", ["start", "stop"])
+def test_a_start_that_the_closed_loop_left(fails: bool, next_call: str, caplog: pytest.LogCaptureFixture) -> None:
+    """The loop is closed in a startup hook, or in a shutdown hook after one that failed."""
+    hooks: list[str] = []
+    waiting: list[asyncio.Event] = []
+    first = asyncio.new_event_loop()
+    first.set_exception_handler(lambda *_: None)
+
+    async def hangs() -> None:
+        if asyncio.get_running_loop() is first:
+            waiting.append(asyncio.Event())
+            await waiting[0].wait()
+
+    async def startup(app: Application) -> None:
+        hooks.append("startup")
+        if fails and asyncio.get_running_loop() is first:
+            raise ValueError
+        await hangs()
+        if not waiting:  # the next start of this server, while the first is collected
+            while old() is not None:
+                gc.collect()
+                await asyncio.sleep(0.01)
+            assert server._starting is not None
+
+    async def shutdown(app: Application) -> None:
+        hooks.append("shutdown")
+        await hangs()
+
+    app = Application(runtime_routes=True)
+    app.on_startup.append(startup)
+    app.on_shutdown.append(shutdown)
+    server = AsyncServer(app, ServerConfig(listen=[ListenConfig(host="127.0.0.1", port=0)]))
+
+    async def begins() -> weakref.ref[object]:
+        start = asyncio.ensure_future(server.start())
+        while not waiting:
+            await asyncio.sleep(0)
+        return weakref.ref(start)
+
+    old = first.run_until_complete(begins())
+    with pytest.raises(RuntimeError, match="already"):
+        asyncio.run(server.start())  # the first may still go on
+    first.close()
+    hooks.clear()
+
+    async def main() -> None:
+        if next_call == "stop":
+            await server.stop()  # another server may serve the application now
+            other = AsyncServer(app, server.config)
+            await other.start()
+            await other.stop()
+            hooks.clear()
+        waiting.clear()
+        await server.start()
+        assert server.running and hooks == ["startup"]
+        assert app.router._check == server._check_routes
+        await server.stop()
+
+    asyncio.run(asyncio.wait_for(main(), 8))
+    assert hooks == ["startup", "shutdown"]
+    assert sum("closed before" in r.message for r in caplog.records) == 1
+
+
+def test_a_threaded_start_that_the_closed_loop_left() -> None:
+    """It goes on in its thread."""
+    entered, go = threading.Event(), threading.Event()
+    app = Application()
+
+    @app.on_startup.append
+    def hook(app: Application) -> None:
+        entered.set()
+        go.wait(5)
+
+    config = ServerConfig(
+        listen=[ListenConfig(host="127.0.0.1", port=0)], execution=ExecutionConfig(mode=ExecutionMode.THREADED)
+    )
+    server = AsyncServer(app, config)
+    loop = asyncio.new_event_loop()
+    loop.set_exception_handler(lambda *_: None)
+
+    async def begins() -> None:
+        asyncio.ensure_future(server.start())  # noqa: RUF006
+        while not entered.is_set():
+            await asyncio.sleep(0.001)
+
+    loop.run_until_complete(begins())
+    loop.close()
+    with pytest.raises(RuntimeError, match="already started"):
+        asyncio.run(server.start())
+    go.set()
+    until(lambda: server.running and server._starting is None)
+
+    async def again() -> None:
+        await server.stop()
+        await server.start()
+        await server.stop()
+
+    asyncio.run(again())
 
 
 def test_a_websocket_that_waits_is_let_go() -> None:
