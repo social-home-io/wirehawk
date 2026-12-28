@@ -627,9 +627,11 @@ void Impl::on_timer() {
     }
     // (A dispatched reader waiting for body bytes has the exchange's own
     // body timeout.)
-    if (!s->dispatched && !s->dispatch_queued && !s->in_eof && !s->discard && cfg.timeouts.body_read > 0 &&
-             since(s->last_in, now) > cfg.timeouts.body_read)
-      expired_body.push_back(s->id);  // inline body that stopped arriving before dispatch
+    const auto& to = cfg.timeouts;
+    if (!s->dispatched && !s->dispatch_queued && !s->in_eof && !s->discard &&
+        ((to.body_read > 0 && since(s->last_in, now) > to.body_read) ||
+         (to.body_total > 0 && since(s->begin_at, now) > to.body_total)))
+      expired_body.push_back(s->id);  // inline body that stopped arriving, or took too long, before dispatch
     else if (s->resp_started && !s->end_sent && !s->write_expired && s->awaits_output() && s->write_timeout > 0 &&
              since(s->last_out, now) > s->write_timeout)
       expired_write.push_back(s->id);
@@ -680,6 +682,9 @@ void Impl::on_begin_request(int32_t id) {
   ex.head.version_minor = 0;
   ex.head.keep_alive = true;
   ex.set_body_timeout(cfg.timeouts.body_read);
+  ex.init_body_total(cfg.timeouts.body_total,
+                     std::min<size_t>({cfg.limits.body_high_water, cfg.http2.initial_window_size,
+                                       std::max<size_t>(cfg.http2.connection_window_size, 65535)}));
   ex.set_write_timeout(cfg.timeouts.write);
   s->write_timeout = cfg.timeouts.write;
   ex.init_body_limit(cfg.limits.max_body_size);
@@ -696,7 +701,7 @@ int Impl::on_header(SStream* s, const nghttp2_frame* frame, std::string_view nam
 
 void Impl::on_request_headers(SStream* s, bool end_stream) {
   s->headers_done = true;
-  s->last_in = Clock::now();
+  s->begin_at = s->last_in = Clock::now();  // from here on: of the body
   auto& ex = *s->ex;
   auto& h = ex.head;
   if (end_stream) {

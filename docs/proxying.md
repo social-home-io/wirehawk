@@ -218,7 +218,7 @@ sends nothing and the client sends no more of its body either. So if both sides
 of a stream may pause for longer than `read`, set `Timeout(read=None)` there as
 well. If the upstream has answered but doesn't take the rest of the body, the
 longer one of `read` and `write` applies. The server's
-[`body_read` and `write` timeouts](timeouts) bound the client's side.
+[`body_read`, `body_total` and `write` timeouts](timeouts) bound the client's side.
 
 ## Failures
 

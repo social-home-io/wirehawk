@@ -56,6 +56,7 @@ class _MockExchange:
         "authority",
         "body_complete",
         "body_read_timeout",
+        "body_total_timeout",
         "content_length",
         "disconnected",
         "headers",
@@ -110,6 +111,7 @@ class _MockExchange:
         self._body_read = False
         self.max_body_size = 0
         self.body_read_timeout = 60.0
+        self.body_total_timeout = 0.0  # none
 
     def set_max_body_size(self, size: int) -> bool:
         if self._body_read:
@@ -119,6 +121,9 @@ class _MockExchange:
 
     def set_body_read_timeout(self, seconds: float) -> None:
         self.body_read_timeout = seconds
+
+    def set_body_total_timeout(self, seconds: float) -> None:
+        self.body_total_timeout = seconds
 
     @property
     def has_inline_body(self) -> bool:
@@ -307,6 +312,7 @@ def make_mocked_async_request(
     ex.disconnected = _flag("disconnected", disconnected)
     ex.max_body_size = app.config.limits.max_body_size
     ex.body_read_timeout = app.config.timeouts.body_read
+    ex.body_total_timeout = app.config.timeouts.body_total or 0.0
     return AsyncRequest(_MockAsyncChannel(ex), app, MatchInfo(None, match_info))
 
 
@@ -334,6 +340,7 @@ def make_mocked_sync_request(
     ex.disconnected = _flag("disconnected", disconnected)
     ex.max_body_size = app.config.limits.max_body_size
     ex.body_read_timeout = app.config.timeouts.body_read
+    ex.body_total_timeout = app.config.timeouts.body_total or 0.0
     return SyncRequest(_MockSyncChannel(ex), app, MatchInfo(None, match_info))
 
 

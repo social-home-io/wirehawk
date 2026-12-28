@@ -211,10 +211,14 @@ def tiny(request: SyncRequest) -> Response:
     assert_type(request.max_body_size, int)
     request.set_max_body_size(1024)
     request.set_max_body_size(None)  # type: ignore[arg-type]
+    assert_type(request.body_total_timeout, float | None)
+    request.set_body_total_timeout(None)
     return Response()
 
 
 app.add_route("POST", "/raw", CallableView(), max_body_size=10)
+app.post("/slow", body_total_timeout=3600)
+app.post("/bad-total", body_total_timeout="1h")  # type: ignore[arg-type]
 app.post("/bad-cap", max_body_size="1k")  # type: ignore[arg-type]
 
 

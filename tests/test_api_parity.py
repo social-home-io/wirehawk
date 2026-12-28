@@ -77,6 +77,7 @@ _IMMEDIATE = {
         "query_all",
         "set_max_body_size",
         "set_body_read_timeout",
+        "set_body_total_timeout",
         "abort",
         "login_attempt",
     },  # Local state and cancellation; a login attempt is a plain ``with`` in both forms.

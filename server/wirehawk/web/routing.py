@@ -73,6 +73,7 @@ class RouteOptions(TypedDict, total=False):
 
     max_body_size: int | None
     body_read_timeout: float | None
+    body_total_timeout: float | None
     write_timeout: float | None
     cors: CORSConfig | None
     permissions: Collection[str]
@@ -155,6 +156,8 @@ class Route:
     max_body_size: int | None = None
     #: Seconds a body read may wait for the client; ``None``: the server's ``ServerTimeouts.body_read``.
     body_read_timeout: float | None = None
+    #: Seconds a body may take to arrive; ``None``: the server's ``ServerTimeouts.body_total``.
+    body_total_timeout: float | None = None
     #: Seconds the client may take none of the response; ``None``: the server's ``ServerTimeouts.write``.
     write_timeout: float | None = None
     #: Which other web origins may read the responses; ``None``: the application's ``cors``.
@@ -181,7 +184,9 @@ class Route:
         self.permissions = check_access(self.permissions, self.auth_policy)
         self.networks = check_networks(self.networks)
         _check_signed(self.signed, self.method, self.handler)
-        _check_options(self.max_body_size, self.body_read_timeout, self.write_timeout, self.cors)
+        _check_options(
+            self.max_body_size, self.body_read_timeout, self.body_total_timeout, self.write_timeout, self.cors
+        )
         check_route_cross_site(self.cross_site)
         if not self.path.startswith("/"):
             raise ValueError(f"route path must start with '/': {self.path!r}")
@@ -290,12 +295,16 @@ def _check_body_size(size: object) -> int:
     return size
 
 
-def _check_options(max_body_size: object, body_read_timeout: object, write_timeout: object, cors: object) -> None:
+def _check_options(
+    max_body_size: object, body_read_timeout: object, body_total_timeout: object, write_timeout: object, cors: object
+) -> None:
     """Validate the options of a route (``None``: the server's value)."""
     if max_body_size is not None:
         _check_body_size(max_body_size)
     if body_read_timeout is not None:
         check_timeout("body_read_timeout", body_read_timeout)
+    if body_total_timeout is not None:
+        check_timeout("body_total_timeout", body_total_timeout)
     if write_timeout is not None:
         check_timeout("write_timeout", write_timeout)
     check_cors(cors)
@@ -652,6 +661,7 @@ class RouteDef:
     name: str | None = None
     max_body_size: int | None = None
     body_read_timeout: float | None = None
+    body_total_timeout: float | None = None
     write_timeout: float | None = None
     cors: CORSConfig | None = None
     permissions: Collection[str] = ()
@@ -702,6 +712,7 @@ class RouteDecorators(ABC):
         name: str | None = None,
         max_body_size: int | None = None,
         body_read_timeout: float | None = None,
+        body_total_timeout: float | None = None,
         write_timeout: float | None = None,
         cors: CORSConfig | None = None,
         permissions: Collection[str] = (),
@@ -714,7 +725,8 @@ class RouteDecorators(ABC):
 
         ``max_body_size`` caps its request bodies (0 = unlimited),
         ``body_read_timeout`` and ``write_timeout`` (seconds) bound a client
-        that stops sending the body or taking the response. ``None``: the
+        that stops sending the body or taking the response, and
+        ``body_total_timeout`` one that sends it too slowly. ``None``: the
         server's values. ``cors`` replaces the application's
         :class:`~wirehawk.web.CORSConfig`. With an
         :class:`~wirehawk.web.AuthConfig`, ``permissions`` are what the caller
@@ -730,13 +742,14 @@ class RouteDecorators(ABC):
         accepts the requests of other sites.
         """
         _check_path(path)
-        _check_options(max_body_size, body_read_timeout, write_timeout, cors)
+        _check_options(max_body_size, body_read_timeout, body_total_timeout, write_timeout, cors)
         check_access(permissions, auth_policy)
         _check_signed(signed, method)
         check_route_cross_site(cross_site)
         options: RouteOptions = {
             "max_body_size": max_body_size,
             "body_read_timeout": body_read_timeout,
+            "body_total_timeout": body_total_timeout,
             "write_timeout": write_timeout,
             "cors": cors,
             "permissions": permissions,
@@ -870,6 +883,10 @@ class RouteMethods(RouteDecorators):
         server's ``ServerTimeouts.body_read`` and ``ServerTimeouts.write`` for
         the route; a request or response may set its own
         (:meth:`Request.set_body_read_timeout`, :attr:`StreamResponse.write_timeout`).
+
+        ``body_total_timeout`` (seconds) replaces ``ServerTimeouts.body_total``:
+        how long a body may take to arrive, however steadily it does
+        (:meth:`Request.set_body_total_timeout`).
 
         ``cors`` replaces the application's ``cors`` for the route.
 

@@ -28,6 +28,7 @@ from wirehawk.web import (
     SecurityHeadersConfig,
     ServerConfig,
     ServerLimits,
+    ServerTimeouts,
     SyncBanMiddleware,
     SyncRequest,
     WebSocketConfig,
@@ -36,7 +37,7 @@ from wirehawk.web import (
 AUTO, THREADED = ExecutionMode.AUTO, ExecutionMode.THREADED
 CFG = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1)
 DOCS = Path(__file__).parents[1] / "docs" / "security-profile.md"
-CHANGED = {"limits", "websocket", "security_headers", "strict_paths"}
+CHANGED = {"limits", "timeouts", "websocket", "security_headers", "strict_paths"}
 MIB = 1024 * 1024
 APP = "https://app.example"
 CLIENT, OTHER = "198.51.100.7", "198.51.100.8"
@@ -47,6 +48,7 @@ def test_the_defaults_of_server_config_stay():
     config = ServerConfig()
     assert config.limits == ServerLimits()
     assert (config.limits.max_body_size, config.limits.max_connections_per_client) == (64 * MIB, 0)
+    assert config.timeouts == ServerTimeouts() and config.timeouts.body_total is None
     assert config.websocket.allowed_origins is None
     assert config.security_headers is None and config.strict_paths is False
     assert type(Application().config) is ServerConfig
@@ -57,6 +59,7 @@ def test_only_the_documented_defaults_differ():
     assert [f.name for f in fields(hardened)] == [f.name for f in fields(plain)]
     assert {f.name for f in fields(plain) if getattr(plain, f.name) != getattr(hardened, f.name)} == CHANGED
     assert hardened.limits == ServerLimits(max_body_size=MIB, max_connections_per_client=100)
+    assert hardened.timeouts == ServerTimeouts(body_total=300)
     assert hardened.websocket == WebSocketConfig(allowed_origins=())
     assert hardened.security_headers == SecurityHeadersConfig()
     assert hardened.strict_paths is True

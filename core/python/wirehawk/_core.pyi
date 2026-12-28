@@ -503,6 +503,12 @@ class ServerTimeouts:
     def body_read(self, arg: float, /) -> None: ...
 
     @property
+    def body_total(self) -> float: ...
+
+    @body_total.setter
+    def body_total(self, arg: float, /) -> None: ...
+
+    @property
     def write(self) -> float: ...
 
     @write.setter
@@ -928,6 +934,12 @@ class Exchange:
     def body_read_timeout(self) -> float: ...
 
     def set_body_read_timeout(self, seconds: float) -> None: ...
+
+    @property
+    def body_total_timeout(self) -> float: ...
+
+    def set_body_total_timeout(self, seconds: float) -> None:
+        """Limit for the time that the body takes to arrive (0 = unlimited)."""
 
     def set_write_timeout(self, seconds: float) -> None:
         """For a response that brings no write timeout of its own."""

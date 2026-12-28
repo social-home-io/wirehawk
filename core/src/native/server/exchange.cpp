@@ -11,6 +11,7 @@ namespace wh {
 
 namespace {
 Error closed_error() { return Error::make(ErrorKind::closed, "connection closed"); }
+constexpr const char* kBodyTooSlow = "request body took too long";
 
 Told* tell_once(Exchange::ChunkCb& cb) {
   return wh::tell_once<Payload, bool, Error>(cb, [](Exchange::ChunkCb& fn) { fn({}, false, closed_error()); });
@@ -317,6 +318,11 @@ void Exchange::read_body(ChunkCb cb) {
         self->on_body_rejected();
       }
     }
+    if (!rejected && self->attached() && self->body_took_too_long()) {
+      rejected = true;
+      self->body_fail(Error::make(ErrorKind::timeout, kBodyTooSlow));
+      self->on_body_rejected();
+    }
     self->pump();
     if (!rejected && self->attached()) self->on_body_read();
     if (self->waiter_ && !self->body_finished()) self->arm_body_deadline();
@@ -373,6 +379,7 @@ void Exchange::body_append(const char* data, size_t n) {
   acc_.append(data, n);
   queued_ += n;
   received_ += n;
+  if (body_clock_runs_ && queued_ >= body_full_) stop_body_clock();
   if (acc_.size() >= kBodyCoalesce) seal();
 }
 
@@ -462,9 +469,37 @@ void Exchange::out_of_memory() noexcept {
   if (!attached()) abandon();
 }
 
+void Exchange::stop_body_clock() noexcept {
+  body_clock_runs_ = false;
+  body_took_ += std::chrono::duration<double>(Clock::now() - body_from_).count();
+}
+
+// On each read of an unfinished body: brings the clock up to date, and lets it run unless the
+// buffer is full.
+bool Exchange::body_took_too_long() noexcept {
+  const double total = body_total();
+  if (total <= 0 || body_timeout() <= 0 || body_finished()) {
+    body_clock_runs_ = false;  // time without a limit doesn't count, should it get one again
+    return false;
+  }
+  if (body_clock_runs_) stop_body_clock();
+  if (body_took_ >= total) return true;
+  if (queued_ < body_full_) {
+    body_from_ = Clock::now();
+    body_clock_runs_ = true;
+  }
+  return false;
+}
+
 void Exchange::arm_body_deadline() {
-  const double timeout = body_timeout();
+  double timeout = body_timeout();
   if (timeout <= 0) return;
+  body_total_next_ = false;
+  if (const double total = body_total(); total > 0) {
+    const double left = std::max(total - body_took_, 0.001);  // 0 would be no deadline
+    body_total_next_ = left < timeout;
+    timeout = std::min(timeout, left);
+  }
   if (!deadline_) {
     deadline_ = std::make_unique<Deadline>(io_);
     std::weak_ptr<Exchange> weak = weak_from_this();
@@ -472,7 +507,7 @@ void Exchange::arm_body_deadline() {
       auto ex = weak.lock();
       if (!ex || !ex->waiter_ || ex->body_finished()) return;
       ex->run_step([&] {
-        ex->body_fail(Error::make(ErrorKind::timeout, "request body read timeout"));
+        ex->body_fail(Error::make(ErrorKind::timeout, ex->body_total_next_ ? kBodyTooSlow : "request body read timeout"));
         if (ex->attached()) ex->on_body_rejected();
         ex->pump();
       });

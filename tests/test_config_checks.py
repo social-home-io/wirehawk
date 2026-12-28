@@ -201,6 +201,7 @@ DURATIONS = [
             "keepalive": False,
             "request_header": False,
             "body_read": False,
+            "body_total": False,
             "write": False,
             "tls_handshake": False,
             "shutdown_grace": True,

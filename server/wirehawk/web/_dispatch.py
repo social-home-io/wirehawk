@@ -771,6 +771,8 @@ def _apply_options(ex: _core.Exchange, route: Route) -> None:
         ex.set_max_body_size(route.max_body_size)
     if route.body_read_timeout is not None:
         ex.set_body_read_timeout(route.body_read_timeout)
+    if route.body_total_timeout is not None:
+        ex.set_body_total_timeout(route.body_total_timeout)
     if route.write_timeout is not None:
         ex.set_write_timeout(route.write_timeout)
 

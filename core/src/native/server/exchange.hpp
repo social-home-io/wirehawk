@@ -108,7 +108,8 @@ inline Error short_response_error() {
 // one waiting read_body() callback at a time. Delivery order: queued chunks,
 // then the error if there is one, else EOF (an error always wins over EOF; an
 // error reported after EOF is ignored). A reader that waits longer than the
-// body timeout without data fails with ErrorKind::timeout. Protocol hooks
+// body timeout without data fails with ErrorKind::timeout, and so does the
+// next read once the body took longer than its total. Protocol hooks
 // return flow-control credit as chunks are consumed.
 //
 // Body cap: every exchange starts with ServerLimits::max_body_size as its
@@ -271,6 +272,19 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // Idle limit for a waiting reader, from its next read on (none for tunnels, WebSockets).
   void set_body_timeout(double seconds) noexcept { body_timeout_.store(seconds, std::memory_order_relaxed); }
   double body_timeout() const noexcept { return body_timeout_.load(std::memory_order_relaxed); }
+  // Limit for the time that the body takes to arrive, next to the idle limit. It counts from the
+  // first read until the body is complete, reader or not: a client that sends tiny pieces as fast
+  // as the handler takes them is slow all the same. Only while the buffer is too full to tell
+  // (init_body_total()) is the reader the slow one, until it reads on. None where there is no idle limit.
+  void set_body_total(double seconds) noexcept { body_total_.store(seconds, std::memory_order_relaxed); }
+  double body_total() const noexcept { return body_total_.load(std::memory_order_relaxed); }
+  // Protocol side, before dispatch. `buffer`: the least that the client can send without a reader
+  // (high water, flow-control windows). A quarter of it is full enough: flow control may hold a
+  // client back before all of it is used.
+  void init_body_total(double seconds, size_t buffer) noexcept {
+    set_body_total(seconds);
+    body_full_ = std::max<size_t>(buffer / 4, 1);
+  }
   // How long the peer may take no output of the response. Set before the response starts.
   void set_write_timeout(double seconds) noexcept { write_timeout_.store(seconds, std::memory_order_relaxed); }
   double write_timeout() const noexcept { return write_timeout_.load(std::memory_order_relaxed); }
@@ -401,6 +415,9 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   void out_of_memory() noexcept;
   void seal();
   void arm_body_deadline();
+  // The clock of body_total().
+  void stop_body_clock() noexcept;
+  bool body_took_too_long() noexcept;
   void drop_deadline(std::unique_ptr<Deadline>& deadline) noexcept;
   void drop_deadlines() noexcept {
     if (deadline_) drop_deadline(deadline_);
@@ -453,6 +470,13 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   bool gone_watched_ = false;              // I/O thread
   GoneCb on_gone_;                         // I/O thread
   std::atomic<double> body_timeout_{0};
+  std::atomic<double> body_total_{0};
+  // I/O thread: for body_total_
+  size_t body_full_ = SIZE_MAX;
+  double body_took_ = 0;          // without the time since body_from_
+  Clock::time_point body_from_;   // if body_clock_runs_
+  bool body_clock_runs_ = false;
+  bool body_total_next_ = false;  // the armed deadline is the total's
   std::atomic<double> write_timeout_{0};
   std::unique_ptr<Deadline> deadline_;
   std::unique_ptr<Deadline> abort_deadline_;  // kAbortGrace
