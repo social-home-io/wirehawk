@@ -396,7 +396,12 @@ def login(request: SyncRequest) -> Response:
   reached their limit go only when no others are left. Set `max_keys` above the
   number of keys an attacker can create in a window: with more, the hits of a
   key below its limit can be pushed out. In the example, the limit per client
-  bounds how many user names one client can add. Keep keys short.
+  bounds how many user names one client can add.
+- Of a key that is a `str` or `bytes`, also inside a tuple, the limiter keeps only a digest of
+  16 bytes. A long user name takes no more memory than a short one, and a password typed into
+  the wrong field isn't kept. Everything else is kept as it is,
+  with any text in it: other objects such as a `frozenset` or a `memoryview`, and a `str`, `bytes` or
+  `tuple` subclass with its own `__hash__`. These don't equal a plain `str`, `bytes` or `tuple` key.
 - If all keys have reached their limit, the one hit longest ago is forgotten, and
   a lockout can end early. With `when_full=WhenFull.REFUSE` it never does: `hit()`
   refuses *new* keys instead, and returns the seconds until the first of the
@@ -612,7 +617,7 @@ What the attempt counts as depends on how it ends:
   `RuntimeError`. Open another attempt for a [second factor](second-factor).
 - It is a plain `with` in `async def` handlers too: nothing in it waits.
 - Reserve for accounts that don't exist as well, or the answers tell which do.
-  Use one spelling per account, as `casefold()` does here, and keep it short.
+  Use one spelling per account, as `casefold()` does here.
 - For credentials that name no account, such as an API key, pass `None`: only
   the network is limited.
 - If a cancellation ends the block while a thread still checks the password,

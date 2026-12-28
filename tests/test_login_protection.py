@@ -27,6 +27,7 @@ from wirehawk.web import (
     SyncBanMiddleware,
     SyncRequest,
 )
+from wirehawk.web.throttle import _stored
 
 CFG = ClientConfig(trust_env=False)
 IP = "203.0.113.7"
@@ -73,7 +74,8 @@ def refused(protection: LoginProtection, account: Hashable = "ada", ip: str = IP
 
 
 def used(limiter: RateLimiter, key: Hashable) -> int:
-    hits = limiter._free.get(key) or limiter._used_up.get(key)
+    kept = _stored(key)
+    hits = limiter._free.get(kept) or limiter._used_up.get(kept)
     return len(hits.times) if hits else 0
 
 

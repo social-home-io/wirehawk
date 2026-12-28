@@ -6,12 +6,14 @@ import heapq
 import inspect
 import logging
 import math
+import secrets
 import threading
 import time
 from array import array
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Sequence
 from enum import StrEnum
+from hashlib import blake2b
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import TYPE_CHECKING, Any, Self, TypeAlias, cast
 
@@ -42,6 +44,28 @@ def _count(name: str, value: int) -> None:
         raise TypeError(f"{name} must be an int, not {type(value).__name__}")
     if value < 1:
         raise ValueError(f"{name} must be >= 1, got {value!r}")
+
+
+#: Of this process: nobody who sees a digest can try names against it.
+_DIGEST_KEY = secrets.token_bytes(32)
+
+
+def _stored(key: Hashable) -> Hashable:
+    """What a table keeps for ``key``: a digest in place of text and bytes, also inside tuples.
+
+    They often come from the client, so they could be of any length, or a password typed into the
+    wrong field.
+    """
+    # A subclass with a hash of its own, such as one that ignores case, has its own idea of equal keys.
+    # Others, such as a named tuple, equal the plain value.
+    kind = type(key)
+    if isinstance(key, tuple) and kind.__hash__ is tuple.__hash__:
+        return tuple(map(_stored, tuple.__iter__(key)))  # not what a subclass iterates
+    if isinstance(key, str) and kind.__hash__ is str.__hash__:
+        return blake2b(key.encode("utf-8", "surrogatepass"), digest_size=16, key=_DIGEST_KEY, person=b"str").digest()
+    if isinstance(key, bytes) and kind.__hash__ is bytes.__hash__:
+        return blake2b(key, digest_size=16, key=_DIGEST_KEY, person=b"bytes").digest()
+    return key
 
 
 class _Hits:
@@ -82,8 +106,9 @@ class RateLimiter:
     ...     raise HTTPTooManyRequests(headers={"Retry-After": str(math.ceil(wait))})
 
     It keeps up to ``limit`` timestamps (the largest one used) for each of up to ``max_keys`` keys, in
-    the memory of this process. Beyond ``max_keys`` it forgets the key hit
-    longest ago that isn't used up. If all are, ``when_full`` decides:
+    the memory of this process. Of keys that are text or bytes, also inside a tuple, it keeps a
+    digest only, so they take the same memory however long they are. Beyond ``max_keys`` it
+    forgets the key hit longest ago that isn't used up. If all are, ``when_full`` decides:
     :attr:`WhenFull.FORGET` the one hit longest ago, or :attr:`WhenFull.REFUSE`
     new keys until one isn't, so that no key is let go before its time. A key is used up by the
     limit of the last call that refused it or counted a hit. The methods never
@@ -149,6 +174,7 @@ class RateLimiter:
     def retry_after(self, key: Hashable, limit: int | None = None) -> float:
         """What :meth:`hit` would return, without counting a hit."""
         limit = self._limit(limit)
+        key = _stored(key)
         with self._lock:
             now = self._time()
             hits = self._live(key, now)
@@ -162,11 +188,13 @@ class RateLimiter:
 
     def reset(self, key: Hashable) -> None:
         """Forget all hits of ``key``."""
+        key = _stored(key)
         with self._lock:
             self._forget(key)
 
     def _reserve(self, key: Hashable, limit: int) -> tuple[float, float]:
         """:meth:`hit`, and the time of the hit for :meth:`_take_back`."""
+        key = _stored(key)
         with self._lock:
             now = self._time()
             hits = self._live(key, now)
@@ -185,6 +213,7 @@ class RateLimiter:
 
     def _take_back(self, key: Hashable, hit: float | None = None) -> None:
         """Take back the hit of that time, unless it is gone already; ``None``: the newest."""
+        key = _stored(key)
         with self._lock:
             hits = self._live(key, self._time())
             if hits is None:

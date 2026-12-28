@@ -8,7 +8,9 @@ import random
 import threading
 import time
 from collections import defaultdict
+from collections.abc import Iterator
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
+from typing import NamedTuple
 
 import pytest
 from wirehawk.client import AsyncClient, ClientConfig, SyncClient
@@ -27,6 +29,7 @@ from wirehawk.web import (
     SyncBanMiddleware,
     SyncRequest,
     WhenFull,
+    throttle,
 )
 
 CFG = ClientConfig(trust_env=False)
@@ -116,6 +119,113 @@ def test_a_flood_of_new_keys_does_not_free_a_key_that_is_used_up(clock: Clock) -
         limiter.hit(i)
     assert limiter.retry_after("victim") > 0
     assert size(limiter) == 10
+
+
+class Login(NamedTuple):
+    client: str
+    user: object
+
+
+def stored(limiter: RateLimiter) -> list[object]:
+    """Every key the limiter holds, the parts of tuples one by one."""
+    keys = [*limiter._free, *limiter._used_up, *(entry[2] for entry in limiter._frees)]
+    return [part for key in keys for part in (key if isinstance(key, tuple) else (key,))]
+
+
+@pytest.mark.parametrize("limit", [1, 2])  # used up by the first hit, or not
+@pytest.mark.parametrize(
+    "key",
+    [
+        "hunter2" * 10_000,
+        b"hunter2" * 10_000,
+        ("10.0.0.1", "hunter2" * 10_000),
+        Login("10.0.0.1", "hunter2" * 10_000),
+    ],
+)
+def test_text_keys_are_kept_as_a_short_digest(clock: Clock, key, limit: int) -> None:
+    limiter = RateLimiter(limit, 10, clock=clock)
+    assert limiter.hit(key) == 0
+    parts = stored(limiter)
+    assert parts and all(isinstance(part, bytes) and len(part) == 16 for part in parts)
+
+
+@pytest.mark.parametrize("key", ["ada", b"ada", ("ada", 1, (b"x", "y")), "\ud800", WhenFull.REFUSE])
+def test_every_method_finds_a_digested_key(clock: Clock, key) -> None:
+    limiter = RateLimiter(1, 10, clock=clock)
+    assert (limiter.hit(key), limiter.hit(key), limiter.retry_after(key)) == (0, 10, 10)
+    limiter.refund(key)
+    assert (limiter.retry_after(key), limiter.hit(key), limiter.hit(key)) == (0, 0, 10)
+    limiter.reset(key)
+    assert limiter.hit(key) == 0
+
+
+def test_digested_keys_are_equal_as_the_keys_are(clock: Clock) -> None:
+    class AnyCase(str):
+        __slots__ = ()
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, str) and self.casefold() == other.casefold()
+
+        def __hash__(self) -> int:
+            return hash(self.casefold())
+
+    class Plain(str):
+        __slots__ = ()
+
+    limiter = RateLimiter(1, 10, clock=clock)
+    assert [limiter.hit(key) for key in ("a", b"a", ("a",), (b"a",), ("a", "b"), ("ab",))] == [0] * 6
+    assert limiter.hit(Plain("a")) == 10
+    assert limiter.hit("refuse") == 0 and limiter.hit(WhenFull.REFUSE) == 10  # a StrEnum member is its string
+    assert limiter.hit(AnyCase("Ada")) == 0 and limiter.hit(AnyCase("ADA")) == 10
+
+
+def test_a_named_tuple_is_the_same_key_as_the_plain_one(clock: Clock) -> None:
+    class ByUser(Login):
+        """Has its own idea of equal keys, so it is kept as it is."""
+
+        __slots__ = ()
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, ByUser) and self.user == other.user
+
+        def __hash__(self) -> int:
+            return hash(self.user)
+
+    limiter = RateLimiter(1, 10, clock=clock)
+    for named, plain in [(Login("a", 1), ("a", 1)), (("x", Login("a", b"b")), ("x", ("a", b"b")))]:
+        assert limiter.hit(named) == 0 and limiter.hit(plain) == 10
+        limiter.reset(plain)
+        assert limiter.retry_after(named) == 0
+    assert limiter.hit(ByUser("a", "ada")) == 0 and limiter.hit(ByUser("b", "ada")) == 10
+
+
+def test_a_tuple_is_the_key_that_it_holds_not_what_it_iterates(clock: Clock) -> None:
+    class Hidden(tuple[str, ...]):
+        __slots__ = ()
+
+        def __iter__(self) -> Iterator[str]:
+            return iter(("same",))
+
+    limiter = RateLimiter(1, 10, clock=clock)
+    assert limiter.hit(Hidden(("a", "b"))) == 0 and limiter.hit(Hidden(("c", "d"))) == 0
+    assert limiter.hit(("a", "b")) == 10
+
+
+@pytest.mark.parametrize("key", ["ada", b"ada"])
+def test_the_digest_depends_on_the_secret_of_the_process(monkeypatch: pytest.MonkeyPatch, key) -> None:
+    before = throttle._stored(key)
+    assert throttle._stored(key) == before
+    monkeypatch.setattr(throttle, "_DIGEST_KEY", bytes(32))
+    assert throttle._stored(key) != before
+
+
+@pytest.mark.parametrize("when_full", list(WhenFull))
+def test_a_full_table_treats_text_keys_like_others(clock: Clock, when_full: WhenFull) -> None:
+    limiter = RateLimiter(1, 10, max_keys=2, when_full=when_full, clock=clock)
+    assert [limiter.hit(key) for key in ("a", "b", "c")] == [0, 0, 10 if when_full is WhenFull.REFUSE else 0]
+    assert size(limiter) == 2
+    assert limiter.retry_after("a") == (10 if when_full is WhenFull.REFUSE else 0)
+    assert limiter.retry_after("b") == 10
 
 
 def test_newcomers_are_never_refused_for_a_full_table(clock: Clock) -> None:
