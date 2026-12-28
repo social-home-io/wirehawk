@@ -267,7 +267,7 @@ def test_a_resumed_session(serve, pki, folder, files) -> None:
 
 @needs_kernel
 def test_pipelined_files(serve, pki, folder, files) -> None:
-    """While a response is still on its way the next one can't change the connection, a later one does."""
+    """All come whole, whichever of them changes the connection. A file afterwards does so at the latest."""
     with (
         serve(make_app(folder), tls=pki.server_tls(), kernel_tls=KernelTLSConfig()) as srv,
         Peer(port_of(srv), pki.ca) as peer,

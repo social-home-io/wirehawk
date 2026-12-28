@@ -88,9 +88,21 @@ struct TlsTransport::Write {
   std::vector<asio::const_buffer> bufs;
   IoCallback cb;
   std::shared_ptr<Progress> progress;
-  size_t i = 0, off = 0;  // the next byte to encrypt
+  size_t i = 0, off = 0;  // the next byte to encrypt (kernel TLS: to send)
   size_t left = 0;        // from there on
   size_t written = 0;
+  void advance(size_t n) {
+    left -= n;
+    while (n) {
+      const size_t part = std::min(n, bufs[i].size() - off);
+      off += part;
+      n -= part;
+      if (n) {
+        ++i;
+        off = 0;
+      }
+    }
+  }
 };
 
 struct TlsTransport::Sending {
@@ -193,7 +205,7 @@ void TlsTransport::send_some(std::shared_ptr<Sending> s) {
 }
 
 void TlsTransport::flushed(Done done) {
-  if (kernel_) return send_notify(std::move(done));
+  if (kernel_) return send_notify(std::make_shared<const Done>(std::move(done)), true);
   if (auto s = sending_.lock()) {
     s->after.push_back([this, done = std::move(done)]() mutable { flushed(std::move(done)); });
     return;
@@ -240,21 +252,23 @@ bool TlsTransport::start_kernel_tls() {
   return kernel_;
 }
 
-void TlsTransport::send_notify(Done done) {
+// `done` may own the connection. So a handler keeps it until step() is through, also if there is no memory to go on.
+void TlsTransport::send_notify(std::shared_ptr<const Done> done, bool first) {
   int error = 0;
   if (notify_ && !broken_) error = kernel_tls_send_alert(sock_.native_handle(), kCloseNotify);
   if (error == EAGAIN) {
-    sock_.async_wait(tcp::socket::wait_write, [this, done = std::move(done)](const asio::error_code& ec) mutable {
+    sock_.async_wait(tcp::socket::wait_write, [this, done](const asio::error_code& ec) {
       step([&] {
-        if (ec) return done(ec);
-        send_notify(std::move(done));
+        if (ec) return (*done)(ec);
+        send_notify(done, false);
       });
     });
     return;
   }
   notify_ = false;
   if (error) broken_ = asio::error_code(error, asio::system_category());
-  asio::post(io_.context(), [this, keep = self(), done = std::move(done)] { step([&] { done(broken_); }); });
+  if (!first) return (*done)(broken_);
+  asio::post(io_.context(), [this, keep = self(), done] { step([&] { (*done)(broken_); }); });
 }
 
 asio::error_code TlsTransport::kernel_tls_error() {
@@ -359,7 +373,7 @@ void TlsTransport::read_on(asio::mutable_buffer buf, IoCallback cb, bool first) 
 // ---- Writing
 
 void TlsTransport::write(const std::vector<asio::const_buffer>& bufs, IoCallback cb) {
-  if (kernel_ && !kernel_tls_error()) return Transport::write_on(sock_, bufs, std::move(cb));
+  kernel_tls_error();  // is in `broken_` then
   auto w = std::make_shared<Write>();
   w->bufs = bufs;
   w->cb = std::move(cb);
@@ -394,18 +408,32 @@ asio::error_code TlsTransport::encrypt(Write& w, size_t& taken) {
     if (r <= 0) return error_of(r);
     n = static_cast<size_t>(r);
     taken += n;
-    w.left -= n;
-    while (n) {
-      const size_t part = std::min(n, w.bufs[w.i].size() - w.off);
-      w.off += part;
-      n -= part;
-      if (n) {
-        ++w.i;
-        w.off = 0;
-      }
-    }
+    w.advance(n);
   }
   return {};
+}
+
+// Kernel TLS: the next part of `w`, for the kernel to encrypt.
+void TlsTransport::send_plain(const std::shared_ptr<Write>& w) {
+  std::array<asio::const_buffer, 16> part;
+  size_t count = 0, size = 0;
+  for (size_t i = w->i, off = w->off; i < w->bufs.size() && count < part.size() && size < kOut; ++i, off = 0) {
+    const auto rest = asio::buffer(w->bufs[i] + off, kOut - size);
+    if (!rest.size()) continue;
+    part[count++] = rest;
+    size += rest.size();
+  }
+  sock_.async_write_some(part, [this, keep = self(), w](const asio::error_code& ec, size_t n) {
+    step([&] {
+      w->advance(n);
+      w->written += n;
+      if (w->progress) w->progress->bytes += n;
+      if (ec) broken_ = ec;
+      if (ec || !w->left) return w->cb(ec, w->written);
+      if (w->progress) w->progress->fn();
+      write_on(w, false);
+    });
+  });
 }
 
 // True: the write goes on with the socket, and `w` hears of it there.
@@ -416,6 +444,11 @@ bool TlsTransport::write_step(const std::shared_ptr<Write>& w, asio::error_code&
   }
   size_t taken = 0;
   ec = broken_;
+  if (kernel_) {
+    if (ec || !w->left) return false;
+    send_plain(w);
+    return true;
+  }
   if (!ec && w->left) {
     ec = encrypt(*w, taken);
     if (ec && taken) {  // some records are lost: none may follow

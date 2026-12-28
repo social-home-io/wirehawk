@@ -171,6 +171,8 @@ class H1ServerConn final : public ServerConnection,
   size_t linger_unsent_ = 0;    // response bytes in the socket at the last check
   double linger_stalled_ = 0;    // seconds since fewer were left
   bool linger_half_closed_ = false;  // close_notify (TLS) sent, then SHUT_WR
+  bool linger_eof_ = false;          // the client has closed, for sending at least (kernel TLS)
+  bool linger_fin_ = false;          // the FIN that had to wait is sent (kernel TLS)
   size_t linger_left_ = 0;
   bool shutting_down_ = false;
 

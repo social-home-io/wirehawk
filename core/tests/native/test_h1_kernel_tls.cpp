@@ -3,10 +3,12 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 
+#include <csignal>
 #include <vector>
 
 #include "net/kernel_tls.hpp"
@@ -15,6 +17,10 @@
 
 using namespace wh;
 using namespace wh::test;
+
+#ifndef TCP_ULP
+#define TCP_ULP 31
+#endif
 
 namespace {
 
@@ -120,8 +126,27 @@ struct Client {
   }
   // The connection changes to kernel TLS.
   void change() const {
+    CHECK(!in_kernel());
     ask(kFile);
     CHECK(whole(kFile));
+    CHECK(in_kernel());
+  }
+  // Asks the server's end of the connection, which is in this process.
+  bool in_kernel() const {
+    sockaddr_in ours{};
+    socklen_t len = sizeof(ours);
+    CHECK(::getsockname(fd, reinterpret_cast<sockaddr*>(&ours), &len) == 0);
+    for (int other = 0; other < 1024; ++other) {
+      sockaddr_in peer{};
+      len = sizeof(peer);
+      if (::getpeername(other, reinterpret_cast<sockaddr*>(&peer), &len) != 0 || peer.sin_family != AF_INET ||
+          peer.sin_port != ours.sin_port)
+        continue;
+      char name[16] = {};
+      len = sizeof(name);
+      return ::getsockopt(other, IPPROTO_TCP, TCP_ULP, name, &len) == 0 && std::string_view(name) == "tls";
+    }
+    return false;
   }
 };
 
@@ -160,6 +185,31 @@ void test_clients_that_leave(const Setup& s) {
     }
 }
 
+// Clients that close in order don't keep their place for long, and one that waits for the server's FIN gets it.
+void test_orderly_ends(const Setup& s) {
+  for (const bool fin : {false, true})
+    for (const bool ours : {false, true}) {  // who closes
+      Client c(s);
+      c.change();
+      const auto started = std::chrono::steady_clock::now();
+      if (ours) {
+        CHECK_EQ(SSL_shutdown(c.ssl), 0);
+        CHECK_EQ(SSL_shutdown(c.ssl), 1);
+      } else {
+        c.ask(1000, "Connection: close\r\n");
+        CHECK(c.whole(1000));
+        CHECK(c.closed());
+      }
+      if (fin) {
+        char byte;
+        CHECK_EQ(::recv(c.fd, &byte, 1, 0), 0);
+      }
+      ::close(std::exchange(c.fd, -1));
+      CHECK(wait_for([&] { return s.connections() == 0; }));
+      CHECK(std::chrono::steady_clock::now() - started < std::chrono::milliseconds(1500));
+    }
+}
+
 // One is idle, one gets a file that it doesn't read, and one ended its output before the answer.
 void test_the_server_stops() {
   Setup s;
@@ -169,10 +219,14 @@ void test_the_server_stops() {
   half.ask(300'000, "Connection: close\r\n");
   ::shutdown(half.fd, SHUT_WR);
   pause(100);
+  bool half_got_it = false;
+  std::thread reader([&] { half_got_it = half.whole(300'000) && half.closed(); });
   const auto started = std::chrono::steady_clock::now();
-  s.server.stop(0.5);
+  s.server.stop(1);
   CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(5));
   CHECK_EQ(s.connections(), 0u);
+  reader.join();
+  CHECK(half_got_it);
   CHECK(idle.closed());
   CHECK(!stalled.whole(kFile));
 }
@@ -180,6 +234,7 @@ void test_the_server_stops() {
 }  // namespace
 
 int main() {
+  std::signal(SIGPIPE, SIG_IGN);
   if (!kernel_tls_available()) {
     CHECK(!std::getenv("WIREHAWK_REQUIRE_KERNEL_TLS"));
     std::fprintf(stderr, "(skipped: no kernel TLS)\n");
@@ -190,6 +245,7 @@ int main() {
     test_the_end_of_a_slow_response(s, false);
     test_the_end_of_a_slow_response(s, true);
     test_clients_that_leave(s);
+    test_orderly_ends(s);
   }
   test_the_server_stops();
   return finish_tests("test_h1_kernel_tls");

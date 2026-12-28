@@ -286,7 +286,8 @@ class TlsTransport final : public Transport {
   // `done` once nothing waits for the socket any more; at once if so already.
   void flushed(Done done);
   // The same with kernel TLS, for a close_notify. Never calls `done` from inside.
-  void send_notify(Done done);
+  void send_notify(std::shared_ptr<const Done> done, bool first);
+  void send_plain(const std::shared_ptr<Write>& w);
   // Kernel TLS: nothing more is sent, by nobody. Tells the peer why, if there is room in the socket.
   void stop_kernel_tls(const asio::error_code& why);
   // One read of the socket into `in_`, which the engine has emptied.

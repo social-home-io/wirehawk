@@ -493,8 +493,9 @@ void test_an_end_in_the_middle_of_a_write(bool by_peer) {
   CHECK_EQ(r.calls, 1);
 }
 
-void test_a_cancelled_write_is_the_last() {
+void test_a_cancelled_write_is_the_last(bool kernel) {
   Pair c;
+  if (kernel) CHECK(c.t->start_kernel_tls());
   const std::string data = pattern(24 << 20);
   Result w, later;
   c.reading = false;
@@ -561,10 +562,11 @@ void test_the_loop_ends_with_operations_waiting() {
 
 // A write of several sends goes on from the callback of each of them, on the loop. Without memory
 // there the write ends, with an error and in its callback: whoever waits for it has nothing else.
-void test_a_write_goes_on_without_memory(bool server) {
+void test_a_write_goes_on_without_memory(bool server, bool kernel = false) {
   const std::string data = pattern(1 << 20);
   {  // What going on costs: two allocations for each send but the first, which write() makes.
     Pair c(server);
+    if (kernel) CHECK(c.t->start_kernel_tls());
     Result w;
     c.t->write({asio::buffer(data)}, w.cb());
     const size_t before = c.loop_allocations;
@@ -572,13 +574,16 @@ void test_a_write_goes_on_without_memory(bool server) {
     const size_t sends = (data.size() + 65535) / 65536;
     std::fprintf(stderr, "a write of 1 MiB, %s: %zu allocations on the loop for %zu sends\n", server ? "server" : "client",
                  c.loop_allocations - before, sends);
-    CHECK(c.loop_allocations - before <= 2 * (sends - 1));
+    if (!kernel) CHECK(c.loop_allocations - before <= 2 * (sends - 1));
   }
   int told = 0, whole = 0;
   size_t n = 1;
   for (; n < 200; ++n) {
     Pair c(server);
+    if (kernel) CHECK(c.t->start_kernel_tls());
     Result w;
+    if (kernel)  // take the memory that asio keeps for its next operation
+      for (int i = 0; i < 2; ++i) asio::post(c.io->context(), [] {});
     c.t->write({asio::buffer(data)}, w.cb());
     c.fail_in = n;
     CHECK(c.wait([&] { return w.calls != 0; }, 3000));
@@ -608,6 +613,7 @@ void test_a_write_goes_on_without_memory(bool server) {
   int threw = 0, broke = 0;
   for (size_t k = 1; k < 50; ++k) {
     Pair c(server);
+    if (kernel) CHECK(c.t->start_kernel_tls());
     Result w, next;
     bool thrown = false;
     t_fail_in = k;
@@ -635,12 +641,12 @@ void test_a_write_goes_on_without_memory(bool server) {
       CHECK(c.plain == data.substr(0, 10));
     }
   }
-  CHECK(threw >= 3);
+  CHECK(threw >= (kernel ? 1 : 3));
   CHECK(broke >= 1);
   std::fprintf(stderr, "a write of 1 MiB, %s: %d allocations failed in turn; %d writes ended with an error, %d were whole\n",
-               server ? "server" : "client", static_cast<int>(n) - 1, told, whole - 1);
+               kernel ? "kernel" : server ? "server" : "client", static_cast<int>(n) - 1, told, whole - 1);
   CHECK(n < 200);
-  CHECK(told >= 3);
+  CHECK(told >= (kernel ? 1 : 3));
 }
 
 // ---- Kernel TLS: only where the system has it. CI has a job that insists on it.
@@ -872,6 +878,45 @@ void test_kernel_tls_close_notify_waits(bool closed) {
   CHECK_EQ(c.plain.size(), sent);
 }
 
+// The close_notify waits, and then there is no memory to go on. Who waits for it may be the only owner of the
+// connection: it is told, or it is still there when the loss is.
+void test_kernel_tls_close_notify_without_memory() {
+  int lost = 0, done = 0;
+  for (size_t n = 1; n < 20; ++n) {
+    Pair c;
+    CHECK(c.t->start_kernel_tls());
+    fill(c);
+    auto owner = std::make_shared<int>(0);
+    std::weak_ptr<int> weak = owner;
+    int calls = 0;
+    c.t->set_on_lost([&] {
+      ++lost;
+      ++calls;
+      CHECK(!weak.expired());
+    });
+    c.t->send_close_notify([&, owner] {
+      ++done;
+      ++calls;
+    });
+    owner.reset();
+    c.settle(20);
+    CHECK_EQ(calls, 0);
+    c.fail_in = n;
+    c.reading = true;
+    CHECK(c.wait([&] {
+      for (int i = 0; i < 2; ++i) asio::post(c.io->context(), [] {});  // take the memory that asio keeps
+      return calls != 0;
+    }));
+    CHECK(!c.escaped);
+    c.fail_in = 0;
+    c.settle(20);
+    CHECK_EQ(calls, 1);
+    CHECK(weak.expired());
+  }
+  std::fprintf(stderr, "a close_notify that waited: written %d times, lost %d times\n", done, lost);
+  CHECK(done > 0);
+}
+
 void test_kernel_tls_loop_ends_with_an_alert_waiting() {
   Pair c;
   CHECK(c.t->start_kernel_tls());
@@ -906,7 +951,7 @@ int main() {
   test_shutdown_waits_for_the_peer(false);
   test_an_end_in_the_middle_of_a_write(true);
   test_an_end_in_the_middle_of_a_write(false);
-  test_a_cancelled_write_is_the_last();
+  test_a_cancelled_write_is_the_last(false);
   test_callbacks_that_end_the_connection(true);
   test_callbacks_that_end_the_connection(false);
   test_the_loop_ends_with_operations_waiting();
@@ -922,6 +967,9 @@ int main() {
          {"ECDHE-ECDSA-AES128-GCM-SHA256", "ECDHE-ECDSA-AES256-GCM-SHA384", "ECDHE-ECDSA-CHACHA20-POLY1305"})
       for (bool written : {true, false}) test_kernel_tls_carries_on(TLS1_2_VERSION, suite, written);
     test_kernel_tls_waits_for_the_engine();
+    test_a_cancelled_write_is_the_last(true);
+    test_a_write_goes_on_without_memory(true, true);
+    test_kernel_tls_close_notify_without_memory();
     test_kernel_tls_ends_with_a_key_update_request();
     test_kernel_tls_sends_alerts();
     test_kernel_tls_lost();
