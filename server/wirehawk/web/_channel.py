@@ -604,7 +604,7 @@ class SyncChannel:
                 if chunk.done() and not chunk.cancelled():
                     return chunk.result()
                 with contextlib.suppress(RuntimeError):  # closed just now
-                    chunk.cancel()  # a loop that only paused keeps the chunk for the next read
+                    chunk.cancel()  # a loop that only paused can still give the chunk to the next read
         raise ConnectionClosedError(Loss.CLOSED)
 
     def collect(self) -> None:
