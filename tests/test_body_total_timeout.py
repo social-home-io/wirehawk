@@ -1,4 +1,4 @@
-"""ServerTimeouts.body_total: how long a request may keep the server waiting for its body, all waits together."""
+"""ServerTimeouts.body_total: how long a request body may take to arrive, however steadily it does."""
 
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ from wirehawk.web import (
     AsyncRequest,
     ExecutionMode,
     HardenedServerConfig,
+    HTTP2Config,
+    HTTP3Config,
     Response,
     ServerConfig,
     ServerLimits,
@@ -42,8 +44,8 @@ def setup(version: HTTPVersion, pki: Any) -> tuple[dict[str, Any], ClientConfig]
     return ({"tls": pki.server_tls(), "http3": True} if h3 else {}), client
 
 
-def make_app(sync: bool, errors: list[ReadTimeout]) -> Application:
-    app = Application()
+def make_app(sync: bool, errors: list[ReadTimeout], config: ServerConfig | None = None) -> Application:
+    app = Application(config=config)
 
     async def upload(request: AsyncRequest) -> Response:
         if value := request.headers.get("x-total"):
@@ -66,17 +68,17 @@ def make_app(sync: bool, errors: list[ReadTimeout]) -> Application:
             raise
 
     async def busy(request: AsyncRequest) -> Response:
-        size = 0
+        size, pause = 0, float(request.match_info["pause"])
         async for chunk in request.iter_chunks():
             size += len(chunk)
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(pause)
         return Response(text=str(size))
 
     def busy_sync(request: SyncRequest) -> Response:
-        size = 0
+        size, pause = 0, float(request.match_info["pause"])
         for chunk in request.iter_chunks():
             size += len(chunk)
-            time.sleep(0.3)
+            time.sleep(pause)
         return Response(text=str(size))
 
     handler: Any = upload_sync if sync else upload
@@ -84,7 +86,7 @@ def make_app(sync: bool, errors: list[ReadTimeout]) -> Application:
     app.post("/short", body_total_timeout=0.4)(handler)
     app.post("/long", body_total_timeout=30)(handler)
     slow_handler: Any = busy_sync if sync else busy
-    app.post("/busy", body_total_timeout=0.8)(slow_handler)
+    app.post("/busy/{pause}", body_total_timeout=0.8)(slow_handler)
     return app
 
 
@@ -138,18 +140,42 @@ async def test_off_by_default(serve, pki, version, sync, mode) -> None:
 @FORMS
 @VERSIONS
 async def test_a_slow_handler_is_not_the_clients_fault(serve, pki, version, sync, mode) -> None:
-    """Only the time that a read waits counts: the handler takes 1.5 s for a body that is there at once."""
+    """The handler takes over 1.5 s for a body that its client would send at once."""
+    server, client = setup(version, pki)
+    size = 64 * 1024
+    http2 = HTTP2Config(initial_window_size=4 * size, connection_window_size=4 * size)
+    http3 = HTTP3Config(initial_max_data=4 * size, initial_max_stream_data=4 * size)
+    config = ServerConfig(limits=ServerLimits(body_high_water=4 * size), http2=http2, http3=http3)
+
+    async def body() -> Any:
+        for _ in range(32):
+            yield b"x" * size
+
+    with serve(make_app(sync, [], config), mode=mode, **server) as srv:
+        async with AsyncClient(config=client, base_url=srv.url(host="localhost") if server else srv.url()) as c:
+            start = time.monotonic()
+            assert (await c.post("/busy/0.05", content=body(), timeout=20)).text == str(32 * size)
+            assert time.monotonic() - start > 1.5
+
+
+@FORMS
+@VERSIONS
+@pytest.mark.parametrize("gap", [0.001, 0.008], ids=["faster", "as-fast"])
+async def test_tiny_pieces_do_not_hide_behind_the_handler(serve, pki, version, sync, mode, gap) -> None:
+    """There is always a piece when the handler, 10 ms busy with each, comes back: the client is slow all the same."""
     server, client = setup(version, pki)
 
     async def body() -> Any:
-        for _ in range(5):
-            yield b"x" * 65536
+        for _ in range(int(4 / gap)):
+            yield b"x"
+            await asyncio.sleep(gap)
 
     with serve(make_app(sync, []), mode=mode, timeouts=ServerTimeouts(body_read=STALL), **server) as srv:
         async with AsyncClient(config=client, base_url=srv.url(host="localhost") if server else srv.url()) as c:
             start = time.monotonic()
-            assert (await c.post("/busy", content=body(), timeout=20)).text == str(5 * 65536)
-            assert time.monotonic() - start > 0.8
+            with contextlib.suppress(WirehawkError):  # HTTP/1.1: the connection closes while the client still sends
+                assert (await c.post("/busy/0.01", content=body(), timeout=20)).status_code == 408
+            assert 0.7 < time.monotonic() - start < 3
 
 
 @FORMS
@@ -159,6 +185,52 @@ def test_the_stall_limit_still_applies(serve, sync, mode) -> None:
     with serve(make_app(sync, errors), mode=mode, timeouts=timeouts, limits=STREAMED) as srv:
         assert send_slowly(srv, [b"abc"]).startswith(b"HTTP/1.1 408 ")
     assert [str(exc) for exc in errors] == ["request body read timeout"]
+
+
+async def test_a_cancelled_read_does_not_stop_the_clock(serve) -> None:
+    outcome: list[str] = []
+    app = Application()
+
+    @app.post("/", body_total_timeout=0.6)
+    async def handler(request: AsyncRequest) -> Response:
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.1):
+                await request.read()
+        await asyncio.sleep(0.7)
+        try:
+            await request.read()
+        except ReadTimeout as exc:
+            outcome.append(str(exc))
+            raise
+        return Response()
+
+    with serve(app, limits=STREAMED, timeouts=ServerTimeouts(body_read=STALL)) as srv:
+        a = srv.server.addresses[0]
+        reader, writer = await asyncio.open_connection(a.host, a.port)
+        writer.write(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc")
+        assert (await asyncio.wait_for(reader.read(), 5)).startswith(b"HTTP/1.1 408 ")
+        writer.close()
+    assert outcome == ["request body took too long"]
+
+
+@VERSIONS
+async def test_a_websocket_has_no_total(serve, pki, version) -> None:
+    app = Application()
+
+    @app.websocket("/ws")
+    async def echo(request: AsyncRequest) -> None:
+        ws = await request.websocket()
+        async for message in ws:
+            await ws.send_text(message.data)
+
+    server, client = setup(version, pki)
+    with serve(app, timeouts=ServerTimeouts(body_total=0.3), **server) as srv:
+        url = srv.url(host="localhost") if server else srv.url()
+        async with AsyncClient(config=client) as c, await c.websocket(url + "/ws") as ws:
+            for _ in range(3):
+                await asyncio.sleep(0.25)
+                await ws.send_text("hi")
+                assert (await ws.receive()).data == "hi"
 
 
 # ------------------------------------------------------------------ bodies received before the handler

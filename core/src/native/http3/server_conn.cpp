@@ -357,7 +357,9 @@ H3Exchange* H3ServerConn::open_request_stream(int64_t sid) {
   ex->head.version_major = 3;
   ex->head.version_minor = 0;
   ex->set_body_timeout(cfg_.timeouts.body_read);
-  ex->set_body_total(cfg_.timeouts.body_total);
+  ex->init_body_total(cfg_.timeouts.body_total,
+                      static_cast<size_t>(std::min<uint64_t>({cfg_.limits.body_high_water, cfg_.http3.initial_max_data,
+                                                              cfg_.http3.initial_max_stream_data})));
   ex->set_write_timeout(cfg_.timeouts.write);
   ex->init_body_limit(cfg_.limits.max_body_size);
   streams_.emplace(sid, ex);

@@ -682,7 +682,9 @@ void Impl::on_begin_request(int32_t id) {
   ex.head.version_minor = 0;
   ex.head.keep_alive = true;
   ex.set_body_timeout(cfg.timeouts.body_read);
-  ex.set_body_total(cfg.timeouts.body_total);
+  ex.init_body_total(cfg.timeouts.body_total,
+                     std::min<size_t>({cfg.limits.body_high_water, cfg.http2.initial_window_size,
+                                       std::max<size_t>(cfg.http2.connection_window_size, 65535)}));
   ex.set_write_timeout(cfg.timeouts.write);
   s->write_timeout = cfg.timeouts.write;
   ex.init_body_limit(cfg.limits.max_body_size);

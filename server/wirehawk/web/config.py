@@ -273,7 +273,7 @@ class ServerTimeouts:
     #: A body read waits this long for the client; also per route (``body_read_timeout``)
     #: and request (``Request.set_body_read_timeout()``).
     body_read: float = 60.0
-    #: All waits for one request's body together, however steadily it arrives; ``None``: no limit.
+    #: A request body takes at most this long to arrive, however steadily it does; ``None``: no limit.
     #: Also per route (``body_total_timeout``) and request (``Request.set_body_total_timeout()``).
     body_total: float | None = None
     #: The client may take none of a response for this long; also per route

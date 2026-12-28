@@ -723,7 +723,7 @@ void init_server(nb::module_& m) {
       .def("set_body_read_timeout", [](wh::Exchange& e, double s) { e.set_body_timeout(s); }, nb::arg("seconds"))
       .def_prop_ro("body_total_timeout", [](const wh::Exchange& e) { return e.body_total(); })
       .def("set_body_total_timeout", [](wh::Exchange& e, double s) { e.set_body_total(s); }, nb::arg("seconds"),
-           "Limit for all waits for the body together (0 = unlimited).")
+           "Limit for the time that the body takes to arrive (0 = unlimited).")
       .def("set_write_timeout", [](wh::Exchange& e, double s) { e.set_write_timeout(s); }, nb::arg("seconds"),
            "For a response that brings no write timeout of its own.")
       .def_prop_ro("remote", [](const wh::Exchange& e) { return nb::make_tuple(e.peer.address, e.peer.port); },

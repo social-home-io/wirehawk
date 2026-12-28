@@ -156,7 +156,7 @@ class Route:
     max_body_size: int | None = None
     #: Seconds a body read may wait for the client; ``None``: the server's ``ServerTimeouts.body_read``.
     body_read_timeout: float | None = None
-    #: Seconds all waits for a body may take together; ``None``: the server's ``ServerTimeouts.body_total``.
+    #: Seconds a body may take to arrive; ``None``: the server's ``ServerTimeouts.body_total``.
     body_total_timeout: float | None = None
     #: Seconds the client may take none of the response; ``None``: the server's ``ServerTimeouts.write``.
     write_timeout: float | None = None
@@ -885,7 +885,7 @@ class RouteMethods(RouteDecorators):
         (:meth:`Request.set_body_read_timeout`, :attr:`StreamResponse.write_timeout`).
 
         ``body_total_timeout`` (seconds) replaces ``ServerTimeouts.body_total``:
-        how long the reads of a body may wait for the client in total
+        how long a body may take to arrive, however steadily it does
         (:meth:`Request.set_body_total_timeout`).
 
         ``cors`` replaces the application's ``cors`` for the route.

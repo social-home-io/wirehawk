@@ -939,7 +939,7 @@ class Exchange:
     def body_total_timeout(self) -> float: ...
 
     def set_body_total_timeout(self, seconds: float) -> None:
-        """Limit for all waits for the body together (0 = unlimited)."""
+        """Limit for the time that the body takes to arrive (0 = unlimited)."""
 
     def set_write_timeout(self, seconds: float) -> None:
         """For a response that brings no write timeout of its own."""

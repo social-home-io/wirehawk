@@ -125,7 +125,7 @@ struct H1Callbacks {
     c->cur_->peer.listener_tag = c->t_->listener_tag();
     c->cur_->head.scheme = c->tls_ ? "https" : "http";
     c->cur_->set_body_timeout(c->cfg_.timeouts.body_read);
-    c->cur_->set_body_total(c->cfg_.timeouts.body_total);
+    c->cur_->init_body_total(c->cfg_.timeouts.body_total, c->cfg_.limits.body_high_water);
     c->cur_->set_write_timeout(c->cfg_.timeouts.write);
     c->cur_->init_body_limit(c->cfg_.limits.max_body_size);
     return 0;

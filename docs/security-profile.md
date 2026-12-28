@@ -15,7 +15,7 @@ app = Application(config=HardenedServerConfig())
 | [`security_headers`](security-headers) | None | `SecurityHeadersConfig()`: `nosniff`, `no-referrer` and no framing |
 | [`limits.max_body_size`](requests.md) | 64 MiB | 1 MiB |
 | [`limits.max_connections_per_client`](connections-per-client) | No limit | 100 |
-| [`timeouts.body_total`](body-total) | No limit | 300 seconds: how long a request may keep the server waiting for its body in total |
+| [`timeouts.body_total`](body-total) | No limit | 300 seconds for a request body to arrive |
 | [`websocket.allowed_origins`](websockets.md) | Not checked | None: browsers get a 403 until you list an origin |
 
 All other settings and their defaults are those of `ServerConfig`, and it works the
@@ -32,6 +32,9 @@ from wirehawk.web import HardenedServerConfig
 limits = replace(HardenedServerConfig().limits, max_body_size=8 * 1024 * 1024)
 config = HardenedServerConfig(limits=limits)
 ```
+
+The same goes for `timeouts`: `ServerTimeouts(body_read=30)` has no `body_total`, and
+`replace(HardenedServerConfig().timeouts, body_read=30)` keeps it.
 
 For uploads larger than 1 MiB, raise both limits on the route:
 `max_body_size=...` and `body_total_timeout=...`.

@@ -393,7 +393,7 @@ route, request or response:
 | --- | --- | --- | --- |
 | `write` (60) | a client that takes none of a response | `write_timeout` | `response.write_timeout` |
 | `body_read` (60) | a body read that waits for the client | `body_read_timeout` | `request.set_body_read_timeout()` |
-| `body_total` (`None`) | all waits for one request's body together | `body_total_timeout` | `request.set_body_total_timeout()` |
+| `body_total` (`None`) | the time until the whole body has arrived | `body_total_timeout` | `request.set_body_total_timeout()` |
 
 `write` and `body_read` bound a stall, not the whole transfer: any progress starts them again.
 For example, a browser stops reading while a video is paused, and a phone
@@ -429,9 +429,14 @@ config = ServerConfig(timeouts=ServerTimeouts(body_total=120))
 def backup(request: SyncRequest) -> Response: ...
 ```
 
-It adds up the time in which reads of the body wait for the client. What the
-handler does between two reads, such as writing to a slow disk, doesn't count. So
-choose the time that the largest allowed body needs over the slowest connection
+It counts from the handler's first read until the body has arrived, so a login check
+before that read doesn't count. Neither does a handler that is slower than its
+client, such as one that writes to a slow disk: the clock stands still while the
+server's buffer for the body is full (at least a quarter of
+`ServerLimits.body_high_water` and of the HTTP/2 or HTTP/3 windows). Tiny pieces
+that keep the handler busy don't fill it, so they count.
+
+Choose the time that the largest allowed body needs over the slowest connection
 you want to serve: 64 MiB at 1 MiB/s take 64 seconds. Routes that take larger
 bodies, or keep a request body open to stream events, need a longer time of their
 own. A route can't turn the limit off, but `request.set_body_total_timeout(None)`
@@ -494,7 +499,7 @@ with [`ClientDisconnect.CANCEL`](client-disconnects) as well.
 
 Bodies up to `ServerLimits.inline_body_limit` with a declared length are
 received before the route is known: the server's `body_read` and `body_total` (from
-the end of the headers on) apply to them, and the server closes the connection (HTTP/1.1) or resets the stream without a
+the end of the headers on) apply to them, not the route's values, and the server closes the connection (HTTP/1.1) or resets the stream without a
 response when one runs out.
 WebSockets have their own timeouts. Over HTTP/2 and HTTP/3, `write` also ends
 one whose client takes nothing for that long, even without a
