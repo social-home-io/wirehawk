@@ -80,6 +80,7 @@ def test_only_listed_hosts_reach_the_application(serve, mode, is_async) -> None:
         "a.dev.example",
         "a.b.dev.example:1",
         "192.0.2.7:80",
+        "192.0.2.7.",
         "[::1]",
         "[::1]:8443",
         "xn--bcher-kva.example",
@@ -209,6 +210,7 @@ def test_it_is_off_by_default(serve, config) -> None:
 
 def test_the_hosts_are_normalized() -> None:
     hosts = ["App.Example.", "app.example", "*.Dev.example", "BÜCHER.example", "::1", "[0:0::1]", "192.0.2.7"]
+    hosts += ["192.0.2.7.", "[::1]."]
     config = ServerConfig(allowed_hosts=hosts)
     hosts.clear()
     assert config.allowed_hosts == ("app.example", "*.dev.example", "xn--bcher-kva.example", "[::1]", "192.0.2.7")
@@ -235,7 +237,19 @@ def test_the_hosts_are_normalized() -> None:
         "10.0.0.0/8",
         "fe80::1%eth0",
         "[fe80::1%25eth0]",
+        "2001:db8::1%",
         "127.1",
+        "[::1",
+        "::1]",
+        "[[::1]]",
+        "[192.0.2.7]",
+        "192.0.2.7..",
+        "[::1]..",
+        "app.example..",
+        "a" * 64 + ".example",
+        "xn--.example",
+        "xn--zzzzzz99999.example",
+        "xn--app-.example",
         "a." * 130 + "b",
         "*." + "a." * 126 + "b",
     ],
@@ -249,6 +263,10 @@ def test_the_errors_say_what_to_write() -> None:
     for host, hint in [
         ("app.example:443", "leave out scheme and port"),
         ("fe80::1%eth0", "zone"),
+        ("2001:db8::1%", "zone"),
+        ("*.192.0.2.7.", "no names below"),
+        ("a" * 64 + ".example", "63"),
+        ("xn--zzzzzz99999.example", "address bar"),
         ("127.1", "address bar"),
         ("a." * 130 + "b", "253"),
     ]:
