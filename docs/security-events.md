@@ -376,11 +376,16 @@ missing in `trusted_proxies`. A ban shuts out all of them.
 :::
 
 The function runs on the server's event loop, or on the loop of the lifecycle hooks in
-`THREADED` mode. The last call comes when the server stops, before the `on_cleanup` hooks. An
+`THREADED` mode. The last call comes when the server stops, before the `on_cleanup` hooks
+(not if its event loop was closed without `stop()`). An
 `Exception` it raises is logged like one of `on_security_event`, and that report is lost.
-As elsewhere, `SystemExit` and `KeyboardInterrupt` are not caught. If an application has
+As elsewhere, `SystemExit` and `KeyboardInterrupt` are not caught.
+
+Give everything that an `async def` function waits for a timeout, such as a request to a webhook.
+Until a call returns, there are no further reports, which is logged as a warning at most once a
+minute, and the server can't finish its stop. If an application has
 several servers, each one reports its own refusals.
 
 Failed TLS and QUIC handshakes, idle connections that time out and bodies past a limit are not
-counted, nor is a body that turns out malformed while a handler reads it. Your handler decides about bodies. Each [worker process](server.md) reports its own
+counted, nor is one that turns out malformed after its request head was accepted. Your handler decides about bodies. Each [worker process](server.md) reports its own
 refusals.

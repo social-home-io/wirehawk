@@ -12,7 +12,7 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
-from wirehawk import URL, ConnectError
+from wirehawk import URL, ConnectError, TransportError
 from wirehawk.client import AsyncClient, ClientConfig, SyncClient
 from wirehawk.testing import (
     AsyncTestClient,
@@ -310,10 +310,18 @@ def test_sync_server_context_manager() -> None:
 
 
 def test_sync_server_with_shared_client_sees_closed_port() -> None:
-    with SyncTestServer(make_app()) as server:
-        url = server.url("/sync")
-    with SyncClient(trust_env=False) as c, pytest.raises(ConnectError):
-        c.get(url)
+    for _ in range(5):
+        with SyncTestServer(make_app()) as server:
+            url, port = server.url("/sync"), server.port
+        with SyncClient(trust_env=False) as c:
+            try:
+                c.get(url)
+            except ConnectError:
+                return
+            except TransportError:
+                pass
+        assert port_closed(port)  # else another process got the port and answered: try a new one
+    pytest.fail("each freed port was taken at once")
 
 
 @pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])

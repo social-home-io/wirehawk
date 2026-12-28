@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import enum
 import inspect
+import logging
 import math
 import weakref
 from collections.abc import Awaitable, Callable
@@ -20,6 +21,8 @@ if TYPE_CHECKING:
     from .config import ServerConfig
 
 __all__ = ["RefusalConfig", "RefusalReason", "Refusals"]
+
+log = logging.getLogger("wirehawk.web")
 
 
 class RefusalReason(enum.StrEnum):
@@ -69,7 +72,8 @@ class RefusalConfig:
     #: reason and client. Not called if nothing was, nor while an earlier call
     #: still runs. ``async def`` or a plain ``def`` that must not block: it
     #: runs on the server's event loop, or on that of the lifecycle hooks in
-    #: ``THREADED`` mode.
+    #: ``THREADED`` mode. Give what it waits for a timeout: the server's stop
+    #: waits for the call.
     on_refusals: Callable[[tuple[Refusals, ...]], Awaitable[None] | None]
     #: Seconds between two calls. The last one comes when the server stops, before ``on_cleanup``.
     interval: float = 10.0
@@ -99,13 +103,14 @@ def check_refusals(config: object) -> None:
 class RefusalReporter:
     """Counts the refusals of one running server and reports them on its event loop."""
 
-    __slots__ = ("__weakref__", "config", "counter", "errors", "prefix", "task", "timer")
+    __slots__ = ("__weakref__", "config", "counter", "errors", "prefix", "task", "timer", "waiting")
 
     def __init__(self, config: RefusalConfig, server: ServerConfig) -> None:
         self.config = config
         self.prefix = server.limits.client_ipv6_prefix
         self.counter = _core.RefusalCounter(config.max_clients, self.prefix, [str(n) for n in server.trusted_proxies])
         self.errors = _ErrorRateLimit(ERROR_INTERVAL, source="on_refusals, report dropped")
+        self.waiting = _ErrorRateLimit(ERROR_INTERVAL)
         self.timer: asyncio.TimerHandle | None = None
         #: The call of an ``async def`` callback that still runs.
         self.task: asyncio.Task[None] | None = None
@@ -133,7 +138,10 @@ class RefusalReporter:
 
     def report(self) -> None:
         if self.task is not None and not self.task.done():
-            return  # the counts wait for the next time
+            if (missed := self.waiting.due()) is not None:  # the counts wait for the next time
+                more = f" ({missed} more suppressed)" if missed else ""
+                log.warning("on_refusals still runs after the interval, so the next report waits%s", more)
+            return
         groups = tuple(
             Refusals(reason=RefusalReason(reason), client=self._network(client), count=count)
             for reason, client, count in self.counter.take()

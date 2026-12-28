@@ -526,7 +526,7 @@ def test_two_servers_of_one_application(serve, mode):
 
 
 @modes
-def test_async_callback(serve, mode):
+def test_async_callback(serve, mode, caplog):
     """No second call while one runs; the stop reports the rest and waits, then come the cleanup hooks."""
     done: list[int] = []
     running = 0
@@ -550,7 +550,9 @@ def test_async_callback(serve, mode):
         wait_until(lambda: running == 1)
         for _ in range(3):
             exchange(srv, b"nonsense\r\n\r\n")
+        wait_until(lambda: "still runs" in caplog.text)
     assert done == [1, 3, -1]
+    assert caplog.text.count("still runs") == 1  # at most one a minute
 
 
 async def test_dropped_reporter_stops_its_timer():
