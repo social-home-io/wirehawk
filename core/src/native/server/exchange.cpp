@@ -329,6 +329,38 @@ void Exchange::read_body(ChunkCb cb) {
   }, told);
 }
 
+void Exchange::collect_body(DoneCb done) {
+  on_io([self = shared_from_this(), done = std::move(done)](bool live) mutable {
+    if (self->body_complete) return done({});
+    if (!live) return done(closed_error());
+    self->collect_next(std::make_shared<std::string>(), std::move(done));
+  });
+}
+
+// I/O thread. pump() serves the reads that the callback starts, so they don't nest.
+void Exchange::collect_next(std::shared_ptr<std::string> into, DoneCb done) {
+  read_body([self = shared_from_this(), into = std::move(into), done = std::move(done)](Payload p, bool eof,
+                                                                                         Error e) mutable {
+    if (e) {
+      into.reset();
+      return done(std::move(e));
+    }
+    if (eof) {
+      self->body = std::move(*into);
+      self->body_complete = true;
+      return done({});
+    }
+    try {
+      into->append(p.data, p.size);
+    } catch (const std::bad_alloc&) {
+      into.reset();
+      done(closed_error());
+      throw;  // the connection ends (run_step())
+    }
+    self->collect_next(std::move(into), std::move(done));
+  });
+}
+
 // ---------------------------------------------------------------- body cap
 bool Exchange::set_body_limit(uint64_t n) noexcept {
   if (body_limit_committed()) return false;

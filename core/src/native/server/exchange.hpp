@@ -203,6 +203,11 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // threads for files read it (pump_file()).
   void respond_file(int status, Headers headers, std::shared_ptr<FileBody> file, DoneCb done);
   void read_body(ChunkCb cb);
+  // Read the rest of the body into `body`, as if it had been delivered inline (body_complete), then
+  // call `done`: nobody waits in a thread for it meanwhile. It is a reader like read_body(): it
+  // commits the cap, its timeouts apply, and there can't be another one. If it fails, `done` gets
+  // the error, what had arrived is dropped, and later reads fail with the same error.
+  void collect_body(DoneCb done);
   // A nonblocking EOF probe from the application thread. Only publish an
   // empty stream: nonempty chunks may still be queued or in flight.
   bool empty_stream() const noexcept { return empty_stream_.load(std::memory_order_relaxed); }
@@ -413,6 +418,7 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
 
  private:
   void out_of_memory() noexcept;
+  void collect_next(std::shared_ptr<std::string> into, DoneCb done);
   void seal();
   void arm_body_deadline();
   // The clock of body_total().

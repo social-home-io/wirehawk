@@ -444,7 +444,8 @@ yet, and the CORS headers. So a script of an allowed origin can read the status 
   answered before this check.
 - Bodies up to `ServerLimits.inline_body_limit` (256 KiB) are received before step 4.
   Larger ones are held back until the handler reads them, so a client without
-  credentials can't make the server take in more than the buffers.
+  credentials can't make the server take in more than the buffers. A route with
+  [`body=BodyDelivery.COMPLETE`](body-delivery) collects the body after step 12.
 - An allowed CORS origin is neither an allowed WebSocket origin nor one of the
   `trusted_origins` for [requests from other sites](cross-site-requests). List it in each.
 

@@ -206,6 +206,7 @@ class PyServer {
     }
   }
   size_t connection_count() { return srv_->connection_count(); }
+  std::shared_ptr<WorkerPool> workers() const { return pool_; }
 
   // Returns the listener's id, for close_unix_sync() of this server only. `listener` is Exchange.listener
   // of its requests: handed over before the socket accepts, so that the first request has it, and held by
@@ -630,6 +631,8 @@ void init_server(nb::module_& m) {
            nb::sig("def stop(self, grace: float, bridge: Bridge, future: " WH_FUTURE("None") ") -> None"))
       .def("stop_sync", &PyServer::stop_sync, nb::arg("grace"))
       .def_prop_ro("connection_count", &PyServer::connection_count)
+      .def_prop_ro("workers", &PyServer::workers, nb::sig("def workers(self) -> WorkerPool | None"),
+                   "The threads that run the handler; ``None`` with a bridge.")
       .def("listen_unix", &PyServer::listen_unix, nb::arg("path"), nb::arg("mode") = 0600,
            nb::arg("group") = nb::none(), nb::arg("backlog") = 1024, nb::arg("listener") = nb::none(),
            "Listen on a Unix domain socket, also on a running server. `listener` is Exchange.listener of its "
@@ -884,6 +887,27 @@ void init_server(nb::module_& m) {
         });
       }, nb::arg("bridge"), nb::arg("future"),
          nb::sig("def read(self, bridge: Bridge, future: " WH_FUTURE("bytes") ") -> None"))
+      .def("collect", [](ExPtr ex, std::shared_ptr<Bridge> b, nb::handle fut) {
+        auto f = ref(fut);
+        ex->collect_body([b, f](wh::Error) { post_settle(b, f, [](nb::handle fu) { resolve(fu, nb::none()); }); });
+      }, nb::arg("bridge"), nb::arg("future"),
+         nb::sig("def collect(self, bridge: Bridge, future: " WH_FUTURE("None") ") -> None"),
+         "Receive the rest of the body, then settle the future: the body is complete (``body_complete``), or "
+         "the next read raises why it isn't.")
+      .def("collect_sync", [](ExPtr ex) {
+        auto slot = std::make_shared<wh::SyncSlot<bool>>();
+        ex->collect_body([slot](wh::Error) { slot->set(true); });
+        wait_slot(slot);
+      }, "Blocking :meth:`collect`.")
+      .def("collect_then", [](ExPtr ex, std::shared_ptr<WorkerPool> pool, nb::callable then) {
+        auto h = ref(then);
+        ex->collect_body([ex, pool, h](wh::Error) {
+          if (!pool->push(handler_job(h, ex))) ex->abort();  // stopped: the job would never run
+        });
+      }, nb::arg("workers"), nb::arg("then"),
+         nb::sig("def collect_then(self, workers: WorkerPool, then: collections.abc.Callable[[Exchange], object]) "
+                 "-> None"),
+         "As :meth:`collect`, then call ``then(exchange)`` on a thread of ``workers``.")
       .def("read_sync", [](ExPtr ex) {
         struct R {
           wh::Payload p;

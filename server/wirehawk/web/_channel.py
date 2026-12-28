@@ -274,6 +274,17 @@ class AsyncChannel:
         self._pending_read = None
         return chunk
 
+    async def collect(self) -> None:
+        """Wait until the body is complete, as if it had come with the request, or failed: the next read tells why."""
+        if self._pending_read is not None:  # somebody read on: there can't be two readers
+            return
+        fut: asyncio.Future[None] = self._loop.create_future()
+        self._ex.collect(self._native, fut)
+        try:
+            await fut
+        finally:
+            del fut
+
     async def start(self, status: int, headers: HeaderList, write_timeout: float | None = None) -> bool:
         fut: asyncio.Future[None] = self._loop.create_future()
         if not self._ex.start_response(status, headers, self._native, fut, write_timeout):
@@ -544,6 +555,10 @@ class SyncChannel:
         except (ConnectionClosedError, ReadTimeout) as exc:
             _read_failed(self, exc)
             raise
+
+    def collect(self) -> None:
+        """As :meth:`AsyncChannel.collect`."""
+        self._ex.collect_sync()
 
     def start(self, status: int, headers: HeaderList, write_timeout: float | None = None) -> bool:
         try:

@@ -41,6 +41,7 @@ from .listener import (
 )
 from .login import BanScope
 from .middleware import _is_async_middleware
+from .routing import BodyDelivery
 from .throttle import BanMiddleware
 
 if TYPE_CHECKING:
@@ -413,6 +414,15 @@ class Server:
                     f"routes with AuthPolicy.OPTIONAL: {', '.join(undecided)}; they need "
                     "Application(auth=AuthConfig(..., identify=...), login_protection=...): identify tells a "
                     "request without credentials from one with wrong ones"
+                )
+        if self.config.limits.max_body_size == 0:
+            unbounded = [
+                f"{r.method} {r.path}" for r in routes if r.body is BodyDelivery.COMPLETE and r.max_body_size is None
+            ]
+            if unbounded:
+                raise ValueError(
+                    f"routes with BodyDelivery.COMPLETE: {', '.join(unbounded)}; they keep the body in memory, and the "
+                    "server has no limit (ServerLimits(max_body_size=0)): set max_body_size on the route"
                 )
         if self.mode is ExecutionMode.THREADED:
             bad = [f"{r.method} {r.path}" for r in routes if r.is_async]
@@ -841,6 +851,7 @@ class Server:
                 None,
                 self.config.execution.resolved_handler_threads,
             )
+            self._dispatcher.workers = native.workers
             self._listen(native)
             native.start()
         except BaseException:
