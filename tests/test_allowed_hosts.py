@@ -18,6 +18,7 @@ from wirehawk.web import (
     ServerConfig,
     SyncRequest,
     UnixListenConfig,
+    WebSocketConfig,
 )
 
 AUTO, THREADED = ExecutionMode.AUTO, ExecutionMode.THREADED
@@ -147,7 +148,9 @@ def test_every_http_version_is_checked(serve, pki, version) -> None:
 
 
 def test_a_websocket_handshake_is_checked(serve) -> None:
-    app = Application(config=ServerConfig(allowed_hosts=["app.example"]))
+    # The client below never answers the server's close: don't wait for it as long as its reads do.
+    websocket = WebSocketConfig(close_timeout=0.1)
+    app = Application(config=ServerConfig(allowed_hosts=["app.example"], websocket=websocket))
 
     @app.websocket("/")
     async def ws(request: AsyncRequest) -> None:
