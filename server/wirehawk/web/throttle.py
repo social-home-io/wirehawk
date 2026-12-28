@@ -56,10 +56,11 @@ def _stored(key: Hashable) -> Hashable:
     They often come from the client, so they could be of any length, or a password typed into the
     wrong field.
     """
-    kind = type(key)
-    if kind is tuple:
-        return tuple(map(_stored, cast("tuple[Hashable, ...]", key)))
     # A subclass with a hash of its own, such as one that ignores case, has its own idea of equal keys.
+    # Others, such as a named tuple, equal the plain value.
+    kind = type(key)
+    if isinstance(key, tuple) and kind.__hash__ is tuple.__hash__:
+        return tuple(map(_stored, key))
     if isinstance(key, str) and kind.__hash__ is str.__hash__:
         return blake2b(key.encode("utf-8", "surrogatepass"), digest_size=16, key=_DIGEST_KEY, person=b"str").digest()
     if isinstance(key, bytes) and kind.__hash__ is bytes.__hash__:
@@ -106,8 +107,8 @@ class RateLimiter:
 
     It keeps up to ``limit`` timestamps (the largest one used) for each of up to ``max_keys`` keys, in
     the memory of this process. Of keys that are text or bytes, also inside a tuple, it keeps a
-    digest only, so they take the same memory however long they are. Beyond ``max_keys`` it forgets the key hit
-    longest ago that isn't used up. If all are, ``when_full`` decides:
+    digest only, so they take the same memory however long they are. Beyond ``max_keys`` it
+    forgets the key hit longest ago that isn't used up. If all are, ``when_full`` decides:
     :attr:`WhenFull.FORGET` the one hit longest ago, or :attr:`WhenFull.REFUSE`
     new keys until one isn't, so that no key is let go before its time. A key is used up by the
     limit of the last call that refused it or counted a hit. The methods never

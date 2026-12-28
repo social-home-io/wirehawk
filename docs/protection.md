@@ -399,7 +399,8 @@ def login(request: SyncRequest) -> Response:
   bounds how many user names one client can add.
 - Of a key that is a `str` or `bytes`, also inside a tuple, the limiter keeps only a digest of
   16 bytes. A long user name takes no more memory than a short one, and a password typed into
-  the wrong field isn't kept. Objects of your own are kept as they are.
+  the wrong field isn't kept. Objects of your own are kept as they are, and so is
+  text of a subclass that has its own `__hash__`: it equals only keys of its kind, not plain text.
 - If all keys have reached their limit, the one hit longest ago is forgotten, and
   a lockout can end early. With `when_full=WhenFull.REFUSE` it never does: `hit()`
   refuses *new* keys instead, and returns the seconds until the first of the
@@ -615,7 +616,7 @@ What the attempt counts as depends on how it ends:
   `RuntimeError`. Open another attempt for a [second factor](second-factor).
 - It is a plain `with` in `async def` handlers too: nothing in it waits.
 - Reserve for accounts that don't exist as well, or the answers tell which do.
-  Use one spelling per account, as `casefold()` does here, and keep it short.
+  Use one spelling per account, as `casefold()` does here.
 - For credentials that name no account, such as an API key, pass `None`: only
   the network is limited.
 - If a cancellation ends the block while a thread still checks the password,

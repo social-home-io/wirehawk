@@ -9,6 +9,7 @@ import threading
 import time
 from collections import defaultdict
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
+from typing import NamedTuple
 
 import pytest
 from wirehawk.client import AsyncClient, ClientConfig, SyncClient
@@ -118,6 +119,11 @@ def test_a_flood_of_new_keys_does_not_free_a_key_that_is_used_up(clock: Clock) -
     assert size(limiter) == 10
 
 
+class Login(NamedTuple):
+    client: str
+    user: object
+
+
 def stored(limiter: RateLimiter) -> list[object]:
     """Every key the limiter holds, the parts of tuples one by one."""
     keys = [*limiter._free, *limiter._used_up, *(entry[2] for entry in limiter._frees)]
@@ -125,7 +131,15 @@ def stored(limiter: RateLimiter) -> list[object]:
 
 
 @pytest.mark.parametrize("limit", [1, 2])  # used up by the first hit, or not
-@pytest.mark.parametrize("key", ["hunter2" * 10_000, b"hunter2" * 10_000, ("10.0.0.1", "hunter2" * 10_000)])
+@pytest.mark.parametrize(
+    "key",
+    [
+        "hunter2" * 10_000,
+        b"hunter2" * 10_000,
+        ("10.0.0.1", "hunter2" * 10_000),
+        Login("10.0.0.1", "hunter2" * 10_000),
+    ],
+)
 def test_text_keys_are_kept_as_a_short_digest(clock: Clock, key, limit: int) -> None:
     limiter = RateLimiter(limit, 10, clock=clock)
     assert limiter.hit(key) == 0
@@ -161,6 +175,35 @@ def test_digested_keys_are_equal_as_the_keys_are(clock: Clock) -> None:
     assert limiter.hit(Plain("a")) == 10
     assert limiter.hit("refuse") == 0 and limiter.hit(WhenFull.REFUSE) == 10  # a StrEnum member is its string
     assert limiter.hit(AnyCase("Ada")) == 0 and limiter.hit(AnyCase("ADA")) == 10
+
+
+def test_a_named_tuple_is_the_same_key_as_the_plain_one(clock: Clock) -> None:
+    class ByUser(Login):
+        """Has its own idea of equal keys, so it is kept as it is."""
+
+        __slots__ = ()
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, ByUser) and self.user == other.user
+
+        def __hash__(self) -> int:
+            return hash(self.user)
+
+    limiter = RateLimiter(1, 10, clock=clock)
+    for named, plain in [(Login("a", 1), ("a", 1)), (("x", Login("a", b"b")), ("x", ("a", b"b")))]:
+        assert limiter.hit(named) == 0 and limiter.hit(plain) == 10
+        limiter.reset(plain)
+        assert limiter.retry_after(named) == 0
+    assert limiter.hit(ByUser("a", "ada")) == 0 and limiter.hit(ByUser("b", "ada")) == 10
+
+
+@pytest.mark.parametrize("when_full", list(WhenFull))
+def test_a_full_table_treats_text_keys_like_others(clock: Clock, when_full: WhenFull) -> None:
+    limiter = RateLimiter(1, 10, max_keys=2, when_full=when_full, clock=clock)
+    assert [limiter.hit(key) for key in ("a", "b", "c")] == [0, 0, 10 if when_full is WhenFull.REFUSE else 0]
+    assert size(limiter) == 2
+    assert limiter.retry_after("a") == (10 if when_full is WhenFull.REFUSE else 0)
+    assert limiter.retry_after("b") == 10
 
 
 def test_newcomers_are_never_refused_for_a_full_table(clock: Clock) -> None:

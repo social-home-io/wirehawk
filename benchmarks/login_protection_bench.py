@@ -1,4 +1,6 @@
-"""Time per request that ``Application(login_protection=...)`` takes: the ban check of every request, and an attempt.
+"""Time per request that ``Application(login_protection=...)`` takes.
+
+The ban check of every request, a login attempt, and a RateLimiter hit per kind of key.
 
 No network. ``no login_protection`` is what every request without the feature pays.
 """
@@ -6,6 +8,7 @@ No network. ``no login_protection`` is what every request without the feature pa
 from __future__ import annotations
 
 import time
+from ipaddress import ip_network
 from statistics import median
 from typing import Any
 
@@ -52,7 +55,7 @@ def requests(app: Application, config: dict[str, Any]) -> list[Request]:
     return made
 
 
-def per_request(run: Any, made: list[Request]) -> float:
+def per_request(run: Any, made: list[Any]) -> float:
     """Median microseconds per request."""
     times = []
     for _ in range(ROUNDS):
@@ -98,6 +101,21 @@ def main() -> None:
                     login.failed()
 
         print(f"| {name} | {per_request(attempt, requests(app, {})):.3f} |")
+
+    print("\n| RateLimiter.hit() and refund(), by key | us |\n|---|---:|")
+    for name, key in (
+        ("IPv4 network", ip_network(CLIENT)),
+        ("account name", "ada"),
+        ("(address, account name)", (CLIENT, "ada")),
+        ("text of 8 KiB", "a" * 8192),
+    ):
+        limiter = RateLimiter(1_000_000, 900)
+
+        def hit(_: Any, limiter: RateLimiter = limiter, key: Any = key) -> None:
+            limiter.hit(key)
+            limiter.refund(key)
+
+        print(f"| {name} | {per_request(hit, [None] * REQUESTS):.3f} |")
 
 
 if __name__ == "__main__":
