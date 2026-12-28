@@ -24,6 +24,7 @@ from ._channel import AsyncChannel, Cancellable, SyncChannel
 from ._error_log import ERROR_INTERVAL, _ErrorRateLimit
 from ._forwarded import forwarding_error, has_forwarding_headers, peer_ip, scan_client
 from ._prepare import HookCancelled, ResponsePrepare
+from ._running import RunningRequests
 from .access_log import access_log_args
 from .auth import AuthConfig, AuthPolicy, CheckedNetworks, NetworkList
 from .config import ClientDisconnect
@@ -37,6 +38,7 @@ from .exceptions import (
     HTTPNotFound,
     HTTPRequestEntityTooLarge,
     HTTPRequestTimeout,
+    HTTPTooManyRequests,
 )
 from .login import BanScope
 from .request import AsyncRequest, Request, SyncRequest
@@ -102,9 +104,11 @@ class _DispatchBase:
         #: The bans to refuse every request by (BanScope.APPLICATION); None: nothing to check per request.
         self.bans = protection.bans if protection is not None and protection.ban_scope is BanScope.APPLICATION else None
         self.cross_site = app.cross_site
-        #: Whether bans, networks or the cross-site check can refuse any request. Without, only the
-        #: networks of a route can (``_RouteTable.networks``).
-        self.bars = self.bans is not None or self.networks is not None or self.cross_site is not None
+        #: ServerLimits.max_requests_per_client; None: no limit, nothing to count per request.
+        self.running = RunningRequests(self.config) if self.config.limits.max_requests_per_client else None
+        #: Whether bans, networks, the cross-site check or the limit of running requests can refuse
+        #: any request. Without, only the networks of a route can (``_RouteTable.networks``).
+        self.bars = any(x is not None for x in (self.bans, self.networks, self.cross_site, self.running))
         self.request_context = app.request_context
         access = self.config.access_log
         #: None when the access log is disabled: log_access() is then a single check.
@@ -211,7 +215,8 @@ class _DispatchBase:
 
     def barred(self, request: Request, match: RouteMatch) -> Response | None:
         """The 403 for a client that is banned or in none of the allowed networks, or for a request
-        that another site made its browser send; ``None``: go on.
+        that another site made its browser send, or the 429 for one too many running requests of a
+        client; ``None``: go on.
 
         Before the middlewares, the route's guard and the handler, also where no route matches: what
         a client learns there must not depend on whether the path exists (a CORS preflight, answered
@@ -230,10 +235,15 @@ class _DispatchBase:
             and not self.cross_site._allows(request)
         ):
             kind, reason = SecurityEventKind.CROSS_SITE, SecurityEventReason.FOREIGN_ORIGIN
-        else:
+        elif self.running is not None and not self.running.enter(request):
+            kind, reason = SecurityEventKind.THROTTLING, SecurityEventReason.REQUEST_LIMIT
+        else:  # with a limit, the request counts now, until _release()
             return None
         request.match_info = MatchInfo(route, match.params, match.allowed)  # the event names the route
         emit(request, kind, SecurityEventOutcome.DENIED, reason)
+        if reason is SecurityEventReason.REQUEST_LIMIT:
+            # Nobody knows when one of them ends. A second keeps clients from asking again at once.
+            return HTTPTooManyRequests(headers={"Retry-After": "1"}).to_response()
         return HTTPForbidden().to_response()
 
     def guards(self, route: Route) -> bool:
@@ -891,6 +901,9 @@ def _release(request: Request) -> StreamResponse | None:
     channel.released = True
     channel.response = None
     channel.prepare_state = None
+    if (leave := channel.leave) is not None:
+        channel.leave = None
+        leave()
     if channel.watched is not None:  # no longer to be cancelled when the client goes away
         channel.watched.forget(channel.exchange)
         channel.watched = None

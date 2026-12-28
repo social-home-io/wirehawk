@@ -1,4 +1,4 @@
-"""Time per request that ``networks`` and ``cross_site`` take, from the resolved route on.
+"""Time per request that ``networks``, ``cross_site`` and ``max_requests_per_client`` take, from the resolved route on.
 
 No network. ``no networks`` is what every request without the feature pays.
 """
@@ -11,12 +11,22 @@ from statistics import median
 from typing import Any
 
 from wirehawk.testing import make_mocked_sync_request
-from wirehawk.web import Application, CrossSiteConfig, NetworkList, Request, Response, Route, ServerConfig
+from wirehawk.web import (
+    Application,
+    CrossSiteConfig,
+    NetworkList,
+    Request,
+    Response,
+    Route,
+    ServerConfig,
+    ServerLimits,
+)
 from wirehawk.web._dispatch import _DispatchBase
 from wirehawk.web.routing import RouteMatch
 
 REQUESTS = 4096
 ROUNDS = 51
+LIMITS = ServerLimits(max_requests_per_client=REQUESTS * ROUNDS)  # counts every request and refuses none
 LAN = ["10.0.0.0/8", "192.168.0.0/16", "fd00::/8"]
 PROXY, CLIENT, OUTSIDE = "10.0.0.1", "192.168.1.20", "203.0.113.7"
 
@@ -30,6 +40,14 @@ CASES: dict[str, tuple[dict[str, Any], Any, Any, str, str | None]] = {
     "opened route": ({}, LAN, ["0.0.0.0/0", "::/0"], OUTSIDE, None),
     "trusted proxy": ({"trusted_proxies": [PROXY]}, None, LAN, PROXY, CLIENT),
     "unlisted proxy": ({}, None, LAN, PROXY, OUTSIDE),
+    "requests per client": ({"limits": LIMITS}, None, None, CLIENT, None),
+    "requests per client, trusted proxy": (
+        {"limits": LIMITS, "trusted_proxies": [PROXY]},
+        None,
+        None,
+        PROXY,
+        CLIENT,
+    ),
     "refused": ({}, None, LAN, OUTSIDE, None),
 }
 

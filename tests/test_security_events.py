@@ -153,6 +153,7 @@ VERIFIED = (Kind.AUTHENTICATION, Outcome.ALLOWED, Reason.VERIFIED)
                 "outside_networks",
                 "permitted",
                 "refused",
+                "request_limit",
                 "too_many_failures",
                 "unauthenticated",
                 "verified",

@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import enum
 import weakref
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, wait
 from time import monotonic
 from typing import Any
@@ -146,6 +146,7 @@ class AsyncChannel:
         "body_timeout",
         "finished",
         "head_result",
+        "leave",
         "log_bridge",
         "lost",
         "prepare_state",
@@ -161,6 +162,8 @@ class AsyncChannel:
         self._ex = ex
         self.head_result: Future[bool] | None = None
         self.scope: RequestScope | None = None  # current_request(), if the application uses it
+        #: Gives back the request's place in ``max_requests_per_client``; None: it has none.
+        self.leave: Callable[[], None] | None = None
         self.log_bridge: _core.Bridge | None = None
         self._bridge = bridge
         self._native = bridge.native
@@ -446,6 +449,7 @@ class SyncChannel:
         "_body_timeout",
         "_ex",
         "_finished",
+        "_leave",
         "_lost",
         "_parent",
         "_prepare_state",
@@ -474,6 +478,7 @@ class SyncChannel:
         self._lost: weakref.ref[ConnectionClosedError] | None = None
         self._body_timeout: weakref.ref[ReadTimeout] | None = None
         self._released = False
+        self._leave: Callable[[], None] | None = None
         self._prepare_state: tuple[Any, int] | None = None
         self._response: Any = None
 
@@ -515,6 +520,18 @@ class SyncChannel:
             self._released = value
         else:
             self._parent.released = value
+
+    @property
+    def leave(self) -> Callable[[], None] | None:
+        """(see AsyncChannel), shared with the async request."""
+        return self._leave if self._parent is None else self._parent.leave
+
+    @leave.setter
+    def leave(self, value: Callable[[], None] | None) -> None:
+        if self._parent is None:
+            self._leave = value
+        else:
+            self._parent.leave = value
 
     @property
     def response(self) -> Any:

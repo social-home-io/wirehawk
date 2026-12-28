@@ -607,6 +607,47 @@ ServerLimits(max_connections=10_000, max_connections_per_client=100)
   limit is used, so forged packets can't take all the slots of someone else.
   That costs one more round trip, with a limit of 1 on every QUIC connection.
 
+(requests-per-client)=
+### Running requests per client
+
+Over HTTP/2 and HTTP/3 one connection carries many requests at once, and behind a proxy the server
+can't tell clients apart by their connections. So a limit on connections doesn't stop a client
+from keeping all handler threads busy while the `def` routes of everybody else wait. Limit its running
+requests as well:
+
+```python
+ServerConfig(
+    limits=ServerLimits(max_requests_per_client=16),
+    execution=ExecutionConfig(handler_threads=32),
+)
+```
+
+One request more gets a 429 with `Retry-After: 1` at once, before middlewares and the handler. It
+doesn't wait for its turn: the waiting requests of one client could fill the memory. 0, the default, turns the limit off.
+
+- **What counts:** a request runs from its headers until its handler has ended and the response is
+  handed to the connection, over all connections and HTTP versions together. That includes the time that it waits for a
+  thread or for its body before the handler starts, and the whole of a stream such as server-sent events.
+- **WebSockets** count until their handler ends. If each client holds some open, add them to the limit.
+- **A client that leaves** keeps the place until the handler ends, or it could start any number of
+  handlers by leaving at once.
+- **Choose a limit below `handler_threads`**, or one client can still use all of them. Browsers send up to
+  100 requests at once over HTTP/2 and don't repeat one that got a 429. If your pages load many
+  files from this server, raise both.
+- **A client** is an IPv4 address or an IPv6 network, as above, but here it is
+  [`request.client_ip`](behind-a-reverse-proxy): behind a proxy in `trusted_proxies`, the address that the proxy names.
+  Behind a proxy that isn't listed there, all clients are one.
+- **No limit** for clients in `exempt_clients`, for the own requests of a proxy in `trusted_proxies`, such
+  as health checks, and for clients of a [Unix domain socket](unix-listeners), unless a trusted proxy names their address.
+- **The proxy has to name the client.** If a trusted proxy sends no valid `X-Forwarded-For`, its requests
+  count as its own and have no limit. [`strict_forwarded`](strict-forwarded) with `proxy_hops` refuses them.
+- In threaded mode every request needs a thread to get its 429, if only for a moment, and only requests
+  that have got a thread count.
+- With several worker processes, each one counts for itself.
+
+A refusal is a [security event](security-events.md) (`THROTTLING`, `REQUEST_LIMIT`). The limit works the same for `async def`
+and `def` handlers.
+
 (http-versions)=
 ### HTTP versions
 
@@ -787,6 +828,7 @@ address, which no TCP client has. So:
   `client_network`. Key by something else for them, or leave them out.
 - `ServerLimits.max_connections` counts Unix connections;
   `max_connections_per_client` does not apply to them.
+  [`max_requests_per_client`](requests-per-client) does only for clients that a trusted proxy names.
 
 **Permissions.** Who may connect is decided by the socket file's permissions
 and those of its directory. `mode` is set explicitly, whatever the umask, and
