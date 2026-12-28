@@ -346,7 +346,9 @@ void init_client(nb::module_& m) {
 
   nb::class_<wh::RequestHandle>(m, "RequestHandle")
       .def("cancel", [](std::shared_ptr<wh::RequestHandle> h) { h->cancel(); },
-           "Abandon the request or WebSocket connect (idempotent; any thread).");
+           "Abandon the request or WebSocket connect (idempotent; any thread).")
+      .def("discard", [](std::shared_ptr<wh::RequestHandle> h) { h->discard(); },
+           "cancel(), and nobody takes the WebSocket if it is open by now: it no longer counts.");
 
   nb::class_<wh::ClientResponse>(m, "Response")
       .def_ro("status", &wh::ClientResponse::status)
@@ -480,6 +482,7 @@ void init_client(nb::module_& m) {
         try {
           r = wait_or_cancel(slot, h);
         } catch (...) {  // a signal: nobody else ends a session that came just now, or comes yet
+          h->discard();
           if (auto late = slot->close(); late && late->r.ws) late->r.ws->abort();
           throw;
         }

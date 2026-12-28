@@ -1339,6 +1339,11 @@ class RequestHandle:
     def cancel(self) -> None:
         """Abandon the request or WebSocket connect (idempotent; any thread)."""
 
+    def discard(self) -> None:
+        """
+        cancel(), and nobody takes the WebSocket if it is open by now: it no longer counts.
+        """
+
 class Response:
     @property
     def status(self) -> int: ...

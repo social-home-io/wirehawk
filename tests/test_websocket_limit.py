@@ -249,6 +249,23 @@ async def test_after_a_cancelled_handshake(gated):  # noqa: F811
             await (await c.websocket(gated.url("/ws"))).close()
 
 
+async def test_another_one_right_after_a_cancelled_handshake(gated):  # noqa: F811
+    """The handshake succeeds when its caller is gone, and the event loop has yet to hear of that."""
+    async with AsyncClient(config=gated.config(ONE)) as c:
+
+        async def connects_again() -> None:
+            with pytest.raises(asyncio.CancelledError):
+                await c.websocket(gated.url("/slow"))
+            await (await c.websocket(gated.url("/ws"))).close()
+
+        task = asyncio.ensure_future(connects_again())
+        await until_async(lambda: gated.ongoing == 1)
+        task.cancel()
+        gated.gate.set()
+        until(lambda: connections(c) == 0)  # the handshake is over; this blocks the event loop
+        await task
+
+
 async def test_cancelled_as_the_handshake_succeeds(gated, monkeypatch):  # noqa: F811
     """Nobody gets the WebSocket, so it is closed."""
     loop = asyncio.get_running_loop()

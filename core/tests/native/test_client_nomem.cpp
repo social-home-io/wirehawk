@@ -328,9 +328,10 @@ void test_a_cancel_that_success_overtakes() {
     CHECK(!opened);
     CHECK(error.kind == ErrorKind::cancelled);
   }
-  asio::error_code ec;
+  asio::error_code ec = asio::error::would_block;
   char c;
-  peer.read_some(asio::buffer(&c, 1), ec);  // closed
+  peer.async_read_some(asio::buffer(&c, 1), [&](asio::error_code e, size_t) { ec = e; });
+  ctx.run_for(seconds(5));  // closed
   CHECK(ec == asio::error::eof || ec == asio::error::connection_reset);
   CHECK_EQ(o.websocket_limit->open(), size_t{0});
 }

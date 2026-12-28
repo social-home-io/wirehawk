@@ -88,6 +88,11 @@ void RequestHandle::cancel() {
   pool->io_.try_submit([pool, h = shared_from_this()] { pool->cancel(*h); });
 }
 
+void RequestHandle::discard() {
+  if (place_) place_->leave();
+  cancel();
+}
+
 void Pool::cancel(RequestHandle& h) {
   if (h.cancelled_) return;
   h.cancelled_ = true;

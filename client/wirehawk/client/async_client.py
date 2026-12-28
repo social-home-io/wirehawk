@@ -344,7 +344,7 @@ class AsyncClient(Client):
         try:
             native_ws, response, protocol, extensions = await fut
         except asyncio.CancelledError:
-            handle.cancel()
+            handle.discard()
             # The handshake may just have succeeded: then nobody else ends the session.
             if fut.done() and not fut.cancelled() and fut.exception() is None and (opened := fut.result()[0]):
                 opened.abort()
