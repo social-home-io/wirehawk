@@ -82,7 +82,8 @@ class LoopUser(Protocol):
     """What runs on an event loop until it is told to stop (a server)."""
 
     def _loop_closed(self, bridge: LoopBridge) -> None:
-        """The loop was closed without that. Called on any thread, maybe that of another loop: must not block."""
+        """The loop was closed without that. Called once the bridge is closed, on any thread, maybe that of
+        another loop: must not block."""
 
 
 class LoopBridge:

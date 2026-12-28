@@ -10,7 +10,7 @@ import socket
 import threading
 import time
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from types import MethodType
 
 import pytest
@@ -61,6 +61,12 @@ class Site:
             self.began.set()
             await asyncio.Event().wait()
             raise AssertionError
+
+        @app.websocket("/ws")
+        async def ws(request: AsyncRequest) -> None:
+            async with await request.websocket() as sock:
+                self.began.set()
+                await sock.receive()
 
         self.server = AsyncServer(
             app,
@@ -123,14 +129,9 @@ def test_it_ends_when_another_loop_is_used(disconnect: ClientDisconnect, warning
     until(site.refuses)
     asyncio.run(server.stop())  # nothing left to do
     assert warnings() == 1 and site.hooks == []
-    kept = [weakref.ref(x) for x in (server, loop)]
+    kept = weakref.ref(server), weakref.ref(loop)
     del site, server, loop
-
-    def gone() -> bool:
-        gc.collect()
-        return all(ref() is None for ref in kept)
-
-    until(gone)
+    until(collected(*kept))
 
 
 def test_the_disconnect_hook_is_let_go(warnings: Callable[[], int]) -> None:
@@ -185,31 +186,136 @@ def test_it_starts_again_in_another_loop(serve_forever: bool, warnings: Callable
     assert warnings() == 1 and site.hooks == ["shutdown", "cleanup"]  # of the second run
 
 
-@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
-def test_a_stop_that_the_closed_loop_left_unfinished(warnings: Callable[[], int]) -> None:
+def collected(*kept: weakref.ref[object]) -> Callable[[], bool]:
+    def gone() -> bool:
+        gc.collect()
+        return all(ref() is None for ref in kept)
+
+    return gone
+
+
+async def times_out(waits: Awaitable[object]) -> bool:
+    try:
+        await asyncio.wait_for(waits, 0.3)
+    except TimeoutError:
+        return True
+    return False
+
+
+@pytest.mark.parametrize("hangs_in", ["hook", "grace period"])
+def test_a_stop_that_the_closed_loop_left_unfinished(hangs_in: str, warnings: Callable[[], int]) -> None:
+    """The server ends all the same, and what is left of that ``stop()`` does nothing to the next run."""
     site = Site()
+    server, loop = site.server, site.loop
     release: list[asyncio.Event] = []
 
     async def hangs(app: Application) -> None:
-        release.append(asyncio.Event())
-        await release[0].wait()
+        if hangs_in == "hook" and asyncio.get_running_loop() is site.loop:
+            release.append(asyncio.Event())
+            await release[0].wait()
 
-    site.server.app.on_shutdown.append(hangs)
+    server.app.on_shutdown.append(hangs)
+    with site.connect() as peer:
+        peer.sendall(GET % b"waits")
+        loop.run_until_complete(asyncio.to_thread(site.began.wait, 5))
 
-    async def begins() -> asyncio.Task[None]:
-        stop = asyncio.ensure_future(site.server.stop())
-        while not release:
-            await asyncio.sleep(0)
-        return stop
+        async def begins() -> weakref.ref[object]:
+            stop = asyncio.ensure_future(server.stop())
+            while not (release if hangs_in == "hook" else "shutdown" in site.hooks):
+                await asyncio.sleep(0)
+            return weakref.ref(stop)
 
-    stop = site.loop.run_until_complete(begins())
+        stop = loop.run_until_complete(begins())
+        loop.close()
+
+        async def main() -> None:
+            await server.start()
+            try:
+                assert warnings() == 1
+                serving = asyncio.ensure_future(server.serve_forever())
+                await asyncio.sleep(0)
+                site.hooks.clear()
+                release.clear()
+                while stop() is not None:
+                    gc.collect()  # on the thread of the new loop
+                    await asyncio.sleep(0.01)
+                assert await times_out(asyncio.shield(serving))
+                assert server.running and site.hooks == [] and await site.serves()
+                assert server.app.router._check is not None
+            finally:
+                server.request_stop()
+            await serving
+
+        asyncio.run(asyncio.wait_for(main(), 8))
+        assert ends(peer)
+    assert site.hooks == ["shutdown", "cleanup"]
+    old = weakref.ref(loop)
+    del loop
+    site.loop = asyncio.new_event_loop()
     site.loop.close()
-    asyncio.run(uses_a_bridge())
-    assert warnings() == 1
-    assert site.server.app.router._check is None  # another server may serve the application
-    assert site.server._workers is None
-    del stop
-    gc.collect()  # here, where the warning is ignored: stop() can't go on
+    until(collected(old))  # although the server is kept
+
+
+def test_a_serve_forever_that_the_closed_loop_left() -> None:
+    site = Site()
+    server, loop = site.server, site.loop
+
+    async def begins() -> weakref.ref[object]:
+        serving = asyncio.ensure_future(server.serve_forever())
+        await asyncio.sleep(0)
+        return weakref.ref(serving)
+
+    old = loop.run_until_complete(begins())
+    loop.close()
+    del loop, site.loop
+
+    async def main() -> None:
+        serving = asyncio.ensure_future(server.serve_forever())
+        while old() is not None:
+            gc.collect()
+            await asyncio.sleep(0.01)
+        assert await times_out(asyncio.shield(serving))
+        assert await site.serves()
+        server.request_stop()
+        await serving
+
+    asyncio.run(asyncio.wait_for(main(), 8))
+    assert site.hooks == ["shutdown", "cleanup"]
+
+
+def test_a_websocket_that_waits_is_let_go() -> None:
+    site = Site()
+    with site.connect() as peer:
+        peer.sendall(
+            b"GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+        site.loop.run_until_complete(asyncio.to_thread(site.began.wait, 5))
+        site.loop.run_until_complete(asyncio.sleep(0.05))  # it waits
+        site.loop.close()
+        asyncio.run(uses_a_bridge())
+        while peer.recv(100):
+            pass
+    kept = weakref.ref(site.server), weakref.ref(site.loop)
+    del site
+    until(collected(*kept))
+
+
+def test_no_thread_to_end_it(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """Nothing is taken apart then, and ``stop()`` can still end it."""
+    site = Site()
+    site.loop.close()
+
+    def fails(thread: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", fails)
+        asyncio.run(uses_a_bridge())
+    assert site.server.running
+    assert [r.message for r in caplog.records if "cannot end" in r.message]
+    asyncio.run(site.server.stop())
+    assert not site.server.running and site.refuses()
 
 
 def test_a_server_that_was_stopped_hears_nothing(warnings: Callable[[], int]) -> None:

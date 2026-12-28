@@ -133,7 +133,8 @@ async def test_a_server_holds_the_reference_its_operations_share() -> None:
     server = AsyncServer(ws_app(waiting), ServerConfig(listen=[ListenConfig(host="127.0.0.1", port=0)]))
     await server.start()
     try:
-        assert refs(native) == before  # the server shares it, too
+        serving = before + 1  # the server keeps the Python object, too, and shares the native reference
+        assert refs(native) == serving
         address = server.addresses[0]
         async with AsyncClient(config=CFG) as client:
             socks = [await client.websocket(f"ws://127.0.0.1:{address.port}/ws", config=WS) for _ in range(8)]
@@ -144,7 +145,7 @@ async def test_a_server_holds_the_reference_its_operations_share() -> None:
             channels = [x for x in gc.get_referrers(native) if isinstance(x, AsyncChannel)]
             assert len(channels) == 8
             del channels
-            held = before + 8
+            held = serving + 8
             pending = [asyncio.create_task(sock.receive_text()) for sock in socks]
             await asyncio.sleep(0.05)
             assert refs(native) == held
@@ -161,7 +162,7 @@ async def test_a_server_holds_the_reference_its_operations_share() -> None:
                 await sock.close()
             assert (await client.get(f"http://127.0.0.1:{address.port}/")).text == "ok"
             waiting.clear()
-            assert await settles(native, before)  # the handlers ended
+            assert await settles(native, serving)  # the handlers ended
     finally:
         await server.stop()
     del server, waiting, socks, pending
