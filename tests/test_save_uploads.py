@@ -10,6 +10,7 @@ import stat
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -313,20 +314,129 @@ async def test_cancelled_by_a_timeout_during_the_upload(tmp_path):
     assert result == [[]]
 
 
-def test_a_closed_loop_leaves_nothing(tmp_path):
-    """Its coroutine is closed, not cancelled."""
+@pytest.mark.parametrize("step", ["open", "write"])
+def test_a_closed_loop_leaves_nothing(tmp_path, monkeypatch, step):
+    """The coroutine is closed while a thread works for it: nothing can be awaited any more."""
+    entered, go_on = threading.Event(), threading.Event()
+
+    def blocked(function: Callable[..., int]) -> Callable[..., int]:
+        def call(*args: Any) -> int:
+            entered.set()
+            assert go_on.wait(10)
+            return function(*args)
+
+        return call
+
     request = make_mocked_async_request("POST", "/", body=b"new")
     coroutine = request.save_body(tmp_path / "saved")
     loop = asyncio.new_event_loop()
-    task = loop.create_task(coroutine)
-    loop.call_later(0, loop.stop)
-    loop.run_forever()
-    loop.run_until_complete(loop.shutdown_default_executor())
+    executor = ThreadPoolExecutor(1)
+    loop.set_default_executor(executor)
     loop.set_exception_handler(lambda *_: None)
-    coroutine.close()
+    with monkeypatch.context() as patch:
+        if step == "open":
+            patch.setattr(os, "open", blocked(os.open))
+        else:
+            patch.setattr(_save, "_write", blocked(os.write))
+        task = loop.create_task(coroutine)
+        while not entered.is_set():
+            loop.run_until_complete(asyncio.sleep(0.001))
+        threading.Timer(0.05, go_on.set).start()
+        coroutine.close()  # waits for the thread
+        assert os.listdir(tmp_path) == []
     del task
+    executor.shutdown()
     loop.close()
+
+
+def test_an_executor_that_is_shut_down(tmp_path):
+    """The clean-up doesn't depend on it."""
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        request = make_mocked_async_request("POST", "/", body=b"new")
+        task = asyncio.create_task(request.save_body(tmp_path / "saved"))
+        await asyncio.sleep(0)
+        await loop.shutdown_default_executor()
+        with pytest.raises(RuntimeError, match="shutdown"):
+            await task
+
+    asyncio.run(main())
     assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize("step", ["open", "commit"])
+@pytest.mark.parametrize("replace", [False, True])
+async def test_cancelled_during_the_first_and_the_last_step(tmp_path, monkeypatch, step, replace):
+    """A new file is gone as well if it was complete just then. One that was replaced already stays replaced."""
+    target = tmp_path / "saved"
+    if replace:
+        target.write_bytes(b"old")
+    entered, go_on = threading.Event(), threading.Event()
+    name = "open" if step == "open" else "replace" if replace else "link"
+    original = getattr(os, name)
+
+    def blocked(*args: Any) -> Any:
+        entered.set()
+        assert go_on.wait(10)
+        return original(*args)
+
+    request = make_mocked_async_request("POST", "/", body=b"new")
+    with monkeypatch.context() as patch:
+        patch.setattr(os, name, blocked)
+        task = asyncio.create_task(request.save_body(target, replace=replace))
+        assert await asyncio.to_thread(entered.wait, 10)
+        task.cancel()
+        await asyncio.sleep(0.02)
+        go_on.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert os.listdir(tmp_path) == (["saved"] if replace else [])
+    if replace:
+        assert target.read_bytes() == (b"old" if step == "open" else b"new")
+
+
+def test_a_replaced_file_keeps_its_permissions(tmp_path):
+    """The temporary file has them from the start: a private file is never open to others."""
+    target = tmp_path / "saved"
+    seen: list[int] = []
+    for mode in (0o600, 0o664):
+        target.write_bytes(b"old")
+        target.chmod(mode)
+        request = make_mocked_sync_request("POST", "/", body=b"new")
+
+        def look(fd: int, data: bytes) -> int:
+            seen.append(stat.S_IMODE(os.fstat(fd).st_mode))
+            return os.write(fd, data)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(_save, "_write", look)
+            request.save_body(target, replace=True)
+        assert target.read_bytes() == b"new"
+        assert stat.S_IMODE(target.stat().st_mode) == mode
+    assert seen == [0o600, 0o664]
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_a_directory_as_target(tmp_path, replace):
+    """Refused before the upload is read."""
+    request = make_mocked_sync_request("POST", "/", body=b"new")
+    with pytest.raises(IsADirectoryError if replace else FileExistsError):
+        request.save_body(tmp_path, replace=replace)
+    assert request.can_read_body
+    assert os.listdir(tmp_path) == []
+
+
+def test_a_symlink_as_target(tmp_path):
+    """It is replaced itself. The file it points to stays."""
+    (tmp_path / "other").write_bytes(b"other")
+    link = tmp_path / "link"
+    link.symlink_to("other")
+    with pytest.raises(FileExistsError):
+        make_mocked_sync_request("POST", "/", body=b"new").save_body(link)
+    make_mocked_sync_request("POST", "/", body=b"new").save_body(link, replace=True)
+    assert not link.is_symlink() and link.read_bytes() == b"new"
+    assert (tmp_path / "other").read_bytes() == b"other"
 
 
 async def test_what_was_read_before(tmp_path):

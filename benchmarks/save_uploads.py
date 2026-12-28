@@ -1,7 +1,7 @@
 """Upload throughput and server CPU: ``save_body()`` and ``part.save()`` against reading only and a loop of one's own.
 
 The server runs in a process of its own; the client sends a prepared body over plain sockets.
-``read only`` is the upper bound: what a faster way to the disk could reach at most.
+``read only`` and ``write only`` (without a server) are what no way to the disk can save.
 
     python benchmarks/save_uploads.py [--dir DIR] [--mib 512] [--clients 1 4]
 """
@@ -155,6 +155,26 @@ def measure(pipe: Any, port: int, route: str, size: int, clients: int) -> tuple[
     return total / seconds, (pipe.recv() - cpu) / total * 1e6
 
 
+def write_only(directory: str, size: int) -> tuple[float, float]:
+    """The same blocks as ``save_body()``, without a server."""
+    block, name = b"x" * (256 * 1024), os.path.join(directory, "write-only")
+    start, cpu = time.perf_counter(), time.process_time()
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    for _ in range(size // len(block)):
+        os.write(fd, block)
+    os.close(fd)
+    os.unlink(name)
+    total = size / MIB
+    return total / (time.perf_counter() - start), (time.process_time() - cpu) / total * 1e6
+
+
+def report(clients: str, results: dict[str, list[tuple[float, float]]]) -> None:
+    for route, runs in results.items():
+        cpu = sorted(run[1] for run in runs)
+        speed = median(run[0] for run in runs)
+        print(f"| {clients} | {route} | {speed:.0f} | {median(cpu):.0f} ({cpu[0]:.0f} to {cpu[-1]:.0f}) |")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", default=None, help="where to write (default: the temporary directory)")
@@ -167,15 +187,16 @@ def main() -> None:
         process = multiprocessing.get_context("spawn").Process(target=serve, args=(directory, theirs))
         process.start()
         port = ours.recv()
-        print("| Clients | Route | MiB/s | server CPU, µs/MiB |\n|---:|---|---:|---:|")
+        writes = [write_only(directory, args.mib * MIB) for _ in range(args.rounds)]
+        print("| Clients | Route | MiB/s | CPU, µs/MiB (lowest to highest) |\n|---:|---|---:|---:|")
+        results = {"write only": writes}
+        report("-", results)
         for clients in args.clients:
-            results: dict[str, list[tuple[float, float]]] = {route: [] for route in ROUTES}
+            results = {route: [] for route in ROUTES}
             for _ in range(args.rounds):
                 for route in ROUTES:
                     results[route].append(measure(ours, port, route, args.mib * MIB // clients, clients))
-            for route, runs in results.items():
-                speed, cpu = (median(run[i] for run in runs) for i in (0, 1))
-                print(f"| {clients} | `{route}` | {speed:.0f} | {cpu:.0f} |")
+            report(str(clients), results)
         ours.send(False)
         process.join()
 

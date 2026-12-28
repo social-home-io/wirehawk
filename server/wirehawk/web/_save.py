@@ -7,6 +7,7 @@ import contextlib
 import errno
 import os
 import secrets
+import stat
 import threading
 from collections.abc import Awaitable, Callable, Iterator
 from typing import TypeAlias
@@ -23,7 +24,7 @@ _write = os.write
 class _Upload:
     """A file that gets its name once it is complete. Its methods block, and one waits for another on any thread."""
 
-    __slots__ = ("_directory", "_fd", "_lock", "_over", "_replace", "_target", "_temporary")
+    __slots__ = ("_directory", "_fd", "_lock", "_named", "_over", "_replace", "_target", "_temporary")
 
     def __init__(self, path: StrPath, replace: bool) -> None:
         self._target = os.fspath(path)
@@ -32,19 +33,36 @@ class _Upload:
         self._replace = replace
         self._fd = -1
         self._over = False
+        #: The device and inode of a new file that has its name already.
+        self._named: tuple[int, int] | None = None
         self._lock = threading.Lock()
 
     def open(self) -> None:
         with self._lock:
             if self._over:  # cancelled before a thread came to it
                 return
-            if not self._replace and os.path.lexists(self._target):  # not after the whole upload
+            # What can't work is refused here, not after the whole upload.
+            old = self._existing()
+            if old is not None and not self._replace:
                 raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), self._target)
+            if old is not None and stat.S_ISDIR(old):
+                raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), self._target)
+            keep = stat.S_IMODE(old) & 0o777 if old is not None and stat.S_ISREG(old) else None
             temporary = os.path.join(self._directory, f".wirehawk-{secrets.token_hex(8)}.part")
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
             with self._names_target():
-                self._fd = os.open(temporary, flags, 0o666)
-            self._temporary = temporary
+                self._fd = os.open(temporary, flags, 0o666 if keep is None else keep)
+                self._temporary = temporary
+                if keep is not None and hasattr(os, "fchmod"):
+                    os.fchmod(self._fd, keep)  # what the umask took away
+
+    def _existing(self) -> int | None:
+        """The mode of what has the name now; ``None``: nothing."""
+        with self._names_target():
+            try:
+                return os.lstat(self._target).st_mode
+            except FileNotFoundError:
+                return None
 
     def write(self, data: bytes) -> None:
         with self._lock, self._names_target():
@@ -61,11 +79,13 @@ class _Upload:
                 return
             with self._names_target():
                 fd, self._fd = self._fd, -1
+                status = os.fstat(fd)
                 os.close(fd)  # some file systems report a full disk only here
                 if self._replace:
                     os.replace(self._temporary, self._target)
                 else:
                     self._name_new()
+                    self._named = status.st_dev, status.st_ino
             self._over = True
 
     def _name_new(self) -> None:
@@ -86,8 +106,17 @@ class _Upload:
                 os.unlink(self._temporary)
 
     def discard(self) -> None:
-        """Remove what was written, unless the file is complete. Nothing is written after that."""
+        """Remove what was written, and write nothing more.
+
+        Also a new file that is complete, because the caller was cancelled
+        just then. What ``replace`` has replaced can't come back, though.
+        """
         with self._lock:
+            if self._named is not None:
+                with contextlib.suppress(OSError):
+                    status = os.lstat(self._target)
+                    if (status.st_dev, status.st_ino) == self._named:  # not one that has taken its place
+                        os.unlink(self._target)
             if self._over:
                 return
             self._over = True

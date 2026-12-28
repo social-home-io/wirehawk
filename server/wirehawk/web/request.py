@@ -721,7 +721,9 @@ class AsyncRequest(Request):
         More than ``max_size`` bytes raise :class:`HTTPRequestEntityTooLarge`,
         as does more than :attr:`max_body_size`; a larger ``Content-Length``
         does so before the body is read. If ``path`` exists, that is a
-        ``FileExistsError``, or with ``replace`` the new file takes its place.
+        ``FileExistsError``, or with ``replace`` the new file takes its place
+        and its permissions; if this is cancelled during that last step, it can
+        be done already.
         Other errors of the file system, such as a full disk, are an ``OSError``.
 
         The body is not kept, unless :meth:`read` did already. After reads

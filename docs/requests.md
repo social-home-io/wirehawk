@@ -179,6 +179,7 @@ from wirehawk.web import Application, AsyncRequest, Response, json_response
 
 app = Application()
 UPLOADS = Path("uploads")
+UPLOADS.mkdir(exist_ok=True)
 MAX_UPLOAD = 200 * 1024 * 1024
 
 
@@ -211,6 +212,7 @@ from wirehawk.web import Application, Response, SyncRequest, json_response
 
 app = Application()
 UPLOADS = Path("uploads")
+UPLOADS.mkdir(exist_ok=True)
 MAX_UPLOAD = 200 * 1024 * 1024
 
 
@@ -238,20 +240,26 @@ Both return the number of bytes.
 - **No half-written files.** The upload goes to a hidden file in the same directory, which
   gets its name once it is complete. If the client leaves, a limit is exceeded, the disk is full or the
   handler is cancelled, that file is removed. Only a killed process or a power failure can leave
-  one behind: delete old `.wirehawk-*.part` files at startup if that matters.
+  one behind. To delete such `.wirehawk-*.part` files at startup, look at their age: other
+  [worker processes](server.md) may be writing theirs. On a file system without hard links, a new file shows up empty for a moment
+  before it is complete.
 - **`max_size`** limits this file. One byte more raises `HTTPRequestEntityTooLarge`, a 413. A body whose
   `Content-Length` is larger is refused before it is read. After a part that was too
   large, you can go on with the next one. `max_body_size` limits the whole request as always, so
   raise it on routes for large files.
 - **An existing file** is a `FileExistsError`, usually before the upload is read. With
-  `replace=True` the new file takes its place in one step: whoever has the old one open can go on reading it.
+  `replace=True` the new file takes its place in one step and keeps its permissions. On Linux and macOS, whoever
+  has the old one open can go on reading it. A symlink is replaced itself, not the file it points to. If the handler is
+  cancelled during that very last step, the file can be replaced already.
 - **A full disk**, a missing directory or missing permissions are an `OSError` with the usual
   `errno` and your path as its `filename`. If nothing catches it, the client gets a 500.
 - **Memory** stays small: if the disk is slower than the client, the client has to wait. In an
-  `async def` handler, threads of the event loop's default executor write the file; a `def` handler does it itself.
+  `async def` handler, threads of the event loop's default executor write the file, which `asyncio.to_thread()` uses, too. If many uploads at a time go to
+  a slow disk, give the loop a larger one with `loop.set_default_executor()`. A `def` handler writes the file itself.
 - **What was read already** is not in the file. If nothing is left, that is a `RuntimeError`, since an empty
   file would look like an empty upload. A body that `request.read()` returned is kept, and is saved whole.
-- The file has the permissions that `open()` would give it. It is not flushed to the disk
+- A new file has the permissions that `open()` would give it, from the start of the upload. If others must not read it,
+  save it in a directory that they can't enter. The file is not flushed to the disk
   (`fsync`), so a power failure can still lose an upload that was just saved.
 
 ## Aborting a request
