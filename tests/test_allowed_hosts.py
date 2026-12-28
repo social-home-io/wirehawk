@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
+    AdoptedListenConfig,
     Application,
     AsyncRequest,
     ExecutionMode,
@@ -100,6 +101,11 @@ def test_only_listed_hosts_reach_the_application(serve, mode, is_async) -> None:
         "::1",
         ".",
         "*.dev.example",
+        "a.*.dev.example",
+        "a..dev.example",
+        "evil.example,x.dev.example",
+        "evil.example;.dev.example",
+        "%61.dev.example",
         "a." * 5000 + "dev.example",
         "",
     ]
@@ -157,6 +163,25 @@ def test_a_websocket_handshake_is_checked(serve) -> None:
                 assert exchange(s, upgrade.format(host))[0] == status
 
 
+def test_an_adopted_listener_is_no_exception(serve) -> None:
+    app = make_app(True, [], allowed_hosts=["app.example"])
+    with serve(app) as srv:
+        listener = srv.server.start_adopted_listener(AdoptedListenConfig(name="tunnel"))
+        for host, status in (("app.example", 200), ("evil.example", 421)):
+            ours, theirs = socket.socketpair()
+            with ours:
+                srv.server.adopt_connection(listener, theirs, remote_address="203.0.113.7")
+                assert exchange(ours, f"GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")[0] == status
+
+
+def test_an_ipv6_address_is_compared_as_browsers_write_it(serve) -> None:
+    """They write an IPv4-mapped address in hex, unlike ``ipaddress``."""
+    app = make_app(True, [], allowed_hosts=["::ffff:192.0.2.1", "2001:DB8:0::1"])
+    with serve(app) as srv:
+        for host in ("[::ffff:c000:201]", "[2001:db8::1]"):
+            assert ask(srv.server.addresses[0].port, host) == 200
+
+
 def test_a_unix_listener_is_no_exception(serve, tmp_path) -> None:
     app = make_app(True, [], allowed_hosts=["app.example"])
     path = tmp_path / "s"
@@ -203,11 +228,28 @@ def test_the_hosts_are_normalized() -> None:
         "ann@app.example",
         "a b",
         "10.0.0.0/8",
+        "fe80::1%eth0",
+        "[fe80::1%25eth0]",
+        "127.1",
+        "a." * 130 + "b",
+        "*." + "a." * 126 + "b",
     ],
 )
 def test_what_names_no_host_is_refused(host) -> None:
     with pytest.raises(ValueError, match="allowed_hosts"):
         ServerConfig(allowed_hosts=[host])
+
+
+def test_the_errors_say_what_to_write() -> None:
+    for host, hint in [
+        ("app.example:443", "leave out scheme and port"),
+        ("fe80::1%eth0", "zone"),
+        ("127.1", "address bar"),
+        ("a." * 130 + "b", "253"),
+    ]:
+        with pytest.raises(ValueError, match=hint) as error:
+            ServerConfig(allowed_hosts=[host])
+        assert "http://" not in str(error.value)
 
 
 def test_wrong_types_and_an_empty_list_are_refused() -> None:

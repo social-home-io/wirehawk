@@ -307,14 +307,14 @@ Set it for a server that trusts its network or has pages without a login, for ex
 home network or on `localhost`. Without it, a site can let its own host name resolve to your
 server's address (DNS rebinding). For the browser, your server is then a part of that site, so its
 scripts can send any request **and read the answers**. The `Host` still has the name of
-that site, which gives it away. It also keeps invented hosts out of links
+that site, which gives it away. It also keeps the hosts of others out of links
 that you build from `request.url`.
 
 | Entry | Allows |
 | --- | --- |
-| `"app.example"` | This name only. International names may be written as they are. |
+| `"app.example"` | This name only. Write international names as the address bar of a browser shows them. |
 | `"*.app.example"` | All names below it, at any depth, but not `app.example` itself |
-| `"192.168.1.20"`, `"::1"` | This address |
+| `"192.168.1.20"`, `"::1"` | This address, without a zone such as `%eth0` |
 
 - **Ports don't matter:** `app.example` includes `app.example:8443`. Entries with a scheme or port
   are refused with a `ValueError`. Letter case and a final dot don't matter either.

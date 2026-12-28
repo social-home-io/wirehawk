@@ -48,9 +48,17 @@ class HostList {
     std::string name(host);
     for (char& c : name) c = ascii_lower(c);
     if (exact_.count(name)) return true;
-    if (below_.empty() || name[0] == '.' || name[0] == '*') return false;
-    for (size_t dot = name.find('.'); dot != std::string::npos; dot = name.find('.', dot + 1))
-      if (below_.count(name.substr(dot))) return true;
+    if (below_.empty()) return false;
+    // Here the client chooses a part of the name, which has to be labels: Host may hold more ("a,b", "%61").
+    for (size_t i = 0; i < name.size(); ++i) {
+      const char c = name[i];
+      if (c == '.') {
+        if (i == 0 || name[i - 1] == '.') return false;
+        if (below_.count(name.substr(i))) return true;
+      } else if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) {
+        return false;
+      }
+    }
     return false;
   }
 

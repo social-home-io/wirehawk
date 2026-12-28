@@ -800,7 +800,8 @@ void test_check_request_host() {
   for (const char* ok : {"app.example", "APP.example.:80", "a.b.dev.example", "[::1]", "[::1]:8443", "app.example:"})
     CHECK_EQ(status(ok), 0);
   for (const char* bad : {"", ".", ":", ":80", "[", "]", "[]", "[::1", "[::1]x", "[::1].", "dev.example",
-                          ".dev.example", "x.app.example", "app.example:8x", "app.example:80:80", "*.dev.example"})
+                          ".dev.example", "x.app.example", "app.example:8x", "app.example:80:80", "*.dev.example",
+                          "a..dev.example", "a,b.dev.example", "a.*.dev.example", "%61.dev.example"})
     CHECK_EQ(status(bad), 421);
   CHECK_EQ(status(std::string(8000, '.') + "dev.example"), 421);
   CHECK_EQ(status("evil example"), 400);  // no authority at all

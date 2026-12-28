@@ -23,6 +23,7 @@ from wirehawk.web import (
     CrossSiteConfig,
     ExecutionMode,
     Response,
+    ServerConfig,
     ServerTimeouts,
     SyncRequest,
     WebSocketConfig,
@@ -625,6 +626,18 @@ def test_the_cross_site_check_leaves_a_handshake_over_h2c_to_the_websocket(serve
     with serve(app) as srv:
         headers, data = _h2_connect(srv.server.addresses[0].port, "websocket", "https://evil.example")
     assert (headers[0], data) == (0x88, b"\x81\x02hi")
+
+
+@pytest.mark.parametrize(("allowed", "answer"), [("x", b"\x81\x02hi"), ("app.example", b"host not allowed\n")])
+def test_allowed_hosts_are_checked_for_a_handshake_over_h2c(serve, allowed: str, answer: bytes):
+    app = Application(config=ServerConfig(allowed_hosts=[allowed]))
+
+    @app.websocket("/h2ws")
+    async def h2ws(request: AsyncRequest) -> None:
+        await (await request.websocket()).send_text("hi")
+
+    with serve(app) as srv:  # the :authority is "x"
+        assert _h2_connect(srv.server.addresses[0].port, "websocket")[1] == answer
 
 
 def test_stalled_websocket_over_h2c_has_the_servers_write_timeout(serve):

@@ -153,28 +153,34 @@ def _allowed_hosts(values: Collection[str]) -> tuple[str, ...]:
 
 
 def _allowed_host(value: str) -> str:
-    """The host as the core compares it: lower case, IDNA, IPv6 in brackets, no final dot."""
+    """The host as browsers write it and the core compares it: lower case, IDNA, IPv6 in brackets, no final dot."""
     if not isinstance(value, str):
         raise TypeError(f"allowed_hosts: expected a string, got {type(value).__name__}")
     host = value.removeprefix("*.")
     below = host != value
     try:
-        address = ip_address(host[1:-1] if host.startswith("[") and host.endswith("]") else host)
+        address = ip_address(host.removeprefix("[").removesuffix("]"))
     except ValueError:
         if ":" in host:
             raise ValueError(
                 f"allowed_hosts: {shown(value)} is no host: leave out scheme and port, every port is allowed"
             ) from None
-        try:
-            host = canonical_origin(f"http://{host}").removeprefix("http://").removesuffix(".")
-        except ValueError as exc:
-            raise ValueError(
-                f"allowed_hosts: {shown(value)} is not a host such as 'app.example' or '*.app.example': {exc}"
-            ) from None
-        return f"*.{host}" if below else host
-    if below:
-        raise ValueError(f"allowed_hosts: {shown(value)}: an IP address has no names below it")
-    return f"[{address}]" if address.version == 6 else str(address)
+    else:
+        if below:
+            raise ValueError(f"allowed_hosts: {shown(value)}: an IP address has no names below it")
+        if "%" in host:
+            raise ValueError(f"allowed_hosts: {shown(value)}: leave out the zone, browsers don't send it")
+        host = f"[{address}]" if address.version == 6 else str(address)
+    try:
+        host = canonical_origin(f"http://{host}").removeprefix("http://").removesuffix(".")
+    except ValueError:  # its text would show the URL made here
+        raise ValueError(
+            f"allowed_hosts: {shown(value)} is not a host such as 'app.example' or '*.app.example': "
+            "write it as the address bar of a browser shows it"
+        ) from None
+    if len(host) > (251 if below else 253):
+        raise ValueError("allowed_hosts: a host name has at most 253 characters, with a label in place of '*'")
+    return f"*.{host}" if below else host
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
