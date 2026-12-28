@@ -770,3 +770,64 @@ def test_running_loop_helper_outside_and_inside_a_loop():
         return _running_loop() is asyncio.get_running_loop()
 
     assert asyncio.run(inside())
+
+
+@pytest.mark.parametrize("hooks", ["on_shutdown", "on_cleanup"])
+@pytest.mark.parametrize("failing", [1, 2])
+def test_a_failing_lifecycle_hook_does_not_keep_the_others_from_running(hooks: str, failing: int) -> None:
+    app = Application()
+    calls: list[str] = []
+
+    def works(name: str) -> None:
+        getattr(app, hooks).append(lambda _app: calls.append(name))
+
+    def fails(_app: Application) -> None:
+        calls.append("def fails")
+        raise ValueError("def")
+
+    async def async_fails(_app: Application) -> None:
+        calls.append("async def fails")
+        raise OSError("async def")
+
+    works("first")
+    getattr(app, hooks).extend([fails, async_fails][:failing])
+    works("last")
+    run = app.shutdown if hooks == "on_shutdown" else app.cleanup
+    order = ["first", *["def fails", "async def fails"][:failing], "last"]
+    with pytest.raises(ValueError if failing == 1 else ExceptionGroup) as info:
+        asyncio.run(run())
+    assert calls == (order if hooks == "on_shutdown" else order[::-1])
+    if isinstance(info.value, ExceptionGroup):
+        assert {type(exc) for exc in info.value.exceptions} == {ValueError, OSError}
+        assert hooks in str(info.value)
+
+
+def test_a_failing_startup_hook_ends_the_startup() -> None:
+    app = Application()
+    calls: list[str] = []
+
+    def fails(_app: Application) -> None:
+        raise ValueError("no database")
+
+    app.on_startup += [fails, lambda _app: calls.append("next")]
+    with pytest.raises(ValueError, match="no database"):
+        asyncio.run(app.startup())
+    assert not calls
+
+
+async def test_a_cancelled_cleanup_hook_ends_the_cleanup() -> None:
+    app = Application()
+    calls: list[str] = []
+    waiting = asyncio.Event()
+
+    async def waits(_app: Application) -> None:
+        waiting.set()
+        await asyncio.Event().wait()
+
+    app.on_cleanup += [lambda _app: calls.append("next"), waits]
+    task = asyncio.create_task(app.cleanup())
+    await waiting.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not calls

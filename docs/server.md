@@ -1386,6 +1386,12 @@ server. To fail the start, raise from the startup hook. A `stop()` from a
 shutdown or cleanup hook does nothing, since the server is stopping already.
 Likewise, a `start()` from a handler or lifecycle hook raises `RuntimeError`.
 
+A startup hook that raises ends the start: the startup hooks after it don't run. All
+`on_shutdown` and `on_cleanup` hooks run then, as in every stop, so a cleanup hook has to cope with
+something that was never opened. One of these that raises doesn't keep the others from running.
+`stop()` raises its error once the server is stopped, or an `ExceptionGroup` if several hooks of a
+list failed. After a failed start their errors are logged, and `start()` raises that of the start.
+
 If an address cannot be bound, `start()`, `serve_forever()`, `run()` and
 `run_app()` raise `wirehawk.BindError`, an `OSError` with `errno` and
 `strerror` set. That includes a host name that doesn't resolve: `errno` is

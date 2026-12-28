@@ -216,16 +216,29 @@ class Application(RouteMethods):
         await self._run_hooks(self.on_startup)
 
     async def shutdown(self) -> None:
-        await self._run_hooks(self.on_shutdown)
+        await self._run_all_hooks("on_shutdown", self.on_shutdown)
 
     async def cleanup(self) -> None:
-        await self._run_hooks(reversed(self.on_cleanup))
+        await self._run_all_hooks("on_cleanup", reversed(self.on_cleanup))
 
     async def _run_hooks(self, hooks: Iterable[LifecycleHook]) -> None:
         for hook in hooks:
             result = hook(self)
             if inspect.isawaitable(result):
                 await result
+
+    async def _run_all_hooks(self, name: str, hooks: Iterable[LifecycleHook]) -> None:
+        """Run every hook, also after one that failed: each may release something of its own."""
+        errors: list[Exception] = []
+        for hook in hooks:
+            try:
+                await self._run_hooks((hook,))
+            except Exception as exc:
+                errors.append(exc)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup(f"{len(errors)} {name} hooks failed", errors)
 
     # ------------------------------------------------------------ serving
     def make_async_server(self, config: ServerConfig | None = None) -> AsyncServer:
