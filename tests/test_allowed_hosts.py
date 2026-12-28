@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import socket
+import tempfile
 from typing import Any
 
 import pytest
@@ -185,14 +186,15 @@ def test_an_ipv6_address_is_compared_as_browsers_write_it(serve) -> None:
             assert ask(srv.server.addresses[0].port, host) == 200
 
 
-def test_a_unix_listener_is_no_exception(serve, tmp_path) -> None:
+def test_a_unix_listener_is_no_exception(serve) -> None:
     app = make_app(True, [], allowed_hosts=["app.example"])
-    path = tmp_path / "s"
-    with serve(app) as srv:
+    # Not tmp_path: on macOS it is too long for a socket's address.
+    with tempfile.TemporaryDirectory(prefix="wh-") as directory, serve(app) as srv:
+        path = f"{directory}/s"
         srv.server.start_unix_listener(UnixListenConfig(path=path))
         for host, status in (("app.example", 200), ("localhost", 421)):
             with socket.socket(socket.AF_UNIX) as s:
-                s.connect(str(path))
+                s.connect(path)
                 assert exchange(s, f"GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")[0] == status
 
 
