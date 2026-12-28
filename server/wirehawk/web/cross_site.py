@@ -69,7 +69,7 @@ class CrossSiteConfig:
             return True
         if log.isEnabledFor(logging.DEBUG):
             log.debug(
-                "Refused cross-site %s: Sec-Fetch-Site %r, Origin %r is neither public_origin nor in trusted_origins",
+                "Refused cross-site %r: Sec-Fetch-Site %r, Origin %r",
                 request.method,
                 request.headers.get_all("sec-fetch-site"),
                 request.headers.get_all("origin"),

@@ -256,7 +256,8 @@ Set `public_origin`, above all for a server on a private network or on `localhos
 server takes its own origin from `Host`. Over plain HTTP, a site whose host name resolves to
 your server's address (DNS rebinding) then names itself in both `Origin` and `Host`, and
 **passes**. If users open the server by several names or addresses, put the others in
-`trusted_origins`. This stops the requests that change something. Such a site can still
+`trusted_origins`. In browsers that send `Origin` with every
+`POST`, as current ones do, this stops the requests that change something. Such a site can still
 read what a `GET` shows without a login.
 :::
 
@@ -266,7 +267,7 @@ read what a `GET` shows without a login.
   older ones never do. Their `Origin` is compared with the origin that the server sees. If
   the proxy ends TLS or changes `Host`, that is not the one in the address bar, and your own
   forms get a 403. So do forms that `http://` redirects to `https://` with a 307 or 308: serve the
-  page itself over HTTPS.
+  page itself over HTTPS, and let its forms point there.
 - **`Origin: null`** is never trusted: sandboxed frames of any site send it. Browsers also
   send it for forms of a page with `Referrer-Policy: no-referrer`, which the
   [security headers](security-headers) preset sets. That does no harm where
