@@ -96,7 +96,8 @@ still call `request.set_max_body_size()` before the first read.
 
 `request.multipart()` streams a `multipart/*` body part by part, so an upload
 never has to fit in memory. The request cap includes multipart headers and
-boundaries. Enforce any additional per-part limits while reading:
+boundaries. To store an upload, [save it to a file](saving-uploads). To work with
+the data yourself, enforce any additional per-part limits while reading:
 
 ```python
 from wirehawk.web import Application, HTTPRequestEntityTooLarge, AsyncRequest, Response
@@ -116,12 +117,12 @@ async def upload(request: AsyncRequest) -> Response:
             total += len(chunk)
             if total > MAX_UPLOAD:
                 raise HTTPRequestEntityTooLarge()
-            ...  # write chunk somewhere
-    return Response(text="stored")
+            ...  # hash it, scan it, pass it on
+    return Response(text="done")
 ```
 
 Parts have `name`, `filename`, `headers`, `read_chunk(n)`, `read()`,
-`text()` and `release()`; only `read_chunk()` is cancel-safe, so use it under
+`text()`, `save()` and `release()`; only `read_chunk()` is cancel-safe, so use it under
 timeouts. `filename` (from `filename*` when given, RFC 8187; `name*` is
 ignored, as RFC 7578 forbids it) is exactly what the client sent: it may contain `../`, `C:\` or any other
 characters, so never use it as a path. A malformed body (bad boundary,
@@ -156,9 +157,102 @@ def upload_sync(request: SyncRequest) -> Response:
             total += len(chunk)
             if total > MAX_UPLOAD:
                 raise HTTPRequestEntityTooLarge()
-            ...  # write chunk somewhere
-    return Response(text="stored")
+            ...  # hash it, scan it, pass it on
+    return Response(text="done")
 ```
+
+(saving-uploads)=
+## Saving uploads
+
+`part.save(path)` and `request.save_body(path)` write an upload to a file as it arrives:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+import uuid
+from pathlib import Path
+
+from wirehawk.web import Application, AsyncRequest, Response, json_response
+
+app = Application()
+UPLOADS = Path("uploads")
+MAX_UPLOAD = 200 * 1024 * 1024
+
+
+@app.post("/photos", max_body_size=2 * MAX_UPLOAD)
+async def add_photos(request: AsyncRequest) -> Response:
+    saved = {}
+    async for part in await request.multipart():
+        if part.filename is not None:
+            name = uuid.uuid4().hex  # never part.filename: the client chose that
+            saved[name] = await part.save(UPLOADS / name, max_size=MAX_UPLOAD)
+    return json_response(saved)
+
+
+@app.put("/backup", max_body_size=8 * 1024**3, body_total_timeout=3600)
+async def backup(request: AsyncRequest) -> Response:
+    size = await request.save_body(UPLOADS / "backup.tar", replace=True)
+    return Response(text=f"{size} bytes")
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+import uuid
+from pathlib import Path
+
+from wirehawk.web import Application, Response, SyncRequest, json_response
+
+app = Application()
+UPLOADS = Path("uploads")
+MAX_UPLOAD = 200 * 1024 * 1024
+
+
+@app.post("/photos", max_body_size=2 * MAX_UPLOAD)
+def add_photos(request: SyncRequest) -> Response:
+    saved = {}
+    for part in request.multipart():
+        if part.filename is not None:
+            name = uuid.uuid4().hex  # never part.filename: the client chose that
+            saved[name] = part.save(UPLOADS / name, max_size=MAX_UPLOAD)
+    return json_response(saved)
+
+
+@app.put("/backup", max_body_size=8 * 1024**3, body_total_timeout=3600)
+def backup(request: SyncRequest) -> Response:
+    size = request.save_body(UPLOADS / "backup.tar", replace=True)
+    return Response(text=f"{size} bytes")
+```
+
+:::
+::::
+
+Both return the number of bytes.
+
+- **No half-written files.** The upload goes to a hidden file in the same directory, which
+  gets its name once it is complete. If the client leaves, a limit is exceeded, the disk is full or the
+  handler is cancelled, that file is removed. Only a killed process or a power failure can leave
+  one behind: delete old `.wirehawk-*.part` files at startup if that matters.
+- **`max_size`** limits this file. One byte more raises `HTTPRequestEntityTooLarge`, a 413. A body whose
+  `Content-Length` is larger is refused before it is read. After a part that was too
+  large, you can go on with the next one. `max_body_size` limits the whole request as always, so
+  raise it on routes for large files.
+- **An existing file** is a `FileExistsError`, usually before the upload is read. With
+  `replace=True` the new file takes its place in one step: whoever has the old one open can go on reading it.
+- **A full disk**, a missing directory or missing permissions are an `OSError` with the usual
+  `errno` and your path as its `filename`. If nothing catches it, the client gets a 500.
+- **Memory** stays small: if the disk is slower than the client, the client has to wait. In an
+  `async def` handler, threads of the event loop's default executor write the file; a `def` handler does it itself.
+- **What was read already** is not in the file. If nothing is left, that is a `RuntimeError`, since an empty
+  file would look like an empty upload. A body that `request.read()` returned is kept, and is saved whole.
+- The file has the permissions that `open()` would give it. It is not flushed to the disk
+  (`fsync`), so a power failure can still lose an upload that was just saved.
 
 ## Aborting a request
 

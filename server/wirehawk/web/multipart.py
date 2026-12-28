@@ -17,6 +17,7 @@ from urllib.parse import unquote_to_bytes
 from wirehawk.http import Headers
 from wirehawk.http.charset import text_codec
 
+from ._save import StrPath, save_async, save_sync
 from .exceptions import HTTPBadRequest
 from .streams import AsyncBodyReader, BodyReader, SyncBodyReader
 
@@ -486,6 +487,10 @@ class BodyPartReader:
             raise MultipartError(f"unsupported charset: {label[:40]!r}")
         return codec
 
+    def _check_unread(self) -> None:
+        if self._done:  # an empty file would look like an empty upload
+            raise RuntimeError("the data of this part was read already, or skipped: there is nothing left to save")
+
     def at_eof(self) -> bool:
         """The part's data was read to the end (or skipped)."""
         return self._done
@@ -530,6 +535,23 @@ class AsyncBodyPartReader(BodyPartReader):
         """
         codec = self._codec(encoding)
         return (await self.read()).decode(codec, errors="replace")
+
+    async def save(self, path: StrPath, *, max_size: int | None = None, replace: bool = False) -> int:
+        """Write the rest of the part's data to the new file ``path``; returns its size in bytes.
+
+        The file appears under its name once it is complete: until then it is
+        a hidden file (``.wirehawk-*.part``) in the same directory, removed if
+        this fails or is cancelled. Never use :attr:`filename` as the path.
+
+        More than ``max_size`` bytes raise :class:`HTTPRequestEntityTooLarge`,
+        as does more than ``request.max_body_size`` for the whole body. If
+        ``path`` exists, that is a ``FileExistsError``, or with ``replace``
+        the new file takes its place. Other errors of the file system, such as
+        a full disk, are an ``OSError``. A part whose data was read to its end
+        already is a ``RuntimeError``.
+        """
+        self._check_unread()
+        return await save_async(lambda: self._reader._read(self, -1), path, max_size, replace)
 
     async def release(self) -> None:
         """Skip the rest of the part's data."""
@@ -678,6 +700,11 @@ class SyncBodyPartReader(BodyPartReader):
     def text(self, encoding: str | None = None) -> str:
         codec = self._codec(encoding)
         return self.read().decode(codec, errors="replace")
+
+    def save(self, path: StrPath, *, max_size: int | None = None, replace: bool = False) -> int:
+        """Write the rest of the part's data to the new file ``path`` (see :meth:`AsyncBodyPartReader.save`)."""
+        self._check_unread()
+        return save_sync(lambda: self._reader._read(self, -1), path, max_size, replace)
 
     def release(self) -> None:
         while self._reader._read(self, -1):
