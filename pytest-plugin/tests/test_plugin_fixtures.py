@@ -13,7 +13,9 @@ asyncio_default_fixture_loop_scope = function
 """
 
 APP = """
+import os
 import socket
+import stat
 
 from wirehawk.web import Application, AsyncRequest, Response, SyncRequest, json_response
 
@@ -31,9 +33,21 @@ def sync_handler(request: SyncRequest) -> Response:
 
 
 def port_closed(port):
-    with socket.socket() as s:
-        s.settimeout(1)
-        return s.connect_ex(("127.0.0.1", port)) != 0
+    # Whether this process listens on it no more: another one may have got it since.
+    for fd in os.listdir("/dev/fd"):
+        try:
+            if not stat.S_ISSOCK(os.fstat(int(fd)).st_mode):
+                continue
+            with socket.socket(fileno=os.dup(int(fd))) as s:
+                if s.family not in (socket.AF_INET, socket.AF_INET6) or s.getsockname()[1] != port:
+                    continue
+                try:
+                    s.getpeername()  # a connection has a peer, a listener has none
+                except OSError:
+                    return False
+        except OSError:  # closed meanwhile
+            continue
+    return True
 """
 
 
@@ -106,6 +120,7 @@ def test_sync_server_threaded(wirehawk_sync_server):
     with SyncClient(trust_env=False) as c:
         assert c.get(server.url("/")).text == "threaded"
     PORTS.append(server.port)
+    assert not port_closed(server.port)
 
 def test_all_closed():
     assert len(PORTS) == 5
