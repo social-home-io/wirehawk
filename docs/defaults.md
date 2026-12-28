@@ -40,6 +40,8 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   [`AuthConfig`](authentication.md), every route without `AuthPolicy.PUBLIC` needs a login.
   Routes are open to all addresses unless they or the
   [application](application-networks) have [`networks`](route-networks).
+* **Hosts:** a request may name any. A server without a login, or on a private network, should list its own
+  in [`ServerConfig.allowed_hosts`](allowed-hosts).
 * **Requests from other sites** are not refused. If browsers log in with cookies, turn that on
   with [`Application(cross_site=...)`](cross-site-requests).
 * **Security events:** none are reported. Turn them on with

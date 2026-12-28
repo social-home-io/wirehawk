@@ -4,7 +4,7 @@
 
 namespace wh {
 
-RequestReject check_request(const RequestHead& h) {
+RequestReject check_request(const RequestHead& h, const HostList& hosts) {
   if (!valid_authority(h.authority)) return {400, "invalid authority"};
   if (h.method == "CONNECT") {
     // Only extended CONNECT (RFC 8441 / RFC 9220) is served; the HTTP/1
@@ -20,6 +20,7 @@ RequestReject check_request(const RequestHead& h) {
   // URL can hold.
   if (h.target.empty() || (h.target[0] != '/' && !(h.target == "*" && h.method == "OPTIONS")))
     return {400, "invalid request target"};
+  if (!hosts.allows(h.authority)) return {421, "host not allowed"};
   // The body cap is the exchange's (Exchange::body_limit): the application
   // may raise it per route or request, so the declared length is checked
   // when the body is first read, not here.
@@ -65,7 +66,7 @@ bool FieldSection::add(RequestHead& h, const ServerLimits& lim, std::string_view
   return true;
 }
 
-RequestReject FieldSection::finish(RequestHead& h, bool tls) {
+RequestReject FieldSection::finish(RequestHead& h, bool tls, const HostList& allowed) {
   if (!cookie_.empty()) {
     h.headers.emplace_back("cookie", std::move(cookie_));
     cookie_ = std::string();
@@ -92,7 +93,7 @@ RequestReject FieldSection::finish(RequestHead& h, bool tls) {
     else if (!iequals(*host, h.authority))
       return reject_ = {400, "Host does not match :authority"};
   }
-  return reject_ = check_request(h);
+  return reject_ = check_request(h, allowed);
 }
 
 }  // namespace wh

@@ -262,7 +262,7 @@ struct H1Callbacks {
       uint64_t max_body = c->cfg_.limits.max_body_size;
       held = max_body && p->content_length > max_body;
     }
-    if (RequestReject r = check_request(h)) {
+    if (RequestReject r = check_request(h, c->cfg_.allowed_hosts)) {
       c->fail_request(r.status, r.reason);
       return -1;
     }

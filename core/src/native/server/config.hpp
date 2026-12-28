@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "base/common.hpp"
+#include "server/host_list.hpp"
 
 namespace wh {
 
@@ -80,9 +81,10 @@ struct ServerConfig {
   // HTTP/1.x. 0: never.
   uint64_t kernel_tls_min_file = 0;
   std::string alt_svc;  // computed when HTTP/3 listeners exist
+  HostList allowed_hosts;  // others get a 421
   // Added to the error responses the server answers itself, before (or
-  // without) the application seeing the request: 400, 408, 413, 414, 431,
-  // 501, 505 (HTTP/1), 400/431/500 (HTTP/2, HTTP/3). Validated by the
+  // without) the application seeing the request: 400, 408, 413, 414, 421, 431,
+  // 501, 505 (HTTP/1), 400/421/431/500 (HTTP/2, HTTP/3). Validated by the
   // Python side (token names, no CR/LF/NUL, no framing fields).
   Headers error_headers;
 };
