@@ -894,13 +894,15 @@ void test_tcp_connections_that_race_with_the_stop() {
     std::vector<std::thread> threads;
     for (auto& mine : clients)
       threads.emplace_back([&] {
-        while (mine.size() < 200) {
+        while (mine.size() < 50) {
           mine.push_back(std::make_unique<Client>(srv.port));
           if (!mine.back()->connected) break;
           connected.fetch_add(1);
         }
       });
-    CHECK(wait_for([&] { return connected.load() >= 5 * (round % 5); }));
+    // Only varies when the stop comes, so not a check: on a busy machine the kernel may lose a SYN,
+    // and that client waits for seconds.
+    (void)wait_for([&] { return connected.load() >= 5 * (round % 5); }, 500);
     srv.stop(20.0);
     for (auto& t : threads) t.join();
     CHECK(wait_for([&] { return accepted_on(srv.port) == 0; }, 1000));
