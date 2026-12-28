@@ -456,6 +456,7 @@ def test_a_websocket_afterwards(serve, pki, folder, files) -> None:
         assert peer.in_kernel
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="server_side() needs /proc")
 @pytest.mark.timeout(60)  # it waits for slow clients
 @pytest.mark.parametrize("kernel_tls", [None, pytest.param(KernelTLSConfig(), marks=needs_kernel)])
 def test_the_last_message_of_a_websocket(serve, pki, folder, files, kernel_tls) -> None:

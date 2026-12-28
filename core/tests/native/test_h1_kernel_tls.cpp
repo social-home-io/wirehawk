@@ -144,7 +144,10 @@ struct Client {
         continue;
       char name[16] = {};
       len = sizeof(name);
-      return ::getsockopt(other, IPPROTO_TCP, TCP_ULP, name, &len) == 0 && std::string_view(name) == "tls";
+      if (::getsockopt(other, IPPROTO_TCP, TCP_ULP, name, &len) != 0 || std::string_view(name) != "tls") return false;
+      uint16_t info[2] = {};  // struct tls_crypto_info. An error if the kernel has no keys for sending.
+      len = sizeof(info);
+      return ::getsockopt(other, 282 /* SOL_TLS */, 1 /* TLS_TX */, info, &len) == 0;
     }
     return false;
   }
