@@ -1577,10 +1577,11 @@ the first time, or when you call `start()`, `stop()`, `serve_forever()`
 or `run()` in another loop. It closes its port and its connections without a
 grace period and logs a warning. `on_shutdown` and `on_cleanup` hooks that have
 not run by then don't run. Until the server ends, its port accepts connections
-that nobody answers. A `start()` that the closed loop left in a startup hook is
-given up in the same way. You can start the server again in the new loop; `start()` waits for
-plain `def` handlers that still run. A server in `THREADED` mode and a
-`SyncServer` have threads of their own, so neither is affected.
+that nobody answers. You can start it again in the new loop; `start()` waits for
+plain `def` handlers that still run. If the loop was closed while `start()` was
+in a hook, the next `start()` or `stop()` of the server gives that start up,
+also with a warning. A server in `THREADED` mode and a `SyncServer` have threads
+of their own, so neither is affected.
 
 Size connection and body limits for the available memory. After an allocation
 failure, an HTTP/3 listener may stop receiving packets until the server

@@ -383,7 +383,14 @@ def test_the_next_run_keeps_its_signal_handlers() -> None:
 
 @pytest.mark.parametrize("fails", [False, True], ids=["startup", "undo"])
 @pytest.mark.parametrize("next_call", ["start", "stop"])
-def test_a_start_that_the_closed_loop_left(fails: bool, next_call: str, caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("collected_first", [False, True], ids=["", "collected first"])
+def test_a_start_that_the_closed_loop_left(
+    fails: bool,
+    next_call: str,
+    collected_first: bool,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The loop is closed in a startup hook, or in a shutdown hook after one that failed."""
     hooks: list[str] = []
     waiting: list[asyncio.Event] = []
@@ -404,7 +411,7 @@ def test_a_start_that_the_closed_loop_left(fails: bool, next_call: str, caplog: 
             while old() is not None:
                 gc.collect()
                 await asyncio.sleep(0.01)
-            assert server._starting is not None
+            assert server._starting or app.router._check != server._check_routes  # (that of the other server)
 
     async def shutdown(app: Application) -> None:
         hooks.append("shutdown")
@@ -428,6 +435,16 @@ def test_a_start_that_the_closed_loop_left(fails: bool, next_call: str, caplog: 
     hooks.clear()
 
     async def main() -> None:
+        if collected_first:  # at the worst moment: it is no longer held, and still has its claims
+            waiting.clear()
+            end_if_lost = server._end_if_lost
+
+            async def collects() -> None:
+                gc.collect()
+                assert old() is None
+                await end_if_lost()
+
+            monkeypatch.setattr(server, "_end_if_lost", collects)
         if next_call == "stop":
             await server.stop()  # another server may serve the application now
             other = AsyncServer(app, server.config)
@@ -472,7 +489,7 @@ def test_a_threaded_start_that_the_closed_loop_left() -> None:
     with pytest.raises(RuntimeError, match="already started"):
         asyncio.run(server.start())
     go.set()
-    until(lambda: server.running and server._starting is None)
+    until(lambda: server.running and not server._starting)
 
     async def again() -> None:
         await server.stop()
