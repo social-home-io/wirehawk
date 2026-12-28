@@ -322,11 +322,53 @@ void test_a_session_outlives_its_client(Left left) {
   CHECK(is_closed(peer));
 }
 
+// Once the handshake is over, its session has the place: cancel() leaves it there, discard() (a caller that has gone)
+// gives it back at once.
+void test_the_place_of_an_open_one() {
+  using asio::ip::tcp;
+  asio::io_context ctx;
+  tcp::acceptor listener(ctx, {asio::ip::address_v4::loopback(), 0});
+  tcp::socket peer(ctx);
+  auto engine = Engine::create(1);
+  PoolOptions options;
+  options.websocket_limit = std::make_shared<WebSocketLimit>(1);
+  auto& limit = *options.websocket_limit;
+  auto pool = Pool::create(engine, options);
+  ClientRequest req;
+  req.origin = {"ws", "127.0.0.1", listener.local_endpoint().port(), {}, {}};
+  std::promise<std::shared_ptr<WebSocket>> result;
+  auto opened = result.get_future();
+  auto handle = pool->websocket(std::move(req), {}, [&](WsConnectResult r, Error) { result.set_value(r.ws); });
+  listener.accept(peer);
+  std::string head;
+  asio::read_until(peer, asio::dynamic_buffer(head), "\r\n\r\n");
+  const std::string field = "Sec-WebSocket-Key: ";
+  const std::string key = head.substr(head.find(field) + field.size(), 24);
+  asio::write(peer, asio::buffer("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                                 "Sec-WebSocket-Accept: " + ws::accept_key(key) + "\r\n\r\n"));
+  const bool ready = opened.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  CHECK(ready);
+  if (!ready) return pool->close();
+  auto ws = opened.get();
+  CHECK(ws != nullptr);
+  handle->cancel();
+  CHECK_EQ(limit.open(), size_t{1});
+  handle->discard();
+  CHECK_EQ(limit.open(), size_t{0});
+  auto next = limit.take();
+  CHECK(next != nullptr);
+  handle->discard();
+  if (ws) ws->abort();
+  CHECK(is_closed(peer));
+  CHECK_EQ(limit.open(), size_t{1});  // the end of the first one doesn't free the place of the next
+}
+
 }  // namespace
 
 int main() {
   for (Left left : {Left::open, Left::ended, Left::stopped, Left::halted}) test_a_session_outlives_its_client(left);
   test_places();
+  test_the_place_of_an_open_one();
   for (End how : {End::close, End::cancel, End::drop, End::stop, End::halt}) test_a_handshake_gives_its_place_back(how);
   for (size_t shards : {1, 2}) test_one_after_the_other(shards);
   for (End how : {End::close, End::cancel, End::drop}) test_a_handshake_that_ends_leaves_nothing(how, false);

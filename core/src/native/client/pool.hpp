@@ -71,6 +71,9 @@ struct Submission;
 class RequestHandle : public std::enable_shared_from_this<RequestHandle> {
  public:
   void cancel();
+  // cancel() of a caller that takes no result any more. If the handshake of a WebSocket is over by now, the caller
+  // ends the session when it comes, and its place is free from now on.
+  void discard();
 
  private:
   friend class Pool;
