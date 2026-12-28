@@ -837,6 +837,39 @@ void test_server_stop_ends_the_sniffing_tcp_connections() {
   srv.stop();
 }
 
+// The deadline ends the stop also while a connection waits for a thread that is stuck. That one is
+// closed, and gives its place back, once its thread comes to it.
+void test_server_stop_does_not_wait_for_a_stuck_thread_beyond_the_grace() {
+  auto engine = Engine::create(2);
+  auto cfg = slow_header_config();
+  cfg.limits.max_connections = 2;
+  TestServer srv(engine, cfg, who);
+  auto& core = *srv.server->core();
+  std::promise<void> release, blocked;
+  auto released = release.get_future().share();
+  engine->at(1).submit([released, &blocked] {
+    blocked.set_value();
+    released.wait();
+  });
+  blocked.get_future().wait();
+  Client one(srv.port), two(srv.port);  // one of them for the thread that is busy
+  CHECK(wait_for([&] { return core.connections->full(); }));
+  std::promise<void> done;
+  auto finished = done.get_future();
+  const auto started = std::chrono::steady_clock::now();
+  srv.server->stop(0.3, [&done] { done.set_value(); });
+  const bool ended = finished.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  CHECK(ended);
+  CHECK(std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(250));
+  CHECK(core.hold(0) == nullptr);
+  release.set_value();
+  if (!ended) finished.wait();
+  CHECK(one.closed(2000));
+  CHECK(two.closed(2000));
+  std::vector<ConnectionLimiter::SlotPtr> places(2);
+  for (auto& place : places) CHECK(wait_for([&] { return core.connections->acquire(place); }));
+}
+
 // The sockets of this process that a listener on `port` accepted.
 size_t accepted_on(uint16_t port) {
   size_t n = 0;
@@ -990,6 +1023,8 @@ int main() {
   test_server_stop_ends_the_sniffing_unix_connections();
   std::fprintf(stderr, "[server stop ends the sniffing tcp connections]\n");
   test_server_stop_ends_the_sniffing_tcp_connections();
+  std::fprintf(stderr, "[server stop does not wait for a stuck thread beyond the grace]\n");
+  test_server_stop_does_not_wait_for_a_stuck_thread_beyond_the_grace();
   std::fprintf(stderr, "[tcp connections that race with the stop]\n");
   test_tcp_connections_that_race_with_the_stop();
   std::fprintf(stderr, "[nothing is kept of a closed listener]\n");

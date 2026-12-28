@@ -691,7 +691,7 @@ void ServerCore::broadcast(bool force, uint32_t listener) {
 void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, const tcp::endpoint& peer,
                            std::shared_ptr<TlsContext> tls, ConnectionSlots slots) {
   asio::error_code ec;
-  if (draining.load() || !slots.pending) {  // stop() ran since the accept
+  if (draining.load() || !slots.pending) {  // stop() ran since the accept (admit() never comes without a hold)
     sock.close(ec);
     return;
   }
