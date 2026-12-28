@@ -307,18 +307,16 @@ def test_requests_of_a_closed_loop_are_not_served_by_the_next(form: str) -> None
         loop.run_until_complete(server.start())
         address = ("127.0.0.1", server.addresses[0].port)
         wakeup = os.dup(LoopBridge.for_loop(loop).native.fd)  # this one stays open
-        with socket.create_connection(address, 5) as before, socket.create_connection(address, 5) as after:
-            before.sendall(b"GET /before HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n")
+        with socket.create_connection(address, 5) as peer:
+            peer.sendall(b"GET /a HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n")
             print("queued", len(select.select([wakeup], [], [], 5)[0]))
             loop.close()
             asyncio.run(uses_a_bridge())
-            print("before", before.recv(100))  # nobody will answer
-            after.sendall(b"GET /after HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n")
-            print("after", after.recv(100), flush=True)
+            print("answer", peer.recv(100), flush=True)
         """.replace("HANDLER", form)
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines() == ["queued 1", "before b''", "after b''"], result.stderr
+    assert result.stdout.splitlines() == ["queued 1", "answer b''"], result.stderr
 
 
 def test_a_result_for_a_closed_loop_does_not_keep_it() -> None:

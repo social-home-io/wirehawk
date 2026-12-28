@@ -163,6 +163,8 @@ class Server:
         #: The event loops whose threads serve adopted streams, each with the native server it serves them for
         #: and what makes it one of that server's I/O threads. Under _listeners_lock.
         self._stream_loops: dict[asyncio.AbstractEventLoop, tuple[_core.Server, _core.StreamLoop]] = {}
+        #: Ends what a closed event loop left of the server (see _loop_closed()). Under _listeners_lock.
+        self._ending: threading.Thread | None = None
         _servers.add(self)
 
     def _after_fork(self) -> None:
@@ -185,11 +187,12 @@ class Server:
             self._stop_event,
             self._listeners,
             self._stream_loops,
+            self._ending,
         )
         self._native = self._bridge = self._executor = self._workers = self._dispatcher = None
         self._loop_thread = self._stop_event = self._stop_loop = None
         self._stop_requested = self._starting = self._stopping = False
-        self._lifecycle_thread = self._lifecycle_task = None
+        self._lifecycle_thread = self._lifecycle_task = self._ending = None
         self._tls_lock = threading.Lock()
         self._tls_reload_pending = self._tls_reload_queued = False
         self._listeners, self._listeners_lock, self._stream_loops = {}, threading.Lock(), {}
@@ -772,6 +775,7 @@ class Server:
                 self._release_routes()
             raise
         self._native = native
+        self._bridge.users.add(self)
         for addr in self.addresses:
             log.info("listening on %s%s", addr.url, " (+HTTP/3)" if addr.http3 else "")
         self._run_pending_tls_reload()
@@ -782,14 +786,15 @@ class Server:
         if native is None:  # pragma: no cover - both callers check first (no await in between, or a lock)
             return
         self._forget_listeners()
-        assert self._bridge is not None
-        loop = self._bridge.loop
+        bridge = self._bridge
+        assert bridge is not None
+        loop = bridge.loop
         grace = self.config.timeouts.shutdown_grace
         deadline = loop.time() + grace
         fut = loop.create_future()
         if isinstance(self._dispatcher, AsyncDispatcher):
             self._dispatcher.stopping()
-        native.stop(grace, self._bridge.native, fut)  # closes the listeners now
+        native.stop(grace, bridge.native, fut)  # closes the listeners now
         try:
             try:
                 await self.app.shutdown()
@@ -811,8 +816,66 @@ class Server:
             try:
                 await self.app.cleanup()
             finally:
+                bridge.users.discard(self)
                 self._release_routes()
                 self._wake()  # a serve_forever() waiting for a stop request: the server is stopped
+
+    def _lost(self) -> bool:
+        """Was the event loop that this server runs on closed without (or during) a ``stop()``?"""
+        bridge = self._bridge
+        return bridge is not None and self in bridge.users and bridge.closed
+
+    def _loop_closed(self, bridge: LoopBridge) -> None:
+        """End a server whose event loop was closed: nothing can serve its requests or run its hooks.
+
+        On any thread, maybe that of another event loop. So it only begins here;
+        ``_ending`` waits for the connections and for ``def`` handlers that still run.
+        """
+        with self._listeners_lock:
+            if self not in bridge.users:  # another thread was first
+                return
+            bridge.users.discard(self)
+            native, self._native = self._native, None
+            executor, self._executor = self._executor, None
+            workers, self._workers = self._workers, None
+            dispatcher, self._dispatcher = self._dispatcher, None
+            self._bridge = None
+            self._listeners.clear()
+            self._stop_requested = self._stopping = False
+            ending = threading.Thread(
+                target=self._end_lost,
+                args=(native, executor, workers, dispatcher),
+                name="wirehawk-server-end",
+                daemon=True,
+            )
+            ending.start()
+            self._ending = ending
+        self._release_routes()
+        log.warning(
+            "the event loop of the server on %s was closed without `await server.stop()`: the server ends, and its "
+            "shutdown and cleanup hooks don't run",
+            ", ".join(str(addr.url) for addr in self.addresses) or "no address",
+        )
+
+    def _end_lost(
+        self,
+        native: _core.Server | None,
+        executor: ThreadPoolExecutor | None,
+        workers: _core.WorkerPool | None,
+        dispatcher: AsyncDispatcher | ThreadedDispatcher | None,
+    ) -> None:
+        with contextlib.suppress(ConnectionClosedError):  # the process exits: that has stopped the native server
+            if native is not None:
+                native.stop_sync(0)
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+        if workers is not None:
+            workers.stop()
+        if dispatcher is not None:
+            if isinstance(dispatcher, AsyncDispatcher):
+                dispatcher.abandon()
+            dispatcher.close()
+        self._retire_stream_loops()
 
     # ------------------------------------------------------------ THREADED mode (blocking)
     def _start_threaded(self, timeout: float | None = None) -> None:
@@ -953,10 +1016,22 @@ class AsyncServer(Server):
             finally:
                 self._lifecycle_task = None
 
+    async def _end_if_lost(self) -> None:
+        """If the server's event loop was closed, wait until the server has ended."""
+        bridge = self._bridge
+        if bridge is not None and self._lost():
+            self._loop_closed(bridge)
+        ending = self._ending
+        if ending is not None:
+            await asyncio.to_thread(ending.join)
+            if self._ending is ending:
+                self._ending = None
+
     async def start(self) -> None:
         """Run startup hooks, bind the listeners and start accepting."""
         self._guard("start")
         async with self._lifecycle():
+            await self._end_if_lost()
             self._begin_start()
             try:
                 if self.mode is ExecutionMode.THREADED:
@@ -982,10 +1057,15 @@ class AsyncServer(Server):
         The native server is always stopped and the cleanup hooks always run,
         even if a shutdown hook raises. Does nothing if the server is not
         running. A concurrent second call waits until the server is stopped.
+
+        Call it on the event loop that the server runs on, before that is
+        closed. Otherwise the server just ends, without grace period and
+        hooks, once another loop uses wirehawk or this is called there.
         """
         if self._guard("stop"):
             return
         async with self._lifecycle():
+            await self._end_if_lost()
             if self._native is None:
                 return
             self._stopping = True
@@ -1197,7 +1277,7 @@ class AsyncServer(Server):
 
     async def serve_forever(self) -> None:
         """Start (if needed) and serve until :meth:`request_stop`, :meth:`stop` or cancellation, then stop."""
-        if self._native is None:
+        if self._native is None or self._lost():
             await self.start()
         event = asyncio.Event()
         self._stop_loop = asyncio.get_running_loop()
