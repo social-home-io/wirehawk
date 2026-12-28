@@ -25,7 +25,7 @@ class CallbackRunner:
     ) -> None:
         self.loop = loop
         self.take = take
-        #: Called when a call ended as cancelled, but not by :meth:`stop`.
+        #: Called when a call ended as cancelled, but not by :meth:`close`.
         self.cancelled = cancelled
         # Not that of the caller of wake(): the callback serves many requests, and must see none of them.
         self.context = contextvars.copy_context()
@@ -35,12 +35,14 @@ class CallbackRunner:
         self.closed = False
         #: The call that runs.
         self.task: asyncio.Task[None] | None = None
-        #: What a :meth:`stop` waits for.
+        #: What :meth:`drain` waits for.
         self.idle: asyncio.Future[None] | None = None
 
     def wake(self) -> None:
         """On any thread. Raises ``RuntimeError`` if the loop is closed."""
         with self.lock:
+            if self.loop.is_closed():  # maybe during a call, which then never ends
+                raise RuntimeError("the event loop of the callback is closed")
             if self.scheduled:
                 return
             self.scheduled = True
@@ -68,18 +70,18 @@ class CallbackRunner:
             self.cancelled()
         self._next()
 
-    async def stop(self, timeout: float, cancel_wait: float) -> bool:
-        """On the loop: wait until nothing is left, then take no more. Was a call cancelled after ``timeout``?"""
+    async def drain(self, timeout: float) -> None:
+        """On the loop: wait until nothing is left, up to ``timeout`` seconds."""
         if self.scheduled:
             self.idle = self.loop.create_future()
             await asyncio.wait({self.idle}, timeout=timeout)
+
+    async def close(self, cancel_wait: float) -> None:
+        """On the loop: take no more, cancel the call that runs, and wait up to ``cancel_wait`` seconds for its end."""
         self.closed = True
-        task = self.task
-        if task is None or task.done():
-            return False
-        task.cancel()
-        await asyncio.wait({task}, timeout=cancel_wait)
-        return True
+        if self.task is not None and not self.task.done():
+            self.task.cancel()
+            await asyncio.wait({self.task}, timeout=cancel_wait)
 
     def abandon(self) -> None:
         """The loop was closed: nothing here goes on. Lets go of what may wait for it."""

@@ -817,17 +817,28 @@ async def test_failing_async_on_change(caplog: pytest.LogCaptureFixture) -> None
     assert bans.is_banned(CLIENT)
 
 
-def test_async_on_change_after_its_loop_closed(caplog: pytest.LogCaptureFixture) -> None:
-    async def changed() -> None: ...
+@pytest.mark.parametrize("during", [False, True], ids=["idle", "during a call"])
+def test_async_on_change_after_its_loop_closed(caplog: pytest.LogCaptureFixture, during: bool) -> None:
+    async def changed() -> None:
+        await asyncio.sleep(30)
 
     async def main() -> BanList:
         return BanList(on_change=changed)
 
-    bans = asyncio.run(main())
-    bans.ban(CLIENT)
+    loop = asyncio.new_event_loop()
+    loop.set_exception_handler(lambda *_: None)
+    bans = loop.run_until_complete(main())
+    if during:
+        bans.ban(CLIENT)
+        loop.run_until_complete(asyncio.sleep(0.01))
+        tasks = asyncio.all_tasks(loop)
+        assert len(tasks) == 1
+    loop.close()
+    for _ in range(2):
+        bans.ban(CLIENT)
     assert bans.is_banned(CLIENT)
-    (record,) = caplog.records
-    assert "BanList.on_change" in record.getMessage()
+    errors = [r for r in caplog.records if r.name == "wirehawk.web"]
+    assert len(errors) == 2 and all("BanList.on_change" in r.getMessage() for r in errors)
 
 
 def test_the_last_save_has_every_change() -> None:

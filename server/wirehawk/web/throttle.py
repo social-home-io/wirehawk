@@ -418,7 +418,8 @@ class _ChangeRunner:
         self.pending = False
         self.runner = CallbackRunner(loop, self._take, self._cancelled)
 
-    def changed(self) -> None:
+    def __call__(self) -> None:
+        """On any thread: the bans have changed."""
         self.pending = True
         self.runner.wake()
 
@@ -469,7 +470,6 @@ class BanList:
 
     __slots__ = (
         "_bans",
-        "_change_runner",
         "_clock",
         "_expiry",
         "_inside",
@@ -520,7 +520,7 @@ class BanList:
         # The bans by their end. Entries whose end isn't the one in _bans are stale.
         self._expiry: list[tuple[float, int, _Network]] = []
         self._order = 0  # breaks ties: IPv4 and IPv6 networks don't compare
-        self._change_runner: _ChangeRunner | None = None
+        self._on_change: Callable[[], object] | _ChangeRunner | None = None
         self.on_change = on_change
 
     @property
@@ -545,14 +545,15 @@ class BanList:
         Both may use the list, but a change made in it calls it again. An
         exception is logged, and the change stays.
         """
-        return self._on_change
+        hook = self._on_change
+        return hook.hook if isinstance(hook, _ChangeRunner) else hook
 
     @on_change.setter
     def on_change(self, hook: Callable[[], object] | None) -> None:
         if hook is not None and not callable(hook):
             raise TypeError(f"on_change must be callable or None, not {type(hook).__name__}")
-        runner: _ChangeRunner | None = None
-        if is_async_callable(hook):
+        new: Callable[[], object] | _ChangeRunner | None = hook
+        if hook is not None and is_async_callable(hook):
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
@@ -560,11 +561,10 @@ class BanList:
                     "an async def on_change runs on the event loop on which it is set, and none is running here: "
                     "set BanList.on_change in an on_startup hook of the application"
                 ) from None
-            runner = _ChangeRunner(cast("Callable[[], Awaitable[object]]", hook), loop)
-        if self._change_runner is not None:
-            self._change_runner.runner.closed = True  # a call that runs already goes on
-        self._change_runner = runner
-        self._on_change = hook
+            new = _ChangeRunner(cast("Callable[[], Awaitable[object]]", hook), loop)
+        old, self._on_change = self._on_change, new
+        if isinstance(old, _ChangeRunner):
+            old.runner.closed = True  # a call that runs already goes on
 
     def strike(self, client: str | _Address | _Network) -> bool:
         """Record a failure. True if it got the client banned: the moment to log, notify or save it."""
@@ -674,12 +674,8 @@ class BanList:
         hook = self._on_change
         if hook is None:
             return
-        runner = self._change_runner
         try:
-            if runner is not None:
-                runner.changed()
-            else:
-                hook()
+            hook()
         except Exception:
             log.exception(_CHANGE_ERROR)
 

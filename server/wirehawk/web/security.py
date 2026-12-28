@@ -186,14 +186,16 @@ class SecurityEventQueue:
 
     def put(self, event: SecurityEvent) -> None:
         """On any thread."""
-        if self.runner.closed:  # a plain handler that outlived the stop
-            raise RuntimeError("the server has stopped")
-        if len(self.waiting) >= MAX_WAITING:  # unlocked: racing threads can exceed it by one each
+        with self.runner.lock:
+            if self.runner.closed:  # a plain handler that outlived the stop
+                raise RuntimeError("the server has stopped")
+            if not (full := len(self.waiting) >= MAX_WAITING):
+                self.waiting.append(event)
+        if full:
             if (missed := self.full.due()) is not None:
                 more = f" ({missed} more dropped)" if missed else ""
                 log.warning("%d events wait for on_security_event, event dropped%s", MAX_WAITING, more)
             return
-        self.waiting.append(event)
         try:
             self.runner.wake()
         except RuntimeError:  # the event loop is closed
@@ -207,15 +209,23 @@ class SecurityEventQueue:
         self.events.errors.report(RuntimeError("the call was cancelled"))
 
     async def stop(self, timeout: float, cancel_wait: float) -> None:
-        cancelled = await self.runner.stop(timeout, cancel_wait)
-        lost = len(self.waiting) + cancelled
-        self.waiting.clear()
+        """Hand over what waits for up to ``timeout`` seconds. The rest is lost, and all of it if this is cancelled."""
+        try:
+            await self.runner.drain(timeout)
+        except asyncio.CancelledError:
+            await self._close(cancel_wait)
+            raise
+        await self._close(cancel_wait)
+
+    async def _close(self, cancel_wait: float) -> None:
+        with self.runner.lock:
+            self.runner.closed = True
+            lost = len(self.waiting)
+            self.waiting.clear()
+        lost += self.runner.task is not None and not self.runner.task.done()
         if lost:
-            log.warning(
-                "%d security event(s) lost: on_security_event was not done with them %g s after the server had stopped",
-                lost,
-                timeout,
-            )
+            log.warning("%d security event(s) lost: the server's stop did not wait longer for on_security_event", lost)
+        await self.runner.close(cancel_wait)
 
 
 def emit(

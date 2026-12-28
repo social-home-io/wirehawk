@@ -38,8 +38,13 @@ class Reports:
     async def stop(self, timeout: float, cancel_wait: float) -> None:
         """On the loop: hand over the rest. ``timeout`` is for the security events that wait."""
         # No `finally`: the loop may be closed meanwhile, and nothing may run after that.
-        if self.events is not None:
-            await self.events.stop(timeout, cancel_wait)
+        try:
+            if self.events is not None:
+                await self.events.stop(timeout, cancel_wait)
+        except asyncio.CancelledError:
+            if self.refusals is not None:
+                await self.refusals.stop()
+            raise
         if self.refusals is not None:
             await self.refusals.stop()
 

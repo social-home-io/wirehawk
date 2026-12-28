@@ -182,7 +182,8 @@ Either way it holds none of wirehawk's locks and may use your `BanList` or `Rate
 If it raises an `Exception`, the decision stands and the response is the same.
 That event is lost, and the error is logged on `wirehawk.web`, at most once a minute with a
 count of the others. It can't refuse a request: do that in `verify`, `authorize` or a
-middleware. As elsewhere, `SystemExit` and `KeyboardInterrupt` are not caught.
+middleware. As elsewhere, `SystemExit` and `KeyboardInterrupt` are not caught. In an `async def` they
+end the event loop, as in any `asyncio` task: don't call `sys.exit()` in it.
 
 With several [worker processes](server.md), each one calls the function for its own requests.
 
@@ -233,7 +234,7 @@ app.on_cleanup.append(stop)
 - If an application has several servers, each one has its own queue.
 - It doesn't see the [context variables](https://docs.python.org/3/library/contextvars.html) of the request.
 - For a [mocked request](testing.md), which has no server, it runs in a task on the running event loop. Without one, it
-  runs before the decision returns.
+  runs before the decision returns. There it sees the context variables of its caller, and calls for several requests can overlap.
 
 In an application of `def` handlers, a plain `def` can hand slow work to a thread of yours instead. Decide what
 happens when its queue is full:

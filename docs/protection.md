@@ -1087,7 +1087,7 @@ from wirehawk.web import Application, AsyncBanMiddleware
 
 async def save_changes() -> None:
     saved = False
-    while not saved:
+    while not saved and bans.on_change is save_changes:
         try:
             await asyncio.to_thread(save)
             saved = True

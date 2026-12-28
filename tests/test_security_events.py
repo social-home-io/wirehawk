@@ -38,6 +38,8 @@ from wirehawk.web import (
     ListenConfig,
     LoginProtection,
     RateLimiter,
+    RefusalConfig,
+    Refusals,
     Request,
     RequestKey,
     Response,
@@ -755,6 +757,54 @@ def test_async_callback_of_two_servers_and_a_restart(serve, form):
     with serve(app, mode=form[0]) as srv:
         assert _exchange(srv) == 401
     assert len(seen) == 4
+
+
+async def test_cancelled_stop_leaves_no_events_for_the_next_run(caplog):
+    """What waits is lost with the stop: it must not reach the callback after ``on_cleanup``."""
+    seen: list[str] = []
+
+    async def callback(event: SecurityEvent) -> None:
+        seen.append("call")
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            seen.append("cancelled")
+            raise
+
+    refused: list[Refusals] = []
+    app = Application(
+        networks=["192.0.2.0/24"],
+        on_security_event=callback,
+        refusals=RefusalConfig(on_refusals=refused.extend, interval=3600),
+    )
+    app.on_cleanup.append(lambda app: seen.append("cleanup"))
+    server = AsyncServer(app, ServerConfig(listen=(ListenConfig(host="127.0.0.1", port=0),)))
+    async with asyncio.timeout(20):
+        await server.start()
+        async with AsyncClient(config=CFG) as c:
+            for _ in range(3):
+                assert (await c.get(f"http://127.0.0.1:{server.addresses[0].port}/")).status_code == 403
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.addresses[0].port)
+        writer.write(b"nonsense\r\n\r\n")
+        await reader.read()
+        writer.close()
+        while not seen:
+            await asyncio.sleep(0.001)
+        reports = server._reports
+        assert reports is not None and reports.events is not None
+        stop = asyncio.create_task(server.stop())
+        while reports.events.runner.idle is None:  # the stop waits for the calls
+            await asyncio.sleep(0.001)
+        stop.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stop
+        assert seen == ["call", "cancelled", "cleanup"]
+        assert "3 security event(s) lost" in caplog.text
+        assert [r.count for r in refused] == [1]
+        await server.start()
+        await asyncio.sleep(0.05)
+        await server.stop()
+    assert seen == ["call", "cancelled", "cleanup", "cleanup"]
 
 
 async def test_async_callback_cannot_stop_the_server():
