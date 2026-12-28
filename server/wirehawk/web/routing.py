@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, NoReturn, Self, TypeAlias, TypedDict, Unpack, 
 from ._fields import check_timeout, is_async_callable, is_token
 from .auth import AuthPolicy, NetworksOption, check_access, check_networks
 from .cors import CORSConfig, check_cors
+from .cross_site import CrossSite, check_route_cross_site
 from .view import AsyncView, SyncView, View, _call_sync_view, _handler_attribute, _serving_method
 
 if TYPE_CHECKING:
@@ -78,6 +79,7 @@ class RouteOptions(TypedDict, total=False):
     networks: NetworksOption
     signed: SignedLinks | None
     auth_policy: AuthPolicy
+    cross_site: CrossSite
 
 
 _ROUTE_OPTIONS = tuple(RouteOptions.__annotations__)
@@ -166,6 +168,8 @@ class Route:
     signed: SignedLinks | None = None
     #: Whether the application's ``auth`` config must find a principal.
     auth_policy: AuthPolicy = AuthPolicy.REQUIRED
+    #: Whether the application's ``cross_site`` config refuses requests of other sites.
+    cross_site: CrossSite = CrossSite.CHECK
     #: What each path of a dynamic route begins with, up to a "/" (a file tree also has its root, without it).
     #: Empty: unknown.
     _begins: str = field(default="", init=False, repr=False, compare=False)
@@ -178,6 +182,7 @@ class Route:
         self.networks = check_networks(self.networks)
         _check_signed(self.signed, self.method, self.handler)
         _check_options(self.max_body_size, self.body_read_timeout, self.write_timeout, self.cors)
+        check_route_cross_site(self.cross_site)
         if not self.path.startswith("/"):
             raise ValueError(f"route path must start with '/': {self.path!r}")
         if isinstance(self.handler, type):
@@ -653,6 +658,7 @@ class RouteDef:
     networks: NetworksOption = None
     signed: SignedLinks | None = None
     auth_policy: AuthPolicy = AuthPolicy.REQUIRED
+    cross_site: CrossSite = CrossSite.CHECK
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "method", _route_method(self.method))
@@ -702,6 +708,7 @@ class RouteDecorators(ABC):
         networks: NetworksOption = None,
         signed: SignedLinks | None = None,
         auth_policy: AuthPolicy = AuthPolicy.REQUIRED,
+        cross_site: CrossSite = CrossSite.CHECK,
     ) -> Callable[[H], H]:
         """Register a handler.
 
@@ -719,11 +726,14 @@ class RouteDecorators(ABC):
         change at runtime. ``None``: the application's ``networks``.
         ``signed`` requires a valid link of these
         :class:`~wirehawk.web.SignedLinks` as well (``GET`` and ``HEAD`` only).
+        With a :class:`~wirehawk.web.CrossSiteConfig`, ``cross_site=CrossSite.ALLOW``
+        accepts the requests of other sites.
         """
         _check_path(path)
         _check_options(max_body_size, body_read_timeout, write_timeout, cors)
         check_access(permissions, auth_policy)
         _check_signed(signed, method)
+        check_route_cross_site(cross_site)
         options: RouteOptions = {
             "max_body_size": max_body_size,
             "body_read_timeout": body_read_timeout,
@@ -733,6 +743,7 @@ class RouteDecorators(ABC):
             "networks": check_networks(networks),
             "signed": signed,
             "auth_policy": auth_policy,
+            "cross_site": cross_site,
         }
 
         def decorator(handler: H) -> H:
@@ -875,6 +886,9 @@ class RouteMethods(RouteDecorators):
         :class:`~wirehawk.web.SignedLinks`, on public routes too: without
         one, the answer is 403 and the handler doesn't run. It is for ``GET``,
         ``HEAD`` and views without other methods.
+
+        If the application has a ``cross_site`` config, a route with
+        ``cross_site=CrossSite.ALLOW`` accepts the requests of other sites.
         """
         return self._add(_route(method, path, handler, name, options))
 

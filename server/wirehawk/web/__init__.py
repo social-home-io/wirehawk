@@ -29,6 +29,7 @@ from .config import (
 )
 from .context import current_request
 from .cors import CORSConfig
+from .cross_site import CrossSite, CrossSiteConfig
 from .exceptions import *  # noqa: F403
 from .exceptions import __all__ as _exceptions_all
 from .forms import FormData, UploadedFile
@@ -77,6 +78,8 @@ from .view import AsyncView, SyncView, View
 
 __all__ = [
     "CORSConfig",
+    "CrossSite",
+    "CrossSiteConfig",
     "AccessLogConfig",
     "AccessLogFormatter",
     "AdoptedListenConfig",

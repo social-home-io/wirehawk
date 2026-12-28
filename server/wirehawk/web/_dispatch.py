@@ -29,6 +29,7 @@ from .auth import AuthConfig, AuthPolicy, CheckedNetworks, NetworkList
 from .config import ClientDisconnect
 from .context import call_with_request, enter_request, request_scope
 from .cors import cors_policy, requested_method
+from .cross_site import CrossSite
 from .exceptions import (
     HTTPException,
     HTTPForbidden,
@@ -98,9 +99,10 @@ class _DispatchBase:
         protection = app.login_protection
         #: The bans to refuse every request by (BanScope.APPLICATION); None: nothing to check per request.
         self.bans = protection.bans if protection is not None and protection.ban_scope is BanScope.APPLICATION else None
-        #: Whether bans or networks can refuse any request. Without, only the networks of a route can
-        #: (``_RouteTable.networks``).
-        self.bars = self.bans is not None or self.networks is not None
+        self.cross_site = app.cross_site
+        #: Whether bans, networks or the cross-site check can refuse any request. Without, only the
+        #: networks of a route can (``_RouteTable.networks``).
+        self.bars = self.bans is not None or self.networks is not None or self.cross_site is not None
         self.request_context = app.request_context
         access = self.config.access_log
         #: None when the access log is disabled: log_access() is then a single check.
@@ -206,7 +208,8 @@ class _DispatchBase:
         return HTTPNotFound().to_response()
 
     def barred(self, request: Request, match: RouteMatch) -> Response | None:
-        """The 403 for a client that is banned or in none of the allowed networks; ``None``: go on.
+        """The 403 for a client that is banned or in none of the allowed networks, or for a request
+        that another site made its browser send; ``None``: go on.
 
         Before the middlewares, the route's guard and the handler, also where no route matches: what
         a client learns there must not depend on whether the path exists (a CORS preflight, answered
@@ -219,6 +222,12 @@ class _DispatchBase:
             kind, reason = SecurityEventKind.BAN, SecurityEventReason.BANNED
         elif networks is not None and not self.in_networks(request, cast("CheckedNetworks", networks)):
             kind, reason = SecurityEventKind.NETWORK, SecurityEventReason.OUTSIDE_NETWORKS
+        elif (
+            self.cross_site is not None
+            and (route is None or route.cross_site is CrossSite.CHECK)
+            and not self.cross_site._allows(request)
+        ):
+            kind, reason = SecurityEventKind.CROSS_SITE, SecurityEventReason.FOREIGN_ORIGIN
         else:
             return None
         request.match_info = MatchInfo(route, match.params, match.allowed)  # the event names the route

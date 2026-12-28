@@ -39,13 +39,11 @@ def _tokens(name: str, values: Collection[str]) -> tuple[str, ...]:
     return values
 
 
-def _origin(origin: str) -> str:
+def _origin(name: str, origin: str) -> str:
     try:
         return canonical_origin(origin)
     except ValueError as exc:
-        raise ValueError(
-            f"allowed_origins: {shown(origin)} is not an origin such as 'https://app.example': {exc}"
-        ) from None
+        raise ValueError(f"{name}: {shown(origin)} is not an origin such as 'https://app.example': {exc}") from None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -85,7 +83,7 @@ class CORSConfig:
             if self.allow_credentials:
                 raise ValueError("allow_credentials needs exact allowed_origins, not '*'")
         else:
-            origins = tuple(dict.fromkeys(map(_origin, origins)))
+            origins = tuple(dict.fromkeys(_origin("allowed_origins", origin) for origin in origins))
         methods = self.allowed_methods
         if methods is not None:
             methods = tuple(dict.fromkeys(str.upper(m) for m in _tokens("allowed_methods", methods)))

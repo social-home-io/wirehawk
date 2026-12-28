@@ -20,6 +20,7 @@ from wirehawk.client import AsyncClient, ClientConfig, SyncClient
 from wirehawk.web import (
     Application,
     AsyncRequest,
+    CrossSiteConfig,
     ExecutionMode,
     Response,
     ServerTimeouts,
@@ -568,11 +569,11 @@ def _h2_frames(s: socket.socket) -> Iterator[tuple[int, int, bytes]]:
             buf = buf[end:]
 
 
-def _h2_connect(port: int, protocol: str) -> tuple[bytes, bytes]:
+def _h2_connect(port: int, protocol: str, origin: str = "") -> tuple[bytes, bytes]:
     """Send an extended CONNECT on stream 1; return (response header block, first DATA payload)."""
     headers = data = None
     with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
-        s.sendall(_h2_open(protocol))
+        s.sendall(_h2_open(protocol, origin=origin))
         buf = b""
         while data is None:
             chunk = s.recv(65536)
@@ -611,6 +612,19 @@ def test_extended_connect_websocket_over_h2c(serve):
         assert headers[0] == 0x8C  # HPACK static index 12 -> ":status: 400"
         assert data == b"not a WebSocket CONNECT request"
     assert seen == [("CONNECT", "HTTP/2", True), ("CONNECT", "HTTP/2", False)]
+
+
+def test_the_cross_site_check_leaves_a_handshake_over_h2c_to_the_websocket(serve):
+    """It is a CONNECT there, but a GET over HTTP/1.1: both have only the check of their Origin."""
+    app = Application(cross_site=CrossSiteConfig())
+
+    @app.websocket("/h2ws")
+    async def h2ws(request: AsyncRequest) -> None:
+        await (await request.websocket()).send_text("hi")
+
+    with serve(app) as srv:
+        headers, data = _h2_connect(srv.server.addresses[0].port, "websocket", "https://evil.example")
+    assert (headers[0], data) == (0x88, b"\x81\x02hi")
 
 
 def test_stalled_websocket_over_h2c_has_the_servers_write_timeout(serve):

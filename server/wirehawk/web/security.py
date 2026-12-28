@@ -29,6 +29,7 @@ class SecurityEventKind(StrEnum):
     BAN = "ban"
     NETWORK = "network"
     SIGNED_LINK = "signed_link"
+    CROSS_SITE = "cross_site"
 
 
 class SecurityEventOutcome(StrEnum):
@@ -50,6 +51,7 @@ class SecurityEventReason(StrEnum):
     BANNED = "banned"
     CHECK_FAILED = "check_failed"
     FORBIDDEN = "forbidden"
+    FOREIGN_ORIGIN = "foreign_origin"
     INVALID_LINK = "invalid_link"
     LOGIN_FAILED = "login_failed"
     LOGIN_SUCCEEDED = "login_succeeded"

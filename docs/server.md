@@ -217,7 +217,7 @@ start would raise, and it reaches the code that made the update: log it there.
 
 Removals are applied first, so one update can replace a route by another with the
 same method and path or the same name. To change the options of a route (`cors`,
-`auth_policy`, `permissions`, `networks`, `signed`, limits), replace the route in one
+`auth_policy`, `permissions`, `networks`, `signed`, `cross_site`, limits), replace the route in one
 update; there is no moment at which the path has no route or a route without
 its guard. Each request takes the published routes once and uses them for the
 CORS preflight check, the route and its guards. A request that already runs keeps
