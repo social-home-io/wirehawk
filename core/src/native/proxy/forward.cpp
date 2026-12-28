@@ -177,7 +177,7 @@ class Relay : public std::enable_shared_from_this<Relay> {
       return;
     }
     // Mostly the body came with the head: one write then sends both.
-    body_->io().submit([self = shared_from_this(), status, headers = std::move(headers), length]() mutable {
+    body_->post([self = shared_from_this(), status, headers = std::move(headers), length]() mutable {
       auto head = std::make_shared<std::optional<Headers>>(std::move(headers));
       const auto send_head = [self, status, head] {
         if (auto h = std::exchange(*head, std::nullopt)) self->send_head(status, std::move(*h));
@@ -236,8 +236,8 @@ class Relay : public std::enable_shared_from_this<Relay> {
         self->peer_gone();
         return;
       }
-      // Never inline: a write that completes at once would recurse, once per queued chunk.
-      self->body_->io().submit([self] { self->step(); });
+      // Not inline while chunks are queued: a write that completes at once would recurse, once for each.
+      self->body_->post([self] { self->step(); });
     });
   }
 
@@ -257,7 +257,8 @@ class Relay : public std::enable_shared_from_this<Relay> {
   // The peer has the whole response. The end of the upstream's is mostly there
   // or about to arrive; one that never ends its stream doesn't get to keep it.
   void let_go() {
-    body_->io().submit([body = body_] {
+    body_->post([body = body_] {
+      if (body->over()) return;
       auto timer = std::make_shared<Timer>(body->io());
       timer->expires_after(std::chrono::seconds(1));
       timer->async_wait([body](const asio::error_code& ec) {

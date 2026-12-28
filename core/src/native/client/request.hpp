@@ -7,6 +7,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -139,14 +140,36 @@ class ResponseBody : public std::enable_shared_from_this<ResponseBody> {
   bool wants_more() const noexcept { return queued_ < high_water_ && !cancelled_; }
   void set_on_drain(std::function<void()> fn) { on_drain_ = std::move(fn); }
   void set_on_cancel(std::function<void()> fn) { on_cancel_ = std::move(fn); }
+  // An owner of the I/O thread (Engine): the application may hold the body past the client's end.
+  // Set before the body is handed out; released once the body is over.
+  void set_keepalive(std::shared_ptr<void> k);
+  // Cancelled, or ended and read to the end. Nothing of the body changes any more, and the I/O
+  // thread may be gone. In post(), or on the I/O thread.
+  bool over() const noexcept { return cancelled_ || (eof_ && chunks_.empty()); }
 
-  // ---- consumer side (thread-safe)
+  // ---- consumer side (thread-safe). Callbacks run on the I/O thread; once the body is over, on
+  // the calling thread before the call returns.
   void read(ChunkCb cb);
   void cancel();
+  // Runs `f` on the I/O thread, never inside this call; once the body is over, here and now.
+  template <class F>
+  void post(F&& f) {
+    std::function<void()> task = std::forward<F>(f);
+    if (!submit(task)) task();
+  }
   IoThread& io() noexcept { return io_; }
 
  private:
+  // Queues `task` on the I/O thread. False, and `task` is as before: the body is over.
+  bool submit(std::function<void()>& task);
+  // Whether the caller is on the I/O thread, and the body still uses that.
+  bool in_thread();
   void pump();
+  void tell_end(ChunkCb& cb) const;
+  void release_if_over();
+  std::mutex mu_;                    // guards the two fields below, never held while a callback runs
+  std::shared_ptr<void> keepalive_;  // null: whoever made the body sees to it (or it is released)
+  bool released_ = false;            // the body is over: no use of io_ from now on
   IoThread& io_;
   std::deque<Payload> chunks_;
   size_t queued_ = 0;

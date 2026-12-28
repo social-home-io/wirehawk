@@ -60,10 +60,54 @@ void ResponseBody::push(Payload p) {
 }
 
 void ResponseBody::finish(Error err) {
-  if (eof_) return;
+  if (eof_ || cancelled_) return;
   eof_ = true;
   err_ = std::move(err);
   pump();
+  release_if_over();
+}
+
+void ResponseBody::set_keepalive(std::shared_ptr<void> k) {
+  std::lock_guard lk(mu_);
+  if (!released_) keepalive_ = std::move(k);
+}
+
+void ResponseBody::release_if_over() {
+  if (!over()) return;
+  std::shared_ptr<void> last;  // goes after the lock
+  std::lock_guard lk(mu_);
+  if (released_) return;
+  if (keepalive_) {
+    // Behind the calls that are queued: the loop may go with it.
+    try {
+      io_.try_submit([k = keepalive_] {});
+    } catch (const std::bad_alloc&) {
+      return;  // the body keeps it
+    }
+  }
+  released_ = true;
+  last.swap(keepalive_);
+}
+
+bool ResponseBody::submit(std::function<void()>& task) {
+  std::lock_guard lk(mu_);  // to be queued before release_if_over() lets go of the loop
+  if (released_) return false;
+  io_.submit_kept(task);
+  return true;
+}
+
+bool ResponseBody::in_thread() {
+  std::lock_guard lk(mu_);
+  return !released_ && io_.in_thread();
+}
+
+void ResponseBody::tell_end(ChunkCb& cb) const {
+  if (cancelled_)
+    tell(cb, Payload{}, false, Error::make(ErrorKind::cancelled, "response stream closed"));
+  else if (err_)
+    tell(cb, Payload{}, false, err_.copy());
+  else
+    tell(cb, Payload{}, true, Error{});
 }
 
 void ResponseBody::pump() {
@@ -77,23 +121,21 @@ void ResponseBody::pump() {
     queued_ -= p.size;
     tell(cb, std::move(p), false, Error{});
     if (was_full && queued_ < high_water_ && on_drain_) on_drain_();
+    release_if_over();
     return;
   }
   if (eof_) {
     auto cb = std::move(waiter_);
     waiter_ = nullptr;
-    if (err_)
-      tell(cb, Payload{}, false, err_.copy());
-    else
-      tell(cb, Payload{}, true, Error{});
+    tell_end(cb);
   }
 }
 
 void ResponseBody::read(ChunkCb cb) {
   auto self = shared_from_this();
   auto fn = [self, cb = std::move(cb)]() mutable {
-    if (self->cancelled_) {
-      tell(cb, Payload{}, false, Error::make(ErrorKind::cancelled, "response stream closed"));
+    if (self->over()) {
+      self->tell_end(cb);
       return;
     }
     if (self->waiter_) {
@@ -104,16 +146,16 @@ void ResponseBody::read(ChunkCb cb) {
     self->pump();
     if (self->waiter_ && !self->eof_ && self->on_drain_) self->on_drain_();
   };
-  if (io_.in_thread())
+  if (in_thread())
     fn();
   else
-    io_.submit(std::move(fn));
+    post(std::move(fn));
 }
 
 void ResponseBody::cancel() {
   auto self = shared_from_this();
   auto fn = [self] {
-    if (self->cancelled_) return;
+    if (self->over()) return;
     self->cancelled_ = true;
     self->chunks_.clear();
     self->queued_ = 0;
@@ -127,11 +169,12 @@ void ResponseBody::cancel() {
       self->on_cancel_ = nullptr;
       c();
     }
+    self->release_if_over();
   };
-  if (io_.in_thread())
+  if (in_thread())
     fn();
   else
-    io_.submit(std::move(fn));
+    post(std::move(fn));
 }
 
 // ---------------------------------------------------------- PendingRequest
