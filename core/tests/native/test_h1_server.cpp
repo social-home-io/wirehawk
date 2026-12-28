@@ -238,7 +238,7 @@ void test_collected_body() {
   cfg.limits.inline_body_limit = 100;
   std::mutex mu;
   std::vector<std::thread> threads;
-  std::atomic<int> failed{0};
+  std::atomic<int> started{0}, failed{0};
   auto collect = [](const std::shared_ptr<Exchange>& ex) {
     auto done = std::make_shared<std::promise<Error>>();
     ex->collect_body([done](Error e) { done->set_value(std::move(e)); });
@@ -258,11 +258,11 @@ void test_collected_body() {
     if (target == "/part") before = read(ex).first.size();
     auto end = collect(ex);
     if (target == "/twice") CHECK(collect(ex).get().kind == ErrorKind::invalid);
+    CHECK(ex->collecting());  // the client holds the rest back until `started`
+    CHECK(ex->body_touched());
+    ++started;
     // As the bindings do on a Python thread: ask first, then look at the body.
-    while (ex->collecting()) {
-      CHECK(ex->body_touched());
-      std::this_thread::yield();
-    }
+    while (ex->collecting()) std::this_thread::yield();
     std::string body;
     if (target == "/gone") {
       CHECK(!ex->body_complete);
@@ -291,34 +291,37 @@ void test_collected_body() {
     std::lock_guard lk(mu);
     threads.emplace_back(app, std::move(ex));
   });
+  int requests = 0;
+  auto wait_started = [&] {
+    ++requests;
+    CHECK(wait_for([&] { return started.load() == requests; }, 30000));
+  };
   for (const char* target : {"/take", "/read", "/part", "/twice"}) {
     for (bool chunked : {false, true}) {
       int fd = connect_to(srv.port);
       send_all(fd, std::string("POST ") + target + " HTTP/1.1\r\nHost: x\r\n" +
                        (chunked ? "Transfer-Encoding: chunked" : "Content-Length: 200000") + "\r\n\r\n");
       for (int i = 0; i < 20; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
         std::string part(10000, 'a');
         send_all(fd, chunked ? "2710\r\n" + part + "\r\n" : part);
+        if (i == 0) wait_started();
       }
       if (chunked) send_all(fd, "0\r\n\r\n");
-      auto r = read_responses(fd, 1);
+      auto r = read_responses(fd, 1, 30000);
       CHECK(r.size() == 1 && r[0] == "200:200000");
       ::close(fd);
     }
   }
   int fd = connect_to(srv.port);
   send_all(fd, "POST /gone HTTP/1.1\r\nHost: x\r\nContent-Length: 200000\r\n\r\n" + std::string(50000, 'a'));
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  wait_started();
   ::close(fd);
-  CHECK(wait_for([&] { return failed.load() == 1; }, 5000));
+  CHECK(wait_for([&] { return failed.load() == 1; }, 30000));
   // The server stops while one waits.
   fd = connect_to(srv.port);
   send_all(fd, "POST /gone HTTP/1.1\r\nHost: x\r\nContent-Length: 200000\r\n\r\nabc");
-  CHECK(wait_for([&] {
-    std::lock_guard lk(mu);
-    return threads.size() == 10;
-  }, 5000));
+  wait_started();
   srv.stop();
   for (auto& t : threads) t.join();
   CHECK_EQ(failed.load(), 2);

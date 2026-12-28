@@ -216,7 +216,7 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // that came with the request.
   bool body_touched() const noexcept {
     const Collect c = collect_.load(std::memory_order_acquire);
-    return c == Collect::running || (body_limit_committed() && c != Collect::whole);
+    return c == Collect::none ? body_limit_committed() : c != Collect::whole;
   }
   // The body is handed out.
   void body_taken() noexcept {
