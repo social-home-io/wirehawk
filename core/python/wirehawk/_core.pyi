@@ -831,6 +831,10 @@ class Server:
     @property
     def connection_count(self) -> int: ...
 
+    @property
+    def workers(self) -> WorkerPool | None:
+        """The threads that run the handler; ``None`` with a bridge."""
+
     def listen_unix(self, path: str, mode: int = 384, group: int | None = None, backlog: int = 1024, listener: object | None = None) -> int:
         """
         Listen on a Unix domain socket, also on a running server. `listener` is Exchange.listener of its requests, from the first one on. Returns the id for close_unix_sync().
@@ -1006,6 +1010,19 @@ class Exchange:
     def finish_sync(self, trailers: Iterable[tuple[str | bytes, str | bytes]] | None) -> None: ...
 
     def read(self, bridge: Bridge, future: asyncio.Future[bytes]) -> None: ...
+
+    def collect(self, bridge: Bridge, future: asyncio.Future[None]) -> None:
+        """
+        Receive the rest of the body, then settle the future: the body is complete (``body_complete``), or the next read raises why it isn't.
+        """
+
+    def collect_sync(self) -> None:
+        """Blocking :meth:`collect`."""
+
+    def collect_then(self, workers: WorkerPool, then: Callable[[Exchange], object]) -> None:
+        """
+        As :meth:`collect`, then call ``then(exchange)`` on a thread of ``workers``.
+        """
 
     def read_sync(self) -> bytes: ...
 

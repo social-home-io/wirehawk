@@ -41,7 +41,7 @@ from .exceptions import (
 from .login import BanScope
 from .request import AsyncRequest, Request, SyncRequest
 from .response import Response, StreamResponse, request_json_codec
-from .routing import AsyncRouteHandler, MatchInfo, Route, RouteMatch, SyncRouteHandler, _RouteTable
+from .routing import AsyncRouteHandler, BodyDelivery, MatchInfo, Route, RouteMatch, SyncRouteHandler, _RouteTable
 from .security import SecurityEventKind, SecurityEventOutcome, SecurityEventReason, emit
 from .throttle import _is_refused
 from .view import AsyncView, SyncView, View, _serving_method
@@ -52,6 +52,8 @@ if TYPE_CHECKING:
 __all__ = ["AsyncDispatcher", "ThreadedDispatcher"]
 
 log = logging.getLogger("wirehawk.web")
+
+_COMPLETE = BodyDelivery.COMPLETE
 
 #: ``dispatcher``: the dispatcher whose plain handler this thread runs (a server's stop() must not wait there).
 _handler_thread = threading.local()
@@ -243,15 +245,16 @@ class _DispatchBase:
 
         A method that a view does not implement is a 405 before that, as one
         without a route. The cheap check comes first: a client that it
-        refuses costs no login attempt.
+        refuses costs no login attempt. Nor is a body received for it first.
         """
-        if not self.guards(route) and route.signed is None:
+        guards = self.guards(route)
+        if not guards and route.signed is None and route.body is not _COMPLETE:
             return None
         if _view_methods(route) is not None:
             cast("type[View]", route.handler)._handler_name(request)
         if route.signed is not None:
             route.signed.check(request)
-        return self.auth if self.guards(route) else None
+        return self.auth if guards else None
 
     def in_networks(self, request: Request, networks: CheckedNetworks) -> bool:
         """Whether the client is in one of ``networks``; warns if one passes that may be an unlisted proxy."""
@@ -441,15 +444,27 @@ class AsyncDispatcher(_DispatchBase):
         if auth is not None and auth._is_async:
             await auth._check_async(request, permissions, optional)
             auth = None
-        if route.is_async or route._static is not None:
-            if auth is not None:
-                await self._in_thread(request, lambda sreq: auth._check_sync(sreq, permissions, optional))
+        ctx: contextvars.Context | None = None
+        sreq: SyncRequest | None = None
+        waits = _waits_for_body(request, route)
+        if route.is_async or route._static is not None or waits:
+            if (login := auth) is not None:
+                ctx = contextvars.copy_context()
+                sreq = _sync_view(request)
+                await self._in_thread(request, lambda r: login._check_sync(r, permissions, optional), ctx, sreq)
+                auth = None
+            if waits:  # only now: strangers don't fill the memory
+                await request._channel.collect()
+                if not request._channel.exchange.body_complete:
+                    await request.read()  # raises why: too large, timed out, gone
             if route._static is not None:
                 return await route._static._serve(request, self.files, self.bridge)
-            return _route_response(await cast("AsyncRouteHandler", route.call)(request))
+            if route.is_async:
+                return _route_response(await cast("AsyncRouteHandler", route.call)(request))
         sync_handler = cast("SyncRouteHandler", route.call)
         if auth is None:
-            return _route_response(await self._in_thread(request, sync_handler))
+            # In the login's context and with its view: it sees what the login set, and reads on where that stopped.
+            return _route_response(await self._in_thread(request, sync_handler, ctx, sreq))
 
         def guarded(sreq: SyncRequest) -> StreamResponse | HTTPException | None:
             auth._check_sync(sreq, permissions, optional)
@@ -457,11 +472,22 @@ class AsyncDispatcher(_DispatchBase):
 
         return _route_response(await self._in_thread(request, guarded))
 
-    async def _in_thread[R](self, request: AsyncRequest, function: Callable[[SyncRequest], R]) -> R:
-        """Run blocking code for ``request`` in the executor."""
-        sreq = _sync_view(request)
+    async def _in_thread[R](
+        self,
+        request: AsyncRequest,
+        function: Callable[[SyncRequest], R],
+        ctx: contextvars.Context | None = None,
+        sreq: SyncRequest | None = None,
+    ) -> R:
+        """Run blocking code for ``request`` in the executor.
+
+        In ``ctx``, or a copy of this task's context, and with ``sreq``, or a new blocking view.
+        """
+        if sreq is None:
+            sreq = _sync_view(request)
         # copy_context(): the code sees the request's context variables (JSON codec, user vars).
-        ctx = contextvars.copy_context()
+        if ctx is None:
+            ctx = contextvars.copy_context()
         if self.request_context:
             function = functools.partial(call_with_request, function)
         try:
@@ -497,7 +523,11 @@ class AsyncDispatcher(_DispatchBase):
             if route is None:
                 self._answer(request, self.no_route(request, match.allowed))
                 return
-            if route._static is not None or self.guards(route):
+            if (
+                route._static is not None
+                or self.guards(route)
+                or (route.body is _COMPLETE and _waits_for_body(request, route))
+            ):
                 handler = self._call_route
             elif not route.is_async:
                 self.workers.submit(self._run_sync, request, route)
@@ -700,6 +730,7 @@ class ThreadedDispatcher(_DispatchBase):
     def __init__(self, app: Application, loop: asyncio.AbstractEventLoop | None = None) -> None:
         super().__init__(app, loop)
         self.log_bridge: _core.Bridge | None = None
+        self.workers: _core.WorkerPool | None = None  # the threads that call this (set by the server)
         handler: Callable[[SyncRequest], Any] = self._call_route
         for mw in reversed(app.middlewares):
             # Threaded mode: every middleware is blocking (the Server checks it).
@@ -712,27 +743,43 @@ class ThreadedDispatcher(_DispatchBase):
         route = request.match_info.route
         if route is None:
             _raise_unmatched(request)
+        self._admit(request, route)
+        if _waits_for_body(request, route):  # middlewares are around this: their thread has to wait
+            request._channel.collect()
+            _check_collected(request)
+        return _route_response(cast("SyncRouteHandler", route.call)(request))
+
+    def _admit(self, request: SyncRequest, route: Route) -> None:
+        """The route's guard and login."""
         auth = self.guard(request, route)
         if auth is not None:
             auth._check_sync(
                 request, cast("frozenset[str]", route.permissions), route.auth_policy is AuthPolicy.OPTIONAL
             )
-        return _route_response(cast("SyncRouteHandler", route.call)(request))
 
-    def __call__(self, ex: _core.Exchange) -> None:
+    def __call__(self, ex: _core.Exchange, admitted: tuple[SyncRequest, Route, float] | None = None) -> None:
+        """Serve a request, or go on with one that was ``admitted`` and waited for its body without a thread."""
         _handler_thread.dispatcher = self
-        request = SyncRequest(SyncChannel(ex), self.app, MatchInfo())
-        if self.log_bridge is not None and ex.version == "2":
-            request._channel.log_bridge = self.log_bridge
-        start = time.perf_counter()
+        if admitted is None:
+            request = SyncRequest(SyncChannel(ex), self.app, MatchInfo())
+            if self.log_bridge is not None and ex.version == "2":
+                request._channel.log_bridge = self.log_bridge
+            start = time.perf_counter()
+        else:
+            request, _, start = admitted
         response: StreamResponse | None = None
-        token = request_json_codec.set(self.codec) if self.codec is not None else None
-        scope = enter_request(request) if self.request_context else None
+        token = scope = None
+        if admitted is None:  # otherwise this runs in the context of the first part, where both are set
+            token = request_json_codec.set(self.codec) if self.codec is not None else None
+            scope = enter_request(request) if self.request_context else None
         try:
             result: object
             # One table for the whole request: routes that change meanwhile (runtime_routes) don't split it.
             table = self.router._table
-            if self.strict and (refusal := self.refusal(request)) is not None:
+            if admitted is not None:
+                _check_collected(request)
+                result = _route_response(cast("SyncRouteHandler", admitted[1].call)(request))
+            elif self.strict and (refusal := self.refusal(request)) is not None:
                 result = refusal
             elif (self.cors or table.cors) and (preflight := self.preflight(request, table)) is not None:
                 result = preflight
@@ -742,8 +789,19 @@ class ThreadedDispatcher(_DispatchBase):
                     result = refusal
                 else:
                     request.match_info._set(match)
-                    if match.route is not None:
-                        _apply_options(ex, match.route)
+                    if (route := match.route) is not None:
+                        _apply_options(ex, route)
+                        if (
+                            route.body is _COMPLETE
+                            and self.workers is not None
+                            and not self.app.middlewares
+                            and _waits_for_body(request, route)
+                        ):
+                            self._admit(request, route)  # only now: strangers don't fill the memory
+                            ctx = contextvars.copy_context()  # the handler sees what the login set
+                            go_on = functools.partial(self.__call__, admitted=(request, route, start))
+                            ex.collect_then(self.workers, functools.partial(ctx.run, go_on))
+                            return
                     result = self.chain(request)
             if not request._channel.aborted:
                 response = self.finalize(request, result)
@@ -764,6 +822,19 @@ class ThreadedDispatcher(_DispatchBase):
             if scope is not None:
                 request_scope.reset(scope)
         self.log_access(request, response, start)
+
+
+def _waits_for_body(request: Request, route: Route) -> bool:
+    """Whether the body must arrive before the handler of ``route`` starts (``BodyDelivery.COMPLETE``)."""
+    if route.body is not _COMPLETE or request._body is not None:
+        return False
+    ex = request._channel.exchange
+    return not ex.body_complete and ex.method != "CONNECT"  # a view's tunnel has no end
+
+
+def _check_collected(request: SyncRequest) -> None:
+    if not request._channel.exchange.body_complete:
+        request.read()  # raises why: too large, timed out, gone
 
 
 def _apply_options(ex: _core.Exchange, route: Route) -> None:

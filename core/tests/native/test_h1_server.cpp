@@ -230,6 +230,104 @@ bool wait_for(Pred pred, int timeout_ms) {
   return true;
 }
 
+// collect_body(): another thread sees nothing of the body until it is there, and then all of it.
+void test_collected_body() {
+  auto engine = Engine::create(1);
+  ServerConfig cfg;
+  cfg.limits.max_body_size = 1 << 20;
+  cfg.limits.inline_body_limit = 100;
+  std::mutex mu;
+  std::vector<std::thread> threads;
+  std::atomic<int> started{0}, failed{0};
+  auto collect = [](const std::shared_ptr<Exchange>& ex) {
+    auto done = std::make_shared<std::promise<Error>>();
+    ex->collect_body([done](Error e) { done->set_value(std::move(e)); });
+    return done->get_future();
+  };
+  auto read = [](const std::shared_ptr<Exchange>& ex) {
+    auto done = std::make_shared<std::promise<std::pair<std::string, bool>>>();
+    ex->read_body([done](Payload p, bool eof, Error e) {
+      done->set_value({e ? "error" : std::string(p.data, p.size), eof});
+    });
+    return done->get_future().get();
+  };
+  auto app = [&](std::shared_ptr<Exchange> ex) {
+    const std::string& target = ex->head.target;
+    size_t before = 0;
+    CHECK(!ex->body_touched());
+    if (target == "/part") before = read(ex).first.size();
+    auto end = collect(ex);
+    if (target == "/twice") CHECK(collect(ex).get().kind == ErrorKind::invalid);
+    CHECK(ex->collecting());  // the client holds the rest back until `started`
+    CHECK(ex->body_touched());
+    ++started;
+    // As the bindings do on a Python thread: ask first, then look at the body.
+    while (ex->collecting()) std::this_thread::yield();
+    std::string body;
+    if (target == "/gone") {
+      CHECK(!ex->body_complete);
+      CHECK(ex->body.empty());
+      CHECK(ex->body_touched());
+      CHECK(static_cast<bool>(end.get()));
+      ++failed;
+      return;
+    }
+    CHECK(ex->body_complete);
+    CHECK_EQ(ex->body_touched(), target == "/part");  // never a part as the whole
+    if (target == "/read") {
+      body = read(ex).first;
+    } else {
+      ex->body_taken();
+      body = std::move(ex->body);
+      ex->body.clear();
+    }
+    CHECK(!end.get());
+    CHECK(ex->body_touched());
+    CHECK(read(ex).second);  // once, then the end
+    CHECK(!collect(ex).get());  // nothing left to wait for
+    ex->respond(200, {}, Payload::from_string(std::to_string(before + body.size())), nullptr);
+  };
+  TestServer srv(engine, cfg, [&](std::shared_ptr<Exchange> ex) {
+    std::lock_guard lk(mu);
+    threads.emplace_back(app, std::move(ex));
+  });
+  int requests = 0;
+  auto wait_started = [&] {
+    ++requests;
+    CHECK(wait_for([&] { return started.load() == requests; }, 30000));
+  };
+  for (const char* target : {"/take", "/read", "/part", "/twice"}) {
+    for (bool chunked : {false, true}) {
+      int fd = connect_to(srv.port);
+      send_all(fd, std::string("POST ") + target + " HTTP/1.1\r\nHost: x\r\n" +
+                       (chunked ? "Transfer-Encoding: chunked" : "Content-Length: 200000") + "\r\n\r\n");
+      for (int i = 0; i < 20; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        std::string part(10000, 'a');
+        send_all(fd, chunked ? "2710\r\n" + part + "\r\n" : part);
+        if (i == 0) wait_started();
+      }
+      if (chunked) send_all(fd, "0\r\n\r\n");
+      auto r = read_responses(fd, 1, 30000);
+      CHECK(r.size() == 1 && r[0] == "200:200000");
+      ::close(fd);
+    }
+  }
+  int fd = connect_to(srv.port);
+  send_all(fd, "POST /gone HTTP/1.1\r\nHost: x\r\nContent-Length: 200000\r\n\r\n" + std::string(50000, 'a'));
+  wait_started();
+  ::close(fd);
+  CHECK(wait_for([&] { return failed.load() == 1; }, 30000));
+  // The server stops while one waits.
+  fd = connect_to(srv.port);
+  send_all(fd, "POST /gone HTTP/1.1\r\nHost: x\r\nContent-Length: 200000\r\n\r\nabc");
+  wait_started();
+  srv.stop();
+  for (auto& t : threads) t.join();
+  CHECK_EQ(failed.load(), 2);
+  ::close(fd);
+}
+
 // A streamed response that pauses longer than the write timeout is not a
 // stalled peer: the write deadline only runs while output is pending.
 void test_paused_stream_survives_write_timeout() {
@@ -899,6 +997,8 @@ int main() {
   test_pipelined_order();
   std::fprintf(stderr, "[streamed body limits]\n");
   test_streamed_body_limits();
+  std::fprintf(stderr, "[collected body]\n");
+  test_collected_body();
   std::fprintf(stderr, "[paused stream vs write timeout]\n");
   test_paused_stream_survives_write_timeout();
   std::fprintf(stderr, "[pipelined dispatch keeps the write timeout]\n");

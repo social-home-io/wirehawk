@@ -164,8 +164,8 @@ class AsyncBodyReader(BodyReader):
         if self._channel is None:
             return b"", True, -1
         ex = self._channel.exchange
-        first = ex.take_body()
-        return first, ex.body_complete, ex.content_length
+        complete = ex.body_complete  # asked first: a collected body may arrive in between
+        return ex.take_body(), complete, ex.content_length
 
     async def _fill(self) -> bool:
         """Make sure bytes are buffered; ``False`` at the end of the body."""
@@ -259,8 +259,8 @@ class SyncBodyReader(BodyReader):
         if self._channel is None:
             return b"", True, -1
         ex = self._channel.exchange
-        first = ex.take_body()
-        return first, ex.body_complete, ex.content_length
+        complete = ex.body_complete  # asked first: a collected body may arrive in between
+        return ex.take_body(), complete, ex.content_length
 
     def _fill(self) -> bool:
         self._prime()

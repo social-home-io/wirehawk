@@ -13,12 +13,13 @@ Error ForwardBody::attach(ClientRequest& r) {
   if (!attached_) {
     attached_ = true;
     // The caller has checked it (Exchange.body_touched): never send a part as the whole.
-    if (ex_->body_limit_committed()) return Error::make(ErrorKind::invalid, "the request body was already read");
+    if (ex_->body_touched()) return Error::make(ErrorKind::invalid, "the request body was already read");
     if (ex_->body_complete) {
       if (ex_->commit_body_limit()) {
         ex_->reject_body();
         return Error::make(ErrorKind::too_large, "request body too large");
       }
+      ex_->body_taken();
       inline_ = Payload::from_string(std::move(ex_->body));
       ex_->body = std::string();
       whole_ = true;

@@ -1,5 +1,6 @@
 #include "server/exchange.hpp"
 
+#include <algorithm>
 #include <exception>
 
 #include "base/unwind.hpp"
@@ -287,6 +288,7 @@ void Exchange::read_body(ChunkCb cb) {
         return;
       }
       // Delivered inline: hand it out once, then EOF.
+      self->body_taken();
       if (!self->body.empty()) {
         Payload p = Payload::from_string(std::move(self->body));
         self->body.clear();
@@ -327,6 +329,58 @@ void Exchange::read_body(ChunkCb cb) {
     if (!rejected && self->attached()) self->on_body_read();
     if (self->waiter_ && !self->body_finished()) self->arm_body_deadline();
   }, told);
+}
+
+void Exchange::collect_body(DoneCb done) {
+  if (collecting()) {
+    return on_io([done = std::move(done)](bool) {
+      done(Error::make(ErrorKind::invalid, "concurrent body reads"));
+    });
+  }
+  if (body_complete) return on_io([done = std::move(done)](bool) { done({}); });
+  const auto then = body_limit_committed() ? Collect::over : Collect::whole;  // over: it lacks what was read
+  done = [self = shared_from_this(), then, done = std::move(done)](Error e) {
+    self->collect_.store(e ? Collect::over : then, std::memory_order_release);
+    done(std::move(e));
+  };
+  Told* const told = tell_once(done);
+  collect_.store(Collect::running, std::memory_order_release);
+  on_io([self = shared_from_this(), done = std::move(done)](bool live) mutable {
+    if (!live) return done(closed_error());
+    self->collect_next(std::make_shared<std::string>(), std::move(done));
+  }, told);
+}
+
+// I/O thread. pump() serves the reads that the callback starts, so they don't nest.
+void Exchange::collect_next(std::shared_ptr<std::string> into, DoneCb done) {
+  read_body([self = shared_from_this(), into = std::move(into), done = std::move(done)](Payload p, bool eof,
+                                                                                         Error e) mutable {
+    if (e) {
+      into.reset();
+      return done(std::move(e));
+    }
+    if (eof) {
+      self->body = std::move(*into);
+      self->body_complete = true;
+      return done({});
+    }
+    try {
+      // Grow with what arrived, not to a length that is only announced, and never beyond it.
+      if (const size_t need = into->size() + p.size; need > into->capacity()) {
+        const uint64_t most = self->head.content_length > 0 ? static_cast<uint64_t>(self->head.content_length)
+                                                            : self->body_limit();
+        size_t room = into->capacity() * 2;
+        if (most && most < room) room = static_cast<size_t>(most);
+        into->reserve(std::max(need, room));
+      }
+      into->append(p.data, p.size);
+    } catch (const std::bad_alloc&) {
+      into.reset();
+      done(closed_error());
+      throw;  // the connection ends (run_step())
+    }
+    self->collect_next(std::move(into), std::move(done));
+  });
 }
 
 // ---------------------------------------------------------------- body cap

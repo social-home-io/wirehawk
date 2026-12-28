@@ -19,6 +19,7 @@ from wirehawk.web import (
     AsyncRequest,
     AsyncStreamResponse,
     AsyncView,
+    BodyDelivery,
     HTTPBadGateway,
     HTTPBadRequest,
     HTTPClientError,
@@ -218,6 +219,8 @@ def tiny(request: SyncRequest) -> Response:
 
 app.add_route("POST", "/raw", CallableView(), max_body_size=10)
 app.post("/slow", body_total_timeout=3600)
+app.post("/whole", body=BodyDelivery.COMPLETE)
+app.post("/bad-body", body="complete")  # type: ignore[arg-type]
 app.post("/bad-total", body_total_timeout="1h")  # type: ignore[arg-type]
 app.post("/bad-cap", max_body_size="1k")  # type: ignore[arg-type]
 

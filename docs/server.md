@@ -418,8 +418,8 @@ async def upload(request: AsyncRequest) -> Response: ...
 #### Bodies that arrive very slowly
 
 A client that sends one byte every few seconds never stalls, so `body_read` alone
-lets it hold its handler for a long time, and for a `def` handler a worker thread.
-`body_total` ends that:
+lets it hold its handler for a long time, and for a `def` handler a worker thread
+(unless the route [waits for the complete body](body-delivery)). `body_total` ends that:
 
 ```python
 config = ServerConfig(timeouts=ServerTimeouts(body_total=120))
@@ -450,6 +450,52 @@ can, for its request. The read fails like one that ran into `body_read`, with th
 message `request body took too long`.
 
 [`HardenedServerConfig`](security-profile.md) sets `body_total` to 300 seconds.
+
+(body-delivery)=
+#### Start the handler when the body is complete
+
+A handler starts as soon as the headers are there and reads the body while it
+arrives. (A body with a declared length up to `ServerLimits.inline_body_limit`,
+256 KiB, is received first.) If a `def` handler reads a larger or chunked body from a
+slow client, its worker thread waits with it, and a few such uploads keep all other
+`def` handlers waiting. `BodyDelivery.COMPLETE` starts the handler once the whole
+body is there, and no thread waits meanwhile:
+
+```python
+from wirehawk.web import Application, AsyncRequest, BodyDelivery, Response, SyncRequest
+
+app = Application()
+
+
+@app.post("/photos", body=BodyDelivery.COMPLETE, max_body_size=20 * 1024 * 1024)
+def add_photo(request: SyncRequest) -> Response:
+    photo = request.read()  # it is there already
+    return Response(status=201, text=f"{len(photo)} bytes")
+
+
+@app.post("/notes", body=BodyDelivery.COMPLETE)
+async def add_note(request: AsyncRequest) -> Response:
+    note = await request.json()
+    return Response(status=201, text=note["title"])
+```
+
+- Bans, `networks`, the check for other sites, middlewares, signed links and the login
+  come **before** the body, so a stranger can't make the server take in more than its
+  buffers. A client that sent `Expect: 100-continue` gets its go-ahead only after them.
+- Each body is kept in memory, up to the route's `max_body_size` (or the server's).
+  Choose it with the number of uploads at a time in mind. There has to be a limit: 0 is
+  refused, on the route or when the server starts. For large files, keep the default and
+  write the chunks to disk as they arrive.
+- A body that is too large, stalls or takes longer than [`body_total`](body-total) gets
+  its 413 or 408, and if the client leaves, nothing is sent. The handler doesn't run then;
+  a middleware sees the error as if the handler had raised it.
+- All ways to read the body work as usual: `read()`, `json()`, `post()`, `content`,
+  `multipart()`, and a `ProxyResponse` passes it on. If a login's `verify` or a
+  middleware reads the body itself, it waits for the client as before: a `def` function
+  in its thread.
+- In `AUTO` mode, middlewares wait on the event loop and take no thread. In threaded mode
+  they run around the handler in the same thread, so with `Application(middlewares=...)`
+  that thread does wait for the body.
 
 Progress of a response over HTTP/1.1 and HTTP/2 means that the socket has room
 for more, which the kernel reports only once a good part of its buffer is free.

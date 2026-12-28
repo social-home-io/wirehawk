@@ -38,7 +38,8 @@ declared length is over the server-wide cap is held back unread until the
 first read, with no `100 Continue` before it; if the handler never reads it,
 the connection closes after the response. Raising the cap never makes the
 server buffer more than `body_high_water` (or the HTTP/2 and HTTP/3
-flow-control window) ahead of the handler. Unrouted
+flow-control window) ahead of the handler, unless the route
+[waits for the complete body](body-delivery). Unrouted
 requests keep the server-wide cap; a handler that never reads the body is
 not affected by it. A server runs one `Application`, so the application-wide
 default is its `ServerLimits.max_body_size`.

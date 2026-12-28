@@ -206,6 +206,7 @@ class PyServer {
     }
   }
   size_t connection_count() { return srv_->connection_count(); }
+  std::shared_ptr<WorkerPool> workers() const { return pool_; }
 
   // Returns the listener's id, for close_unix_sync() of this server only. `listener` is Exchange.listener
   // of its requests: handed over before the socket accepts, so that the first request has it, and held by
@@ -630,6 +631,8 @@ void init_server(nb::module_& m) {
            nb::sig("def stop(self, grace: float, bridge: Bridge, future: " WH_FUTURE("None") ") -> None"))
       .def("stop_sync", &PyServer::stop_sync, nb::arg("grace"))
       .def_prop_ro("connection_count", &PyServer::connection_count)
+      .def_prop_ro("workers", &PyServer::workers, nb::sig("def workers(self) -> WorkerPool | None"),
+                   "The threads that run the handler; ``None`` with a bridge.")
       .def("listen_unix", &PyServer::listen_unix, nb::arg("path"), nb::arg("mode") = 0600,
            nb::arg("group") = nb::none(), nb::arg("backlog") = 1024, nb::arg("listener") = nb::none(),
            "Listen on a Unix domain socket, also on a running server. `listener` is Exchange.listener of its "
@@ -698,12 +701,13 @@ void init_server(nb::module_& m) {
       .def_prop_ro("headers", [](const wh::Exchange& e) { return headers_to_list(e.head.headers); },
                    nb::for_getter(nb::sig("def headers(self, /) -> list[tuple[str, str]]")))
       .def_prop_ro("empty_stream", &wh::Exchange::empty_stream)
-      .def_prop_ro("body_touched", [](const wh::Exchange& e) { return e.body_limit_committed(); },
+      .def_prop_ro("body_touched", [](const wh::Exchange& e) { return e.body_touched(); },
                    "Whether anything read (part of) the body.")
-      .def_prop_ro("body_complete", [](const wh::Exchange& e) { return e.body_complete; })
+      .def_prop_ro("body_complete", [](const wh::Exchange& e) { return !e.collecting() && e.body_complete; })
       // Inspect an inline body without taking it or committing the request cap.
-      .def_prop_ro("has_inline_body", [](const wh::Exchange& e) { return !e.body.empty(); })
+      .def_prop_ro("has_inline_body", [](const wh::Exchange& e) { return !e.collecting() && !e.body.empty(); })
       .def("take_body", [](ExPtr ex) {
+        if (ex->collecting()) return nb::bytes("", 0);  // the I/O thread's; read() hands it out
         // The first body access commits the cap: a declared length or inline
         // body over it is not read any further and raises here.
         if (ex->commit_body_limit()) {
@@ -711,6 +715,7 @@ void init_server(nb::module_& m) {
           raise_error(wh::Error::make(wh::ErrorKind::too_large, "request body too large"));
         }
         // The inline body, handed out once (avoids keeping two copies).
+        ex->body_taken();
         nb::bytes b(ex->body.data(), ex->body.size());
         std::string().swap(ex->body);
         return b;
@@ -884,6 +889,29 @@ void init_server(nb::module_& m) {
         });
       }, nb::arg("bridge"), nb::arg("future"),
          nb::sig("def read(self, bridge: Bridge, future: " WH_FUTURE("bytes") ") -> None"))
+      .def("collect", [](ExPtr ex, std::shared_ptr<Bridge> b, nb::handle fut) {
+        auto f = ref(fut);
+        ex->collect_body([b, f](wh::Error) { post_settle(b, f, [](nb::handle fu) { resolve(fu, nb::none()); }); });
+      }, nb::arg("bridge"), nb::arg("future"),
+         nb::sig("def collect(self, bridge: Bridge, future: " WH_FUTURE("None") ") -> None"),
+         "Receive the rest of the body, then settle the future: the body is complete (``body_complete``), or "
+         "the next read raises why it isn't.")
+      .def("collect_sync", [](ExPtr ex) {
+        auto slot = std::make_shared<wh::SyncSlot<bool>>();
+        ex->collect_body([slot](wh::Error) { slot->set(true); });
+        wait_slot(slot);
+      }, "Blocking :meth:`collect`.")
+      .def("collect_then", [](ExPtr ex, std::shared_ptr<WorkerPool> pool, nb::callable then) {
+        // `then` moves on to the worker, so that this thread is never the one to free it (it would
+        // wait for the GIL). A server that stops ends every connection, and with it the wait, before
+        // its pool: a refused job is one of a process that exits.
+        ex->collect_body([ex, pool, h = ref(then)](wh::Error) mutable {
+          if (!pool->push(handler_job(std::move(h), ex))) ex->abort();
+        });
+      }, nb::arg("workers"), nb::arg("then"),
+         nb::sig("def collect_then(self, workers: WorkerPool, then: collections.abc.Callable[[Exchange], object]) "
+                 "-> None"),
+         "As :meth:`collect`, then call ``then(exchange)`` on a thread of ``workers``.")
       .def("read_sync", [](ExPtr ex) {
         struct R {
           wh::Payload p;

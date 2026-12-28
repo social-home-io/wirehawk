@@ -133,6 +133,7 @@ class AsyncChannel:
     __slots__ = (
         "_ahead_until",
         "_bridge",
+        "_collecting",
         "_ex",
         "_loop",
         "_native",
@@ -171,6 +172,8 @@ class AsyncChannel:
         #: A native body read whose caller was cancelled: the next read() takes its chunk.
         self._pending_read: asyncio.Future[bytes] | None = None
         self._reading = False  # a caller is awaiting ``_pending_read``
+        #: The native wait for the whole body (:meth:`collect`), until a caller saw its end.
+        self._collecting: asyncio.Future[None] | None = None
         self._ahead_until = 0.0  # write_ahead() takes chunks until then
         #: (response, state) of the on_response_prepare step (see response.py).
         self.prepare_state: tuple[Any, int] | None = None
@@ -234,6 +237,8 @@ class AsyncChannel:
         _respond(self, status, headers, body, write_timeout)
 
     async def read(self) -> bytes:
+        if self._collecting is not None:  # its caller was cancelled
+            await self.collect()
         if self._reading:
             # A concurrent read: let the native side report it.
             other: asyncio.Future[bytes] = self._loop.create_future()
@@ -273,6 +278,29 @@ class AsyncChannel:
             del fut
         self._pending_read = None
         return chunk
+
+    async def collect(self) -> None:
+        """Wait until the body is complete, as if it had come with the request, or failed: the next read tells why.
+
+        The native side goes on if the caller is cancelled: the next read, or
+        the next :meth:`collect`, waits for it.
+        """
+        if self._pending_read is not None:  # somebody read on: there can't be two readers
+            return
+        fut = self._collecting
+        if fut is None:
+            fut = self._collecting = self._loop.create_future()
+            self._ex.collect(self._native, fut)
+        try:
+            try:
+                await wait_kept(fut)
+            except asyncio.CancelledError:
+                if fut.cancelled() or not self._ended():
+                    raise
+                await wait_kept(fut)  # the exchange is gone, which ends it: the next read raises why
+        finally:
+            del fut
+        self._collecting = None
 
     async def start(self, status: int, headers: HeaderList, write_timeout: float | None = None) -> bool:
         fut: asyncio.Future[None] = self._loop.create_future()
@@ -544,6 +572,10 @@ class SyncChannel:
         except (ConnectionClosedError, ReadTimeout) as exc:
             _read_failed(self, exc)
             raise
+
+    def collect(self) -> None:
+        """As :meth:`AsyncChannel.collect`."""
+        self._ex.collect_sync()
 
     def start(self, status: int, headers: HeaderList, write_timeout: float | None = None) -> bool:
         try:

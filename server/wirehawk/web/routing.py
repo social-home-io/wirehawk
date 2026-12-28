@@ -10,6 +10,7 @@ import threading
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, NoReturn, Self, TypeAlias, TypedDict, Unpack, cast
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AsyncRouteHandler",
+    "BodyDelivery",
     "Handler",
     "MatchInfo",
     "Route",
@@ -63,6 +65,16 @@ _PARAM = re.compile(r"\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?::(?P<regex>[^{}]*(?:\
 _ENCODED_SLASH = "\udc2f"
 
 
+class BodyDelivery(StrEnum):
+    """When a route's handler starts, seen from the request body."""
+
+    #: At once: the handler reads the body while it arrives. (Up to
+    #: ``ServerLimits.inline_body_limit``, a body of known size is there already.)
+    STREAM = "stream"
+    #: Once the whole body is there, in memory. No thread waits for it, after bans, networks and the login.
+    COMPLETE = "complete"
+
+
 class RouteOptions(TypedDict, total=False):
     """The options of a route, see :meth:`RouteDecorators.route`.
 
@@ -74,6 +86,7 @@ class RouteOptions(TypedDict, total=False):
     max_body_size: int | None
     body_read_timeout: float | None
     body_total_timeout: float | None
+    body: BodyDelivery
     write_timeout: float | None
     cors: CORSConfig | None
     permissions: Collection[str]
@@ -158,6 +171,8 @@ class Route:
     body_read_timeout: float | None = None
     #: Seconds a body may take to arrive; ``None``: the server's ``ServerTimeouts.body_total``.
     body_total_timeout: float | None = None
+    #: Whether the handler starts at once or when the body is complete.
+    body: BodyDelivery = BodyDelivery.STREAM
     #: Seconds the client may take none of the response; ``None``: the server's ``ServerTimeouts.write``.
     write_timeout: float | None = None
     #: Which other web origins may read the responses; ``None``: the application's ``cors``.
@@ -188,6 +203,7 @@ class Route:
             self.max_body_size, self.body_read_timeout, self.body_total_timeout, self.write_timeout, self.cors
         )
         check_route_cross_site(self.cross_site)
+        _check_body_delivery(self.body, self.method, self.max_body_size)
         if not self.path.startswith("/"):
             raise ValueError(f"route path must start with '/': {self.path!r}")
         if isinstance(self.handler, type):
@@ -308,6 +324,18 @@ def _check_options(
     if write_timeout is not None:
         check_timeout("write_timeout", write_timeout)
     check_cors(cors)
+
+
+def _check_body_delivery(body: object, method: str, max_body_size: int | None) -> None:
+    """Validate the ``body`` option of a route."""
+    if not isinstance(body, BodyDelivery):
+        raise TypeError(f"body must be a BodyDelivery, got {type(body).__name__}")
+    if body is BodyDelivery.STREAM:
+        return
+    if method.upper() == "CONNECT":
+        raise ValueError("a tunnel (CONNECT) has no complete body: BodyDelivery.COMPLETE is for other methods")
+    if max_body_size == 0:
+        raise ValueError("BodyDelivery.COMPLETE keeps the body in memory: it needs a max_body_size above 0")
 
 
 def _check_signed(signed: object, method: str, handler: Handler | None = None) -> None:
@@ -662,6 +690,7 @@ class RouteDef:
     max_body_size: int | None = None
     body_read_timeout: float | None = None
     body_total_timeout: float | None = None
+    body: BodyDelivery = BodyDelivery.STREAM
     write_timeout: float | None = None
     cors: CORSConfig | None = None
     permissions: Collection[str] = ()
@@ -713,6 +742,7 @@ class RouteDecorators(ABC):
         max_body_size: int | None = None,
         body_read_timeout: float | None = None,
         body_total_timeout: float | None = None,
+        body: BodyDelivery = BodyDelivery.STREAM,
         write_timeout: float | None = None,
         cors: CORSConfig | None = None,
         permissions: Collection[str] = (),
@@ -727,7 +757,9 @@ class RouteDecorators(ABC):
         ``body_read_timeout`` and ``write_timeout`` (seconds) bound a client
         that stops sending the body or taking the response, and
         ``body_total_timeout`` one that sends it too slowly. ``None``: the
-        server's values. ``cors`` replaces the application's
+        server's values. With ``body=BodyDelivery.COMPLETE``, the handler
+        starts once the whole body is there, and no thread waits for it.
+        ``cors`` replaces the application's
         :class:`~wirehawk.web.CORSConfig`. With an
         :class:`~wirehawk.web.AuthConfig`, ``permissions`` are what the caller
         must have. A route with ``auth_policy=AuthPolicy.PUBLIC`` needs no
@@ -746,10 +778,12 @@ class RouteDecorators(ABC):
         check_access(permissions, auth_policy)
         _check_signed(signed, method)
         check_route_cross_site(cross_site)
+        _check_body_delivery(body, method, max_body_size)
         options: RouteOptions = {
             "max_body_size": max_body_size,
             "body_read_timeout": body_read_timeout,
             "body_total_timeout": body_total_timeout,
+            "body": body,
             "write_timeout": write_timeout,
             "cors": cors,
             "permissions": permissions,
@@ -887,6 +921,9 @@ class RouteMethods(RouteDecorators):
         ``body_total_timeout`` (seconds) replaces ``ServerTimeouts.body_total``:
         how long a body may take to arrive, however steadily it does
         (:meth:`Request.set_body_total_timeout`).
+
+        ``body=BodyDelivery.COMPLETE`` starts the handler once the whole body
+        is in memory, so that no thread waits for a slow upload.
 
         ``cors`` replaces the application's ``cors`` for the route.
 
