@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import socket
 import sys
+import uuid
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
@@ -37,6 +38,9 @@ from wirehawk.web import (
     json_response,
 )
 
+#: Only this process's servers answer with it.
+TOKEN = uuid.uuid4().hex
+
 
 def make_app(*, with_async: bool = True) -> Application:
     app = Application()
@@ -47,6 +51,10 @@ def make_app(*, with_async: bool = True) -> Application:
     @app.get("/sync")
     def sync_handler(request: SyncRequest) -> Response:
         return json_response({"kind": "sync", "q": request.query.get("q")})
+
+    @app.get("/token")
+    def token(request: SyncRequest) -> Response:
+        return Response(text=TOKEN)
 
     @app.post("/echo")
     def echo(request: SyncRequest) -> Response:
@@ -77,9 +85,24 @@ def make_app(*, with_async: bool = True) -> Application:
 
 
 def port_closed(port: int) -> bool:
-    with socket.socket() as s:
-        s.settimeout(1)
-        return s.connect_ex(("127.0.0.1", port)) != 0
+    """Whether the server of this test is gone: another process may have got its port since."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            s.sendall(b"GET /token HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            answer = b"".join(iter(lambda: s.recv(65536), b""))
+    except ConnectionError:
+        return True
+    return TOKEN.encode() not in answer
+
+
+def test_port_closed() -> None:
+    other = Application()  # another process's server, on a port that was one of ours
+    other.get("/token")(lambda request: Response(text="other"))
+    with SyncTestServer(make_app()) as server, SyncTestServer(other) as stranger:
+        port = server.port
+        assert not port_closed(port)
+        assert port_closed(stranger.port)
+    assert port_closed(port)
 
 
 # ---------------------------------------------------------------- async

@@ -14,10 +14,17 @@ asyncio_default_fixture_loop_scope = function
 
 APP = """
 import socket
+import uuid
 
 from wirehawk.web import Application, AsyncRequest, Response, SyncRequest, json_response
 
 app = Application()
+TOKEN = uuid.uuid4().hex  # only this process's servers answer with it
+
+
+@app.get("/token")
+def token(request: SyncRequest) -> Response:
+    return Response(text=TOKEN)
 
 
 @app.get("/hello/{name}")
@@ -31,9 +38,14 @@ def sync_handler(request: SyncRequest) -> Response:
 
 
 def port_closed(port):
-    with socket.socket() as s:
-        s.settimeout(1)
-        return s.connect_ex(("127.0.0.1", port)) != 0
+    # Whether the server of this test is gone: another process may have got its port since.
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            s.sendall(b"GET /token HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n\\r\\n")
+            answer = b"".join(iter(lambda: s.recv(65536), b""))
+    except ConnectionError:
+        return True
+    return TOKEN.encode() not in answer
 """
 
 
@@ -69,7 +81,7 @@ def test_server_fixtures_and_teardown(run) -> None:
     result = run(
         """
 from wirehawk.web import ExecutionMode
-from myapp import app, port_closed
+from myapp import TOKEN, app, port_closed
 
 PORTS = []
 
@@ -101,10 +113,11 @@ def test_sync_server_threaded(wirehawk_sync_server):
     from wirehawk.web import Application, Response
 
     threaded = Application()
-    threaded.get("/")(lambda request: Response(text="threaded"))
+    threaded.get("/token")(lambda request: Response(text=TOKEN))
     server = wirehawk_sync_server(threaded, mode=ExecutionMode.THREADED)
     with SyncClient(trust_env=False) as c:
-        assert c.get(server.url("/")).text == "threaded"
+        assert c.get(server.url("/token")).text == TOKEN
+    assert not port_closed(server.port)
     PORTS.append(server.port)
 
 def test_all_closed():
