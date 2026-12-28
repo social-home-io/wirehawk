@@ -6,12 +6,14 @@ import asyncio
 import gc
 import logging
 import socket
+import tempfile
 import threading
 import time
 import weakref
 from collections import Counter
 from collections.abc import Callable
 from ipaddress import IPv4Network, IPv6Network, ip_network
+from pathlib import Path
 from typing import Any
 
 import h2.config
@@ -397,14 +399,13 @@ def test_behind_a_proxy(serve, mode):
     }
 
 
-def test_unix_socket_has_no_client(tmp_path):
+def test_unix_socket_has_no_client():
     reports = Reports()
     app = make_app(AUTO, reports, interval=NEVER)
 
-    async def main() -> None:
+    async def main(path: Path) -> None:
         server = AsyncServer(app, ServerConfig(listen=(ListenConfig(host="127.0.0.1", port=0),)))
         await server.start()
-        path = tmp_path / "s"
         await server.start_unix_listener(UnixListenConfig(path=path))
         reader, writer = await asyncio.open_unix_connection(path)
         writer.write(b"nonsense\r\n\r\n")
@@ -412,7 +413,8 @@ def test_unix_socket_has_no_client(tmp_path):
         writer.close()
         await server.stop()
 
-    asyncio.run(main())
+    with tempfile.TemporaryDirectory(prefix="wh-") as short:  # tmp_path is too long for a socket on macOS
+        asyncio.run(main(Path(short) / "s"))
     assert reports.total == {(RefusalReason.MALFORMED, None): 1}
 
 
