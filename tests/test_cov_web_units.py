@@ -21,6 +21,7 @@ from wirehawk.web import (
     AsyncMiddleware,
     AsyncStreamResponse,
     CompressionConfig,
+    ExecutionConfig,
     ExecutionMode,
     FormData,
     HTTP1Config,
@@ -770,3 +771,137 @@ def test_running_loop_helper_outside_and_inside_a_loop():
         return _running_loop() is asyncio.get_running_loop()
 
     assert asyncio.run(inside())
+
+
+@pytest.mark.parametrize("hooks", ["on_shutdown", "on_cleanup"])
+@pytest.mark.parametrize("failing", [1, 2])
+def test_a_failing_lifecycle_hook_does_not_keep_the_others_from_running(hooks: str, failing: int) -> None:
+    app = Application()
+    calls: list[str] = []
+
+    def works(name: str) -> None:
+        getattr(app, hooks).append(lambda _app: calls.append(name))
+
+    def fails(_app: Application) -> None:
+        calls.append("def fails")
+        raise ValueError("def")
+
+    async def async_fails(_app: Application) -> None:
+        calls.append("async def fails")
+        raise OSError("async def")
+
+    works("first")
+    getattr(app, hooks).extend([fails, async_fails][:failing])
+    works("last")
+    run = app.shutdown if hooks == "on_shutdown" else app.cleanup
+    order = ["first", *["def fails", "async def fails"][:failing], "last"]
+    with pytest.raises(ValueError if failing == 1 else ExceptionGroup) as info:
+        asyncio.run(run())
+    assert calls == (order if hooks == "on_shutdown" else order[::-1])
+    if isinstance(info.value, ExceptionGroup):
+        assert {type(exc) for exc in info.value.exceptions} == {ValueError, OSError}
+        assert hooks in str(info.value)
+
+
+def test_a_failing_startup_hook_ends_the_startup() -> None:
+    app = Application()
+    calls: list[str] = []
+
+    def fails(_app: Application) -> None:
+        raise ValueError("no database")
+
+    app.on_startup += [fails, lambda _app: calls.append("next")]
+    with pytest.raises(ValueError, match="no database"):
+        asyncio.run(app.startup())
+    assert not calls
+
+
+async def test_a_cancelled_cleanup_hook_ends_the_cleanup() -> None:
+    app = Application()
+    calls: list[str] = []
+    waiting = asyncio.Event()
+
+    async def waits(_app: Application) -> None:
+        waiting.set()
+        await asyncio.Event().wait()
+
+    app.on_cleanup += [lambda _app: calls.append("next"), waits]
+    task = asyncio.create_task(app.cleanup())
+    await waiting.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not calls
+
+
+async def test_a_cancelled_cleanup_ends_also_if_its_hook_raises_something_else() -> None:
+    """The cancellation is used up then: without an end here, a caller's timeout would wait for the other hooks."""
+    app = Application()
+    calls: list[str] = []
+    waiting = asyncio.Event()
+
+    def fails(_app: Application) -> None:
+        raise ValueError("before")
+
+    async def converts(_app: Application) -> None:
+        waiting.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            raise OSError("cannot close")
+
+    app.on_cleanup += [lambda _app: calls.append("next"), converts, fails]
+    task = asyncio.create_task(app.cleanup())
+    await waiting.wait()
+    task.cancel()
+    with pytest.raises(ExceptionGroup) as info:
+        await task
+    assert [type(exc) for exc in info.value.exceptions] == [ValueError, OSError]
+    assert not calls
+
+
+async def test_errors_of_earlier_hooks_are_logged_if_a_cancellation_ends_the_cleanup(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app = Application()
+
+    def fails(_app: Application) -> None:
+        raise ValueError("before")
+
+    def cancelled(_app: Application) -> None:
+        raise asyncio.CancelledError
+
+    app.on_cleanup += [cancelled, fails]
+    with pytest.raises(asyncio.CancelledError):
+        await app.cleanup()
+    (record,) = caplog.records
+    assert "on_cleanup" in record.getMessage()
+    assert record.exc_info is not None and str(record.exc_info[1]) == "before"
+
+
+@pytest.mark.parametrize("mode", list(ExecutionMode))
+@pytest.mark.parametrize("form", ["async", "sync"])
+async def test_a_stop_runs_every_hook_and_raises_their_errors(form: str, mode: ExecutionMode) -> None:
+    app = Application()
+    calls: list[str] = []
+
+    def fails(_app: Application) -> None:
+        calls.append("def")
+        raise ValueError("def")
+
+    async def async_fails(_app: Application) -> None:
+        calls.append("async def")
+        raise OSError("async def")
+
+    app.on_cleanup += [lambda _app: calls.append("last"), fails, async_fails]
+    config = ServerConfig(listen=[ListenConfig(host="127.0.0.1", port=0)], execution=ExecutionConfig(mode=mode))
+    with pytest.raises(ExceptionGroup, match="2 on_cleanup hooks failed"):
+        if form == "async":
+            server = AsyncServer(app, config)
+            await server.start()
+            await server.stop()
+        else:
+            sync_server = SyncServer(app, config)
+            await asyncio.to_thread(sync_server.start)
+            await asyncio.to_thread(sync_server.stop)
+    assert calls == ["async def", "def", "last"]

@@ -316,7 +316,7 @@ async def test_bind_failure_hook_errors_do_not_mask_the_bind_error(caplog: pytes
             await AsyncServer(app, config(ListenConfig(host="127.0.0.1", port=blocker.getsockname()[1]))).start()
     finally:
         blocker.close()
-    assert calls == ["startup", "cleanup"]
+    assert calls == ["startup", "shutdown", "cleanup"]
     assert "after a failed server start" in caplog.text
 
 

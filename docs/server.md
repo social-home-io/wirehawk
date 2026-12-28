@@ -1386,6 +1386,17 @@ server. To fail the start, raise from the startup hook. A `stop()` from a
 shutdown or cleanup hook does nothing, since the server is stopping already.
 Likewise, a `start()` from a handler or lifecycle hook raises `RuntimeError`.
 
+A startup hook that raises ends the start: the startup hooks after it don't run. All
+`on_shutdown` and `on_cleanup` hooks run then, as in every stop, so a cleanup hook has to cope with
+something that was never opened. One of these that raises doesn't keep the others from running.
+`stop()` raises its error once the server is stopped, or an `ExceptionGroup` if several hooks of a
+list failed. If hooks of both lists failed, it raises the error of `on_cleanup`, with that of `on_shutdown` as
+its `__context__`. After a failed start their errors are logged, and `start()` raises that of the start.
+
+Only a cancellation ends a list early, such as that of `asyncio.timeout()` around `await server.stop()`,
+or an `asyncio.CancelledError` that a hook lets out. If a hook cancels a task and awaits it, catch the
+`CancelledError` there.
+
 If an address cannot be bound, `start()`, `serve_forever()`, `run()` and
 `run_app()` raise `wirehawk.BindError`, an `OSError` with `errno` and
 `strerror` set. That includes a host name that doesn't resolve: `errno` is
