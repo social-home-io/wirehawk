@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import enum
 import weakref
 from collections.abc import Sequence
-from concurrent.futures import Future
+from concurrent.futures import Future, wait
 from time import monotonic
 from typing import Any
 
@@ -24,6 +25,8 @@ HeaderList = Sequence[tuple[str, str]]
 #: written chunk by chunk: it is told at once that its client is gone. Content that never waits by itself
 #: gives way to the event loop after that long.
 _AHEAD_SECONDS = 0.01
+#: How often a thread that waits for the event loop looks whether it still runs.
+_LOOP_CHECK_SECONDS = 1.0
 
 
 def _respond(
@@ -235,6 +238,11 @@ class AsyncChannel:
     def respond(self, status: int, headers: HeaderList, body: Any, write_timeout: float | None = None) -> None:
         """Send a complete response (fire-and-forget; errors surface as aborted connections)."""
         _respond(self, status, headers, body, write_timeout)
+
+    @property
+    def waits_for_body(self) -> bool:
+        """A caller gave up waiting for the body: what the native side delivers is for the next :meth:`read`."""
+        return self._pending_read is not None or self._collecting is not None
 
     async def read(self) -> bytes:
         if self._collecting is not None:  # its caller was cancelled
@@ -567,11 +575,37 @@ class SyncChannel:
         _respond(self, status, headers, body, write_timeout)
 
     def read(self) -> bytes:
+        parent = self._parent
         try:
+            if parent is not None and parent.waits_for_body:
+                return self._take_over(parent)
             return self._ex.read_sync()
         except (ConnectionClosedError, ReadTimeout) as exc:
             _read_failed(self, exc)
             raise
+
+    @staticmethod
+    def _take_over(parent: AsyncChannel) -> bytes:
+        """Read what the async request waited for, which only its event loop can tell.
+
+        This thread can outlive the loop, and the server with it: the
+        connection is closed then. A read past the loop could miss a chunk.
+        """
+        loop = parent._loop
+        if loop.is_running():
+            read = parent.read()
+            try:
+                chunk = asyncio.run_coroutine_threadsafe(read, loop)
+            except RuntimeError:  # closed just now
+                read.close()
+            else:
+                while not wait([chunk], _LOOP_CHECK_SECONDS).done and loop.is_running():
+                    pass
+                if chunk.done() and not chunk.cancelled():
+                    return chunk.result()
+                with contextlib.suppress(RuntimeError):  # closed just now
+                    chunk.cancel()  # a loop that only paused keeps the chunk for the next read
+        raise ConnectionClosedError(Loss.CLOSED)
 
     def collect(self) -> None:
         """As :meth:`AsyncChannel.collect`."""
