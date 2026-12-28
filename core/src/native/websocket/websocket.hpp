@@ -107,10 +107,10 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   // there, when our close frame was written or the session has ended, after the
   // close timeout at the latest (0: at once, as in close()).
   void when_answered(std::function<void()> cb);
-  // Server side: an owner of the I/O thread (Engine) the session runs on.
+  // An owner of the I/O thread (Engine) the session runs on.
   // The session owns asio timers and its stream, which must neither be used
   // nor destroyed after that thread's io_context; the application may hold
-  // the session past the server's shutdown. Set before the session is handed
+  // the session past the end of the server or client. Set before the session is handed
   // out; released once the session has ended and nothing of it is in flight,
   // see release_io().
   void set_keepalive(std::shared_ptr<void> k) { keepalive_ = std::move(k); }

@@ -1861,8 +1861,9 @@ compression are both disabled, the server skips this step entirely.
 ### Native errors and static headers
 
 Hooks skip WebSocket handshakes (101) and native errors. These include
-400, 408, 413 (a `Content-Length` of 2^63 or more), 414, 431, 501 and 505 on
-HTTP/1, and 400, 431 and 500 on HTTP/2 and HTTP/3.
+400, 408, 413 (a `Content-Length` of 2^63 or more), 414, 421
+([`allowed_hosts`](allowed-hosts)), 431, 501 and 505 on
+HTTP/1, and 400, 421, 431 and 500 on HTTP/2 and HTTP/3.
 
 Use `ServerConfig.error_headers` to set static headers on native errors. The
 [security header preset](security-headers) covers these errors, too.

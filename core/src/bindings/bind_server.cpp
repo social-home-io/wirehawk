@@ -480,6 +480,9 @@ void init_server(nb::module_& m) {
       .def_rw("server_header", &wh::ServerConfig::server_header)
       .def_rw("date_header", &wh::ServerConfig::date_header)
       .def_rw("file_threads", &wh::ServerConfig::file_threads)
+      .def_prop_rw(
+          "allowed_hosts", [](const wh::ServerConfig& c) { return c.allowed_hosts.hosts(); },
+          [](wh::ServerConfig& c, std::vector<std::string> hosts) { c.allowed_hosts = wh::HostList(std::move(hosts)); })
       .def_rw("kernel_tls_min_file", &wh::ServerConfig::kernel_tls_min_file)
       .def_rw("error_headers", &wh::ServerConfig::error_headers);
 
