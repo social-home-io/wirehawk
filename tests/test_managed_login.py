@@ -34,6 +34,7 @@ from wirehawk.web import (
     ServerConfig,
     SignedLinks,
 )
+from wirehawk.web.throttle import _stored
 
 AUTO, THREADED = ExecutionMode.AUTO, ExecutionMode.THREADED
 CFG = ClientConfig(trust_env=False)
@@ -127,7 +128,8 @@ def protect(
 
 
 def used(limiter: RateLimiter, key: Hashable) -> int:
-    hits = limiter._free.get(key) or limiter._used_up.get(key)
+    kept = _stored(key)
+    hits = limiter._free.get(kept) or limiter._used_up.get(kept)
     return len(hits.times) if hits else 0
 
 

@@ -396,7 +396,10 @@ def login(request: SyncRequest) -> Response:
   reached their limit go only when no others are left. Set `max_keys` above the
   number of keys an attacker can create in a window: with more, the hits of a
   key below its limit can be pushed out. In the example, the limit per client
-  bounds how many user names one client can add. Keep keys short.
+  bounds how many user names one client can add.
+- Of a key that is a `str` or `bytes`, also inside a tuple, the limiter keeps only a digest of
+  16 bytes. A long user name takes no more memory than a short one, and a password typed into
+  the wrong field isn't kept. Objects of your own are kept as they are.
 - If all keys have reached their limit, the one hit longest ago is forgotten, and
   a lockout can end early. With `when_full=WhenFull.REFUSE` it never does: `hit()`
   refuses *new* keys instead, and returns the seconds until the first of the

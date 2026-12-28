@@ -46,6 +46,7 @@ from wirehawk.web import (
     SyncRequest,
     SyncView,
 )
+from wirehawk.web.throttle import _stored
 
 AUTO, THREADED = ExecutionMode.AUTO, ExecutionMode.THREADED
 CFG = ClientConfig(trust_env=False)
@@ -206,7 +207,8 @@ def bearer(value: str) -> dict[str, str]:
 
 
 def used(limiter: RateLimiter, key: Hashable) -> int:
-    hits = limiter._free.get(key) or limiter._used_up.get(key)
+    kept = _stored(key)
+    hits = limiter._free.get(kept) or limiter._used_up.get(kept)
     return len(hits.times) if hits else 0
 
 

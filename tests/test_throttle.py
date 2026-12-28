@@ -118,6 +118,51 @@ def test_a_flood_of_new_keys_does_not_free_a_key_that_is_used_up(clock: Clock) -
     assert size(limiter) == 10
 
 
+def stored(limiter: RateLimiter) -> list[object]:
+    """Every key the limiter holds, the parts of tuples one by one."""
+    keys = [*limiter._free, *limiter._used_up, *(entry[2] for entry in limiter._frees)]
+    return [part for key in keys for part in (key if isinstance(key, tuple) else (key,))]
+
+
+@pytest.mark.parametrize("limit", [1, 2])  # used up by the first hit, or not
+@pytest.mark.parametrize("key", ["hunter2" * 10_000, b"hunter2" * 10_000, ("10.0.0.1", "hunter2" * 10_000)])
+def test_text_keys_are_kept_as_a_short_digest(clock: Clock, key, limit: int) -> None:
+    limiter = RateLimiter(limit, 10, clock=clock)
+    assert limiter.hit(key) == 0
+    parts = stored(limiter)
+    assert parts and all(isinstance(part, bytes) and len(part) == 16 for part in parts)
+
+
+@pytest.mark.parametrize("key", ["ada", b"ada", ("ada", 1, (b"x", "y")), "\ud800", WhenFull.REFUSE])
+def test_every_method_finds_a_digested_key(clock: Clock, key) -> None:
+    limiter = RateLimiter(1, 10, clock=clock)
+    assert (limiter.hit(key), limiter.hit(key), limiter.retry_after(key)) == (0, 10, 10)
+    limiter.refund(key)
+    assert (limiter.retry_after(key), limiter.hit(key), limiter.hit(key)) == (0, 0, 10)
+    limiter.reset(key)
+    assert limiter.hit(key) == 0
+
+
+def test_digested_keys_are_equal_as_the_keys_are(clock: Clock) -> None:
+    class AnyCase(str):
+        __slots__ = ()
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, str) and self.casefold() == other.casefold()
+
+        def __hash__(self) -> int:
+            return hash(self.casefold())
+
+    class Plain(str):
+        __slots__ = ()
+
+    limiter = RateLimiter(1, 10, clock=clock)
+    assert [limiter.hit(key) for key in ("a", b"a", ("a",), (b"a",), ("a", "b"), ("ab",))] == [0] * 6
+    assert limiter.hit(Plain("a")) == 10
+    assert limiter.hit("refuse") == 0 and limiter.hit(WhenFull.REFUSE) == 10  # a StrEnum member is its string
+    assert limiter.hit(AnyCase("Ada")) == 0 and limiter.hit(AnyCase("ADA")) == 10
+
+
 def test_newcomers_are_never_refused_for_a_full_table(clock: Clock) -> None:
     limiter = RateLimiter(1, 10, max_keys=3, clock=clock)
     assert [limiter.hit(i) for i in range(10)] == [0] * 10  # all used up: the oldest goes
