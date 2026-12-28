@@ -143,8 +143,18 @@ RequestHandlePtr Pool::request(ClientRequest req, ResponseCb user_cb) {
   // Counts requests until their response head (or error) is delivered.
   // A waiting request is owned by hosts_. It must not keep the pool (and
   // thus a stopped engine with no way to deliver the response) alive.
-  ResponseCb cb = [handle, user_cb = std::move(user_cb)](std::shared_ptr<ClientResponse> r, Error e) {
+  // Nor the engine: a streamed body gets that when it is handed out.
+  ResponseCb cb = [handle, engine = std::weak_ptr<Engine>(engine_), user_cb = std::move(user_cb)](
+                      std::shared_ptr<ClientResponse> r, Error e) {
     if (auto pool = handle->counted_.lock()) pool->inflight_.fetch_sub(1, std::memory_order_relaxed);
+    if (r && r->stream && !r->stream->over()) {
+      if (auto alive = engine.lock()) {
+        r->stream->set_keepalive(std::move(alive));
+      } else {  // its last owner waits for this very thread to end
+        r = nullptr;
+        e = Error::make(ErrorKind::cancelled, "request abandoned");
+      }
+    }
     user_cb(std::move(r), std::move(e));
   };
   auto s = std::make_shared<Submission>(std::move(req), std::move(cb), handle);
