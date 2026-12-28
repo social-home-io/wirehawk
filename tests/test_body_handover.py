@@ -25,6 +25,7 @@ from wirehawk.web import (
     ServerConfig,
     ServerTimeouts,
     SyncRequest,
+    _channel,
 )
 
 USER = RequestKey("user", str)
@@ -234,12 +235,15 @@ async def test_a_def_handler_that_outlives_the_wait(serve, small, all_of_it) -> 
         assert await send(srv, small) == expected(b"cde" if all_of_it else b"de", small)
 
 
-@pytest.mark.parametrize("end", ["stopped", "closed", "stopped-while-waiting", "closed-while-waiting"])
+@pytest.mark.parametrize(
+    "end", ["stopped", "closed", "stopped-while-waiting", "closed-while-waiting", "cancelled-while-waiting"]
+)
 def test_the_loop_is_gone(end) -> None:
     """A ``def`` handler that is left over and takes up an async read: its connection is closed, and no thread hangs."""
     waiting = end.endswith("while-waiting")
     started, go = threading.Event(), threading.Event()
     ended: queue.Queue[BaseException] = queue.Queue()
+    requests: list[SyncRequest] = []
 
     class Guard(AsyncMiddleware):
         async def __call__(self, request, handler):
@@ -251,6 +255,7 @@ def test_the_loop_is_gone(end) -> None:
 
     @app.post("/")
     def handler(request: SyncRequest) -> Response:
+        requests.append(request)
         started.set()
         go.wait(10)
         try:
@@ -277,9 +282,16 @@ def test_the_loop_is_gone(end) -> None:
     _server, s = loop.run_until_complete(main())
     if end.startswith("closed"):
         loop.close()
+    elif end.startswith("cancelled"):  # as asyncio.run() does at its end
+        tasks = asyncio.all_tasks(loop)
+        for task in tasks:
+            task.cancel()
+        loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
     go.set()
     error = ended.get(timeout=5)
     assert type(error) is ConnectionClosedError
+    lost = requests[0]._channel.lost
+    assert lost is not None and lost() is error  # known as a client that is gone: not logged as the handler's error
     s.close()
     loop.close()
 
@@ -322,6 +334,84 @@ async def test_a_login_reads_after_a_cancelled_wait_for_the_whole_body(serve, sy
         async with AsyncClient(base_url=srv.url()) as c:
             assert (await c.post("/", content=body(), timeout=10)).text == "2 de"
     assert tries == 2
+
+
+async def test_a_slow_chunk_is_waited_for(serve, monkeypatch) -> None:
+    """Longer than the thread waits before it looks whether the loop still runs."""
+    monkeypatch.setattr(_channel, "_LOOP_CHECK_SECONDS", 0.02)
+
+    class Guard(AsyncMiddleware):
+        async def __call__(self, request, handler):
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(request.content.readany(), 0.05)
+            return await handler(request)
+
+    app = Application(middlewares=[Guard()])
+    add_handler(app, True, BodyDelivery.STREAM)
+
+    async def body() -> Any:
+        await asyncio.sleep(0.4)
+        yield b"abc"
+        await asyncio.sleep(0.1)
+        yield b"de"
+
+    with serve(app) as srv:
+        async with AsyncClient(base_url=srv.url()) as c:
+            assert (await c.post("/", content=body(), timeout=10)).text == "5 abcde"
+
+
+def test_a_loop_that_pauses_keeps_the_chunk(monkeypatch) -> None:
+    """The thread gave up; what arrives then is for the next read of the async side."""
+    monkeypatch.setattr(_channel, "_LOOP_CHECK_SECONDS", 0.02)
+    started, ended = threading.Event(), threading.Event()
+
+    class Guard(AsyncMiddleware):
+        async def __call__(self, request, handler):
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(request.content.readany(), 0.05)
+            await handler(request)
+            return Response(text=(await request.read()).decode())
+
+    app = Application(middlewares=[Guard()])
+
+    @app.post("/")
+    def handler(request: SyncRequest) -> Response:
+        started.set()
+        with pytest.raises(ConnectionClosedError):
+            request.read()
+        ended.set()
+        return Response()
+
+    async def start() -> tuple[AsyncTestServer, socket.socket]:
+        server = AsyncTestServer(app)
+        await server.start()
+        s = socket.create_connection(("127.0.0.1", server.port), timeout=5)
+        s.sendall(b"POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 300000\r\n\r\n")
+        assert await asyncio.to_thread(started.wait, 5)
+        await asyncio.sleep(0.2)
+        return server, s
+
+    async def go_on(server: AsyncTestServer, s: socket.socket) -> bytes:
+        await asyncio.sleep(0.2)
+        await asyncio.to_thread(s.sendall, b"abc" + b"x" * 299_997)
+
+        def answer() -> bytes:
+            with s:
+                return b"".join(iter(lambda: s.recv(65536), b""))
+
+        out = await asyncio.to_thread(answer)
+        await server.close()
+        return out
+
+    loop = asyncio.new_event_loop()
+    try:
+        server, s = loop.run_until_complete(start())
+        assert ended.wait(5)
+        head, _, body = loop.run_until_complete(go_on(server, s)).partition(b"\r\n\r\n")
+        assert head.startswith(b"HTTP/1.1 200 ")
+        assert (len(body), body[:4]) == (300_000, b"abcx")
+    finally:
+        loop.close()
 
 
 async def test_a_def_handler_does_not_replace_what_the_middleware_read(serve) -> None:

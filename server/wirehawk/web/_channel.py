@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import enum
 import weakref
 from collections.abc import Sequence
@@ -602,6 +603,8 @@ class SyncChannel:
                     pass
                 if chunk.done() and not chunk.cancelled():
                     return chunk.result()
+                with contextlib.suppress(RuntimeError):  # closed just now
+                    chunk.cancel()  # a loop that only paused keeps the chunk for the next read
         raise ConnectionClosedError(Loss.CLOSED)
 
     def collect(self) -> None:
