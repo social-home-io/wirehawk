@@ -134,6 +134,10 @@ missing final boundary, oversized or invalid part headers, malformed
 `BodyReader`, `MultipartReader` and `BodyPartReader` are their common bases
 for annotations. `request.post()` parses forms with the same parser.
 
+`async def` and `def` code share the body of a request: if an `async def` login or
+middleware reads a part of `request.content`, a `def` handler behind it reads on from
+there, and the other way round.
+
 A blocking handler can iterate over the same parts and chunks using
 ordinary `for` and `while` loops. This example uses the same per-file limit.
 

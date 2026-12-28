@@ -72,6 +72,12 @@ class BodyReader:
         # Content-Length): it exists, as in aiohttp.
         self._exists = bool(first) or not complete
 
+    def _continue(self, other: BodyReader) -> None:
+        """Go on where ``other``, the reader of the request's other form, stopped. Neither may be reading."""
+        self._primed, self._rejected, self._eof = other._primed, other._rejected, other._eof
+        self._buf, self._pos = other._buf, other._pos
+        self._exists, self._left = other._exists, other._left
+
     @property
     def body_exists(self) -> bool:
         """The request has a body (a non-empty inline body, or one still streaming)."""
