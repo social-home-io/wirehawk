@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import socket
+import stat
+import subprocess
 import sys
-import uuid
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
@@ -38,9 +40,6 @@ from wirehawk.web import (
     json_response,
 )
 
-#: Only this process's servers answer with it.
-TOKEN = uuid.uuid4().hex
-
 
 def make_app(*, with_async: bool = True) -> Application:
     app = Application()
@@ -51,10 +50,6 @@ def make_app(*, with_async: bool = True) -> Application:
     @app.get("/sync")
     def sync_handler(request: SyncRequest) -> Response:
         return json_response({"kind": "sync", "q": request.query.get("q")})
-
-    @app.get("/token")
-    def token(request: SyncRequest) -> Response:
-        return Response(text=TOKEN)
 
     @app.post("/echo")
     def echo(request: SyncRequest) -> Response:
@@ -85,24 +80,42 @@ def make_app(*, with_async: bool = True) -> Application:
 
 
 def port_closed(port: int) -> bool:
-    """Whether the server of this test is gone: another process may have got its port since."""
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
-            s.sendall(b"GET /token HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-            answer = b"".join(iter(lambda: s.recv(65536), b""))
-    except ConnectionError:
-        return True
-    return TOKEN.encode() not in answer
+    """Whether this process listens on ``port`` no more.
+
+    Connecting would not tell: another process may have got the freed port since.
+    """
+    for fd in os.listdir("/dev/fd"):
+        try:
+            if not stat.S_ISSOCK(os.fstat(int(fd)).st_mode):
+                continue
+            with socket.socket(fileno=os.dup(int(fd))) as s:
+                if s.family not in (socket.AF_INET, socket.AF_INET6) or s.getsockname()[1] != port:
+                    continue
+                try:
+                    s.getpeername()  # a connection has a peer, a listener has none
+                except OSError:
+                    return False
+        except OSError:  # closed meanwhile
+            continue
+    return True
 
 
-def test_port_closed() -> None:
-    other = Application()  # another process's server, on a port that was one of ours
-    other.get("/token")(lambda request: Response(text="other"))
-    with SyncTestServer(make_app()) as server, SyncTestServer(other) as stranger:
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+def test_port_closed(mode: ExecutionMode) -> None:
+    with SyncTestServer(make_app(with_async=mode is ExecutionMode.AUTO), mode=mode) as server:
         port = server.port
         assert not port_closed(port)
-        assert port_closed(stranger.port)
     assert port_closed(port)
+
+
+def test_port_closed_ignores_other_processes() -> None:
+    code = "import socket; s = socket.create_server(('127.0.0.1', 0)); print(s.getsockname()[1], flush=True); input()"
+    with subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as other:
+        assert other.stdout is not None
+        port = int(other.stdout.readline())
+        socket.create_connection(("127.0.0.1", port), timeout=5).close()  # it does listen
+        assert port_closed(port)
+        other.communicate(b"\n")
 
 
 # ---------------------------------------------------------------- async
