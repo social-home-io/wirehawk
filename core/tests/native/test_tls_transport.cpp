@@ -3,8 +3,15 @@
 // of a connection.
 #include <asio/ssl/error.hpp>
 
+#if defined(__linux__)
+#include <sys/sendfile.h>
+#endif
+#include <unistd.h>
+
+#include <cstdlib>
 #include <thread>
 
+#include "net/kernel_tls.hpp"
 #include "test_alloc_fail.hpp"
 #include "test_h2_common.hpp"
 
@@ -68,7 +75,7 @@ struct Pair {
   bool failed = false, escaped = false;
   size_t loop_allocations = 0;  // made by the loop's work so far
 
-  explicit Pair(bool server = true, int version = TLS1_3_VERSION) {
+  explicit Pair(bool server = true, int version = TLS1_3_VERSION, const char* suite = nullptr, bool written = true) {
     tcp::acceptor acceptor(peer_ctx, tcp::endpoint(asio::ip::address_v4::loopback(), 0));
     acceptor.set_option(asio::socket_base::receive_buffer_size(64 * 1024));
     tcp::socket s(io->context());
@@ -80,6 +87,7 @@ struct Pair {
     theirs = context(!server, version);
     t = std::make_shared<TlsTransport>(*io, std::move(s), ours);
     ssl = SSL_new(theirs->native());
+    if (suite) CHECK_EQ(version == TLS1_3_VERSION ? SSL_set_ciphersuites(ssl, suite) : SSL_set_strict_cipher_list(ssl, suite), 1);
     in = BIO_new(BIO_s_mem());
     out = BIO_new(BIO_s_mem());
     BIO_set_mem_eof_return(in, -1);
@@ -93,6 +101,7 @@ struct Pair {
     CHECK_EQ(shaken.calls, 0);  // never from inside the call
     CHECK(wait([&] { return shaken.calls == 1 && SSL_do_handshake(ssl) == 1; }));
     CHECK(!shaken.ec);
+    if (!written) return;
     Result first;  // takes the session tickets of a TLS 1.3 server along
     t->write({asio::buffer("first", 5)}, first.cb());
     CHECK(wait([&] { return first.calls && plain == "first"; }));
@@ -484,8 +493,9 @@ void test_an_end_in_the_middle_of_a_write(bool by_peer) {
   CHECK_EQ(r.calls, 1);
 }
 
-void test_a_cancelled_write_is_the_last() {
+void test_a_cancelled_write_is_the_last(bool kernel) {
   Pair c;
+  if (kernel) CHECK(c.t->start_kernel_tls());
   const std::string data = pattern(24 << 20);
   Result w, later;
   c.reading = false;
@@ -552,10 +562,11 @@ void test_the_loop_ends_with_operations_waiting() {
 
 // A write of several sends goes on from the callback of each of them, on the loop. Without memory
 // there the write ends, with an error and in its callback: whoever waits for it has nothing else.
-void test_a_write_goes_on_without_memory(bool server) {
+void test_a_write_goes_on_without_memory(bool server, bool kernel = false) {
   const std::string data = pattern(1 << 20);
   {  // What going on costs: two allocations for each send but the first, which write() makes.
     Pair c(server);
+    if (kernel) CHECK(c.t->start_kernel_tls());
     Result w;
     c.t->write({asio::buffer(data)}, w.cb());
     const size_t before = c.loop_allocations;
@@ -563,13 +574,16 @@ void test_a_write_goes_on_without_memory(bool server) {
     const size_t sends = (data.size() + 65535) / 65536;
     std::fprintf(stderr, "a write of 1 MiB, %s: %zu allocations on the loop for %zu sends\n", server ? "server" : "client",
                  c.loop_allocations - before, sends);
-    CHECK(c.loop_allocations - before <= 2 * (sends - 1));
+    if (!kernel) CHECK(c.loop_allocations - before <= 2 * (sends - 1));
   }
   int told = 0, whole = 0;
   size_t n = 1;
   for (; n < 200; ++n) {
     Pair c(server);
+    if (kernel) CHECK(c.t->start_kernel_tls());
     Result w;
+    if (kernel)  // take the memory that asio keeps for its next operation
+      for (int i = 0; i < 2; ++i) asio::post(c.io->context(), [] {});
     c.t->write({asio::buffer(data)}, w.cb());
     c.fail_in = n;
     CHECK(c.wait([&] { return w.calls != 0; }, 3000));
@@ -599,6 +613,7 @@ void test_a_write_goes_on_without_memory(bool server) {
   int threw = 0, broke = 0;
   for (size_t k = 1; k < 50; ++k) {
     Pair c(server);
+    if (kernel) CHECK(c.t->start_kernel_tls());
     Result w, next;
     bool thrown = false;
     t_fail_in = k;
@@ -626,13 +641,295 @@ void test_a_write_goes_on_without_memory(bool server) {
       CHECK(c.plain == data.substr(0, 10));
     }
   }
-  CHECK(threw >= 3);
+  CHECK(threw >= (kernel ? 1 : 3));
   CHECK(broke >= 1);
   std::fprintf(stderr, "a write of 1 MiB, %s: %d allocations failed in turn; %d writes ended with an error, %d were whole\n",
-               server ? "server" : "client", static_cast<int>(n) - 1, told, whole - 1);
+               kernel ? "kernel" : server ? "server" : "client", static_cast<int>(n) - 1, told, whole - 1);
   CHECK(n < 200);
-  CHECK(told >= 3);
+  CHECK(told >= (kernel ? 1 : 3));
 }
+
+// ---- Kernel TLS: only where the system has it. CI has a job that insists on it.
+
+bool kernel_tls_here() {
+  if (kernel_tls_available()) return true;
+  CHECK(!std::getenv("WIREHAWK_REQUIRE_KERNEL_TLS"));
+  std::fprintf(stderr, "(skipped: no kernel TLS)\n");
+  return false;
+}
+
+// Without support, for a client and with a cipher that the kernel lacks nothing changes.
+void test_kernel_tls_refused(bool server, int version, const char* suite) {
+  Pair c(server, version, suite);
+  const std::string data = pattern(100000);
+  for (int i = 0; i < 2; ++i) {
+    CHECK(!c.t->start_kernel_tls());
+    CHECK(!c.t->kernel_tls());
+    c.plain.clear();
+    Result w;
+    c.t->write({asio::buffer(data)}, w.cb());
+    CHECK(c.wait([&] { return w.calls && c.plain.size() >= data.size(); }));
+    CHECK(c.plain == data);
+  }
+}
+
+#if defined(__linux__)
+// Both ways, before and after the change, and a file from the page cache.
+void test_kernel_tls_carries_on(int version, const char* suite, bool written) {
+  Pair c(true, version, suite, written);
+  CHECK_EQ(std::string(SSL_CIPHER_standard_name(SSL_get_current_cipher(c.ssl))).find("TLS_"), 0u);
+  const std::string data = pattern(3 << 20), head(300, 'h');
+  if (written) {
+    Result before;
+    c.t->write({asio::buffer(data, 40000)}, before.cb());
+    CHECK(c.wait([&] { return before.calls && c.plain.size() == 40000; }));
+  }  // else the session tickets still wait in the engine
+  CHECK(c.t->start_kernel_tls());
+  CHECK(c.t->kernel_tls());
+  CHECK(c.t->start_kernel_tls());
+  c.plain.clear();
+  c.records.clear();
+  Result w;
+  int steps = 0;
+  c.t->set_write_progress([&] { ++steps; });
+  c.t->write({asio::buffer(head), asio::buffer(data)}, w.cb());
+  CHECK_EQ(w.calls, 0);
+  CHECK(c.wait([&] { return w.calls && c.plain.size() >= head.size() + data.size(); }));
+  CHECK(!w.ec);
+  CHECK_EQ(w.n, head.size() + data.size());
+  CHECK_EQ(c.t->written(), head.size() + data.size());
+  CHECK(steps > 0);
+  CHECK(c.plain == head + data);
+
+  char name[] = "/tmp/wh_kernel_tlsXXXXXX";
+  const int fd = ::mkstemp(name);
+  CHECK(fd >= 0);
+  ::unlink(name);
+  CHECK_EQ(::write(fd, data.data(), data.size()), static_cast<ssize_t>(data.size()));
+  c.plain.clear();
+  c.t->socket().native_non_blocking(true);
+  off_t at = 0;
+  CHECK(c.wait([&] {
+    if (at < static_cast<off_t>(data.size()))
+      (void)!::sendfile(c.t->socket().native_handle(), fd, &at, data.size() - static_cast<size_t>(at));
+    return c.plain.size() >= data.size();
+  }));
+  ::close(fd);
+  CHECK(c.plain == data);
+
+  // The engine still reads, also with new keys of the peer.
+  for (int i = 0; i < 3; ++i) {
+    if (version == TLS1_3_VERSION) CHECK_EQ(SSL_key_update(c.ssl, SSL_KEY_UPDATE_NOT_REQUESTED), 1);
+    c.send("question");
+    Result r;
+    r.read(*c.t);
+    CHECK(c.wait([&] { return r.calls == 1; }));
+    CHECK_EQ(r.got(), "question");
+    c.plain.clear();
+    Result answer;
+    c.t->write({asio::buffer("answer", 6)}, answer.cb());
+    CHECK(c.wait([&] { return c.plain == "answer"; }));
+  }
+  int done = 0;
+  c.t->shutdown([&] { ++done; });
+  CHECK_EQ(done, 0);
+  CHECK(c.wait([&] { return (SSL_get_shutdown(c.ssl) & SSL_RECEIVED_SHUTDOWN) != 0; }));
+  c.settle(20);
+  CHECK_EQ(done, 0);  // waits for the peer's
+  SSL_shutdown(c.ssl);
+  CHECK(c.wait([&] { return done == 1; }));
+}
+
+// Not while records are on their way. An answer to a KeyUpdate that still waits goes out first.
+void test_kernel_tls_waits_for_the_engine() {
+  Pair c;
+  const std::string data = pattern(24 << 20);
+  Result w, r;
+  c.reading = false;
+  c.t->write({asio::buffer(data)}, w.cb());
+  CHECK(!c.t->start_kernel_tls());
+  c.settle();
+  CHECK(!c.t->start_kernel_tls());
+  c.reading = true;
+  CHECK(c.wait([&] { return w.calls && c.plain.size() >= data.size(); }));
+  CHECK(c.plain == data);
+  CHECK_EQ(SSL_key_update(c.ssl, SSL_KEY_UPDATE_REQUESTED), 1);
+  c.send("x");
+  r.read(*c.t);
+  CHECK(c.wait([&] { return r.calls == 1; }));
+  CHECK(!r.ec);
+  CHECK(c.t->start_kernel_tls());
+  c.plain.clear();
+  Result again;
+  c.t->write({asio::buffer(data, 50000)}, again.cb());
+  CHECK(c.wait([&] { return again.calls && c.plain.size() >= 50000; }));
+  CHECK(c.plain == data.substr(0, 50000));
+}
+
+// The kernel keeps its keys: a peer that wants others gets an error, not records it must not accept.
+void test_kernel_tls_ends_with_a_key_update_request() {
+  Pair c;
+  CHECK(c.t->start_kernel_tls());
+  static int alert;
+  alert = 0;
+  SSL_set_info_callback(c.ssl, [](const SSL*, int type, int value) {
+    if (type == SSL_CB_READ_ALERT) alert = value;
+  });
+  CHECK_EQ(SSL_key_update(c.ssl, SSL_KEY_UPDATE_REQUESTED), 1);
+  c.send("x");
+  for (int i = 0; i < 2; ++i) {
+    Result r;
+    r.read(*c.t);
+    CHECK_EQ(r.calls, 0);
+    CHECK(c.wait([&] { return r.calls == 1; }));
+    CHECK(r.ec == asio::error::operation_not_supported);
+    CHECK_EQ(r.n, 0u);
+  }
+  // Nor does anybody send more, whoever has the socket. The peer must not take it for an orderly end.
+  CHECK(c.wait([&] { return c.peer_eof && alert != 0; }));
+  CHECK_EQ(alert, SSL3_AL_FATAL << 8 | SSL_AD_INTERNAL_ERROR);
+  // (The kernel may take it, but it goes nowhere.)
+  (void)::send(c.t->socket().native_handle(), "x", 1, MSG_NOSIGNAL);
+  CHECK(c.t->kernel_tls_error() == asio::error::operation_not_supported);
+  c.settle(20);
+  CHECK_EQ(c.plain, "");
+  Result w;
+  c.t->write({asio::buffer("x", 1)}, w.cb());
+  CHECK(c.wait([&] { return w.calls == 1; }));
+  CHECK(w.ec);
+}
+
+// The peer is told of its mistake.
+void test_kernel_tls_sends_alerts() {
+  Pair c;
+  CHECK(c.t->start_kernel_tls());
+  static int fatal;
+  fatal = 0;
+  SSL_set_info_callback(c.ssl, [](const SSL*, int type, int value) {
+    if (type == SSL_CB_READ_ALERT) fatal = value;
+  });
+  Result r;
+  r.read(*c.t);
+  asio::write(c.peer, asio::buffer(std::string("\x17\x03\x03\x00\x20", 5) + std::string(32, 'x')));
+  CHECK(c.wait([&] { return r.calls == 1; }));
+  CHECK(r.ec.category() == asio::error::get_ssl_category());
+  CHECK(c.wait([&] { return fatal != 0; }));
+  CHECK_EQ(fatal, SSL3_AL_FATAL << 8 | SSL_AD_BAD_RECORD_MAC);
+}
+
+// Sends until the peer's kernel and ours take no more. How much that was.
+size_t fill(Pair& c) {
+  const std::string data = pattern(1 << 20);
+  c.reading = false;
+  c.t->socket().native_non_blocking(true);
+  size_t sent = 0;
+  for (int quiet = 0; quiet < 5;) {
+    const ssize_t n = ::send(c.t->socket().native_handle(), data.data(), data.size(), MSG_NOSIGNAL);
+    if (n > 0) {
+      sent += static_cast<size_t>(n);
+      quiet = 0;
+    } else {
+      ++quiet;
+      c.settle(20);
+    }
+  }
+  return sent;
+}
+
+// What the peer's end looks like from here: only a closed connection is lost, not one that ended its own output.
+void test_kernel_tls_lost() {
+  Pair c;
+  CHECK(!c.t->kernel_tls_error());
+  CHECK(c.t->start_kernel_tls());
+  CHECK(!c.t->kernel_tls_error());
+  asio::error_code ec;
+  c.peer.shutdown(tcp::socket::shutdown_send, ec);
+  c.settle(20);
+  CHECK(!c.t->kernel_tls_error());
+  fill(c);
+  CHECK(!c.t->kernel_tls_error());
+  c.peer.set_option(asio::socket_base::linger(true, 0));
+  c.peer.close();
+  CHECK(c.wait([&] { return c.t->kernel_tls_error() == asio::error::connection_reset; }));
+  Result w;
+  c.t->write({asio::buffer("x", 1)}, w.cb());
+  CHECK_EQ(w.calls, 0);
+  CHECK(c.wait([&] { return w.calls == 1; }));
+  CHECK(w.ec == asio::error::connection_reset);
+}
+
+// close_notify waits for a full socket, and comes after all the rest.
+void test_kernel_tls_close_notify_waits(bool closed) {
+  Pair c;
+  CHECK(c.t->start_kernel_tls());
+  const size_t sent = fill(c);
+  int done = 0;
+  c.t->send_close_notify([&] { ++done; });
+  c.settle();
+  CHECK_EQ(done, 0);
+  if (closed) {
+    c.t->close();
+    CHECK(c.wait([&] { return done == 1; }));
+    return;
+  }
+  c.reading = true;
+  CHECK(c.wait([&] { return done && (SSL_get_shutdown(c.ssl) & SSL_RECEIVED_SHUTDOWN); }));
+  CHECK_EQ(done, 1);
+  CHECK_EQ(c.plain.size(), sent);
+}
+
+// The close_notify waits, and then there is no memory to go on. Who waits for it may be the only owner of the
+// connection: it is told, or it is still there when the loss is.
+void test_kernel_tls_close_notify_without_memory() {
+  int lost = 0, done = 0;
+  for (size_t n = 1; n < 20; ++n) {
+    Pair c;
+    CHECK(c.t->start_kernel_tls());
+    fill(c);
+    auto owner = std::make_shared<int>(0);
+    std::weak_ptr<int> weak = owner;
+    int calls = 0;
+    c.t->set_on_lost([&] {
+      ++lost;
+      ++calls;
+      CHECK(!weak.expired());
+    });
+    c.t->send_close_notify([&, owner] {
+      ++done;
+      ++calls;
+    });
+    owner.reset();
+    c.settle(20);
+    CHECK_EQ(calls, 0);
+    c.fail_in = n;
+    c.reading = true;
+    CHECK(c.wait([&] {
+      for (int i = 0; i < 2; ++i) asio::post(c.io->context(), [] {});  // take the memory that asio keeps
+      return calls != 0;
+    }));
+    CHECK(!c.escaped);
+    c.fail_in = 0;
+    c.settle(20);
+    CHECK_EQ(calls, 1);
+    CHECK(weak.expired());
+  }
+  std::fprintf(stderr, "a close_notify that waited: written %d times, lost %d times\n", done, lost);
+  CHECK(done > 0);
+}
+
+void test_kernel_tls_loop_ends_with_an_alert_waiting() {
+  Pair c;
+  CHECK(c.t->start_kernel_tls());
+  std::weak_ptr<TlsTransport> transport = c.t;
+  fill(c);
+  c.t->send_close_notify([] {});
+  c.settle(20);
+  c.t.reset();
+  c.io.reset();
+  CHECK(transport.expired());
+  c.io = std::make_unique<IoThread>();
+}
+#endif
 
 }  // namespace
 
@@ -654,9 +951,32 @@ int main() {
   test_shutdown_waits_for_the_peer(false);
   test_an_end_in_the_middle_of_a_write(true);
   test_an_end_in_the_middle_of_a_write(false);
-  test_a_cancelled_write_is_the_last();
+  test_a_cancelled_write_is_the_last(false);
   test_callbacks_that_end_the_connection(true);
   test_callbacks_that_end_the_connection(false);
   test_the_loop_ends_with_operations_waiting();
+  std::fprintf(stderr, "[kernel TLS]\n");
+  test_kernel_tls_refused(false, TLS1_3_VERSION, nullptr);
+  test_kernel_tls_refused(false, TLS1_2_VERSION, nullptr);
+  test_kernel_tls_refused(true, TLS1_2_VERSION, "ECDHE-ECDSA-AES128-SHA");
+#if defined(__linux__)
+  if (kernel_tls_here()) {
+    for (const char* suite : {"TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"})
+      for (bool written : {true, false}) test_kernel_tls_carries_on(TLS1_3_VERSION, suite, written);
+    for (const char* suite :
+         {"ECDHE-ECDSA-AES128-GCM-SHA256", "ECDHE-ECDSA-AES256-GCM-SHA384", "ECDHE-ECDSA-CHACHA20-POLY1305"})
+      for (bool written : {true, false}) test_kernel_tls_carries_on(TLS1_2_VERSION, suite, written);
+    test_kernel_tls_waits_for_the_engine();
+    test_a_cancelled_write_is_the_last(true);
+    test_a_write_goes_on_without_memory(true, true);
+    test_kernel_tls_close_notify_without_memory();
+    test_kernel_tls_ends_with_a_key_update_request();
+    test_kernel_tls_sends_alerts();
+    test_kernel_tls_lost();
+    test_kernel_tls_close_notify_waits(false);
+    test_kernel_tls_close_notify_waits(true);
+    test_kernel_tls_loop_ends_with_an_alert_waiting();
+  }
+#endif
   return finish_tests("test_tls_transport");
 }

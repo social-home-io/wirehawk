@@ -887,6 +887,7 @@ void H1ServerConn::send_file_part(std::shared_ptr<FileBody> file) {
 void H1ServerConn::on_file_part(std::shared_ptr<FileBody> file, FileProgress progress) {
   using State = FileProgress::State;
   if (phase_ == Phase::closed) return on_written(asio::error::operation_aborted);
+  if (const auto ec = t_->kernel_tls_error()) return on_written(ec);
   switch (progress.state) {
     case State::more:
       return send_file_part(std::move(file));
@@ -1177,7 +1178,9 @@ void H1ServerConn::close_after_output(bool graceful) {
   paused_ = true;
   if (graceful) graceful_close_ = true;
   if (writing_ || !outq_.empty()) return;  // on_written() comes back here
-  if (has_unread_input()) {
+  // Kernel TLS: the kernel may still hold a record that didn't fit into the socket, which no call tells us, and
+  // drops it with the connection.
+  if (t_->kernel_tls() || has_unread_input()) {
     linger_close();
     return;
   }
@@ -1270,11 +1273,16 @@ void H1ServerConn::linger_read() {
 
 void H1ServerConn::linger_half_close() {
   if (!lingering_) return;  // ended (deadline, force_close) while close_notify was written
-  asio::error_code ec;
-  t_->socket().shutdown(tcp::socket::shutdown_send, ec);
-  if (ec) {
-    finish_linger();
-    return;
+  // With kernel TLS a FIN would overtake records that the kernel still holds: on_linger_deadline() sends it.
+  if (t_->kernel_tls()) {
+    deadline_.expire_after(kLingerStopSeconds);
+  } else {
+    asio::error_code ec;
+    t_->socket().shutdown(tcp::socket::shutdown_send, ec);
+    if (ec) {
+      finish_linger();
+      return;
+    }
   }
   linger_read();
 }
@@ -1282,6 +1290,16 @@ void H1ServerConn::linger_half_close() {
 void H1ServerConn::on_linger_read(const asio::error_code& ec, size_t n) {
   if (!lingering_) return;
   if (ec) {  // EOF (the client closed) or an error
+    if (ec == asio::error::eof && t_->kernel_tls()) {
+      // Closed for sending only, it may still read. on_linger_deadline() ends that, or an error of the
+      // socket. This wait also keeps the connection alive: the deadline doesn't.
+      linger_eof_ = true;
+      deadline_.expire_after(kLingerStopSeconds);
+      t_->socket().async_wait(tcp::socket::wait_error, [self = shared_from_this()](const asio::error_code&) {
+        self->step([&] { self->finish_linger(); });
+      });
+      return;
+    }
     finish_linger();
     return;
   }
@@ -1298,16 +1316,29 @@ void H1ServerConn::on_linger_read(const asio::error_code& ec, size_t n) {
 }
 
 void H1ServerConn::on_linger_deadline() {
-  const double step = shutting_down_ ? kLingerStopSeconds : kLingerSeconds;
+  // Kernel TLS: until the response has left, it is looked at often. The FIN waits for it, and so
+  // does a client that has ended its output, for which there is nothing more to drain.
+  const bool holds_fin = t_->kernel_tls() && !linger_fin_;
+  const double step = shutting_down_ || holds_fin ? kLingerStopSeconds : kLingerSeconds;
   const size_t unsent = t_->unacked();
   const bool was_sending = linger_unsent_ > 0;
   linger_stalled_ = unsent < linger_unsent_ ? 0 : linger_stalled_ + step;
   linger_unsent_ = unsent;
   const double limit = write_timeout_;
-  // The response just left: the client still gets its time to read and close.
-  if (unsent ? limit <= 0 || linger_stalled_ < limit : was_sending && !shutting_down_) {
+  // The response just left: the client still gets its time to read and close. With kernel TLS the
+  // next look also tells whether a last record followed, which only the kernel knew of.
+  if (unsent ? limit <= 0 || linger_stalled_ < limit : was_sending && (!shutting_down_ || t_->kernel_tls())) {
     deadline_.expire_after(step);
     return;
+  }
+  if (holds_fin && !unsent && !linger_eof_ && !shutting_down_) {
+    linger_fin_ = true;
+    asio::error_code ec;
+    t_->socket().shutdown(tcp::socket::shutdown_send, ec);
+    if (!ec) {
+      deadline_.expire_after(kLingerSeconds);
+      return;
+    }
   }
   finish_linger();
 }
@@ -1355,7 +1386,9 @@ void H1ServerConn::close_now(Loss why) {
 void H1ServerConn::graceful_shutdown() {
   shutting_down_ = true;
   step([this] {
-    if (lingering_)  // once the response is out, stop() need not wait for the drain
+    if (lingering_ && t_->kernel_tls())
+      deadline_.expire_after(kLingerStopSeconds);
+    else if (lingering_)  // once the response is out, stop() need not wait for the drain
       on_linger_deadline();
     else if (phase_ == Phase::idle)
       close_after_output();

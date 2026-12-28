@@ -708,6 +708,17 @@ class Server:
     def _engine(self) -> _core.Engine:
         return EngineProvider.dedicated(self.config.execution.resolved_io_threads)
 
+    def _native_config(self) -> _core.ServerConfig:
+        """The native configuration, for a server that starts now."""
+        native = self.config.to_native()
+        if self.config.kernel_tls is not None and not _core.kernel_tls_available():
+            native.kernel_tls_min_file = 0  # off: no connection has to find out by itself
+            log.warning(
+                "kernel_tls: this system has no kernel TLS, files are sent with the server's own (%s)",
+                "is the kernel module `tls` loaded?" if sys.platform == "linux" else "it needs Linux",
+            )
+        return native
+
     def _mark_handler_thread(self) -> None:
         """Executor thread initializer: the thread runs this server's plain handlers (see :meth:`_own_caller`)."""
         _handler_thread.dispatcher = self._dispatcher
@@ -730,7 +741,7 @@ class Server:
             self._dispatcher = AsyncDispatcher(self.app, self._bridge, executor, workers)
             native = _core.Server(
                 self._engine(),
-                self.config.to_native(),
+                self._native_config(),
                 self._dispatcher,
                 self._bridge.native,
                 on_disconnect=self._dispatcher.gone,
@@ -825,7 +836,7 @@ class Server:
             self._dispatcher.log_bridge = log_bridge
             native = _core.Server(
                 self._engine(),
-                self.config.to_native(),
+                self._native_config(),
                 self._dispatcher,
                 None,
                 self.config.execution.resolved_handler_threads,

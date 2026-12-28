@@ -103,6 +103,9 @@ Run `python benchmarks/static_files_tls.py` to measure static files of 300 KiB t
 10 MiB over plain HTTP/1.1, and over TLS with HTTP/1.1, HTTP/2 and HTTP/3. Pass the
 interpreters of other builds to compare them. It needs Linux and the `openssl` command.
 
+Run `python benchmarks/kernel_tls.py` to compare large files over HTTPS with and without
+[kernel TLS](kernel-tls). It needs Linux with the `tls` module and the `openssl` command.
+
 Run `benchmarks/static_files_bench.sh` for the requests per second of static files from 2 KiB
 to 10 MiB over plain HTTP/1.1. It takes interpreters to compare as well, and needs `wrk`.
 `DEPTHS="0 1 2 4"` measures files with that many directories above them.
@@ -167,6 +170,11 @@ and tests, CMake files or the nanobind
 version. Changes to Python code (including `core/python`) or documentation skip
 them, and so do the weekly and manual runs. To check other changes with the
 sanitizers, run the commands of the `sanitizers` and `thread-sanitizer` jobs in `ci.yml` locally.
+The tests of [kernel TLS](kernel-tls) (`tests/test_kernel_tls.py`, `test_h1_kernel_tls` and part of
+`test_tls_transport`) are skipped on a system without it. Load the module with `sudo modprobe tls`
+to run them. The x86-64 job with CPython 3.14 and the sanitizer jobs do that and set
+`WIREHAWK_REQUIRE_KERNEL_TLS=1`, so that the tests fail there instead of being skipped. In the other
+Linux jobs they run if the runner's kernel has the module loaded.
 macOS runners are scarce: pull requests and pushes test macOS only if they change
 the C++ core as well, with CPython 3.14 and once lint and the Linux tests passed.
 The Linux jobs cover changes to Python code. The weekly run tests 3.12–3.15 on
