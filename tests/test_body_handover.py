@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import queue
+import socket
 import threading
 from typing import Any
 
 import pytest
 from wirehawk.client import AsyncClient
+from wirehawk.exceptions import ConnectionClosedError
+from wirehawk.testing import AsyncTestServer
 from wirehawk.web import (
     Application,
     AsyncMiddleware,
@@ -18,6 +22,8 @@ from wirehawk.web import (
     HTTPBadRequest,
     RequestKey,
     Response,
+    ServerConfig,
+    ServerTimeouts,
     SyncRequest,
 )
 
@@ -226,6 +232,124 @@ async def test_a_def_handler_that_outlives_the_wait(serve, small, all_of_it) -> 
 
     with serve(app) as srv:
         assert await send(srv, small) == expected(b"cde" if all_of_it else b"de", small)
+
+
+@pytest.mark.parametrize("end", ["stopped", "closed", "stopped-while-waiting", "closed-while-waiting"])
+def test_the_loop_is_gone(end) -> None:
+    """A ``def`` handler that is left over and takes up an async read: its connection is closed, and no thread hangs."""
+    waiting = end.endswith("while-waiting")
+    started, go = threading.Event(), threading.Event()
+    ended: queue.Queue[BaseException] = queue.Queue()
+
+    class Guard(AsyncMiddleware):
+        async def __call__(self, request, handler):
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(request.content.readany(), 0.05)
+            return await handler(request)
+
+    app = Application(middlewares=[Guard()])
+
+    @app.post("/")
+    def handler(request: SyncRequest) -> Response:
+        started.set()
+        go.wait(10)
+        try:
+            request.read()
+        except BaseException as exc:
+            ended.put(exc)
+            raise
+        return Response()
+
+    async def main() -> tuple[AsyncTestServer, socket.socket]:
+        server = AsyncTestServer(app, config=ServerConfig(timeouts=ServerTimeouts(shutdown_grace=0.1)))
+        await server.start()
+        s = socket.create_connection(("127.0.0.1", server.port))
+        s.sendall(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n")
+        assert await asyncio.to_thread(started.wait, 5)
+        if waiting:  # the loop ends without a stop() of the server
+            go.set()
+            await asyncio.sleep(0.3)
+        else:
+            await server.close()
+        return server, s
+
+    loop = asyncio.new_event_loop()
+    _server, s = loop.run_until_complete(main())
+    if end.startswith("closed"):
+        loop.close()
+    go.set()
+    error = ended.get(timeout=5)
+    assert type(error) is ConnectionClosedError
+    s.close()
+    loop.close()
+
+
+@pytest.mark.parametrize("sync_login", [False, True], ids=["async-login", "def-login"])
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "def"])
+async def test_a_login_reads_after_a_cancelled_wait_for_the_whole_body(serve, sync_login, sync) -> None:
+    """``BodyDelivery.COMPLETE``: the wait goes on, and its body is for the login of the second try."""
+    tries = 0
+
+    class Retry(AsyncMiddleware):
+        async def __call__(self, request, handler):
+            nonlocal tries
+            tries = 1
+            with contextlib.suppress(TimeoutError):
+                return await asyncio.wait_for(handler(request), 0.1)
+            tries = 2
+            return await handler(request)
+
+    def verify(request: SyncRequest) -> str:
+        if tries == 2:
+            assert request.content.readexactly(3) == b"abc"
+        return "ann"
+
+    async def verify_async(request: AsyncRequest) -> str:
+        if tries == 2:
+            assert await request.content.readexactly(3) == b"abc"
+        return "ann"
+
+    login: Any = verify if sync_login else verify_async
+    app = Application(middlewares=[Retry()], auth=AuthConfig(principal=USER, verify=login, challenges=["Test"]))
+    add_handler(app, sync, BodyDelivery.COMPLETE)
+
+    async def body() -> Any:
+        yield b"abc"
+        await asyncio.sleep(0.3)
+        yield b"de"
+
+    with serve(app) as srv:
+        async with AsyncClient(base_url=srv.url()) as c:
+            assert (await c.post("/", content=body(), timeout=10)).text == "2 de"
+    assert tries == 2
+
+
+async def test_a_def_handler_does_not_replace_what_the_middleware_read(serve) -> None:
+    go, done = threading.Event(), threading.Event()
+    seen: list[bytes] = []
+
+    class Impatient(AsyncMiddleware):
+        async def __call__(self, request, handler):
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(handler(request), 0.1)
+            assert await request.read() == b"abc"
+            go.set()
+            assert await asyncio.to_thread(done.wait, 5)
+            return Response(text=(await request.read()).decode())
+
+    app = Application(middlewares=[Impatient()])
+
+    @app.post("/")
+    def handler(request: SyncRequest) -> Response:
+        go.wait(5)
+        seen.append(request.read())
+        done.set()
+        return Response()
+
+    with serve(app) as srv:
+        async with AsyncClient(base_url=srv.url()) as c:
+            assert (await c.post("/", content=b"abc")).text == "abc"
+    assert seen == [b"abc"]
 
 
 async def test_what_is_left_is_known_on_the_other_side(serve) -> None:

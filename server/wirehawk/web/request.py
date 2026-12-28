@@ -784,9 +784,13 @@ class SyncRequest(Request):
 
     def read(self) -> bytes:
         if self._body is None:
+            origin = self._origin
+            if origin is not None and origin._body is not None:  # a middleware that gave up on this handler read it
+                self._body = origin._body
+                return self._body
             self._body = self.content.read()
-            if self._origin is not None:  # a ProxyResponse, or the handler after a guard, uses it
-                self._origin._body = self._body
+            if origin is not None:  # a ProxyResponse, or the handler after a guard, uses it
+                origin._body = self._body
         return self._body
 
     def text(self) -> str:
