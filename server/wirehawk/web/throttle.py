@@ -60,7 +60,7 @@ def _stored(key: Hashable) -> Hashable:
     # Others, such as a named tuple, equal the plain value.
     kind = type(key)
     if isinstance(key, tuple) and kind.__hash__ is tuple.__hash__:
-        return tuple(map(_stored, key))
+        return tuple(map(_stored, tuple.__iter__(key)))  # not what a subclass iterates
     if isinstance(key, str) and kind.__hash__ is str.__hash__:
         return blake2b(key.encode("utf-8", "surrogatepass"), digest_size=16, key=_DIGEST_KEY, person=b"str").digest()
     if isinstance(key, bytes) and kind.__hash__ is bytes.__hash__:

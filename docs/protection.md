@@ -399,8 +399,9 @@ def login(request: SyncRequest) -> Response:
   bounds how many user names one client can add.
 - Of a key that is a `str` or `bytes`, also inside a tuple, the limiter keeps only a digest of
   16 bytes. A long user name takes no more memory than a short one, and a password typed into
-  the wrong field isn't kept. Objects of your own are kept as they are, and so is
-  text of a subclass that has its own `__hash__`: it equals only keys of its kind, not plain text.
+  the wrong field isn't kept. Everything else is kept as it is,
+  with any text in it: other objects such as a `frozenset` or a `memoryview`, and a `str`, `bytes` or
+  `tuple` subclass with its own `__hash__`. These don't equal a plain `str`, `bytes` or `tuple` key.
 - If all keys have reached their limit, the one hit longest ago is forgotten, and
   a lockout can end early. With `when_full=WhenFull.REFUSE` it never does: `hit()`
   refuses *new* keys instead, and returns the seconds until the first of the

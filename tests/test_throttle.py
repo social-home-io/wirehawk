@@ -8,6 +8,7 @@ import random
 import threading
 import time
 from collections import defaultdict
+from collections.abc import Iterator
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 from typing import NamedTuple
 
@@ -28,6 +29,7 @@ from wirehawk.web import (
     SyncBanMiddleware,
     SyncRequest,
     WhenFull,
+    throttle,
 )
 
 CFG = ClientConfig(trust_env=False)
@@ -195,6 +197,26 @@ def test_a_named_tuple_is_the_same_key_as_the_plain_one(clock: Clock) -> None:
         limiter.reset(plain)
         assert limiter.retry_after(named) == 0
     assert limiter.hit(ByUser("a", "ada")) == 0 and limiter.hit(ByUser("b", "ada")) == 10
+
+
+def test_a_tuple_is_the_key_that_it_holds_not_what_it_iterates(clock: Clock) -> None:
+    class Hidden(tuple[str, ...]):
+        __slots__ = ()
+
+        def __iter__(self) -> Iterator[str]:
+            return iter(("same",))
+
+    limiter = RateLimiter(1, 10, clock=clock)
+    assert limiter.hit(Hidden(("a", "b"))) == 0 and limiter.hit(Hidden(("c", "d"))) == 0
+    assert limiter.hit(("a", "b")) == 10
+
+
+@pytest.mark.parametrize("key", ["ada", b"ada"])
+def test_the_digest_depends_on_the_secret_of_the_process(monkeypatch: pytest.MonkeyPatch, key) -> None:
+    before = throttle._stored(key)
+    assert throttle._stored(key) == before
+    monkeypatch.setattr(throttle, "_DIGEST_KEY", bytes(32))
+    assert throttle._stored(key) != before
 
 
 @pytest.mark.parametrize("when_full", list(WhenFull))
