@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
@@ -55,7 +56,15 @@ class AsyncClient(Client):
         bridge = self._bridge
         if bridge is None or bridge.closed or bridge.loop is not asyncio.get_running_loop():
             bridge = self._bridge = LoopBridge.current()
+            self._end_lost_handshakes()
         return bridge
+
+    def _end_lost_handshakes(self) -> None:
+        """An event loop that was closed tells nobody of a handshake that succeeds: end those WebSockets."""
+        for bridge in list(self._handshakes):
+            if bridge.closed:
+                for handle in list(self._handshakes.pop(bridge, ())):
+                    handle.discard()
 
     async def send(
         self,
@@ -332,6 +341,7 @@ class AsyncClient(Client):
 
     async def _connect_websocket(self, handshake: WebSocketOpen) -> tuple[AsyncWebSocket, _core.Response]:
         bridge = self._loop_bridge()
+        self._end_lost_handshakes()  # also those of another loop than the last one
         if self._pinning:
             pin, opts = await self._connect_to(handshake.pool, handshake.url, handshake.options)
             fut = bridge.loop.create_future()
@@ -341,15 +351,18 @@ class AsyncClient(Client):
         else:
             fut = bridge.loop.create_future()
             handle = handshake.pool.websocket(*handshake.native_args, bridge.native, fut, forward=handshake.forward)
+        ongoing = self._handshakes.setdefault(bridge, set())
+        ongoing.add(handle)
         try:
             native_ws, response, protocol, extensions = await fut
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, GeneratorExit):  # GeneratorExit: the coroutine is closed
             # The handshake may just have succeeded: then nobody else ends the session.
-            if fut.done() and not fut.cancelled() and fut.exception() is None and (opened := fut.result()[0]):
-                opened.abort()
-            handle.discard()  # last: it may raise MemoryError
+            handle.discard()
+            with contextlib.suppress(RuntimeError):  # the event loop is closed
+                fut.cancel()  # nobody asks it for the error
             raise
         finally:
+            ongoing.discard(handle)
             del fut
         self._check_upgrade(response)
         handshake.check_subprotocol(native_ws, protocol)
@@ -377,6 +390,7 @@ class AsyncClient(Client):
         ``async with AsyncClient() as client:`` calls it on exit.
         """
         self._check_lifetime_control()
+        self._end_lost_handshakes()
         groups = self._detach_pools()
         try:
             sockets = self._take_sockets()

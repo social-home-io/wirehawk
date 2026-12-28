@@ -121,7 +121,8 @@ class PyServer {
       auto gone = on_disconnect ? on_disconnect->state : nullptr;
       native = [b, weak, gone](ExPtr ex) {
         auto h = weak.lock();
-        if (!h) return ex->abort();  // the server object is gone
+        // The server object is gone, or its event loop was closed without stopping it.
+        if (!h || b->closed()) return ex->abort();
         auto pd = std::make_shared<PendingDispatch>(ex);
         b->post([h = std::move(h), pd] {
           ExPtr e = std::move(pd->ex);
@@ -131,6 +132,7 @@ class PyServer {
         // carries both, so the dispatcher knows the exchange before it hears that its client left.
         if (gone)
           ex->on_disconnect([gone](const ExPtr& lost) {
+            if (gone->loop->closed()) return;
             gone->loop->push([gone, lost] { gone->callback->get()(nb::cast(lost)); });
           });
       };

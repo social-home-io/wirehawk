@@ -358,8 +358,7 @@ void test_the_place_of_an_open_one() {
   auto next = limit.take();
   CHECK(next != nullptr);
   handle->discard();
-  if (ws) ws->abort();
-  CHECK(is_closed(peer));
+  CHECK(is_closed(peer));  // the session has ended, although somebody still holds it
   CHECK_EQ(limit.open(), size_t{1});  // the end of the first one doesn't free the place of the next
 }
 

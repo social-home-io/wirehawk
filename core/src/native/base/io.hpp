@@ -448,7 +448,12 @@ class CompletionQueue {
   // Readable fd for the event loop, or -1 when using a signal function.
   int fd() const noexcept { return read_fd_; }
   void set_signal(std::function<void()> fn);
+  // Destroys what nobody took, without running it, on the calling thread and
+  // without the lock. What is pushed later wakes nobody and is kept until
+  // the next take() or close(), or the end of the queue: the thread that
+  // pushes may be unable to destroy it (that can need the GIL).
   void close();
+  bool closed() const noexcept { return closed_.load(std::memory_order_relaxed); }
   // The consumer promises a take() soon, whatever happens: until then a
   // push() need not wake it, and costs no system call.
   void expect_take();
@@ -459,7 +464,7 @@ class CompletionQueue {
   std::mutex mu_;
   std::vector<Fn> q_;
   bool signaled_ = false;
-  bool closed_ = false;
+  std::atomic<bool> closed_{false};  // written with mu_ held
   bool fd_written_ = false;  // the descriptor holds a wakeup that take() has to read
   bool eventfd_ = false;
   int read_fd_ = -1;
@@ -471,23 +476,14 @@ class CompletionQueue {
 template <class T>
 class SyncSlot {
  public:
-  void set(T v) { offer(v); }
-  // set(). False: nobody waits any more (close()), or there is a value; `v` is as before.
-  bool offer(T& v) {
+  void set(T v) {
     {
       std::lock_guard lk(mu_);
-      if (done_) return false;
+      if (done_) return;
       value_ = std::move(v);
       done_ = true;
     }
     cv_.notify_all();
-    return true;
-  }
-  // Nobody waits any more. Returns what came before that.
-  std::optional<T> close() {
-    std::lock_guard lk(mu_);
-    if (std::exchange(done_, true)) return std::move(value_);
-    return std::nullopt;
   }
   T wait() {
     std::unique_lock lk(mu_);

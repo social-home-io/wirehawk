@@ -1376,7 +1376,7 @@ class RequestHandle:
 
     def discard(self) -> None:
         """
-        cancel(), and nobody takes the WebSocket if it is open by now: it no longer counts.
+        cancel(), and nobody takes the WebSocket: if it is open by now, it ends.
         """
 
 class Response:

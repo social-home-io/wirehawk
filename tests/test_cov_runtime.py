@@ -6,6 +6,7 @@ import asyncio
 import gc
 import http.client
 import os
+import select
 import threading
 import weakref
 from collections.abc import Callable
@@ -18,9 +19,15 @@ from wirehawk._runtime import bridge as bridge_mod
 from wirehawk._runtime import engine as engine_mod
 from wirehawk._runtime.bridge import LoopBridge
 from wirehawk._runtime.engine import EngineProvider
+from wirehawk.client import AsyncClient
+from wirehawk.testing import SyncTestServer
 from wirehawk.web import Application, AsyncRequest, AsyncServer, ExecutionConfig, ListenConfig, Response, ServerConfig
 
 DEADLINE = 4.0
+
+
+async def _ok(request: AsyncRequest) -> Response:
+    return Response(text="ok")
 
 
 # ---------------------------------------------------------------- engine
@@ -82,6 +89,37 @@ def test_registry_does_not_keep_closed_loops_alive() -> None:
     assert ref() is None
 
 
+def test_a_closed_loop_with_a_result_that_it_never_took() -> None:
+    """The queued result holds the future, and that the loop: the next loop's bridge lets go of them."""
+
+    async def leaves(url: str) -> None:
+        call = asyncio.ensure_future(client.get(url))
+        await asyncio.sleep(0)
+        assert select.select([LoopBridge.current().native.fd], [], [], DEADLINE)[0]
+        assert not call.done()
+        raise KeyboardInterrupt  # in the same step: the loop never takes it
+
+    async def uses(url: str) -> None:
+        async with client:
+            assert (await client.get(url)).text == "ok"
+
+    app = Application()
+    app.get("/")(_ok)
+    with SyncTestServer(app) as srv:
+        client = AsyncClient(trust_env=False)
+        loop = asyncio.new_event_loop()
+        loop.set_exception_handler(lambda *_: None)  # (a task that was left alone)
+        with pytest.raises(KeyboardInterrupt):
+            loop.run_until_complete(leaves(str(srv.url("/"))))
+        native, gone = LoopBridge.for_loop(loop).native, weakref.ref(loop)
+        loop.close()
+        del loop
+        asyncio.run(uses(str(srv.url("/"))))
+        assert native.fd == -1
+        gc.collect()
+        assert gone() is None
+
+
 def test_close_releases_fd() -> None:
     loop = asyncio.new_event_loop()
     try:
@@ -101,6 +139,7 @@ class FakeNative:
 
     def __init__(self) -> None:
         self.drained = 0
+        self.closed = False
         self.signal: Callable[[], None] | None = None
 
     def drain(self) -> None:
@@ -110,7 +149,7 @@ class FakeNative:
         self.signal = fn
 
     def close(self) -> None:
-        pass
+        self.closed = True
 
     def share(self) -> object:
         return object()
@@ -170,8 +209,21 @@ def test_fallback_signal_without_fd(fake_core: type[FakeNative]) -> None:
     # after the loop closed, a late completion signal is swallowed
     native.signal()
     assert native.drained == 1
-    b.close()  # no reader: nothing to remove; drains once more
-    assert native.drained == 2
+    b.close()  # no reader: nothing to remove
+    assert native.closed and native.drained == 1  # what the loop never took is not run elsewhere
+
+
+def test_closing_the_bridge_of_an_open_loop_drains(fake_core: type[FakeNative]) -> None:
+    loop = asyncio.new_event_loop()
+    try:
+        b = LoopBridge(loop)
+        native = b.native
+        b.close()
+        assert isinstance(native, FakeNative)
+        assert native.closed and native.drained == 1
+        assert b.native is not native  # an operation that still runs is all that holds it
+    finally:
+        loop.close()
 
 
 def test_fallback_signal_when_add_reader_unsupported(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -415,14 +467,15 @@ def test_late_signal_after_loop_collection(fake_core: type[FakeNative]) -> None:
     assert native.drained == drained
 
 
-def test_fallback_registry_drains_closed_loops(fake_core: type[FakeNative]) -> None:
+def test_fallback_registry_drops_closed_loops(fake_core: type[FakeNative]) -> None:
     old, new = Unweakrefable(), Unweakrefable()
-    stale = LoopBridge.for_loop(old)  # type: ignore[arg-type]
+    native = LoopBridge.for_loop(old).native  # type: ignore[arg-type]
     old._closed = True
     fresh = LoopBridge.for_loop(new)  # type: ignore[arg-type]
     try:
         assert id(old) not in LoopBridge._fallback
-        assert stale.native.drained == 1
+        assert isinstance(native, FakeNative)
+        assert native.closed and native.drained == 0
         assert not fresh.closed
     finally:
         fresh.close()

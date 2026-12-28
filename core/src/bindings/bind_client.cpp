@@ -348,7 +348,7 @@ void init_client(nb::module_& m) {
       .def("cancel", [](std::shared_ptr<wh::RequestHandle> h) { h->cancel(); },
            "Abandon the request or WebSocket connect (idempotent; any thread).")
       .def("discard", [](std::shared_ptr<wh::RequestHandle> h) { h->discard(); },
-           "cancel(), and nobody takes the WebSocket if it is open by now: it no longer counts.");
+           "cancel(), and nobody takes the WebSocket: if it is open by now, it ends.");
 
   nb::class_<wh::ClientResponse>(m, "Response")
       .def_ro("status", &wh::ClientResponse::status)
@@ -474,16 +474,14 @@ void init_client(nb::module_& m) {
         auto req = build("GET", scheme, host, port, target, headers, nb::none(), o, connect_to);
         auto slot = std::make_shared<wh::SyncSlot<WsResult>>();
         auto h = pool->websocket(std::move(req), ws, [slot](wh::WsConnectResult r, wh::Error e) {
-          WsResult result{std::move(r), std::move(e)};
-          if (!slot->offer(result) && result.r.ws) result.r.ws->abort();
+          slot->set(WsResult{std::move(r), std::move(e)});
         });
         if (forward) forward->bind(h);
         WsResult r;
         try {
           r = wait_or_cancel(slot, h);
         } catch (...) {  // a signal: nobody else ends a session that came just now, or comes yet
-          if (auto late = slot->close(); late && late->r.ws) late->r.ws->abort();
-          h->discard();  // last: it may throw for lack of memory
+          h->discard();
           throw;
         }
         if (r.err && (!r.r.response || r.r.response->status == 101)) raise_error(r.err);
