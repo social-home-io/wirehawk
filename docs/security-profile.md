@@ -48,6 +48,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Allowed networks](route-networks) | **Every address can call the routes** | `Application(networks=...)`, `networks=...` on the route |
 | [Signed links](signed-routes) | No route needs one | `signed=links` on a route |
 | [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |
+| [Requests from other sites](cross-site-requests) | **A page on any site can make a browser send requests, with cookies as their `SameSite` allows** | `Application(cross_site=...)`, `cross_site=...` on the route |
 | [Unix domain sockets](unix-listeners) | None is opened; one you start is owner-only (`0o600`) | `start_unix_listener()`, `request.listener` |
 | [Adopted connections](adopted-listeners) and [streams](adopted-streams) | None is taken; the address you declare for one is believed | `start_adopted_listener()`, `adopt_connection(..., remote_address=...)`, `adopt_stream(..., remote_address=...)` |
 | [Login limits and bans](login-protection) | **Guesses are not limited** | `Application(login_protection=LoginProtection(...))` with [`identify`](limiting-guesses) or `request.login_attempt()` |
@@ -68,7 +69,7 @@ credentials before verification or keep password checks on a separate login rout
 Your application decides who is banned and stores the bans. It also decides where to
 send [security events](security-events.md) and how long to keep client addresses.
 The profile leaves `on_security_event` unset. Pass a callback to `Application` to
-receive decisions about logins, permissions, login limits and bans, and refusals by `networks` and signed links. The callback
+receive decisions about logins, permissions, login limits and bans, and refusals by `networks`, `cross_site` and signed links. The callback
 cannot change a decision. It receives no events for `strict_paths` or CORS refusals.
 
 :::{warning}
@@ -124,6 +125,12 @@ waits, and any client can cause that at will. Only your application knows whethe
 its handlers [shield what they must finish](client-disconnects). The limits of
 the profile (connections per client, body size, timeouts) bound abandoned
 requests either way.
+
+The profile doesn't refuse [requests from other sites](cross-site-requests). It can't know
+which other sites send forms to your server, or whether your
+[public origin](public-origin) is right: with a wrong one, users of some browsers could no longer send
+your own forms. If browsers log in with cookies, or your server is on a network
+that other sites can't reach themselves, set `Application(cross_site=CrossSiteConfig())`.
 
 The profile doesn't require [signed links](signed-links.md) anywhere: only your
 application knows which routes need one, which key signs them and how long they last.
@@ -391,12 +398,13 @@ and the later ones don't run.
 | 4 | [CORS preflights](cors.md) are answered | 403, 404, 405 |
 | 5 | The bans of [`login_protection`](ban-scope), unless its `ban_scope` is `BanScope.LOGIN` | 403 for a banned client |
 | 6 | The [`networks`](route-networks) of the route, or else the application, also if no route matches | 403 |
-| 7 | Middlewares, in the order of the list: put a ban middleware of your own first | 403 for a banned client |
-| 8 | A route for the path and method | 404, 405 |
-| 9 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
-| 10 | Optional `identify`, then `verify` with login limits, each for the config and its [`fallbacks`](alternative-credentials), then `authorize`. On an [optional route](optional-login) the handler runs without a principal too. | 401, 429, 403 |
-| 11 | The handler checks the query and reads the body | 400, 413 |
-| 12 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
+| 7 | [Requests from other sites](cross-site-requests), with `cross_site`, also if no route matches | 403 |
+| 8 | Middlewares, in the order of the list: put a ban middleware of your own first | 403 for a banned client |
+| 9 | A route for the path and method | 404, 405 |
+| 10 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
+| 11 | Optional `identify`, then `verify` with login limits, each for the config and its [`fallbacks`](alternative-credentials), then `authorize`. On an [optional route](optional-login) the handler runs without a principal too. | 401, 429, 403 |
+| 12 | The handler checks the query and reads the body | 400, 413 |
+| 13 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
 
 Every response from step 3 on then gets, in this order, the changes of your
 [`on_response_prepare` hooks](response-hooks), the security headers it doesn't have
@@ -406,7 +414,7 @@ yet, and the CORS headers. So a script of an allowed origin can read the status 
 
 - A ban doesn't stop preflights or refused paths: they are answered before the
   bans and the middlewares, and reach no code of yours but the hooks.
-- A login attempt in a handler is part of step 11. Like one in `verify`, it refuses a client whose ban
+- A login attempt in a handler is part of step 12. Like one in `verify`, it refuses a client whose ban
   began after step 5.
 - Choose the allowed networks based on your deployment. They belong to the application
   and its routes, not to the server configuration, and the profile sets none: a public
@@ -421,7 +429,8 @@ yet, and the CORS headers. So a script of an allowed origin can read the status 
 - Bodies up to `ServerLimits.inline_body_limit` (256 KiB) are received before step 3.
   Larger ones are held back until the handler reads them, so a client without
   credentials can't make the server take in more than the buffers.
-- An allowed CORS origin is not an allowed WebSocket origin. List it in both.
+- An allowed CORS origin is neither an allowed WebSocket origin nor one of the
+  `trusted_origins` for [requests from other sites](cross-site-requests). List it in each.
 
 ## Strict paths
 
@@ -471,5 +480,6 @@ The profile doesn't send `Strict-Transport-Security`, because browsers remember 
 the whole host. Set it in a [hook](response-hooks) or at the proxy once all of the host
 uses HTTPS.
 
-If browsers log in with cookies, also read [CORS is not CSRF protection](cors-and-csrf).
+If browsers log in with cookies, also
+[refuse requests from other sites](cross-site-requests).
 The limits and bans count per process: see [the note on workers](login-protection).

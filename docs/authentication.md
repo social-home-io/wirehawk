@@ -1186,6 +1186,6 @@ over the body, use `request.read()`. The handler can then read the body again.
 
 Compare secrets with `hmac.compare_digest()`, and
 [limit failed attempts](rate-limits). For cookies, see also
-[CORS is not CSRF protection](cors-and-csrf).
+[requests from other sites](cross-site-requests).
 
 To record who was let in or refused, use [security events](security-events.md).

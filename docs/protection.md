@@ -14,7 +14,8 @@ To record refused requests, failed logins and bans, see
 [security events](security-events.md).
 
 To let pages of other sites read responses, see [CORS](cors.md). It is no
-protection against [forged requests](cors-and-csrf).
+protection against [forged requests](cors-and-csrf). To refuse those, see
+[requests from other sites](cross-site-requests).
 
 (behind-a-reverse-proxy)=
 ## Behind a reverse proxy

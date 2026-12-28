@@ -1,4 +1,4 @@
-"""Time per request that the ``networks`` of a route or an application take, from the resolved route on.
+"""Time per request that ``networks`` and ``cross_site`` take, from the resolved route on.
 
 No network. ``no networks`` is what every request without the feature pays.
 """
@@ -11,7 +11,7 @@ from statistics import median
 from typing import Any
 
 from wirehawk.testing import make_mocked_sync_request
-from wirehawk.web import Application, NetworkList, Request, Response, Route, ServerConfig
+from wirehawk.web import Application, CrossSiteConfig, NetworkList, Request, Response, Route, ServerConfig
 from wirehawk.web._dispatch import _DispatchBase
 from wirehawk.web.routing import RouteMatch
 
@@ -61,6 +61,25 @@ def main() -> None:
         ]
         for request in made:
             _ = request.headers.raw()  # not measured: most handlers read them
+        print(f"| {name} | {measure(_DispatchBase(app, None), route, made):.3f} |")
+
+    # A POST with the headers of a browser, on a route without networks.
+    print("\n| Cross-site check | us per request |\n|---|---:|")
+    own, other = "https://app.example", "https://other.example"
+    for name, cross_site, sent in (
+        ("off", None, {"Sec-Fetch-Site": "same-origin", "Origin": own}),
+        ("same origin", CrossSiteConfig(), {"Sec-Fetch-Site": "same-origin", "Origin": own}),
+        ("same origin, by Origin only", CrossSiteConfig(), {"Origin": own}),
+        ("trusted origin", CrossSiteConfig(trusted_origins=[other]), {"Sec-Fetch-Site": "cross-site", "Origin": other}),
+        ("neither header", CrossSiteConfig(), {}),
+        ("refused", CrossSiteConfig(), {"Sec-Fetch-Site": "cross-site", "Origin": other}),
+    ):
+        app = Application(config=ServerConfig(public_origin=own), cross_site=cross_site)
+        route = app.add_route("POST", "/", lambda request: Response())
+        headers = [("Host", "app.example"), *((f"X-Test-{n}", "test") for n in range(12)), *sent.items()]
+        made = [make_mocked_sync_request("POST", "/", headers, app=app) for _ in range(REQUESTS)]
+        for request in made:
+            _ = request.headers.raw()
         print(f"| {name} | {measure(_DispatchBase(app, None), route, made):.3f} |")
 
 

@@ -115,6 +115,10 @@ def test_it_is_checked_and_frozen_like_any_config():
     assert not hasattr(config, "__dict__")
 
 
+def test_the_check_of_requests_from_other_sites_stays_the_choice_of_the_application():
+    assert Application(config=HardenedServerConfig()).cross_site is None
+
+
 # ------------------------------------------------------------------ with the application's policies
 @dataclass(frozen=True)
 class User:

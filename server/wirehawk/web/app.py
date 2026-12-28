@@ -11,6 +11,7 @@ from ._prepare import ResponsePrepareHook
 from .auth import AuthConfig, NetworkList, NetworksOption, check_auth, check_networks
 from .config import ServerConfig
 from .cors import CORSConfig, check_cors
+from .cross_site import CrossSiteConfig, check_cross_site
 from .keys import AppKey, AppState
 from .login import LoginProtection
 from .middleware import MiddlewareFunc
@@ -59,8 +60,10 @@ class Application(RouteMethods):
         on_security_event: Callable[[SecurityEvent], None] | None = None,
         request_context: bool = False,
         runtime_routes: bool = False,
+        cross_site: CrossSiteConfig | None = None,
     ) -> None:
         check_cors(cors)
+        check_cross_site(cross_site)
         check_auth(auth)
         if login_protection is not None and not isinstance(login_protection, LoginProtection):
             raise TypeError(
@@ -74,6 +77,7 @@ class Application(RouteMethods):
         if not isinstance(request_context, bool):
             raise TypeError(f"request_context must be a bool, got {type(request_context).__name__}")
         self._cors = cors
+        self._cross_site = cross_site
         self._auth = auth
         self._networks = check_networks(networks)
         self._login_protection = login_protection
@@ -101,6 +105,14 @@ class Application(RouteMethods):
     def cors(self) -> CORSConfig | None:
         """Which other web origins may read responses (``None``: no CORS); a route's ``cors`` replaces it."""
         return self._cors
+
+    @property
+    def cross_site(self) -> CrossSiteConfig | None:
+        """Refuses requests that other sites make a browser send (``None``: it doesn't check).
+
+        Not on routes with ``CrossSite.ALLOW``.
+        """
+        return self._cross_site
 
     @property
     def auth(self) -> AuthConfig[Any] | None:

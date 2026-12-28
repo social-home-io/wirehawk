@@ -167,11 +167,104 @@ response, not whether a request is made:
   don't refuse the actual request.
 - Clients other than browsers ignore CORS.
 
-If you authenticate with cookies, protect requests that change something
-yourself: keep `SameSite=Lax` (the default of `set_cookie()`) or `Strict`, and
-check a CSRF token, or refuse such requests if their `Origin` is not yours. An
+If you authenticate with cookies, protect requests that change something: keep
+`SameSite=Lax` (the default of `set_cookie()`) or `Strict`, and
+[refuse requests from other sites](cross-site-requests). An
 origin in `allowed_origins` with `allow_credentials=True` can read
 everything the user can, so list only sites you trust as much as your own.
 
 CORS doesn't cover WebSockets either: browsers open them from any site. Use
 [`WebSocketConfig(allowed_origins=...)`](websocket-origins).
+
+(cross-site-requests)=
+## Refuse requests from other sites
+
+`Application(cross_site=...)` answers requests that another site made a browser send
+with a 403. No tokens and no changes to your forms are needed:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import Application, AsyncRequest, CrossSite, CrossSiteConfig, Response, ServerConfig
+
+app = Application(
+    config=ServerConfig(public_origin="https://app.example"),
+    cross_site=CrossSiteConfig(trusted_origins=["https://admin.example"]),
+)
+
+
+@app.post("/settings")
+async def settings(request: AsyncRequest) -> Response:  # only from app.example and admin.example
+    return Response(text="saved")
+
+
+@app.post("/payment-result", cross_site=CrossSite.ALLOW)
+async def payment_result(request: AsyncRequest) -> Response:  # a form of the payment provider
+    ...  # check its signature
+    return Response(text="thank you")
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import Application, CrossSite, CrossSiteConfig, Response, ServerConfig, SyncRequest
+
+app = Application(
+    config=ServerConfig(public_origin="https://app.example"),
+    cross_site=CrossSiteConfig(trusted_origins=["https://admin.example"]),
+)
+
+
+@app.post("/settings")
+def settings(request: SyncRequest) -> Response:  # only from app.example and admin.example
+    return Response(text="saved")
+
+
+@app.post("/payment-result", cross_site=CrossSite.ALLOW)
+def payment_result(request: SyncRequest) -> Response:  # a form of the payment provider
+    ...  # check its signature
+    return Response(text="thank you")
+```
+
+:::
+::::
+
+Without the option, nothing is checked. `CrossSiteConfig()` trusts no origin but the
+server's own. The first rule that fits decides:
+
+| Request | |
+| --- | --- |
+| `GET`, `HEAD`, `OPTIONS` or `TRACE` | Passes |
+| `Sec-Fetch-Site: same-origin`, or `none`: the user made it, not a page | Passes |
+| Neither `Sec-Fetch-Site` nor `Origin` | Passes: it doesn't come from a current browser |
+| `Origin` is in `trusted_origins` or is the server's [public origin](public-origin) | Passes |
+| Anything else | 403 |
+
+The check comes [before](policy-order) the middlewares, the login and the handler, also
+where no route matches. So a page can't make a visitor's browser send wrong passwords that
+[count against the visitor](login-protection). A refusal is a
+[security event](security-events.md).
+
+- **A `GET` must not change anything**, since links and images on any site can send one.
+- **Behind a proxy**, set `public_origin`, or `forwarded_origin` if the proxy sends the
+  headers for it. Browsers send no `Sec-Fetch-Site` over plain HTTP (except to `localhost`), and
+  older ones never do. Their `Origin` is compared with the origin that the server sees. If
+  the proxy ends TLS or changes `Host`, that is not the one in the address bar, and your own
+  forms get a 403.
+- **`Origin: null`** is never trusted: sandboxed frames of any site send it. Browsers also
+  send it for forms of a page with `Referrer-Policy: no-referrer`, which the
+  [security headers](security-headers) preset sets. That does no harm where
+  they send `Sec-Fetch-Site: same-origin`, too. If you serve plain HTTP or need older
+  browsers, set `Referrer-Policy: same-origin` on the pages with forms. The preset keeps it.
+- **Another subdomain is another origin.** List it if its pages send requests. The pages of a
+  trusted origin can do all that the user can.
+- **CORS is separate.** Requests of a page in `allowed_origins` get a 403 as well, unless
+  the origin is also in `trusted_origins`.
+- **WebSocket handshakes** are not covered. They have [their own check](websocket-origins).
+- **It is no login.** Clients other than browsers send any header they like or none.

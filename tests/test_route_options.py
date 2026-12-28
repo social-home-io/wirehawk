@@ -11,6 +11,7 @@ from wirehawk.web import (
     AsyncView,
     AuthPolicy,
     CORSConfig,
+    CrossSite,
     NetworkList,
     Response,
     Route,
@@ -31,6 +32,7 @@ VALUES: dict[str, Any] = {
     "networks": NetworkList(["10.0.0.0/8"]),
     "signed": SignedLinks(bytes(32)),
     "auth_policy": AuthPolicy.PUBLIC,
+    "cross_site": CrossSite.ALLOW,
 }
 
 
