@@ -34,6 +34,10 @@ class RunningRequests:
     def enter(self, request: Request) -> bool:
         """Count ``request`` until its channel is released; ``False``: its client has reached the limit."""
         ip = request.client_ip
+        is_v4 = isinstance(ip, IPv4Address)
+        # First for IPv6, where others share the key: a request without a limit must not take their places.
+        if not is_v4 and self._is_exempt(ip, request):
+            return True
         key = ip.packed if isinstance(ip, IPv4Address) else (int(ip) >> self._host_bits).to_bytes(16)
         counts, lock = self.counts, self._lock
         with lock:
@@ -42,8 +46,8 @@ class RunningRequests:
                 counts[key] = count + 1
                 request._channel.leave = partial(self._leave, key)
                 return True
-        # Looked up only here: a client below the limit needs no exemption.
-        return self._is_exempt(ip, request)
+        # An IPv4 client is alone with its key: only now does it matter.
+        return is_v4 and self._is_exempt(ip, request)
 
     def _leave(self, key: bytes) -> None:
         with self._lock:

@@ -639,6 +639,8 @@ doesn't wait for its turn: the waiting requests of one client could fill the mem
   Behind a proxy that isn't listed there, all clients are one.
 - **No limit** for clients in `exempt_clients`, for the own requests of a proxy in `trusted_proxies`, such
   as health checks, and for clients of a [Unix domain socket](unix-listeners), unless a trusted proxy names their address.
+- **The proxy has to name the client.** If a trusted proxy sends no valid `X-Forwarded-For`, its requests
+  count as its own and have no limit. [`strict_forwarded`](strict-forwarded) with `proxy_hops` refuses them.
 - In threaded mode every request needs a thread to get its 429, if only for a moment, and only requests
   that have got a thread count.
 - With several worker processes, each one counts for itself.

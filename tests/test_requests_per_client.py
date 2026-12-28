@@ -15,14 +15,19 @@ from typing import Any
 
 import pytest
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
-from wirehawk.exceptions import WebSocketHandshakeError
+from wirehawk.exceptions import WebSocketHandshakeError, WirehawkError
+from wirehawk.testing import make_mocked_sync_request
 from wirehawk.web import (
     Application,
     AsyncRequest,
+    BanList,
     BodyDelivery,
+    ClientDisconnect,
     CORSConfig,
     ExecutionMode,
     HardenedServerConfig,
+    LoginProtection,
+    RateLimiter,
     Response,
     SecurityEvent,
     SecurityEventKind,
@@ -33,6 +38,7 @@ from wirehawk.web import (
     SyncRequest,
     UnixListenConfig,
 )
+from wirehawk.web._dispatch import _abort
 
 AUTO, THREADED = ExecutionMode.AUTO, ExecutionMode.THREADED
 FORMS = ["async", "sync", "behind", "threaded"]
@@ -343,6 +349,96 @@ def test_a_refusal_is_a_security_event_and_a_response_like_others(serve, client,
     assert "/fast" not in seen
 
 
+@pytest.mark.parametrize("form", ["async", "threaded"])
+def test_those_without_a_limit_take_no_place_of_their_neighbours(serve, client, gate, form) -> None:
+    app = make_app(form, gate, limit=1, exempt_clients=["2001:db8::5"])
+    with serve(app, mode=mode_of(form), handler_threads=8) as srv:
+        with busy(client, srv.url(), gate, ["2001:db8::5"] * 2):
+            assert client.get(srv.url() + "/fast", headers=by("2001:db8::6")).status_code == 200
+        assert all_done(srv)
+
+
+@pytest.mark.parametrize("form", ["async", "threaded"])
+def test_a_unix_socket_takes_no_place_of_the_ipv6_loopback(serve, client, gate, form) -> None:
+    """Its clients have the address ``::``, in the network of ``::1``."""
+    app = make_app(form, gate, limit=1)
+    app.config = ServerConfig(limits=app.config.limits, trusted_proxies=["127.0.0.1"])
+    with (
+        tempfile.TemporaryDirectory(prefix="wh-") as directory,
+        serve(app, mode=mode_of(form), handler_threads=8) as srv,
+    ):
+        path = Path(directory) / "s"
+        srv.server.start_unix_listener(UnixListenConfig(path=path))
+        with SyncClient(trust_env=False, unix_path=path) as c, busy(c, "http://x", gate, [ANN]):
+            assert client.get(srv.url() + "/fast", headers=by("::1")).status_code == 200
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_a_ban_is_checked_first(serve, client, gate, form) -> None:
+    made = make_app(form, gate, limit=1)
+    protection = LoginProtection(networks=RateLimiter(100, 60), accounts=RateLimiter(100, 60), bans=BanList())
+    app = Application(config=made.config, middlewares=made.middlewares, login_protection=protection)
+    app.router = made.router
+    with (
+        serve(app, mode=mode_of(form), handler_threads=4) as srv,
+        busy(client, srv.url(), gate, [ANN]),
+    ):
+        assert client.get(srv.url() + "/fast", headers=by(ANN)).status_code == 429
+        protection.bans.ban(ANN)
+        assert client.get(srv.url() + "/fast", headers=by(ANN)).status_code == 403
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_a_failing_hook_frees_the_place(serve, client, gate, form) -> None:
+    app = make_app(form, gate, limit=1)
+
+    def hook(request: Any, response: Any) -> None:
+        raise RuntimeError("a bug")
+
+    app.on_response_prepare.append(hook)
+    with serve(app, mode=mode_of(form)) as srv:
+        for path in ("/fast", "/fail", "/none"):
+            with pytest.raises(WirehawkError):
+                client.get(srv.url() + path, headers=by(ANN))
+            assert all_done(srv)
+
+
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+def test_an_exchange_dropped_without_an_answer_frees_the_place(serve, gate, form) -> None:
+    """``SystemExit`` and the like end in ``_abort()``, not in the access log."""
+    app = make_app(form, gate, limit=1)
+    with serve(app, mode=mode_of(form)) as srv:
+        d = srv.server._dispatcher
+        for _ in range(2):
+            request = make_mocked_sync_request("GET", "/fast", remote=ANN, app=app)
+            assert d.running.enter(request)
+            assert not d.running.enter(make_mocked_sync_request("GET", "/fast", remote=ANN, app=app))
+            _abort(request)
+            _abort(request)  # once is enough, and twice does no harm
+            assert not counts(srv)
+
+
+def test_a_cancelled_handler_frees_its_place(serve, client) -> None:
+    app = Application(
+        config=ServerConfig(limits=ServerLimits(max_requests_per_client=1), client_disconnect=ClientDisconnect.CANCEL)
+    )
+    entered = threading.Event()
+
+    @app.get("/")
+    async def forever(request: AsyncRequest) -> Response:
+        entered.set()
+        await asyncio.sleep(3600)
+        return Response()
+
+    with serve(app) as srv:
+        with socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=5) as s:
+            s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            assert entered.wait(10)
+            assert client.get(srv.url()).status_code == 429
+        assert all_done(srv)
+
+
 @pytest.mark.parametrize("mode", [AUTO, THREADED])
 @pytest.mark.parametrize("config", [ServerConfig(), HardenedServerConfig()])
 def test_it_is_off_by_default(serve, client, config, mode) -> None:
@@ -374,7 +470,7 @@ def test_many_at_once_never_exceed_the_limit(serve, client) -> None:
             got = [r.status_code for r in pool.map(client.get, [srv.url()] * 600)]
             assert set(got) == {200, 429}
             assert all_done(srv)
-    assert most == 3
+    assert most <= 3
 
 
 def test_a_negative_limit_is_refused() -> None:

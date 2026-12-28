@@ -249,7 +249,8 @@ class ServerLimits:
     #: Running requests per client, over all its connections and HTTP/2 and
     #: HTTP/3 streams. Behind ``ServerConfig.trusted_proxies`` the client is
     #: ``request.client_ip``. More get a 429 with ``Retry-After``. A request
-    #: runs until its response is sent, a WebSocket until its handler ends.
+    #: runs until its handler ends and the response is handed over, a
+    #: WebSocket until its handler ends.
     #: 0 = off.
     max_requests_per_client: int = 0
     client_ipv6_prefix: int = 64
