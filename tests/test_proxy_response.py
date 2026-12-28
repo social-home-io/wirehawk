@@ -34,9 +34,11 @@ from wirehawk.web import (
     Application,
     AsyncRequest,
     AsyncStreamResponse,
+    AuthConfig,
     CompressionConfig,
     ExecutionMode,
     ProxyResponse,
+    RequestKey,
     Response,
     ServerLimits,
     ServerTimeouts,
@@ -1396,10 +1398,69 @@ def test_a_partly_read_body_is_refused(serve, form, up, seen, browser, caplog):
     mode = ExecutionMode.THREADED if form == "threaded" else ExecutionMode.AUTO
     with serve(app, mode=mode) as srv:
         for query in ("", "?rest=1"):
-            assert browser.post(srv.url() + "/" + query, content=b"abc").status_code == 500
-    assert "partly read body" in caplog.text
+            for content in (b"abc", iter([b"abc"]), iter([b"abc"] * 3)):  # with a Content-Length, and chunked
+                assert browser.post(srv.url() + "/" + query, content=content).status_code == 500
+    assert caplog.text.count("RuntimeError: a ProxyResponse cannot pass on a partly read body") == 6
     assert not seen.requests
     client._close_pools()
+
+
+@pytest.mark.parametrize("sync_login", [False, True], ids=["async-login", "def-login"])
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "def"])
+@pytest.mark.parametrize("part", [False, True], ids=["whole", "part"])
+async def test_a_body_that_a_login_read(serve, up, seen, caplog, sync_login, sync, part):
+    """Refused also if the handler's form of the request has read nothing itself."""
+
+    def verify(request: SyncRequest) -> str:
+        if part:
+            request.content.read(1)
+        request.read()
+        return "ann"
+
+    async def verify_async(request: AsyncRequest) -> str:
+        if part:
+            await request.content.read(1)
+        await request.read()
+        return "ann"
+
+    login: Any = verify if sync_login else verify_async
+    app = Application(auth=AuthConfig(principal=RequestKey("user", str), verify=login, challenges=["Test"]))
+    client: Any = SyncClient(trust_env=False) if sync else AsyncClient(trust_env=False)
+    app.post("/")(handler_for("sync" if sync else "async", client, lambda c, request: ProxyResponse(c, up.url())))
+
+    async def chunked():
+        yield b"abc"
+        yield b"def"
+
+    with serve(app) as srv:
+        async with AsyncClient(trust_env=False) as browser:
+            for content in (b"abcdef", chunked()):
+                r = await browser.post(srv.url(), content=content)
+                assert r.status_code == (500 if part else 200)
+    assert [r["body"] for r in seen.requests] == ([] if part else [b"abcdef"] * 2)
+    client._close_pools()
+
+
+async def test_a_body_read_whole_after_a_read_that_failed_is_passed_on(serve, up, caplog):
+    """A read that timed out gives back what it had taken."""
+    async with AsyncClient(trust_env=False) as client:
+        app = Application()
+
+        @app.post("/")
+        async def handler(request: AsyncRequest) -> StreamResponse:
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(request.content.readexactly(6), 0.1)
+            assert await request.read() == b"abcdef"
+            return ProxyResponse(client, up.url())
+
+        async def content():
+            yield b"abc"
+            await asyncio.sleep(0.3)
+            yield b"def"
+
+        with serve(app) as srv:
+            assert (await client.post(srv.url(), content=content())).status_code == 200
+    assert not caplog.records
 
 
 def test_access_log(serve, form, up, browser, caplog):

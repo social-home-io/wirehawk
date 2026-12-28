@@ -20,7 +20,7 @@ class BodyPosition:
     ``def`` code read on where the other stopped.
     """
 
-    __slots__ = ("buf", "eof", "exists", "left", "pos", "primed", "rejected")
+    __slots__ = ("buf", "eof", "exists", "left", "pos", "primed", "rejected", "taken")
 
     def __init__(self) -> None:
         self.buf = b""
@@ -32,6 +32,7 @@ class BodyPosition:
         #: Streamed bytes still to come per Content-Length (-1: unknown): lets
         #: at_eof() say so once they arrived, before the read that sees the end.
         self.left = -1
+        self.taken = 0  # bytes that reads returned
 
 
 class BodyReader:
@@ -121,14 +122,17 @@ class BodyReader:
         """Up to ``n`` buffered bytes (all of them if ``n < 0``)."""
         buf, pos = self._at.buf, self._at.pos
         if n < 0 or n >= len(buf) - pos:
+            self._at.taken += len(buf) - pos
             self._at.buf, self._at.pos = b"", 0
             return buf[pos:] if pos else buf
+        self._at.taken += n
         self._at.pos = pos + n
         return buf[pos : pos + n]
 
     def _unread(self, data: bytes) -> None:
         """Put bytes back in front of the buffer (a read that did not complete)."""
         if data:
+            self._at.taken -= len(data)
             self._at.buf = data + self._at.buf[self._at.pos :]
             self._at.pos = 0
 
