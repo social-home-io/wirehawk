@@ -78,6 +78,9 @@ app = Application(
 :::
 ::::
 
+Requests and connections that the server refuses by itself, such as malformed ones, are
+no security events. An option of its own [reports them in groups](early-refusals).
+
 Without the option, nothing is reported. The events and the rules below are the
 same for `async def` and `def` handlers.
 
@@ -160,7 +163,7 @@ the moment of the decision.
   The event doesn't name the other site. `client` is the visitor whose browser was made to send
   the request, not an attacker: don't ban it for that.
 - What decides nothing is not reported: public routes without a refusal by `networks`, `cross_site` or a signed link, a 404 or 405, CORS
-  preflights, a login attempt that ends without an outcome, a cancelled async check.
+  preflights, a refused WebSocket `Origin`, a login attempt that ends without an outcome, a cancelled async check.
   A blocking verifier can finish on its worker thread and report a decision even
   after the request is cancelled.
 - `RateLimiter` and `BanList` know no request. If you call `hit()`, `strike()`,
@@ -265,3 +268,119 @@ app.on_startup.append(start)
 
 Both lose the events that are still waiting when the server stops; drain the queue
 in `on_cleanup` if you need them. With several [worker processes](server.md), each one calls the function for its own requests.
+
+(early-refusals)=
+## Refusals before a handler
+
+The server refuses much before any code of yours runs: malformed requests, unknown hosts,
+connections past a limit. To hear of it, pass a `RefusalConfig`. The function
+gets what was refused since its last call, counted for each reason and client, so a flood
+of bad requests is no flood of calls:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+import logging
+
+from wirehawk.web import Application, RefusalConfig, Refusals
+
+audit = logging.getLogger("audit")
+
+
+async def on_refusals(refusals: tuple[Refusals, ...]) -> None:
+    for refused in refusals:
+        audit.warning("refused %d times (%s): %s", refused.count, refused.reason, refused.client)
+
+
+app = Application(refusals=RefusalConfig(on_refusals=on_refusals))
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+import logging
+
+from wirehawk.web import (
+    Application,
+    ExecutionConfig,
+    ExecutionMode,
+    RefusalConfig,
+    Refusals,
+    ServerConfig,
+)
+
+audit = logging.getLogger("audit")
+
+
+def on_refusals(refusals: tuple[Refusals, ...]) -> None:
+    for refused in refusals:
+        audit.warning("refused %d times (%s): %s", refused.count, refused.reason, refused.client)
+
+
+app = Application(
+    config=ServerConfig(execution=ExecutionConfig(mode=ExecutionMode.THREADED)),
+    refusals=RefusalConfig(on_refusals=on_refusals),
+)
+```
+
+:::
+::::
+
+| `RefusalConfig` | |
+| --- | --- |
+| `on_refusals` | The function: `async def`, or a plain `def` that must not block |
+| `interval` | Seconds between two calls, 10 by default. If nothing was refused, there is no call. While an `async def` call still runs, the next one waits and its counts add up. |
+| `max_clients` | How many entries of one call name a client, 1000 by default and at most 10,000. The rest is counted without the client, so a flood from many addresses takes no more memory. |
+
+| `reason`, a `RefusalReason` | |
+| --- | --- |
+| `MALFORMED` | Not valid HTTP, or a part of it that the server doesn't implement |
+| `HEAD_TOO_LARGE` | `max_request_line`, `max_header_size` or `max_headers` of `ServerLimits`, or `HTTP2Config.max_header_list_size` |
+| `SLOW_HEAD` | The request head took longer than `ServerTimeouts.request_header` |
+| `UNKNOWN_HOST` | The host is not in [`allowed_hosts`](allowed-hosts) |
+| `TOO_MANY_RESETS` | The client cancelled more requests in a second than `HTTP2Config.max_rst_per_second` allows, which also holds for HTTP/3. The connection was closed. |
+| `CLIENT_CONNECTIONS` | The client had [`max_connections_per_client`](connections-per-client) connections already |
+| `CONNECTIONS` | The server had `ServerLimits.max_connections` connections already, whoever opened them |
+| `AMBIGUOUS_PATH` | [`strict_paths`](strict-paths) refused the path |
+| `FORWARDING_HEADERS` | [`strict_forwarded`](strict-forwarded) refused the forwarding headers |
+| `WEBSOCKET_ORIGIN` | [`allowed_origins` or `require_origin`](websockets.md) refused the handshake |
+
+`client` is the `IPv4Network` or `IPv6Network` that `request.client_network` would be. It is
+`None` if the server can't tell who it was:
+
+- The peer is one of your `trusted_proxies`. The server refuses most of these requests before it
+  believes any header, so they count for the proxy. `AMBIGUOUS_PATH` and `WEBSOCKET_ORIGIN` name the
+  client behind it.
+- The connection came through a Unix domain socket.
+- A QUIC connection was refused before the client had proved its address.
+- There were more than `max_clients` entries.
+
+:::{warning}
+Don't ban a client for every reason:
+
+- `UNKNOWN_HOST` and `WEBSOCKET_ORIGIN`: it can be a visitor whose browser another site made send the request.
+- `CONNECTIONS`: it is anyone who came while the server was full.
+- `FORWARDING_HEADERS`: it can be a visitor whose company's web proxy adds such a header.
+- `SLOW_HEAD`: it can be on a bad connection.
+- `CLIENT_CONNECTIONS`: it can be many users behind one address.
+- `MALFORMED`: a few can come from a broken client.
+
+An address can stand for many users in any case: an office, a mobile network, or a proxy that is
+missing in `trusted_proxies`. A ban shuts out all of them.
+:::
+
+The function runs on the server's event loop, or on the loop of the lifecycle hooks in
+`THREADED` mode. The last call comes when the server stops, before the `on_cleanup` hooks. An
+`Exception` it raises is logged like one of `on_security_event`, and that report is lost.
+As elsewhere, `SystemExit` and `KeyboardInterrupt` are not caught. If an application has
+several servers, each one reports its own refusals.
+
+Failed TLS and QUIC handshakes, idle connections that time out and bodies past a limit are not
+counted, nor is a body that turns out malformed while a handler reads it. Your handler decides about bodies. Each [worker process](server.md) reports its own
+refusals.

@@ -46,7 +46,8 @@ Defaults are chosen for internet-facing use; every limit is a config field.
 * **Requests from other sites** are not refused. If browsers log in with cookies, turn that on
   with [`Application(cross_site=...)`](cross-site-requests).
 * **Security events:** none are reported. Turn them on with
-  [`Application(on_security_event=...)`](security-events.md).
+  [`Application(on_security_event=...)`](security-events.md), and for what the server refuses
+  before a handler runs with [`Application(refusals=...)`](early-refusals).
 * **Security headers** such as `X-Content-Type-Options` are not sent by default. Turn
   on the [preset](security-headers) with `ServerConfig.security_headers`.
 * **WebSocket:** per-message and per-connection inbound byte caps

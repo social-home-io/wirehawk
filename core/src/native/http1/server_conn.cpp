@@ -450,6 +450,8 @@ void H1ServerConn::on_deadline() {
   if (cur_ && phase_ == Phase::dispatched_streaming && !cur_->body_eof()) {
     cur_->body_fail(Error::make(ErrorKind::timeout, "request body read timeout"));
     cur_->pump();
+  } else if (phase_ == Phase::head && !response_started_ && cfg_.refusals) {
+    cfg_.refusals->count(RefusalReason::slow_head, t_->remote_address());
   }
   close_now();
 }
@@ -1141,6 +1143,9 @@ void H1ServerConn::fail_request(int status, const char* why) {
     }
     return;
   }
+  // Not a body past a limit, nor what goes wrong under a handler: those are the application's matter.
+  if (cfg_.refusals && status != 413 && !(streaming_ && cur_))
+    cfg_.refusals->count(refusal_of_status(status), t_->remote_address());
   response_started_ = true;
   if (cur_) {
     release_exchange(*cur_, why);

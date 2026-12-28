@@ -10,6 +10,7 @@ from wirehawk import _core
 from wirehawk.websocket import WebSocketConfig
 
 from .exceptions import HTTPBadRequest, HTTPForbidden
+from .refusals import RefusalReason
 
 if TYPE_CHECKING:
     from .request import Request
@@ -96,15 +97,21 @@ class WebSocketHandshake:
         """Refuse the handshake unless ``config.allowed_origins`` allows its ``Origin``."""
         origins = request.headers.get_all("origin")
         if required and not (origins and origins[0].strip()):
-            raise HTTPForbidden(text="WebSocket handshake without Origin")
+            raise _origin_refused(request, "WebSocket handshake without Origin")
         allowed = config.allowed_origins
         if allowed is not None and "*" in allowed:
             allowed = None
         if len(origins) > 1 and (required or allowed is not None):
-            raise HTTPForbidden(text="WebSocket origin not allowed")
+            raise _origin_refused(request, "WebSocket origin not allowed")
         if allowed is None or not origins or config.origin_allowed(origins[0]):
             return
         # Only now: reading the public origin fails (400) if the proxy's headers are ambiguous.
         if "same-origin" in allowed and config.origin_allowed(origins[0], public_origin=request.public_origin):
             return
-        raise HTTPForbidden(text="WebSocket origin not allowed")
+        raise _origin_refused(request, "WebSocket origin not allowed")
+
+
+def _origin_refused(request: Request, text: str) -> HTTPForbidden:
+    if (reporter := request._channel.refusals) is not None:
+        reporter.count(RefusalReason.WEBSOCKET_ORIGIN, str(request.client_ip))
+    return HTTPForbidden(text=text)

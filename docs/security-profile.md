@@ -81,7 +81,10 @@ Your application decides who is banned and stores the bans. It also decides wher
 send [security events](security-events.md) and how long to keep client addresses.
 The profile leaves `on_security_event` unset. Pass a callback to `Application` to
 receive decisions about logins, permissions, login limits and bans, and refusals by `networks`, `cross_site` and signed links. The callback
-cannot change a decision. It receives no events for `strict_paths` or CORS refusals.
+cannot change a decision. It receives no events for CORS refusals.
+What the server refuses before a handler runs, such as malformed requests and those that `strict_paths` stops,
+is reported by [`Application(refusals=...)`](early-refusals), which the profile leaves unset as well: only your
+application can say who should hear of it.
 
 :::{warning}
 Behind a reverse proxy, list only your [trusted proxies](behind-a-reverse-proxy)

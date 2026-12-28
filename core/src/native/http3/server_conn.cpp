@@ -218,7 +218,10 @@ int H3ServerConn::cb_recv_stream_data(ngtcp2_conn* conn, uint32_t flags, int64_t
   if (ngtcp2_is_bidi_stream(sid) && !ngtcp2_conn_is_local_stream2(conn, sid)) c->open_request_stream(sid);
   auto n = nghttp3_conn_read_stream2(c->h3_, sid, data, len, (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0,
                                      ngtcp2_conn_get_timestamp(conn));
-  if (n < 0) return c->h3_failed(n);
+  if (n < 0) {
+    if (n != NGHTTP3_ERR_NOMEM && n != NGHTTP3_ERR_CALLBACK_FAILURE) c->refused(RefusalReason::malformed);
+    return c->h3_failed(n);
+  }
   c->consume(sid, static_cast<size_t>(n));
   return 0;
 }
@@ -399,8 +402,12 @@ int H3ServerConn::h3_stop_sending(nghttp3_conn*, int64_t sid, uint64_t code, voi
   return 0;
 }
 
-int H3ServerConn::h3_reset_stream(nghttp3_conn*, int64_t sid, uint64_t code, void* ud, void*) {
+int H3ServerConn::h3_reset_stream(nghttp3_conn*, int64_t sid, uint64_t code, void* ud, void* sud) {
   auto* c = S(ud);
+  // nghttp3 stops decoding a field section past max_field_section_size. Trailers are no head.
+  auto* ex = static_cast<H3Exchange*>(sud);
+  if (code == NGHTTP3_H3_EXCESSIVE_LOAD && ex && !ex->headers_done && !ex->aborted)
+    c->refused(RefusalReason::head_too_large);
   if (checked(ngtcp2_conn_shutdown_stream_write(c->conn_, 0, sid, code)) != 0) return NGHTTP3_ERR_CALLBACK_FAILURE;
   return 0;
 }
@@ -412,6 +419,7 @@ void H3ServerConn::on_req_header(H3Exchange* ex, std::string_view name, std::str
   if (!ex->fields.add(ex->head, cfg_.limits, name, value)) {
     // Far past the limit: stop decoding this field section altogether.
     ex->aborted = true;
+    if (!ex->headers_done) refused(RefusalReason::head_too_large);
     later([this, sid = ex->sid] {
       auto it = streams_.find(sid);
       if (it != streams_.end()) ex_abort(it->second.get(), NGHTTP3_H3_EXCESSIVE_LOAD);
@@ -431,6 +439,7 @@ void H3ServerConn::on_req_headers_end(H3Exchange* ex, bool fin) {
   ex->reject = ex->fields.finish(h, /*tls=*/true, cfg_.allowed_hosts);  // QUIC is always TLS
   if (ex->reject) {
     int status = ex->reject.status;
+    refused(refusal_of_status(status));
     std::string why = ex->reject.reason;
     later([this, sp, status, why] { send_error_response(sp, status, why); });
     return;
@@ -637,6 +646,7 @@ bool H3ServerConn::on_peer_reset() {
   }
   uint32_t limit = cfg_.http2.max_rst_per_second;
   if (limit && ++rst_count_ > limit) {
+    refused(RefusalReason::too_many_resets);
     ngtcp2_ccerr_set_application_error(&last_error_, NGHTTP3_H3_EXCESSIVE_LOAD, nullptr, 0);
     return false;
   }
@@ -673,8 +683,10 @@ void H3ServerConn::on_stream_timer() {
     const bool unsent = ex->resp_started && (ex->unacked > 0 || !ex->outq.empty());
     sending |= unsent;
     if (!ex->headers_done) {
-      if (to.request_header > 0 && since(ex->begin_at) > to.request_header)
+      if (to.request_header > 0 && since(ex->begin_at) > to.request_header) {
+        refused(RefusalReason::slow_head);
         expired.emplace_back(ex, "request header timeout");
+      }
     } else if (ex->inline_body && !ex->dispatched && !ex->req_fin &&
                ((to.body_read > 0 && since(ex->last_in) > to.body_read) ||
                 (to.body_total > 0 && since(ex->begin_at) > to.body_total))) {

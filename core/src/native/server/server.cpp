@@ -270,8 +270,14 @@ Adopted ServerCore::admit(uint32_t listener, const asio::ip::address& peer, Admi
   // The limits of an accepted connection, taken now for the same reason
   // (TcpListener::admit). No address: nothing to count the client by.
   if (unmapped(peer).is_unspecified()) return Adopted::address;
-  if (clients->enabled() && !clients->acquire(peer, admission.slots.client)) return Adopted::client_limit;
-  if (!connections->acquire(admission.slots.total)) return Adopted::connection_limit;
+  if (clients->enabled() && !clients->acquire(peer, admission.slots.client)) {
+    refused(RefusalReason::client_connections, peer);
+    return Adopted::client_limit;
+  }
+  if (!connections->acquire(admission.slots.total)) {
+    refused(RefusalReason::connections, peer);
+    return Adopted::connection_limit;
+  }
   return Adopted::taken;
 }
 
@@ -940,12 +946,17 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
     ConnectionSlots slots;  // given back by whoever has it last, also if `target` never runs the task
     asio::error_code ec;
     // No address (some systems, for a connection reset while queued): the peer is gone already.
-    if (peer.address().is_unspecified() ||
-        (core->clients->enabled() && !core->clients->acquire(peer.address(), slots.client))) {
+    if (peer.address().is_unspecified()) {
+      s.close(ec);
+      return;
+    }
+    if (core->clients->enabled() && !core->clients->acquire(peer.address(), slots.client)) {
+      core->refused(RefusalReason::client_connections, peer.address());
       s.close(ec);
       return;
     }
     if (!core->connections->acquire(slots.total)) {
+      core->refused(RefusalReason::connections, peer.address());
       s.close(ec);
       return;
     }
@@ -1012,7 +1023,12 @@ struct Server::UnixListener : std::enable_shared_from_this<UnixListener> {
     // registered or closed: the listener's close waits for it and closes it,
     // wherever it is on the way.
     slots.pending = core->hold(id);
-    if (!slots.pending || !core->connections->acquire(slots.total)) {
+    if (!slots.pending) {
+      s.close(ec);
+      return;
+    }
+    if (!core->connections->acquire(slots.total)) {
+      core->refused(RefusalReason::connections, asio::ip::address());
       s.close(ec);
       return;
     }

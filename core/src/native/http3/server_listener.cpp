@@ -215,6 +215,7 @@ void H3Listener::accept(const RxPacket& p) {
   if (ngtcp2_accept(&hd, p.data, p.len) != 0) return;
   if (hd.type == NGTCP2_PKT_0RTT) return;
   if (core->connections->full()) {  // no Retry then either; a Retry itself takes no slot
+    if (auto& r = core->config.refusals) r->count(RefusalReason::connections);  // the address may be forged
     send_close(hd, p, NGTCP2_CONNECTION_REFUSED);
     return;
   }
@@ -243,7 +244,12 @@ void H3Listener::accept(const RxPacket& p) {
     send_retry(hd, p);
     return;
   }
-  if ((have_odcid && !core->clients->acquire(peer, slots.client)) || !core->connections->acquire(slots.total)) {
+  const bool client_limit = have_odcid && !core->clients->acquire(peer, slots.client);
+  if (client_limit || !core->connections->acquire(slots.total)) {
+    if (auto& r = core->config.refusals) {
+      const auto reason = client_limit ? RefusalReason::client_connections : RefusalReason::connections;
+      have_odcid ? r->count(reason, peer) : r->count(reason);
+    }
     send_close(hd, p, NGTCP2_CONNECTION_REFUSED);
     return;
   }
