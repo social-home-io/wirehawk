@@ -1,5 +1,6 @@
 // Pool::websocket() against a server that never answers: whatever ends the
 // handshake, nothing of it stays, also if the I/O thread no longer runs.
+// And one that is answered: the session may outlive the pool and the engine's other owners.
 #include <chrono>
 #include <future>
 
@@ -246,9 +247,85 @@ void test_a_handshake_gives_its_place_back(End how) {
   CHECK_EQ(limit.open(), size_t{0});
 }
 
+enum class Left { open, ended, stopped, halted };
+
+// The application keeps a session after it has let go of the client, whose engine nobody else has: the
+// session still works, what it owns never outlives its I/O thread, and once it has ended the engine goes.
+void test_a_session_outlives_its_client(Left left) {
+  using asio::ip::tcp;
+  asio::io_context ctx;
+  tcp::acceptor listener(ctx, {asio::ip::address_v4::loopback(), 0});
+  tcp::socket peer(ctx);
+  auto engine = Engine::create(1);
+  std::weak_ptr<Engine> engine_alive = engine;
+  auto pool = Pool::create(engine, {});
+  std::weak_ptr<Pool> pool_alive = pool;
+  std::promise<std::shared_ptr<WebSocket>> result;
+  auto opened = result.get_future();
+
+  ClientRequest req;
+  req.origin = {"ws", "127.0.0.1", listener.local_endpoint().port(), {}, {}};
+  WsOptions opts;
+  opts.is_client = true;
+  auto handle = pool->websocket(std::move(req), opts, [&](WsConnectResult r, Error e) {
+    CHECK(!e);
+    result.set_value(std::move(r.ws));
+  });
+  listener.accept(peer);
+  std::string head;
+  asio::read_until(peer, asio::dynamic_buffer(head), "\r\n\r\n");
+  std::string lower = head;
+  to_lower_inplace(lower);
+  static constexpr std::string_view kKey = "sec-websocket-key: ";
+  const size_t at = lower.find(kKey);
+  CHECK(at != std::string::npos);
+  if (at == std::string::npos) return;
+  asio::write(peer, asio::buffer("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                                 "Sec-WebSocket-Accept: " +
+                                 ws::accept_key(std::string_view(head).substr(at + kKey.size(), 24)) + "\r\n\r\n"));
+  CHECK(opened.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  auto ws = opened.get();
+  CHECK(ws != nullptr);
+  if (!ws) return;
+  if (left == Left::ended) ws->abort();
+  if (left == Left::stopped) engine->stop();
+  if (left == Left::halted) engine->halt();
+  handle.reset();
+  pool.reset();
+  engine.reset();
+  const auto soon = [](auto condition) {
+    for (int i = 0; i < 5000 && !condition(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return condition();
+  };
+  CHECK(soon([&] { return pool_alive.expired(); }));
+  if (left == Left::open) {
+    CHECK(!engine_alive.expired());  // the session's own
+    std::promise<std::string> message;
+    auto got = message.get_future();
+    ws->receive([&](WsMessage m) { message.set_value(m.data); });
+    asio::write(peer, asio::buffer(std::string("\x81\x02hi")));
+    const bool ready = got.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    CHECK(ready);
+    if (ready) CHECK_EQ(got.get(), std::string("hi"));
+    ws->abort();
+  }
+  if (left == Left::open || left == Left::ended) {
+    CHECK(soon([&] { return engine_alive.expired(); }));  // although the session is still here
+    CHECK(ws->closed());
+    bool refused = false;
+    ws->send(WsMessage::text, Payload::from_string("x"), [&](Error e) { refused = bool(e); });
+    CHECK(refused);
+  }
+  ws.reset();
+  if (auto halted = engine_alive.lock(); halted && left == Left::halted) halted->stop();  // a halt keeps what waits
+  CHECK(soon([&] { return engine_alive.expired(); }));
+  CHECK(is_closed(peer));
+}
+
 }  // namespace
 
 int main() {
+  for (Left left : {Left::open, Left::ended, Left::stopped, Left::halted}) test_a_session_outlives_its_client(left);
   test_places();
   for (End how : {End::close, End::cancel, End::drop, End::stop, End::halt}) test_a_handshake_gives_its_place_back(how);
   for (size_t shards : {1, 2}) test_one_after_the_other(shards);
