@@ -258,7 +258,7 @@ your server's address (DNS rebinding) then names itself in both `Origin` and `Ho
 **passes**. If users open the server by several names or addresses, put the others in
 `trusted_origins`. In browsers that send `Origin` with every
 `POST`, as current ones do, this stops the requests that change something. Such a site can still
-read what a `GET` shows without a login.
+read what a `GET` shows without a login. [`allowed_hosts`](allowed-hosts) stops all its requests.
 :::
 
 - **A `GET` must not change anything**, since links and images on any site can send one.

@@ -44,6 +44,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | --- | --- | --- |
 | [Proxy trust](behind-a-reverse-proxy) | No forwarding header is believed | `trusted_proxies`, `proxy_hops` |
 | [Public origin](public-origin) | That of the connection | `public_origin` or `forwarded_origin` |
+| [Allowed hosts](allowed-hosts) | **A site whose name resolves to your server can read what needs no login** | `allowed_hosts` |
 | [Authentication](authentication.md) | **No login required** | `Application(auth=...)` |
 | [Allowed networks](route-networks) | **Every address can call the routes** | `Application(networks=...)`, `networks=...` on the route |
 | [Signed links](signed-routes) | No route needs one | `signed=links` on a route |
@@ -125,6 +126,10 @@ waits, and any client can cause that at will. Only your application knows whethe
 its handlers [shield what they must finish](client-disconnects). The limits of
 the profile (connections per client, body size, timeouts) bound abandoned
 requests either way.
+
+The profile doesn't set [`allowed_hosts`](allowed-hosts), not even if you set `public_origin`: a proxy may send
+another `Host` than the one in the address bar, and health checks often name an IP
+address. With a guessed list, all of these would get a 421.
 
 The profile doesn't refuse [requests from other sites](cross-site-requests). It can't know
 which other sites send forms to your server, or whether your
@@ -396,28 +401,29 @@ and the later ones don't run.
 | --- | --- | --- |
 | 1 | Connection limits | A closed connection |
 | 2 | Syntax and size of the request line and headers | 400, 414, 431 and other [native errors](native-errors) |
-| 3 | `strict_paths` | 404 |
-| 4 | [CORS preflights](cors.md) are answered | 403, 404, 405 |
-| 5 | The bans of [`login_protection`](ban-scope), unless its `ban_scope` is `BanScope.LOGIN` | 403 for a banned client |
-| 6 | The [`networks`](route-networks) of the route, or else the application, also if no route matches | 403 |
-| 7 | [Requests from other sites](cross-site-requests), with `cross_site`, also if no route matches | 403 |
-| 8 | Middlewares, in the order of the list: put a ban middleware of your own first | 403 for a banned client |
-| 9 | A route for the path and method | 404, 405 |
-| 10 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
-| 11 | Optional `identify`, then `verify` with login limits, each for the config and its [`fallbacks`](alternative-credentials), then `authorize`. On an [optional route](optional-login) the handler runs without a principal too. | 401, 429, 403 |
-| 12 | The handler checks the query and reads the body | 400, 413 |
-| 13 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
+| 3 | [`allowed_hosts`](allowed-hosts) | 421 |
+| 4 | `strict_paths` | 404 |
+| 5 | [CORS preflights](cors.md) are answered | 403, 404, 405 |
+| 6 | The bans of [`login_protection`](ban-scope), unless its `ban_scope` is `BanScope.LOGIN` | 403 for a banned client |
+| 7 | The [`networks`](route-networks) of the route, or else the application, also if no route matches | 403 |
+| 8 | [Requests from other sites](cross-site-requests), with `cross_site`, also if no route matches | 403 |
+| 9 | Middlewares, in the order of the list: put a ban middleware of your own first | 403 for a banned client |
+| 10 | A route for the path and method | 404, 405 |
+| 11 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
+| 12 | Optional `identify`, then `verify` with login limits, each for the config and its [`fallbacks`](alternative-credentials), then `authorize`. On an [optional route](optional-login) the handler runs without a principal too. | 401, 429, 403 |
+| 13 | The handler checks the query and reads the body | 400, 413 |
+| 14 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
 
-Every response from step 3 on then gets, in this order, the changes of your
+Every response from step 4 on then gets, in this order, the changes of your
 [`on_response_prepare` hooks](response-hooks), the security headers it doesn't have
 yet, and the CORS headers. So a script of an allowed origin can read the status of a
-401, 413 or 429, too. The errors of step 2 get the security headers and
+401, 413 or 429, too. The errors of steps 2 and 3 get the security headers and
 `error_headers`, but no CORS headers.
 
 - A ban doesn't stop preflights or refused paths: they are answered before the
   bans and the middlewares, and reach no code of yours but the hooks.
-- A login attempt in a handler is part of step 12. Like one in `verify`, it refuses a client whose ban
-  began after step 5.
+- A login attempt in a handler is part of step 13. Like one in `verify`, it refuses a client whose ban
+  began after step 6.
 - Choose the allowed networks based on your deployment. They belong to the application
   and its routes, not to the server configuration, and the profile sets none: a public
   server and one for a LAN need opposite answers. If the server is for some networks only, set
@@ -428,7 +434,7 @@ yet, and the CORS headers. So a script of an allowed origin can read the status 
   `identify` and `verify`, so the refusal does not count as a failed login. With networks for
   the application, it gets that also for a path that doesn't exist. CORS preflights are
   answered before this check.
-- Bodies up to `ServerLimits.inline_body_limit` (256 KiB) are received before step 3.
+- Bodies up to `ServerLimits.inline_body_limit` (256 KiB) are received before step 4.
   Larger ones are held back until the handler reads them, so a client without
   credentials can't make the server take in more than the buffers.
 - An allowed CORS origin is neither an allowed WebSocket origin nor one of the
@@ -475,6 +481,7 @@ from wirehawk.web import HardenedServerConfig, ListenConfig, TLSConfig
 config = HardenedServerConfig(
     listen=[ListenConfig(host="0.0.0.0", port=443, tls=TLSConfig(cert_file="server.pem", key_file="server.key"))],
     public_origin="https://api.example",
+    allowed_hosts=["api.example"],
 )
 ```
 

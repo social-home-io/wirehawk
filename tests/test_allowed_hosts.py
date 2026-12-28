@@ -1,0 +1,219 @@
+"""``ServerConfig.allowed_hosts``: which hosts a request may name, checked in the core for every HTTP version."""
+
+from __future__ import annotations
+
+import socket
+from typing import Any
+
+import pytest
+from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
+from wirehawk.web import (
+    Application,
+    AsyncRequest,
+    ExecutionMode,
+    HardenedServerConfig,
+    Request,
+    Response,
+    ServerConfig,
+    SyncRequest,
+    UnixListenConfig,
+)
+
+AUTO, THREADED = ExecutionMode.AUTO, ExecutionMode.THREADED
+forms = pytest.mark.parametrize(
+    ("mode", "is_async"),
+    [
+        pytest.param(AUTO, True, id="auto-async"),
+        pytest.param(AUTO, False, id="auto-sync"),
+        pytest.param(THREADED, False, id="threaded"),
+    ],
+)
+
+
+def make_app(is_async: bool, calls: list[str], **config: Any) -> Application:
+    app = Application(config=ServerConfig(**config))
+
+    def run(request: Request) -> Response:
+        calls.append(request.host)
+        return Response(text=request.host)
+
+    async def async_handler(request: AsyncRequest) -> Response:
+        return run(request)
+
+    def sync_handler(request: SyncRequest) -> Response:
+        return run(request)
+
+    app.add_route("*", "/", async_handler if is_async else sync_handler)
+    return app
+
+
+def exchange(sock: socket.socket, request: str) -> tuple[int, bytes]:
+    """Send ``request``; the status and all bytes until the server closes."""
+    sock.settimeout(5)
+    sock.sendall(request.encode("latin-1"))
+    out = b""
+    while chunk := sock.recv(65536):
+        out += chunk
+    return int(out.split(b" ", 2)[1]), out
+
+
+def ask(port: int, host: str | None, *, target: str = "/", version: str = "1.1") -> int:
+    line = "" if host is None else f"Host: {host}\r\n"
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+        return exchange(s, f"GET {target} HTTP/{version}\r\n{line}Connection: close\r\n\r\n")[0]
+
+
+@forms
+def test_only_listed_hosts_reach_the_application(serve, mode, is_async) -> None:
+    calls: list[str] = []
+    app = make_app(
+        is_async, calls, allowed_hosts=["App.example", "*.dev.example", "192.0.2.7", "::1", "bücher.example"]
+    )
+    allowed = [
+        "app.example",
+        "APP.EXAMPLE",
+        "app.example.",
+        "app.example:8080",
+        "a.dev.example",
+        "a.b.dev.example:1",
+        "192.0.2.7:80",
+        "[::1]",
+        "[::1]:8443",
+        "xn--bcher-kva.example",
+    ]
+    refused = [
+        "evil.example",
+        "app.example.evil.example",
+        "evilapp.example",
+        "x.app.example",
+        "dev.example",
+        ".dev.example",
+        "evildev.example",
+        "app.example..",
+        "app.example:80:80",
+        "app.example:x",
+        "app.example,evil.example",
+        "192.0.2.8",
+        "[::2]",
+        "[::1]evil",
+        "[::1",
+        "::1",
+        ".",
+        "*.dev.example",
+        "a." * 5000 + "dev.example",
+        "",
+    ]
+    with serve(app, mode=mode) as srv:
+        port = srv.server.addresses[0].port
+        assert [ask(port, host) for host in allowed] == [200] * len(allowed)
+        assert len(calls) == len(allowed)
+        assert {host: ask(port, host) for host in refused} == dict.fromkeys(refused, 421)
+        assert ask(port, None, version="1.0") == 421  # names no host
+        # The authority of an absolute-form target replaces Host (RFC 9112 3.2.2).
+        assert ask(port, "app.example", target="http://evil.example/") == 421
+        assert ask(port, "evil.example", target="http://app.example/") == 200
+        assert len(calls) == len(allowed) + 1
+
+
+def test_the_application_hears_nothing_of_a_refused_request(serve, caplog) -> None:
+    events: list[Any] = []
+    app = Application(config=ServerConfig(allowed_hosts=["app.example"]), on_security_event=events.append)
+    with caplog.at_level("INFO"), serve(app) as srv:
+        assert ask(srv.server.addresses[0].port, "app.example") == 404
+        logged = len(caplog.records)
+        assert ask(srv.server.addresses[0].port, "evil.example") == 421
+        assert logged and len(caplog.records) == logged and not events
+
+
+@pytest.mark.parametrize("version", [HTTPVersion.HTTP_1_1, HTTPVersion.HTTP_2, HTTPVersion.HTTP_3])
+def test_every_http_version_is_checked(serve, pki, version) -> None:
+    calls: list[str] = []
+    app = make_app(True, calls, allowed_hosts=["localhost"], error_headers={"X-Frame-Options": "DENY"})
+    h3 = version is HTTPVersion.HTTP_3
+    config = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=h3, http_version=version)
+    with serve(app, tls=pki.server_tls(), http3=h3) as srv, SyncClient(config=config) as c:
+        assert c.get(srv.url(host="localhost")).status_code == 200
+        r = c.post(srv.url(host="127.0.0.1"), content=b"x" * 1000)
+        assert (r.status_code, r.headers["x-frame-options"]) == (421, "DENY")
+        assert "127.0.0.1" not in r.text
+        assert c.get(srv.url(host="localhost")).status_code == 200
+    assert len(calls) == 2
+
+
+def test_a_websocket_handshake_is_checked(serve) -> None:
+    app = Application(config=ServerConfig(allowed_hosts=["app.example"]))
+
+    @app.websocket("/")
+    async def ws(request: AsyncRequest) -> None:
+        await request.websocket()
+
+    upgrade = (
+        "GET / HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    )
+    with serve(app) as srv:
+        for host, status in (("app.example", 101), ("evil.example", 421)):
+            with socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=5) as s:
+                assert exchange(s, upgrade.format(host))[0] == status
+
+
+def test_a_unix_listener_is_no_exception(serve, tmp_path) -> None:
+    app = make_app(True, [], allowed_hosts=["app.example"])
+    path = tmp_path / "s"
+    with serve(app) as srv:
+        srv.server.start_unix_listener(UnixListenConfig(path=path))
+        for host, status in (("app.example", 200), ("localhost", 421)):
+            with socket.socket(socket.AF_UNIX) as s:
+                s.connect(str(path))
+                assert exchange(s, f"GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")[0] == status
+
+
+@pytest.mark.parametrize("config", [ServerConfig(), HardenedServerConfig(public_origin="https://app.example")])
+def test_it_is_off_by_default(serve, config) -> None:
+    assert config.allowed_hosts is None
+    app = make_app(True, [])
+    app.config = config
+    with serve(app) as srv:
+        assert ask(srv.server.addresses[0].port, "evil.example") == 200
+
+
+def test_the_hosts_are_normalized() -> None:
+    hosts = ["App.Example.", "app.example", "*.Dev.example", "BÜCHER.example", "::1", "[0:0::1]", "192.0.2.7"]
+    config = ServerConfig(allowed_hosts=hosts)
+    hosts.clear()
+    assert config.allowed_hosts == ("app.example", "*.dev.example", "xn--bcher-kva.example", "[::1]", "192.0.2.7")
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "",
+        ".",
+        "*",
+        "*.",
+        "*example",
+        "a.*.example",
+        "*.*.example",
+        "*.192.0.2.7",
+        "*.[::1]",
+        "app.example:443",
+        "[::1]:443",
+        "https://app.example",
+        "app.example/path",
+        "ann@app.example",
+        "a b",
+        "10.0.0.0/8",
+    ],
+)
+def test_what_names_no_host_is_refused(host) -> None:
+    with pytest.raises(ValueError, match="allowed_hosts"):
+        ServerConfig(allowed_hosts=[host])
+
+
+def test_wrong_types_and_an_empty_list_are_refused() -> None:
+    with pytest.raises(TypeError, match="allowed_hosts must be a collection of strings"):
+        ServerConfig(allowed_hosts="app.example")
+    with pytest.raises(TypeError, match="allowed_hosts: expected a string"):
+        ServerConfig(allowed_hosts=[1])  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="allowed_hosts is empty"):
+        ServerConfig(allowed_hosts=())

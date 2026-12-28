@@ -768,7 +768,7 @@ void test_check_request_target() {
     h.target = std::move(target);
     h.authority = "h";
     h.protocol = std::move(protocol);
-    return check_request(h).status;
+    return check_request(h, {}).status;
   };
   CHECK_EQ(status("GET", "/"), 0);
   CHECK_EQ(status("GET", "/a?b"), 0);
@@ -785,6 +785,27 @@ void test_check_request_target() {
   CHECK_EQ(status("CONNECT", "/chat", "websocket"), 0);  // extended CONNECT (RFC 8441)
   CHECK_EQ(status("CONNECT", "*", "websocket"), 400);
   CHECK_EQ(status("GET", "/chat", "websocket"), 400);  // :protocol without CONNECT
+}
+
+// allowed_hosts: the name, whatever the port and the letter case (tests/test_allowed_hosts.py has more).
+void test_check_request_host() {
+  const HostList hosts({"app.example", "*.dev.example", "[::1]"});
+  auto status = [&](std::string authority, std::string target = "/") {
+    RequestHead h;
+    h.method = "GET";
+    h.target = std::move(target);
+    h.authority = std::move(authority);
+    return check_request(h, hosts).status;
+  };
+  for (const char* ok : {"app.example", "APP.example.:80", "a.b.dev.example", "[::1]", "[::1]:8443", "app.example:"})
+    CHECK_EQ(status(ok), 0);
+  for (const char* bad : {"", ".", ":", ":80", "[", "]", "[]", "[::1", "[::1]x", "[::1].", "dev.example",
+                          ".dev.example", "x.app.example", "app.example:8x", "app.example:80:80", "*.dev.example"})
+    CHECK_EQ(status(bad), 421);
+  CHECK_EQ(status(std::string(8000, '.') + "dev.example"), 421);
+  CHECK_EQ(status("evil example"), 400);  // no authority at all
+  CHECK_EQ(status("evil.example", "x"), 400);
+  CHECK(HostList().allows("anything"));
 }
 
 // Over HTTP/1: an http(s) absolute-form target is still served (rewritten to
@@ -906,6 +927,7 @@ int main() {
   test_huge_content_length();
   std::fprintf(stderr, "[request-target forms]\n");
   test_check_request_target();
+  test_check_request_host();
   test_h1_request_target_forms();
   std::fprintf(stderr, "[stop waits for the listener]\n");
   test_stop_waits_for_the_listener();

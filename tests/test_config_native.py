@@ -136,7 +136,12 @@ SPECS: list[ConfigSpec] = [
         ServerConfig,
         lambda c: c.to_native(),
         _core.ServerConfig,
-        {"server_header": "server_header", "date_header": "date_header", "error_headers": "error_headers"},
+        {
+            "server_header": "server_header",
+            "date_header": "date_header",
+            "error_headers": "error_headers",
+            "allowed_hosts": "allowed_hosts",
+        },
         python_only={
             "listen": "each ListenConfig becomes a native Server.listen() call",
             "limits": "nested: see ServerLimits",
@@ -162,8 +167,15 @@ SPECS: list[ConfigSpec] = [
             "debug": "error pages in the dispatcher",
             "security_headers": "added to error_headers and each response head (test_security_headers.py)",
         },
-        values={"server_header": "custom", "error_headers": {"X-Frame-Options": "DENY"}},
-        convert={"error_headers": lambda v: list(v.items()) if isinstance(v, dict) else list(v)},
+        values={
+            "server_header": "custom",
+            "error_headers": {"X-Frame-Options": "DENY"},
+            "allowed_hosts": ["app.example"],
+        },
+        convert={
+            "error_headers": lambda v: list(v.items()) if isinstance(v, dict) else list(v),
+            "allowed_hosts": lambda v: list(v or ()),
+        },
     ),
     ConfigSpec(
         ListenConfig,

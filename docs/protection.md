@@ -13,6 +13,8 @@ allow a route from some networks only, see its [`networks`](route-networks).
 To record refused requests, failed logins and bans, see
 [security events](security-events.md).
 
+To answer only for your own host names, see [Allowed hosts](allowed-hosts).
+
 To let pages of other sites read responses, see [CORS](cors.md). It is no
 protection against [forged requests](cors-and-csrf). To refuse those, see
 [requests from other sites](cross-site-requests).
@@ -285,6 +287,51 @@ request, as a 400.
 
 To try a setup, send the server a request like the proxy's from a trusted
 address, for example with `curl -H 'X-Forwarded-For: 203.0.113.7'`, and compare the reasons.
+
+(allowed-hosts)=
+## Allowed hosts
+
+By default, the server answers whatever host a request names. With `allowed_hosts` it
+answers only for yours, and every other request gets a 421 (Misdirected Request) before the
+application sees it:
+
+```python
+from wirehawk.web import Application, ServerConfig
+
+app = Application(config=ServerConfig(allowed_hosts=["app.example", "*.app.example", "192.168.1.20"]))
+```
+
+It works the same for `async def` and `def` handlers.
+
+Set it for a server that trusts its network or has pages without a login, for example on a
+home network or on `localhost`. Without it, a site can let its own host name resolve to your
+server's address (DNS rebinding). For the browser, your server is then a part of that site, so its
+scripts can send any request **and read the answers**. The `Host` still has the name of
+that site, which gives it away. It also keeps invented hosts out of links
+that you build from `request.url`.
+
+| Entry | Allows |
+| --- | --- |
+| `"app.example"` | This name only. International names may be written as they are. |
+| `"*.app.example"` | All names below it, at any depth, but not `app.example` itself |
+| `"192.168.1.20"`, `"::1"` | This address |
+
+- **Ports don't matter:** `app.example` includes `app.example:8443`. Entries with a scheme or port
+  are refused with a `ValueError`. Letter case and a final dot don't matter either.
+- **List every way in.** That includes `localhost` and the IP addresses that users type. An
+  address isn't allowed just because the server listens on it.
+- **Health checks and monitoring** often name an IP address. Give them a `Host` from the list. An
+  HTTP/1.0 request without `Host` is refused.
+- **All HTTP versions** are checked, by `:authority` in HTTP/2 and HTTP/3, and so are WebSocket handshakes. So are all listeners:
+  the [Unix](unix-listeners) and [adopted](adopted-listeners) ones, too. Many clients name `localhost`
+  on a Unix socket.
+- **Behind a proxy**, the `Host` that the proxy sends counts. If it sends the name of the
+  backend, list that one, and let the proxy refuse the hosts that aren't yours. `X-Forwarded-Host`
+  is not checked: with `forwarded_origin`, your proxy vouches for it. A
+  [`public_origin`](public-origin) can't be wrong that way.
+- **It is no login.** Clients other than browsers send any `Host` they like.
+- The answer is one of the server's [native errors](native-errors): no hook runs for it, and it is
+  neither in the access log nor a [security event](security-events.md).
 
 (rate-limits)=
 ## Limiting attempts

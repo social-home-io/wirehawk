@@ -703,7 +703,7 @@ void Impl::on_request_headers(SStream* s, bool end_stream) {
     s->in_eof = true;
     ex.body_end();
   }
-  s->reject = s->fields.finish(h, tls != nullptr);
+  s->reject = s->fields.finish(h, tls != nullptr, cfg.allowed_hosts);
   if (s->reject) {
     direct_response(s, s->reject.status, s->reject.reason);
     return;

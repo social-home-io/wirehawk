@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
@@ -29,6 +29,7 @@ from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 from wirehawk import _core
 from wirehawk._checks import check_duration, check_server_tls, check_type
 from wirehawk._files import DEFAULT_FILE_CHUNK_SIZE, validate_chunk_size
+from wirehawk._origin import canonical_origin, shown
 from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
@@ -141,6 +142,39 @@ def networks(name: str, values: Sequence[str | IPv4Network | IPv6Network]) -> tu
     if isinstance(values, str):
         raise TypeError(f"{name} must be a sequence of networks, not a string")
     return tuple(_network(name, value) for value in values)
+
+
+def _allowed_hosts(values: Collection[str]) -> tuple[str, ...]:
+    if isinstance(values, (str, bytes)) or not isinstance(values, Collection):
+        raise TypeError(f"allowed_hosts must be a collection of strings or None, not {type(values).__name__}")
+    if not values:
+        raise ValueError("allowed_hosts is empty, so the server would refuse every request: list a host, or pass None")
+    return tuple(dict.fromkeys(map(_allowed_host, values)))
+
+
+def _allowed_host(value: str) -> str:
+    """The host as the core compares it: lower case, IDNA, IPv6 in brackets, no final dot."""
+    if not isinstance(value, str):
+        raise TypeError(f"allowed_hosts: expected a string, got {type(value).__name__}")
+    host = value.removeprefix("*.")
+    below = host != value
+    try:
+        address = ip_address(host[1:-1] if host.startswith("[") and host.endswith("]") else host)
+    except ValueError:
+        if ":" in host:
+            raise ValueError(
+                f"allowed_hosts: {shown(value)} is no host: leave out scheme and port, every port is allowed"
+            ) from None
+        try:
+            host = canonical_origin(f"http://{host}").removeprefix("http://").removesuffix(".")
+        except ValueError as exc:
+            raise ValueError(
+                f"allowed_hosts: {shown(value)} is not a host such as 'app.example' or '*.app.example': {exc}"
+            ) from None
+        return f"*.{host}" if below else host
+    if below:
+        raise ValueError(f"allowed_hosts: {shown(value)}: an IP address has no names below it")
+    return f"[{address}]" if address.version == 6 else str(address)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -574,7 +608,7 @@ class ServerConfig:
     date_header: bool = True
     debug: bool = False  # include tracebacks in 500 responses
     #: Headers added to the error responses the server sends itself, before
-    #: the application sees the request (400, 408, 413, 414, 431, 501, 505;
+    #: the application sees the request (400, 408, 413, 414, 421, 431, 501, 505;
     #: see the server guide): ``Application.on_response_prepare`` does not run for
     #: them. Normalized to a tuple of ``(name, value)`` pairs.
     error_headers: Mapping[str, str] | Sequence[tuple[str, str]] = ()
@@ -619,6 +653,12 @@ class ServerConfig:
     #: ``.`` or ``..`` segment (encoded or not).
     strict_paths: bool = False
 
+    #: The hosts that requests may name in ``Host`` or ``:authority``: names, ``"*.app.example"`` for all
+    #: below one (but not itself) and IP addresses, without a port. The server answers others with 421
+    #: before the application sees them. That stops sites whose name resolves to this server's address
+    #: (DNS rebinding). Normalized (lower case, IDNA). ``None``: every host.
+    allowed_hosts: Collection[str] | None = None
+
     #: Default bytes per file response chunk, including static files.
     file_chunk_size: int = DEFAULT_FILE_CHUNK_SIZE
 
@@ -656,6 +696,8 @@ class ServerConfig:
         if not isinstance(self.strict_forwarded, bool):
             raise TypeError(f"strict_forwarded must be a bool, not {type(self.strict_forwarded).__name__}")
         self._check_origin()
+        if self.allowed_hosts is not None:
+            object.__setattr__(self, "allowed_hosts", _allowed_hosts(self.allowed_hosts))
         if not self.listen:
             raise ValueError("at least one ListenConfig is required")
         if not (self.http1.enabled or self.http2.enabled or self.uses_http3):
@@ -722,6 +764,7 @@ class ServerConfig:
         if self.security_headers is not None:
             errors += self.security_headers._missing(errors)
         n.error_headers = errors
+        n.allowed_hosts = list(self.allowed_hosts or ())
         return n
 
     def alpn(self) -> list[str]:
@@ -751,7 +794,7 @@ class HardenedServerConfig(ServerConfig):
     WebSockets stay checked: with ``websocket.allowed_origins=None`` no web
     page may open one, as without a ``websocket`` section. What depends on the
     deployment or the application stays yours: ``trusted_proxies``,
-    ``public_origin`` and the ``auth``, ``networks``, ``login_protection``,
+    ``public_origin``, ``allowed_hosts`` and the ``auth``, ``networks``, ``login_protection``,
     ``cors`` and ``middlewares`` of the :class:`Application`.
 
     >>> app = Application(config=HardenedServerConfig(trusted_proxies=["192.0.2.10"]))

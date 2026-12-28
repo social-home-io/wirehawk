@@ -97,6 +97,7 @@ answered with 400, unless the handshake has no `Origin` or a listed one.
 Also set `public_origin` for a server that clients reach directly but that trusts its network,
 such as one on `localhost`. Otherwise a site whose host name resolves to your server's address
 (DNS rebinding) names itself in both `Origin` and `Host`, and passes.
+[`allowed_hosts`](allowed-hosts) refuses all requests of such a site.
 
 ### Handshakes without an `Origin`
 
