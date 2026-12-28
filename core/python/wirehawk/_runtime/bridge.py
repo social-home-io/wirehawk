@@ -179,7 +179,7 @@ class LoopBridge:
                     cls._fallback[id(loop)] = bridge
                 return bridge
         finally:
-            # Closing drains (runs callbacks): never under the class lock.
+            # Closing destroys callbacks, which can run any code: never under the class lock.
             for old in stale:
                 old.close()
 
@@ -199,7 +199,11 @@ class LoopBridge:
         return closed
 
     def close(self) -> None:
-        """Stop delivering completions: remove the reader, drain, close the fd."""
+        """Stop delivering completions: remove the reader, close the fd.
+
+        What waits is delivered if the loop is still open. If it is closed, that is dropped: this may be
+        another thread, which must not run a server's handlers or whatever else the loop was to do.
+        """
         if self._closed:
             return
         self._closed = True
@@ -207,14 +211,21 @@ class LoopBridge:
             self._finalizer.detach()
             self._finalizer = None
         loop = self._loop_ref()
-        if self._reader and loop is not None and not loop.is_closed():
-            with contextlib.suppress(RuntimeError, ValueError):
-                loop.remove_reader(self.native.fd)
+        native = self.native
         try:
-            self.native.drain()
+            if loop is not None and not loop.is_closed():
+                if self._reader:
+                    with contextlib.suppress(RuntimeError, ValueError):
+                        loop.remove_reader(native.fd)
+                native.drain()
         finally:
             with contextlib.suppress(Exception):
-                self.native.close()
+                native.close()
+            # The result of an operation that still runs goes to the queue of `native`, and holds the
+            # loop, which may hold this bridge. So only such operations keep `native`: it ends with the last.
+            self._shared = None
+            self.native = _core.Bridge()
+            self.native.close()
             if isinstance(self._loop_ref, _StrongRef):
                 with self._lock:
                     key = id(loop)

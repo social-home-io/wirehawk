@@ -139,6 +139,7 @@ class FakeNative:
 
     def __init__(self) -> None:
         self.drained = 0
+        self.closed = False
         self.signal: Callable[[], None] | None = None
 
     def drain(self) -> None:
@@ -148,7 +149,7 @@ class FakeNative:
         self.signal = fn
 
     def close(self) -> None:
-        pass
+        self.closed = True
 
     def share(self) -> object:
         return object()
@@ -208,8 +209,21 @@ def test_fallback_signal_without_fd(fake_core: type[FakeNative]) -> None:
     # after the loop closed, a late completion signal is swallowed
     native.signal()
     assert native.drained == 1
-    b.close()  # no reader: nothing to remove; drains once more
-    assert native.drained == 2
+    b.close()  # no reader: nothing to remove
+    assert native.closed and native.drained == 1  # what the loop never took is not run elsewhere
+
+
+def test_closing_the_bridge_of_an_open_loop_drains(fake_core: type[FakeNative]) -> None:
+    loop = asyncio.new_event_loop()
+    try:
+        b = LoopBridge(loop)
+        native = b.native
+        b.close()
+        assert isinstance(native, FakeNative)
+        assert native.closed and native.drained == 1
+        assert b.native is not native  # an operation that still runs is all that holds it
+    finally:
+        loop.close()
 
 
 def test_fallback_signal_when_add_reader_unsupported(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -453,14 +467,15 @@ def test_late_signal_after_loop_collection(fake_core: type[FakeNative]) -> None:
     assert native.drained == drained
 
 
-def test_fallback_registry_drains_closed_loops(fake_core: type[FakeNative]) -> None:
+def test_fallback_registry_drops_closed_loops(fake_core: type[FakeNative]) -> None:
     old, new = Unweakrefable(), Unweakrefable()
-    stale = LoopBridge.for_loop(old)  # type: ignore[arg-type]
+    native = LoopBridge.for_loop(old).native  # type: ignore[arg-type]
     old._closed = True
     fresh = LoopBridge.for_loop(new)  # type: ignore[arg-type]
     try:
         assert id(old) not in LoopBridge._fallback
-        assert stale.native.drained == 1
+        assert isinstance(native, FakeNative)
+        assert native.closed and native.drained == 0
         assert not fresh.closed
     finally:
         fresh.close()

@@ -203,7 +203,8 @@ void test_close(WakeFd kind) {
   CHECK(readable(fd));
   q->close();
   CHECK_EQ(q->fd(), -1);
-  q->close();  // twice is fine
+  CHECK_EQ(alive.use_count(), 1L);  // what nobody took is destroyed, not run
+  q->close();                       // twice is fine
 
   // The numbers may belong to other descriptors by now: a closed queue
   // neither writes nor reads them. Pushed callbacks are kept until taken.
@@ -212,9 +213,18 @@ void test_close(WakeFd kind) {
   long writes = g_writes.load(), reads = g_reads.load();
   q->push([alive] {});
   q->take(out);
-  CHECK_EQ(out.size(), size_t{2});
+  CHECK_EQ(out.size(), size_t{1});
   out.clear();
   q->push([alive] {});
+  q->close();  // drops these as well
+  CHECK_EQ(alive.use_count(), 1L);
+  // Destroyed without the lock: that may push again.
+  auto pushes = std::shared_ptr<int>(new int(0), [&q](int* p) {
+    delete p;
+    q->push([] {});
+  });
+  q->push([pushes = std::move(pushes)] {});
+  q->close();
   q->take(out);
   CHECK_EQ(out.size(), size_t{1});
   CHECK_CALLS(g_writes, writes);
@@ -349,7 +359,13 @@ void test_race_close(WakeFd kind) {
   for (int round = 0; round < 200; ++round) {
     auto q = std::make_shared<CompletionQueue>(kind);
     watch(*q, kind);
-    std::atomic<long> ran{0}, pushed{0};
+    std::atomic<long> ran{0}, pushed{0}, dropped{0};
+    struct Item {  // counts itself when it is destroyed without having run
+      Item(std::atomic<long>& r, std::atomic<long>& d) : ran(r), dropped(d) {}
+      ~Item() { (done ? ran : dropped).fetch_add(1, std::memory_order_relaxed); }
+      std::atomic<long>&ran, &dropped;
+      bool done = false;
+    };
     std::atomic<bool> closed{false}, stop{false};
     std::atomic<long> late_reads{0}, late_writes{0};
     std::vector<std::thread> threads;
@@ -358,7 +374,7 @@ void test_race_close(WakeFd kind) {
         while (!stop.load(std::memory_order_relaxed)) {
           bool after = closed.load();
           long w = g_writes.load();
-          q->push([&ran] { ran.fetch_add(1, std::memory_order_relaxed); });
+          q->push([item = std::make_shared<Item>(ran, dropped)] { item->done = true; });
           pushed.fetch_add(1, std::memory_order_relaxed);
           if (after && g_writes.load() != w) late_writes.fetch_add(1);
         }
@@ -384,7 +400,8 @@ void test_race_close(WakeFd kind) {
     std::vector<CompletionQueue::Fn> out;
     q->take(out);
     for (auto& fn : out) fn();
-    CHECK_EQ(ran.load(), pushed.load());
+    out.clear();
+    CHECK_EQ(ran.load() + dropped.load(), pushed.load());
     // close() had returned before `closed` was set, so every wakeup written
     // or read by then is in the counts a late push or take started from.
     CHECK_EQ(late_reads.load(), 0L);

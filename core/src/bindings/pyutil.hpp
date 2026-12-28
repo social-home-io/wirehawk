@@ -141,7 +141,9 @@ class Bridge : public std::enable_shared_from_this<Bridge> {
   // completion handler that feeds a connection served on this thread):
   // `batch` is the caller's, and not in use.
   void drain_into(std::vector<wh::CompletionQueue::Fn>& batch);
+  // Completions that drain() has not run are dropped: with the GIL held.
   void close() { q_->close(); }
+  bool closed() const noexcept { return q_->closed(); }
 
  private:
   const std::shared_ptr<wh::CompletionQueue> q_ = std::make_shared<wh::CompletionQueue>();

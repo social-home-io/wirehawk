@@ -14,14 +14,18 @@ from __future__ import annotations
 import asyncio
 import gc
 import os
+import select
+import socket
 import subprocess
 import sys
 import textwrap
 import time
+import weakref
 
+import pytest
 from wirehawk._runtime.bridge import LoopBridge
 from wirehawk.client import AsyncClient, ClientConfig
-from wirehawk.web import Application, AsyncRequest, AsyncServer, ListenConfig, Response, ServerConfig
+from wirehawk.web import Application, AsyncRequest, AsyncServer, ListenConfig, Response, ServerConfig, SyncRequest
 from wirehawk.web._channel import AsyncChannel
 from wirehawk.websocket import AsyncWebSocket, WebSocketConfig
 
@@ -276,3 +280,75 @@ def test_loop_collected_while_an_io_thread_holds_the_bridge() -> None:
     assert result.returncode == 0, result.stderr
     assert "done" in result.stdout, result.stdout + result.stderr
     assert "Fatal" not in result.stderr, result.stderr
+
+
+def readable(fd: int) -> bool:
+    return bool(select.select([fd], [], [], 5)[0])
+
+
+@pytest.mark.parametrize("form", ["async def", "def"])
+def test_requests_of_a_closed_loop_are_not_served_by_the_next(form: str) -> None:
+    """A server whose loop is closed without ``stop()``: its handlers don't run on whichever thread makes the next."""
+    ran: list[str] = []
+    app = Application()
+
+    async def handles_async(request: AsyncRequest) -> Response:
+        ran.append(request.path)
+        return Response(text="ok")
+
+    def handles(request: SyncRequest) -> Response:
+        ran.append(request.path)
+        return Response(text="ok")
+
+    app.get("/{path}")(handles if form == "def" else handles_async)
+    loop = asyncio.new_event_loop()
+    loop.set_exception_handler(lambda *_: None)
+    server = AsyncServer(app, ServerConfig(listen=[ListenConfig(host="127.0.0.1", port=0)]))
+    loop.run_until_complete(server.start())
+    address = ("127.0.0.1", server.addresses[0].port)
+    wakeup = os.dup(LoopBridge.for_loop(loop).native.fd)  # this one stays open
+    try:
+        with socket.create_connection(address, 5) as before, socket.create_connection(address, 5) as after:
+            before.sendall(b"GET /before HTTP/1.1\r\nHost: a\r\n\r\n")
+            assert readable(wakeup)
+            loop.close()
+            with asyncio.Runner() as runner:
+                runner.run(uses_a_bridge())
+            assert before.recv(100) == b""  # nobody will answer
+            after.sendall(b"GET /after HTTP/1.1\r\nHost: a\r\n\r\n")
+            assert after.recv(100) == b""
+        assert ran == []
+    finally:
+        os.close(wakeup)
+
+
+def test_a_result_for_a_closed_loop_does_not_keep_it() -> None:
+    """The operation ends after the next loop let go of what the closed one had not taken."""
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(5)
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}/"
+        loop = asyncio.new_event_loop()
+        loop.set_exception_handler(lambda *_: None)  # a task that was left alone
+        client = AsyncClient(config=CFG)
+
+        async def begins(client: AsyncClient) -> socket.socket:
+            asyncio.ensure_future(client.get(url))  # noqa: RUF006
+            return (await asyncio.to_thread(listener.accept))[0]
+
+        with loop.run_until_complete(begins(client)) as peer:
+            peer.settimeout(5)
+            assert peer.recv(4096)
+            loop.close()
+            asyncio.run(uses_a_bridge())
+            gone = weakref.ref(loop)
+            del loop, client  # (they hold each other, and the client the bridge)
+            peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            deadline = time.monotonic() + 5
+            while gone() is not None and time.monotonic() < deadline:
+                gc.collect()
+                time.sleep(0.01)
+            assert gone() is None
+
+
+async def uses_a_bridge() -> None:
+    LoopBridge.current()
