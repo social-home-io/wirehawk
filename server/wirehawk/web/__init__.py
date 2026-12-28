@@ -74,7 +74,7 @@ from .server import AsyncServer, BoundAddress, Server, SyncServer, run_app
 from .signed_links import SignedLinks
 from .static import StaticFiles
 from .streams import AsyncBodyReader, BodyReader, SyncBodyReader
-from .throttle import AsyncBanMiddleware, BanList, BanMiddleware, RateLimiter, SyncBanMiddleware, WhenFull
+from .throttle import AsyncBanMiddleware, BanList, BanMiddleware, RateLimiter, SyncBanMiddleware, WhenFull, WiderBan
 from .view import AsyncView, SyncView, View
 
 __all__ = [
@@ -182,6 +182,7 @@ __all__ = [
     "WebSocket",
     "WebSocketConfig",
     "WhenFull",
+    "WiderBan",
     "WorkersConfig",
     "current_request",
     "format_access_log",

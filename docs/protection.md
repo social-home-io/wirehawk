@@ -518,6 +518,7 @@ def wrong_password(request: SyncRequest) -> None:
 | `ban(client, duration)`, `unban(client)` | For a client or a network such as `"198.51.100.0/24"`. `math.inf` bans until `unban()`, which also forgets the strikes. |
 | `is_banned(client)` | Also true for a part of a banned network |
 | `active()` | The bans with the seconds left of each |
+| `widen` | Off by default. [Bans larger networks](wider-bans) when many clients inside are banned. |
 | `on_change` | A function to call after each change, to [store the bans](storing-bans) |
 
 A ban hits everyone behind the address, such as a household or a company. A rate limit
@@ -545,6 +546,52 @@ address, and a few wrong passwords from one of them ban everybody.
 
 A ban refuses new requests; WebSockets and responses under way continue. Errors
 the server answers itself never reach the middleware.
+
+(wider-bans)=
+### Banning larger networks
+
+Many providers give a customer an IPv6 `/56` or `/48`: 256 or 65,536 networks of the size that is
+one client here. Whoever gets one of them banned goes on from the next. With `widen=True`, the list bans
+the larger network whole once enough networks inside it are banned:
+
+```python
+bans = BanList(strikes=30, window=3600, duration=6 * 3600, widen=True)
+```
+
+| Banned at the same time | Bans |
+| --- | --- |
+| 4 networks (`/64`) in an IPv6 `/56` | the `/56` |
+| 16 networks in an IPv6 `/48`, in one or many `/56` | the `/48` |
+| 8 addresses in an IPv4 `/24` | the `/24` |
+
+It is off by default, and nothing larger is ever banned by itself. For other steps, pass a list instead, such as this
+one that leaves IPv4 alone:
+
+```python
+from wirehawk.web import WiderBan
+
+bans = BanList(
+    widen=[WiderBan(version=6, prefix=56, bans=8), WiderBan(version=6, prefix=48, bans=32)],
+)
+```
+
+:::{warning}
+A wider ban can hit people who did nothing. An IPv4 `/24` often belongs to many customers of a
+provider, and some mobile carriers, campuses and hosting companies give each customer one `/64` of a shared `/56` or `/48`.
+Leave out IPv4, or raise the numbers, if locking them out is worse for you than more guesses.
+:::
+
+- **Only bans by strikes count**, those by login protection included. Bans by `ban()` don't, nor do
+  those you restored after a restart. Strikes that didn't get their network banned don't count either, so limit
+  the guesses per account as well.
+- **Never banned this way:** a network with an address in `exempt`, and local ones: private, link-local and shared
+  addresses such as `192.168.0.0/16`, `100.64.0.0/10` and `fd00::/8`. Everyone at home or in the office may be in there,
+  the administrator too. The clients in them are banned one by one as before.
+- **The wider ban** takes `duration` from its start. It is in `active()`, calls `on_change` once together with
+  the ban that led to it, and the `wirehawk.web` logger warns about it. Failed logins also report it as a
+  [security event](security-events.md) (`BAN`, `IMPOSED`, `MANY_BANS`).
+- **To lift it**, call `unban()` with the larger network, such as `bans.unban("2001:db8:0:100::/56")`.
+  That also ends the bans inside it, except for those by `ban()`. Lifting the ban of one client inside doesn't help it.
 
 (login-protection)=
 ## Protecting a login

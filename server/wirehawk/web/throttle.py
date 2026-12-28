@@ -11,10 +11,12 @@ import threading
 import time
 from array import array
 from collections import OrderedDict
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Hashable, Iterator, Sequence
+from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import blake2b
-from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_network
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any, Self, TypeAlias, cast
 
 from .config import networks
@@ -26,7 +28,15 @@ from .security import SecurityEventKind, SecurityEventOutcome, SecurityEventReas
 if TYPE_CHECKING:
     from .request import AsyncRequest, Request, SyncRequest
 
-__all__ = ["AsyncBanMiddleware", "BanList", "BanMiddleware", "RateLimiter", "SyncBanMiddleware", "WhenFull"]
+__all__ = [
+    "AsyncBanMiddleware",
+    "BanList",
+    "BanMiddleware",
+    "RateLimiter",
+    "SyncBanMiddleware",
+    "WhenFull",
+    "WiderBan",
+]
 
 log = logging.getLogger("wirehawk.web")
 
@@ -314,6 +324,83 @@ class RateLimiter:
             (self._free or self._used_up).popitem(last=False)
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class WiderBan:
+    """One step of ``BanList(widen=...)``: when to ban a larger network whole."""
+
+    #: The IP version, 4 or 6.
+    version: int
+    #: The size of the larger network: below 32 for IPv4 and below 64 for IPv6.
+    prefix: int
+    #: This many networks inside it, banned by strikes at the same time, get it banned.
+    bans: int
+
+    def __post_init__(self) -> None:
+        if self.version not in (4, 6):
+            raise ValueError(f"version must be 4 or 6, got {self.version!r}")
+        _count("prefix", self.prefix)
+        if self.prefix >= _CLIENT_PREFIX[self.version]:
+            raise ValueError(
+                f"prefix must be below {_CLIENT_PREFIX[self.version]} for IPv{self.version}, got {self.prefix!r}"
+            )
+        _count("bans", self.bans)
+        if self.bans < 2:
+            raise ValueError(f"bans must be >= 2, got {self.bans!r}")
+
+
+#: By IP version: the network that is one client at most.
+_CLIENT_PREFIX = {4: 32, 6: 64}
+
+#: ``BanList(widen=True)``.
+_WIDEN = (
+    WiderBan(version=6, prefix=56, bans=4),
+    WiderBan(version=6, prefix=48, bans=16),
+    WiderBan(version=4, prefix=24, bans=8),
+)
+
+#: Private, shared (RFC 6598) and link-local networks. Their clients don't change networks at will, and the
+#: administrator may be one of them.
+_LOCAL: tuple[_Network, ...] = tuple(
+    map(
+        ip_network,
+        (
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "fc00::/7",
+            "fe80::/10",
+        ),
+    )
+)
+
+
+def _steps(widen: bool | Sequence[WiderBan]) -> tuple[WiderBan, ...]:
+    """The steps from the smaller to the larger networks."""
+    if isinstance(widen, bool):
+        return _WIDEN if widen else ()
+    if isinstance(widen, (str, bytes)) or not isinstance(widen, Sequence):
+        raise TypeError(f"widen must be a bool or a sequence of WiderBan, not {type(widen).__name__}")
+    if not widen:
+        raise ValueError("widen is empty: list a WiderBan, or pass False")
+    for step in widen:
+        if not isinstance(step, WiderBan):
+            raise TypeError(f"widen: expected a WiderBan, got {type(step).__name__}")
+    steps = sorted(widen, key=lambda step: (step.version, -step.prefix))
+    for smaller, larger in pairwise(steps):
+        if smaller.version != larger.version:
+            continue
+        if smaller.prefix == larger.prefix:
+            raise ValueError(f"widen has two steps for IPv{larger.version} /{larger.prefix}")
+        if smaller.bans >= larger.bans:
+            raise ValueError(
+                f"widen: a /{larger.prefix} has to take more bans than the /{smaller.prefix} inside it, "
+                f"got {larger.bans} and {smaller.bans}"
+            )
+    return tuple(steps)
+
+
 class BanList:
     """Clients that are refused for a while; :class:`AsyncBanMiddleware` and :class:`SyncBanMiddleware` enforce it.
 
@@ -329,6 +416,12 @@ class BanList:
     stands for everybody. An exempt address keeps the whole network around it
     from being banned by strikes.
 
+    ``widen=True`` bans a larger network whole while strikes have many networks
+    inside it banned: an IPv6 ``/56`` for 4 of them and a ``/48`` for 16, an
+    IPv4 ``/24`` for 8 addresses. Pass :class:`WiderBan` objects for other
+    steps. Networks with an ``exempt`` address and local ones are never banned
+    that way.
+
     At most ``max_bans`` are kept, in the memory of this process: beyond that
     the ban that ends first goes. The methods never block, and any thread may
     call them.
@@ -341,14 +434,18 @@ class BanList:
         "_bans",
         "_clock",
         "_expiry",
+        "_inside",
         "_lock",
         "_on_change",
         "_order",
         "_sizes",
         "_strikes",
+        "_struck",
+        "_widened",
         "duration",
         "exempt",
         "max_bans",
+        "widen",
     )
 
     def __init__(
@@ -359,6 +456,7 @@ class BanList:
         duration: float = 3600.0,
         exempt: Sequence[str | IPv4Network | IPv6Network] = ("127.0.0.0/8", "::1"),
         max_bans: int = 50_000,
+        widen: bool | Sequence[WiderBan] = False,
         clock: Callable[[], float] = time.monotonic,
         on_change: Callable[[], object] | None = None,
     ) -> None:
@@ -369,6 +467,14 @@ class BanList:
         self.duration = duration
         self.exempt = networks("exempt", exempt)
         self.max_bans = max_bans
+        #: The steps in use, from the smaller to the larger networks; empty: off.
+        self.widen = _steps(widen)
+        #: The bans that count for ``widen``: by strikes, of a whole client.
+        self._struck: set[_Network] = set()
+        #: How many of them are inside a larger network, of the sizes in ``widen``.
+        self._inside: dict[_Network, int] = {}
+        #: The bans that ``widen`` made.
+        self._widened: set[_Network] = set()
         self._clock = clock
         self._lock = threading.Lock()
         self._bans: dict[_Network, float] = {}  # -> when it ends
@@ -406,20 +512,49 @@ class BanList:
 
     def strike(self, client: str | _Address | _Network) -> bool:
         """Record a failure. True if it got the client banned: the moment to log, notify or save it."""
+        return bool(self._strike(client))
+
+    def _strike(self, client: str | _Address | _Network) -> tuple[_Network, ...]:
+        """The networks that this failure got banned: none, the client, or it and a larger one around it."""
         network = _client(client)
         if self._exempts(network):
-            return False
+            return ()
         with self._lock:
             now = self._clock()
             if self._end(network, now) is not None:
-                return False  # a request that was under way when the ban began
+                return ()  # a request that was under way when the ban began
             self._strikes.hit(network)
             if not self._strikes.retry_after(network):
-                return False
+                return ()
             self._strikes.reset(network)
             self._add(network, now + self.duration, now)
+            wider, count = self._count_struck(network) if self.widen else (None, 0)
+            if wider is not None:
+                self._add(wider, now + self.duration, now)
+                self._widened.add(wider)
         self._changed()
-        return True
+        if wider is None:
+            return (network,)
+        log.warning("Banned %s: %d networks inside it are banned", wider, count)
+        return network, wider
+
+    def _count_struck(self, network: _Network) -> tuple[_Network | None, int]:
+        """Count a new ban; returns the largest network that has enough of them now, and how many."""
+        if network.prefixlen > _CLIENT_PREFIX[network.version]:
+            return None, 0  # one client has many of these
+        self._struck.add(network)
+        reached: tuple[_Network | None, int] = None, 0
+        for step, wider in self._wider(network):
+            count = self._inside[wider] = self._inside.get(wider, 0) + 1
+            if count >= step.bans and not self._exempts(wider) and not _is_local(wider):
+                reached = wider, count
+        return reached
+
+    def _wider(self, network: _Network) -> Iterator[tuple[WiderBan, _Network]]:
+        """The larger networks around ``network`` that ``widen`` has a step for."""
+        for step in self.widen:
+            if step.version == network.version and step.prefix < network.prefixlen:
+                yield step, network.supernet(new_prefix=step.prefix)
 
     def ban(self, client: str | _Address | _Network, duration: float | None = None) -> None:
         """Ban a client or a network now, for ``duration`` seconds (``math.inf``: until :meth:`unban`).
@@ -436,11 +571,17 @@ class BanList:
         self._changed()
 
     def unban(self, client: str | _Address | _Network) -> bool:
-        """End a ban and forget the strikes. False if exactly this client or network was not banned."""
+        """End a ban and forget the strikes. False if exactly this client or network was not banned.
+
+        For a network that ``widen`` banned, it also ends the bans inside it, except for those by :meth:`ban`.
+        """
         network = _client(client)
         self._strikes.reset(network)
         with self._lock:
             self._purge(self._clock())
+            if network in self._widened:
+                for ban in [n for n in (*self._struck, *self._widened) if n != network and _within(n, network)]:
+                    self._remove(ban)
             lifted = self._remove(network)
         if lifted:
             self._changed()
@@ -512,6 +653,14 @@ class BanList:
         self._sizes[size] -= 1
         if not self._sizes[size]:
             del self._sizes[size]
+        if self.widen:
+            self._widened.discard(network)
+            if network in self._struck:
+                self._struck.remove(network)
+                for _, wider in self._wider(network):
+                    self._inside[wider] -= 1
+                    if not self._inside[wider]:
+                        del self._inside[wider]
         return True
 
     def _purge(self, now: float) -> None:
@@ -519,6 +668,14 @@ class BanList:
             end, _, network = heapq.heappop(self._expiry)
             if self._bans.get(network) == end:
                 self._remove(network)
+
+
+def _within(network: _Network, other: _Network) -> bool:
+    return network.version == other.version and network.subnet_of(other)  # type: ignore[arg-type]
+
+
+def _is_local(network: _Network) -> bool:
+    return any(network.version == local.version and network.overlaps(local) for local in _LOCAL)
 
 
 def _client(value: str | _Address | _Network) -> _Network:

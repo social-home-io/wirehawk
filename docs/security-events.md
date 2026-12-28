@@ -90,7 +90,7 @@ same for `async def` and `def` handlers.
 | `reason` | A `SecurityEventReason`, see below |
 | `method` | The request method. `"_OTHER"` stands for one that is neither a standard method nor the one the route is registered for. |
 | `route` | The pattern of the route as you registered it, such as `"/join/{token}"`, or `"/files/{tail}"` for a static directory. `None` if no route matched. |
-| `client` | [`request.client_network`](behind-a-reverse-proxy): an `IPv4Network` or `IPv6Network` |
+| `client` | [`request.client_network`](behind-a-reverse-proxy): an `IPv4Network` or `IPv6Network`. For `MANY_BANS`, the larger network |
 
 `kind`, `outcome` and `reason` are members of string enums (`enum.StrEnum`), which
 `wirehawk.web` exports. Compare them with `is`, or use `match`, so that a type checker
@@ -131,6 +131,7 @@ the moment of the decision.
 | | `DENIED` | `REQUEST_LIMIT` | The client has as many running requests as [`max_requests_per_client`](requests-per-client) allows |
 | `BAN` | `DENIED` | `BANNED` | The application's [ban policy](ban-scope), a ban middleware or a login attempt refused the client |
 | | `IMPOSED` | `TOO_MANY_FAILURES` | `attempt.failed()` got the client banned. Follows its `LOGIN_FAILED`. |
+| | `IMPOSED` | `MANY_BANS` | That ban was one of many in a larger network, which is now [banned whole](wider-bans). Follows its `TOO_MANY_FAILURES`; `client` is the larger network. |
 | `NETWORK` | `DENIED` | `OUTSIDE_NETWORKS` | The client is in none of the [`networks`](route-networks) of the route or the application |
 | `SIGNED_LINK` | `DENIED` | `INVALID_LINK` | A route with [`signed=links`](signed-routes) or a call of `links.check(request)` refused the request: it has no link, or one that is changed or expired |
 | `CROSS_SITE` | `DENIED` | `FOREIGN_ORIGIN` | The application's [`cross_site`](cross-site-requests) config refused a request that comes from another site |

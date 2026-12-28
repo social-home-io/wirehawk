@@ -76,6 +76,7 @@ from wirehawk.web import (
     WebSocket,
     WebSocketConfig,
     WhenFull,
+    WiderBan,
 )
 from wirehawk.web.middleware import AsyncHandler, SyncHandler
 
@@ -174,6 +175,8 @@ def throttled(
     bans.on_change = lambda: loop.call_soon_threadsafe(print)  # the result is ignored
     bans.on_change = None
     assert_type(BanList(on_change=lambda: None).on_change, Callable[[], object] | None)
+    assert_type(BanList(widen=[WiderBan(version=6, prefix=56, bans=8)]).widen, tuple[WiderBan, ...])
+    BanList(widen=True)
     assert_type(mw.bans, BanList)
 
 
