@@ -479,17 +479,9 @@ class AsyncDispatcher(_DispatchBase):
             ctx = contextvars.copy_context()
         if self.request_context:
             function = functools.partial(call_with_request, function)
-        over = True
         try:
             return await self.loop.run_in_executor(self.executor, ctx.run, function, sreq)
-        except asyncio.CancelledError:
-            over = False  # the code may still run in its thread, and read
-            raise
         finally:
-            if over and sreq._content is not None:
-                request.content._continue(sreq._content)
-            if request._body is None:
-                request._body = sreq._body  # a ProxyResponse, or the handler after a guard, uses it
             if sreq._websocket is not None:
                 request._websocket = sreq._websocket
 
@@ -872,13 +864,9 @@ def _raise_unmatched(request: Request) -> NoReturn:
 
 
 def _sync_view(request: AsyncRequest) -> SyncRequest:
-    """A blocking view of an async request (shares state and match info)."""
-    sreq = SyncRequest(SyncChannel(request._channel.exchange, request._channel), request.app, request.match_info)
-    sreq._state = request.state  # created here so both views share one dict
-    sreq._body = request._body  # read already, by a middleware or a guard
-    if request._content is not None:  # read in part
-        sreq.content._continue(request._content)
-    return sreq
+    """A blocking view of an async request (shares state, match info and the body)."""
+    channel = SyncChannel(request._channel.exchange, request._channel)
+    return SyncRequest(channel, request.app, request.match_info, request)
 
 
 def _abort(request: Request) -> None:

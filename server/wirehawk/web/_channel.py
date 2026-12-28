@@ -236,6 +236,11 @@ class AsyncChannel:
         """Send a complete response (fire-and-forget; errors surface as aborted connections)."""
         _respond(self, status, headers, body, write_timeout)
 
+    @property
+    def waits_for_body(self) -> bool:
+        """A caller gave up waiting for the body: what the native side delivers is for the next :meth:`read`."""
+        return self._pending_read is not None or self._collecting is not None
+
     async def read(self) -> bytes:
         if self._collecting is not None:  # its caller was cancelled
             await self.collect()
@@ -567,6 +572,9 @@ class SyncChannel:
         _respond(self, status, headers, body, write_timeout)
 
     def read(self) -> bytes:
+        parent = self._parent
+        if parent is not None and parent.waits_for_body:
+            return asyncio.run_coroutine_threadsafe(parent.read(), parent._loop).result()
         try:
             return self._ex.read_sync()
         except (ConnectionClosedError, ReadTimeout) as exc:

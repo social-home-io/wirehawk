@@ -757,15 +757,26 @@ class AsyncRequest(Request):
 class SyncRequest(Request):
     """The request passed to plain ``def`` handlers; all I/O blocks the calling thread."""
 
-    __slots__ = ()
+    __slots__ = ("_origin",)
     _channel: SyncChannel
     _content: SyncBodyReader | None
+
+    def __init__(
+        self, channel: SyncChannel, app: Application, match_info: MatchInfo, origin: AsyncRequest | None = None
+    ) -> None:
+        super().__init__(channel, app, match_info)
+        #: The async request that this is the blocking view of. They share the body.
+        self._origin = origin
+        if origin is not None:
+            self._state = origin.state  # created here so both share one dict
+            self._body = origin._body
 
     @property
     def content(self) -> SyncBodyReader:
         """The body as a blocking stream (see :attr:`AsyncRequest.content`)."""
         if self._content is None:
-            self._content = SyncBodyReader(self._channel)
+            origin = self._origin
+            self._content = SyncBodyReader(self._channel, None if origin is None else origin.content._at)
         return self._content
 
     def _reader(self) -> BodyReader:
@@ -774,6 +785,8 @@ class SyncRequest(Request):
     def read(self) -> bytes:
         if self._body is None:
             self._body = self.content.read()
+            if self._origin is not None:  # a ProxyResponse, or the handler after a guard, uses it
+                self._origin._body = self._body
         return self._body
 
     def text(self) -> str:
