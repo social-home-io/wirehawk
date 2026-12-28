@@ -177,8 +177,14 @@ def test_a_refusal_is_logged_for_debugging(make, caplog) -> None:
     with caplog.at_level("DEBUG", "wirehawk.web"):
         assert passes(make, app, {"Origin": OWN})
         assert not passes(make, app, {"Origin": "http://app.example"})
-    (record,) = caplog.records
-    assert "'http://app.example'" in record.getMessage() and "public_origin" in record.getMessage()
+        assert not passes(make, app, [("Origin", OWN), ("Origin", OWN)])
+        assert not passes(make, app, {"Sec-Fetch-Site": "cross-site"})
+    # What was sent, and no claim about it: a repeated Origin can be the public one.
+    assert [record.getMessage() for record in caplog.records] == [
+        "Refused cross-site 'POST': Sec-Fetch-Site [], Origin ['http://app.example']",
+        f"Refused cross-site 'POST': Sec-Fetch-Site [], Origin ['{OWN}', '{OWN}']",
+        "Refused cross-site 'POST': Sec-Fetch-Site ['cross-site'], Origin []",
+    ]
 
 
 @makers
