@@ -246,6 +246,12 @@ class ServerLimits:
     #: one IPv6 network of ``client_ipv6_prefix`` bits. More are refused
     #: before the TLS handshake. 0 = off.
     max_connections_per_client: int = 0
+    #: Running requests per client, over all its connections and HTTP/2 and
+    #: HTTP/3 streams. Behind ``ServerConfig.trusted_proxies`` the client is
+    #: ``request.client_ip``. More get a 429 with ``Retry-After``. A request
+    #: runs until its response is sent, a WebSocket until its handler ends.
+    #: 0 = off.
+    max_requests_per_client: int = 0
     client_ipv6_prefix: int = 64
     #: Networks and addresses without a per-client limit. The
     #: ``ServerConfig.trusted_proxies`` have none either.
@@ -254,7 +260,13 @@ class ServerLimits:
     def __post_init__(self) -> None:
         for name in ("max_request_line", "max_header_size", "max_headers", "body_high_water"):
             _positive(name, getattr(self, name))
-        for name in ("max_body_size", "inline_body_limit", "max_connections", "max_connections_per_client"):
+        for name in (
+            "max_body_size",
+            "inline_body_limit",
+            "max_connections",
+            "max_connections_per_client",
+            "max_requests_per_client",
+        ):
             _positive(name, getattr(self, name), allow_zero=True)
         if not 1 <= self.client_ipv6_prefix <= 128:
             raise ValueError(f"client_ipv6_prefix must be in [1, 128], got {self.client_ipv6_prefix!r}")

@@ -56,6 +56,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Allowed networks](route-networks) | **Every address can call the routes** | `Application(networks=...)`, `networks=...` on the route |
 | [Signed links](signed-routes) | No route needs one | `signed=links` on a route |
 | [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |
+| [Running requests per client](requests-per-client) | **One client can keep all handler threads busy** | `limits.max_requests_per_client` |
 | [Requests from other sites](cross-site-requests) | **A page on any site can make a browser send requests, with cookies as their `SameSite` allows** | `Application(cross_site=...)`, `cross_site=...` on the route |
 | [Unix domain sockets](unix-listeners) | None is opened; one you start is owner-only (`0o600`) | `start_unix_listener()`, `request.listener` |
 | [Adopted connections](adopted-listeners) and [streams](adopted-streams) | None is taken; the address you declare for one is believed | `start_adopted_listener()`, `adopt_connection(..., remote_address=...)`, `adopt_stream(..., remote_address=...)` |
@@ -134,6 +135,10 @@ waits, and any client can cause that at will. Only your application knows whethe
 its handlers [shield what they must finish](client-disconnects). The limits of
 the profile (connections per client, body size, timeouts) bound abandoned
 requests either way.
+
+The profile doesn't set [`max_requests_per_client`](requests-per-client): the right limit depends on
+your `handler_threads`, on how many files your pages load at once, and on how many WebSockets a client keeps
+open. Browsers don't repeat a request that got a 429, so a guessed limit would leave holes in pages.
 
 The profile doesn't set [`allowed_hosts`](allowed-hosts), not even if you set `public_origin`: a proxy may send
 another `Host` than the one in the address bar, and health checks often name an IP
@@ -415,12 +420,13 @@ and the later ones don't run.
 | 6 | The bans of [`login_protection`](ban-scope), unless its `ban_scope` is `BanScope.LOGIN` | 403 for a banned client |
 | 7 | The [`networks`](route-networks) of the route, or else the application, also if no route matches | 403 |
 | 8 | [Requests from other sites](cross-site-requests), with `cross_site`, also if no route matches | 403 |
-| 9 | Middlewares, in the order of the list: put a ban middleware of your own first | 403 for a banned client |
-| 10 | A route for the path and method | 404, 405 |
-| 11 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
-| 12 | Optional `identify`, then `verify` with login limits, each for the config and its [`fallbacks`](alternative-credentials), then `authorize`. On an [optional route](optional-login) the handler runs without a principal too. | 401, 429, 403 |
-| 13 | The handler checks the query and reads the body | 400, 408, 413 |
-| 14 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
+| 9 | [`max_requests_per_client`](requests-per-client), also if no route matches | 429 |
+| 10 | Middlewares, in the order of the list: put a ban middleware of your own first | 403 for a banned client |
+| 11 | A route for the path and method | 404, 405 |
+| 12 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
+| 13 | Optional `identify`, then `verify` with login limits, each for the config and its [`fallbacks`](alternative-credentials), then `authorize`. On an [optional route](optional-login) the handler runs without a principal too. | 401, 429, 403 |
+| 14 | The handler checks the query and reads the body | 400, 408, 413 |
+| 15 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
 
 Every response from step 4 on then gets, in this order, the changes of your
 [`on_response_prepare` hooks](response-hooks), the security headers it doesn't have
@@ -430,7 +436,7 @@ yet, and the CORS headers. So a script of an allowed origin can read the status 
 
 - A ban doesn't stop preflights or refused paths: they are answered before the
   bans and the middlewares, and reach no code of yours but the hooks.
-- A login attempt in a handler is part of step 13. Like one in `verify`, it refuses a client whose ban
+- A login attempt in a handler is part of step 14. Like one in `verify`, it refuses a client whose ban
   began after step 6.
 - Choose the allowed networks based on your deployment. They belong to the application
   and its routes, not to the server configuration, and the profile sets none: a public
@@ -445,7 +451,7 @@ yet, and the CORS headers. So a script of an allowed origin can read the status 
 - Bodies up to `ServerLimits.inline_body_limit` (256 KiB) are received before step 4.
   Larger ones are held back until the handler reads them, so a client without
   credentials can't make the server take in more than the buffers. A route with
-  [`body=BodyDelivery.COMPLETE`](body-delivery) collects the body after step 12.
+  [`body=BodyDelivery.COMPLETE`](body-delivery) collects the body after step 13.
 - An allowed CORS origin is neither an allowed WebSocket origin nor one of the
   `trusted_origins` for [requests from other sites](cross-site-requests). List it in each.
 
