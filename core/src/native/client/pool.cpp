@@ -82,15 +82,15 @@ Pool::~Pool() {
 }
 
 void RequestHandle::cancel() {
-  if (place_) place_->abandon();
+  if (opening_ && opening_->place) opening_->place->abandon();
   auto pool = pool_.lock();
   if (!pool) return;
   pool->io_.try_submit([pool, h = shared_from_this()] { pool->cancel(*h); });
 }
 
 void RequestHandle::discard() {
-  if (place_) place_->leave();
-  cancel();
+  if (opening_) opening_->discard();
+  cancel();  // last: it may throw for lack of memory
 }
 
 void Pool::cancel(RequestHandle& h) {
@@ -1456,10 +1456,14 @@ RequestHandlePtr Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb 
         if (!e) e = Error::make(ErrorKind::cancelled, "request abandoned");
       }
     }
+    if (auto& ws = opening->result.ws; ws && !opening->deliver(ws)) {
+      std::exchange(ws, nullptr)->abort();
+      if (!e) e = Error::make(ErrorKind::cancelled, "request cancelled");
+    }
     if (e && opening->place) opening->place->leave();  // before the caller learns of it, and opens the next one
     cb(std::move(opening->result), std::move(e));
   });
-  handle->place_ = opening->place;
+  handle->opening_ = std::move(opening);
   return handle;
 }
 

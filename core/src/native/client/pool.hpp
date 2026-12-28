@@ -71,8 +71,8 @@ struct Submission;
 class RequestHandle : public std::enable_shared_from_this<RequestHandle> {
  public:
   void cancel();
-  // cancel() of a caller that takes no result any more. If the handshake of a WebSocket is over by now, the caller
-  // ends the session when it comes, and its place is free from now on.
+  // cancel() of a caller that takes no result any more. If the handshake of a WebSocket is over by now, this ends the
+  // session, wherever its result is on the way to the caller, and its place is free from now on.
   void discard();
 
  private:
@@ -91,9 +91,9 @@ class RequestHandle : public std::enable_shared_from_this<RequestHandle> {
   // I/O thread only.
   std::weak_ptr<PendingRequest> pr_;
   std::weak_ptr<DnsWaiter> dns_;         // Pool::resolve() in progress
-  // Of a WebSocket under a limit: cancel() gives it back on the calling thread, unless the handshake is over. Set
-  // before anybody can call that.
-  std::shared_ptr<WebSocketPlace> place_;
+  // Of a WebSocket. Under a limit, cancel() gives its place back on the calling thread, unless the handshake is over.
+  // Set before anybody can call that.
+  std::shared_ptr<WebSocketOpening> opening_;
   bool cancelled_ = false;
 };
 using RequestHandlePtr = std::shared_ptr<RequestHandle>;

@@ -55,7 +55,15 @@ class AsyncClient(Client):
         bridge = self._bridge
         if bridge is None or bridge.closed or bridge.loop is not asyncio.get_running_loop():
             bridge = self._bridge = LoopBridge.current()
+            self._end_lost_handshakes()
         return bridge
+
+    def _end_lost_handshakes(self) -> None:
+        """An event loop that was closed tells nobody of a handshake that succeeds: end those WebSockets."""
+        for handle, bridge in list(self._handshakes.items()):
+            if bridge.closed:
+                self._handshakes.pop(handle, None)
+                handle.discard()
 
     async def send(
         self,
@@ -341,15 +349,15 @@ class AsyncClient(Client):
         else:
             fut = bridge.loop.create_future()
             handle = handshake.pool.websocket(*handshake.native_args, bridge.native, fut, forward=handshake.forward)
+        self._handshakes[handle] = bridge
         try:
             native_ws, response, protocol, extensions = await fut
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, GeneratorExit):  # GeneratorExit: the coroutine is closed
             # The handshake may just have succeeded: then nobody else ends the session.
-            if fut.done() and not fut.cancelled() and fut.exception() is None and (opened := fut.result()[0]):
-                opened.abort()
-            handle.discard()  # last: it may raise MemoryError
+            handle.discard()
             raise
         finally:
+            self._handshakes.pop(handle, None)
             del fut
         self._check_upgrade(response)
         handshake.check_subprotocol(native_ws, protocol)
@@ -377,6 +385,7 @@ class AsyncClient(Client):
         ``async with AsyncClient() as client:`` calls it on exit.
         """
         self._check_lifetime_control()
+        self._end_lost_handshakes()
         groups = self._detach_pools()
         try:
             sockets = self._take_sockets()

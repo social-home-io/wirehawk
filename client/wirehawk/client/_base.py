@@ -360,6 +360,8 @@ class Client:
         #: they are set for the network, and the socket is on this machine.
         self._env_proxy = cfg.trust_env and cfg.unix_path is None
         self._bridge: LoopBridge | None = None  # last event loop bridge (async client)
+        #: WebSocket handshakes that somebody awaits, and where (async client).
+        self._handshakes: dict[_core.RequestHandle, LoopBridge] = {}
         self._default_options: list[_core.RequestOptions | None] = [None, None]  # [stream=False, True]
         #: Resolve and vet in Python, then pin the native connect (see addresses.py).
         #: A NativeResolver alone resolves inside the native connect instead (resolver.py).
@@ -376,6 +378,8 @@ class Client:
         self._socket_lock = threading.RLock()
         abandon_after_fork(self._bridge)
         self._bridge = None
+        abandon_after_fork(self._handshakes)
+        self._handshakes = {}
 
     @classmethod
     def _for_helpers(cls) -> Self:

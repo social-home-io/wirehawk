@@ -4,6 +4,7 @@
 #include <llhttp.h>
 
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "client/conn.hpp"
@@ -97,6 +98,16 @@ struct WebSocketOpening {
   WsOptions opts;
   std::shared_ptr<WebSocketPlace> place;  // null: there is no limit
   WsConnectResult result;  // set before the request ends: also of a handshake that was answered, but failed
+
+  // Any thread: nobody takes a result any more. Ends the session if there is one by now.
+  void discard();
+  // I/O thread: `ws` goes to the caller now. False: discard() came first, and the session is the callee's to end.
+  bool deliver(const std::shared_ptr<WebSocket>& ws);
+
+ private:
+  std::mutex mu_;
+  bool discarded_ = false;
+  std::weak_ptr<WebSocket> session_;
 };
 
 // A connection for the handshake of one WebSocket. It is gone for its owner once that is over: the WebSocket has the

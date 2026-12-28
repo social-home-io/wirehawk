@@ -28,6 +28,11 @@ from wirehawk import (
 from wirehawk.client import AsyncClient, ClientConfig, ConnectionPool, Limits, SyncClient, Timeout
 from wirehawk.websocket import WSMsgType
 
+
+class Leave(KeyboardInterrupt):
+    """An event loop doesn't hold it back, as it does with other exceptions of a task."""
+
+
 ONE = {"max_websockets": 1}
 REFUSED = r"max_websockets=1\b"
 AGAIN = 30  # often enough to meet a place that comes back a moment too late
@@ -283,6 +288,65 @@ async def test_cancelled_as_the_handshake_succeeds(gated, monkeypatch):  # noqa:
         with pytest.raises(asyncio.CancelledError):
             await call
         monkeypatch.undo()
+        await (await c.websocket(gated.url("/ws"))).close()
+
+
+@pytest.mark.parametrize("limits", [ONE, {}], ids=["limit", "none"])
+@pytest.mark.parametrize("then", ["cancelled", "used", "closed"])
+def test_the_event_loop_closes_before_it_hears_of_the_success(gated, then, limits):  # noqa: F811
+    """Nobody gets the WebSocket. It ends when its caller is cancelled, or with the next use of the client."""
+    answered, ended = threading.Event(), threading.Event()
+
+    def ends(peer: socket.socket) -> None:
+        answered.set()
+        with contextlib.suppress(ConnectionError):
+            peer.recv(100)  # nothing comes but the end
+        ended.set()
+
+    async def connects() -> None:
+        try:
+            await c.websocket(url)
+        except asyncio.CancelledError:
+            raise Leave from None
+
+    async def main() -> None:
+        call = asyncio.ensure_future(connects())
+        await until_async(lambda: bool(c._handshakes))
+        if then == "cancelled":
+            call.cancel()
+        until(answered.is_set)  # this blocks the event loop
+        until(lambda: connections(c) == 0)  # the handshake is over
+        if then != "cancelled":
+            raise Leave
+        await call
+
+    async def uses() -> None:
+        await (await c.websocket(gated.url("/ws"))).close()
+
+    with raw_server(ends) as url:
+        c = AsyncClient(config=gated.config(limits))
+        loop = asyncio.new_event_loop()
+        loop.set_exception_handler(lambda *_: None)  # (a task that was left alone)
+        with pytest.raises(Leave):
+            loop.run_until_complete(main())
+        loop.close()
+        if then == "cancelled":
+            assert ended.wait(8)
+        if then != "closed":
+            asyncio.run(uses())
+            assert ended.wait(8)
+        asyncio.run(c.close())
+        assert ended.wait(8)
+
+
+async def test_the_coroutine_of_a_handshake_is_closed(gated):  # noqa: F811
+    async with AsyncClient(config=gated.config(ONE)) as c:
+        call = c.websocket(gated.url("/slow"))
+        call.send(None)
+        await until_async(lambda: gated.ongoing == 1)
+        gated.gate.set()
+        until(lambda: connections(c) == 0)  # the handshake is over; this blocks the event loop
+        call.close()
         await (await c.websocket(gated.url("/ws"))).close()
 
 

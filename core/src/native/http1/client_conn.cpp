@@ -775,6 +775,24 @@ void h1_websocket_handshake(std::shared_ptr<Transport> t, std::shared_ptr<const 
 }
 
 // ---------------------------------------------------------- WebSocketDial
+void WebSocketOpening::discard() {
+  if (place) place->leave();
+  std::shared_ptr<WebSocket> ws;
+  {
+    std::lock_guard lk(mu_);
+    discarded_ = true;
+    ws = session_.lock();
+  }
+  if (ws) ws->abort();
+}
+
+bool WebSocketOpening::deliver(const std::shared_ptr<WebSocket>& ws) {
+  std::lock_guard lk(mu_);
+  if (discarded_) return false;
+  session_ = ws;
+  return true;
+}
+
 WebSocketDial::WebSocketDial(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> tls, Origin o,
                              std::weak_ptr<ConnOwner> own)
     : io_(t->io()), t_(std::move(t)), tls_(std::move(tls)) {

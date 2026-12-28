@@ -471,23 +471,14 @@ class CompletionQueue {
 template <class T>
 class SyncSlot {
  public:
-  void set(T v) { offer(v); }
-  // set(). False: nobody waits any more (close()), or there is a value; `v` is as before.
-  bool offer(T& v) {
+  void set(T v) {
     {
       std::lock_guard lk(mu_);
-      if (done_) return false;
+      if (done_) return;
       value_ = std::move(v);
       done_ = true;
     }
     cv_.notify_all();
-    return true;
-  }
-  // Nobody waits any more. Returns what came before that.
-  std::optional<T> close() {
-    std::lock_guard lk(mu_);
-    if (std::exchange(done_, true)) return std::move(value_);
-    return std::nullopt;
   }
   T wait() {
     std::unique_lock lk(mu_);
