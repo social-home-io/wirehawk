@@ -130,7 +130,9 @@ The profile doesn't refuse [requests from other sites](cross-site-requests). It 
 which other sites send forms to your server, or whether your
 [public origin](public-origin) is right: with a wrong one, users of some browsers could no longer send
 your own forms. If browsers log in with cookies, or your server is on a network
-that other sites can't reach themselves, set `Application(cross_site=CrossSiteConfig())`.
+that other sites can't reach themselves, set `Application(cross_site=CrossSiteConfig())`
+**and `public_origin`**. Without `public_origin`, a site whose name resolves to your server
+[passes over plain HTTP](cross-site-requests).
 
 The profile doesn't require [signed links](signed-links.md) anywhere: only your
 application knows which routes need one, which key signs them and how long they last.

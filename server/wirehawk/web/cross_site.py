@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Collection
 from dataclasses import dataclass
 from enum import StrEnum
@@ -14,6 +15,8 @@ if TYPE_CHECKING:
     from .request import Request
 
 __all__ = ["CrossSite", "CrossSiteConfig"]
+
+log = logging.getLogger("wirehawk.web")
 
 #: Those that change nothing (RFC 9110 9.2.1), and tunnels: no page can ask for one but a WebSocket,
 #: which is a GET over HTTP/1.1 and has its own check (``WebSocketConfig.allowed_origins``).
@@ -35,15 +38,19 @@ class CrossSite(StrEnum):
 class CrossSiteConfig:
     """Refuses requests that other sites make a browser send (``Application(cross_site=...)``).
 
-    A browser adds the user's cookies to such requests, and their network
-    position. The server answers them with a 403 before middlewares, logins
+    A browser adds the user's cookies to such requests and sends them from the
+    user's network. The server answers them with a 403 before middlewares, logins
     and handlers. It goes by ``Sec-Fetch-Site`` and ``Origin``, which
     browsers send and pages can't change:
 
     - ``GET``, ``HEAD``, ``OPTIONS`` and ``TRACE`` pass: they must not change anything.
+      So does ``CONNECT``, the handshake of a WebSocket over HTTP/2 and HTTP/3.
     - Requests of the same origin, and those with neither header, pass. The
       latter don't come from a current browser.
     - Others need an ``Origin`` that is :attr:`Request.public_origin` or one of :attr:`trusted_origins`.
+
+    Set ``ServerConfig.public_origin``. Without it, the client's ``Host`` decides what the server's own
+    origin is, and over plain HTTP a site whose name resolves to the server passes (DNS rebinding).
 
     Other clients send what they like, so this replaces no login.
     """
@@ -58,6 +65,18 @@ class CrossSiteConfig:
         object.__setattr__(self, name, tuple(origins))  # an own copy: the caller's list may change later
 
     def _allows(self, request: Request) -> bool:
+        if self._is_allowed(request):
+            return True
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug(
+                "Refused cross-site %s: Sec-Fetch-Site %r, Origin %r is neither public_origin nor in trusted_origins",
+                request.method,
+                request.headers.get_all("sec-fetch-site"),
+                request.headers.get_all("origin"),
+            )
+        return False
+
+    def _is_allowed(self, request: Request) -> bool:
         if request.method in _UNCHECKED:
             return True
         headers = request.headers

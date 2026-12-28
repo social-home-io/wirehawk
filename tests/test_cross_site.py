@@ -160,6 +160,28 @@ def test_without_a_public_origin_the_host_is_compared(make, host, origin, allowe
 
 
 @makers
+def test_only_a_public_origin_stops_a_site_that_resolves_to_the_server(make) -> None:
+    """DNS rebinding over plain HTTP: the page names itself in both fields, and there is no ``Sec-Fetch-Site``."""
+    rebound = {"Host": "evil.example:8080", "Origin": "http://evil.example:8080"}
+    assert passes(make, Application(cross_site=CrossSiteConfig()), rebound)  # as the documentation warns
+    config = ServerConfig(public_origin="http://192.168.1.5:8080")
+    app = Application(config=config, cross_site=CrossSiteConfig(trusted_origins=["http://hub.local:8080"]))
+    assert not passes(make, app, rebound)
+    for origin in ("http://192.168.1.5:8080", "http://hub.local:8080"):
+        assert passes(make, app, {"Host": origin.removeprefix("http://"), "Origin": origin})
+
+
+@makers
+def test_a_refusal_is_logged_for_debugging(make, caplog) -> None:
+    app = Application(config=PUBLIC, cross_site=GUARD)
+    with caplog.at_level("DEBUG", "wirehawk.web"):
+        assert passes(make, app, {"Origin": OWN})
+        assert not passes(make, app, {"Origin": "http://app.example"})
+    (record,) = caplog.records
+    assert "'http://app.example'" in record.getMessage() and "public_origin" in record.getMessage()
+
+
+@makers
 def test_the_forwarded_origin_of_a_trusted_proxy_counts(make) -> None:
     config = ServerConfig(trusted_proxies=["127.0.0.1"], forwarded_origin=True)
     app = Application(config=config, cross_site=GUARD)

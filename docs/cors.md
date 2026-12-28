@@ -240,7 +240,7 @@ server's own. The first rule that fits decides:
 
 | Request | |
 | --- | --- |
-| `GET`, `HEAD`, `OPTIONS` or `TRACE` | Passes |
+| `GET`, `HEAD`, `OPTIONS` or `TRACE`, and `CONNECT`, which opens a WebSocket over HTTP/2 and HTTP/3 | Passes |
 | `Sec-Fetch-Site: same-origin`, or `none`: the user made it, not a page | Passes |
 | Neither `Sec-Fetch-Site` nor `Origin` | Passes: it doesn't come from a current browser |
 | `Origin` is in `trusted_origins` or is the server's [public origin](public-origin) | Passes |
@@ -249,14 +249,24 @@ server's own. The first rule that fits decides:
 The check comes [before](policy-order) the middlewares, the login and the handler, also
 where no route matches. So a page can't make a visitor's browser send wrong passwords that
 [count against the visitor](login-protection). A refusal is a
-[security event](security-events.md).
+[security event](security-events.md), and the `wirehawk.web` logger names the origin at debug level.
+
+:::{warning}
+Set `public_origin`, above all for a server on a private network or on `localhost`. Without it, the
+server takes its own origin from `Host`. Over plain HTTP, a site whose host name resolves to
+your server's address (DNS rebinding) then names itself in both `Origin` and `Host`, and
+**passes**. If users open the server by several names or addresses, put the others in
+`trusted_origins`. This stops the requests that change something. Such a site can still
+read what a `GET` shows without a login.
+:::
 
 - **A `GET` must not change anything**, since links and images on any site can send one.
 - **Behind a proxy**, set `public_origin`, or `forwarded_origin` if the proxy sends the
   headers for it. Browsers send no `Sec-Fetch-Site` over plain HTTP (except to `localhost`), and
   older ones never do. Their `Origin` is compared with the origin that the server sees. If
   the proxy ends TLS or changes `Host`, that is not the one in the address bar, and your own
-  forms get a 403.
+  forms get a 403. So do forms that `http://` redirects to `https://` with a 307 or 308: serve the
+  page itself over HTTPS.
 - **`Origin: null`** is never trusted: sandboxed frames of any site send it. Browsers also
   send it for forms of a page with `Referrer-Policy: no-referrer`, which the
   [security headers](security-headers) preset sets. That does no harm where
