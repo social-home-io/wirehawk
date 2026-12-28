@@ -6,6 +6,7 @@ import asyncio
 import gc
 import http.client
 import os
+import select
 import threading
 import weakref
 from collections.abc import Callable
@@ -18,9 +19,15 @@ from wirehawk._runtime import bridge as bridge_mod
 from wirehawk._runtime import engine as engine_mod
 from wirehawk._runtime.bridge import LoopBridge
 from wirehawk._runtime.engine import EngineProvider
+from wirehawk.client import AsyncClient
+from wirehawk.testing import SyncTestServer
 from wirehawk.web import Application, AsyncRequest, AsyncServer, ExecutionConfig, ListenConfig, Response, ServerConfig
 
 DEADLINE = 4.0
+
+
+async def _ok(request: AsyncRequest) -> Response:
+    return Response(text="ok")
 
 
 # ---------------------------------------------------------------- engine
@@ -80,6 +87,37 @@ def test_registry_does_not_keep_closed_loops_alive() -> None:
     del loop
     gc.collect()
     assert ref() is None
+
+
+def test_a_closed_loop_with_a_result_that_it_never_took() -> None:
+    """The queued result holds the future, and that the loop: the next loop's bridge lets go of them."""
+
+    async def leaves(url: str) -> None:
+        call = asyncio.ensure_future(client.get(url))
+        await asyncio.sleep(0)
+        assert select.select([LoopBridge.current().native.fd], [], [], DEADLINE)[0]
+        assert not call.done()
+        raise KeyboardInterrupt  # in the same step: the loop never takes it
+
+    async def uses(url: str) -> None:
+        async with client:
+            assert (await client.get(url)).text == "ok"
+
+    app = Application()
+    app.get("/")(_ok)
+    with SyncTestServer(app) as srv:
+        client = AsyncClient(trust_env=False)
+        loop = asyncio.new_event_loop()
+        loop.set_exception_handler(lambda *_: None)  # (a task that was left alone)
+        with pytest.raises(KeyboardInterrupt):
+            loop.run_until_complete(leaves(str(srv.url("/"))))
+        native, gone = LoopBridge.for_loop(loop).native, weakref.ref(loop)
+        loop.close()
+        del loop
+        asyncio.run(uses(str(srv.url("/"))))
+        assert native.fd == -1
+        gc.collect()
+        assert gone() is None
 
 
 def test_close_releases_fd() -> None:

@@ -86,7 +86,7 @@ class LoopBridge:
     The bridge refers to its loop weakly, so neither the registry nor a
     client or server holding the bridge keeps a finished loop alive. When the
     loop is garbage-collected, its bridge's native queue (and wakeup fd) is
-    closed.
+    closed; that of a closed loop also when the next loop gets a bridge.
     """
 
     _registry: ClassVar[weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, LoopBridge]] = weakref.WeakKeyDictionary()
@@ -164,7 +164,6 @@ class LoopBridge:
                     weak = True
                 except TypeError:  # loop type without weakref support
                     weak = False
-                    stale.extend(cls._pop_dead_fallbacks())
                     bridge = cls._fallback.get(id(loop))
                     if bridge is not None and bridge._loop_ref() is not loop:
                         bridge = None  # stale entry for an object that reused the id
@@ -172,6 +171,7 @@ class LoopBridge:
                     if not bridge._closed and not loop.is_closed():
                         return bridge
                     stale.append(bridge)
+                stale.extend(cls._pop_closed())
                 bridge = cls(loop)
                 if weak:
                     cls._registry[loop] = bridge
@@ -184,14 +184,19 @@ class LoopBridge:
                 old.close()
 
     @classmethod
-    def _pop_dead_fallbacks(cls) -> list[LoopBridge]:
-        dead: list[LoopBridge] = []
+    def _pop_closed(cls) -> list[LoopBridge]:
+        """The bridges of closed loops. A result that such a loop never took holds its future, and with
+        it the loop: without this, it would never be garbage-collected, nor what waits for the result."""
+        closed: list[LoopBridge] = []
+        for loop, bridge in list(cls._registry.items()):
+            if loop.is_closed():
+                closed.append(bridge)
+                del cls._registry[loop]
         for key, bridge in list(cls._fallback.items()):
-            target = bridge._loop_ref()
-            if bridge._closed or target is None or target.is_closed():
-                dead.append(bridge)
+            if bridge.closed:
+                closed.append(bridge)
                 del cls._fallback[key]
-        return dead
+        return closed
 
     def close(self) -> None:
         """Stop delivering completions: remove the reader, drain, close the fd."""

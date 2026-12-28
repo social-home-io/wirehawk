@@ -522,6 +522,8 @@ async def follow(url: str) -> None:
   a moment longer to close the old connection.
 - Close each WebSocket, best with `async with` or `with`. One that your code drops without closing it stays open,
   and counts, until the server ends it.
+- If you close an event loop by hand while a task still waits for `websocket()`, that WebSocket keeps its place until
+  you use the client in another event loop or close it. `asyncio.run()` cancels such tasks, so it isn't affected.
 - The close frame of the other side frees the place when it arrives, even if your code has yet to receive the `CLOSE`
   message. So for a moment you may hold more objects than `max_websockets`; the ended ones can't send any more.
 - The limit holds for the whole client: for all its threads, hosts and proxies together. Clients that

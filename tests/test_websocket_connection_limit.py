@@ -34,6 +34,7 @@ class Gated:
     gate: threading.Event = field(default_factory=threading.Event)
     ongoing: int = 0  # handshakes that wait for the gate
     most: int = 0
+    open: int = 0  # WebSockets of ``/slow``
     seen: list[str] = field(default_factory=list)  # what arrived, in order
 
     def url(self, path: str) -> str:
@@ -83,8 +84,12 @@ def gated(serve: Any) -> Iterator[Gated]:
             await wait()
         finally:
             state.ongoing -= 1
-        async for _ in await request.websocket():
-            pass
+        state.open += 1
+        try:
+            async for _ in await request.websocket():
+                pass
+        finally:
+            state.open -= 1
 
     @app.get("/refused")
     async def refused(request: AsyncRequest) -> Response:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
@@ -60,10 +61,10 @@ class AsyncClient(Client):
 
     def _end_lost_handshakes(self) -> None:
         """An event loop that was closed tells nobody of a handshake that succeeds: end those WebSockets."""
-        for handle, bridge in list(self._handshakes.items()):
+        for bridge in list(self._handshakes):
             if bridge.closed:
-                self._handshakes.pop(handle, None)
-                handle.discard()
+                for handle in list(self._handshakes.pop(bridge, ())):
+                    handle.discard()
 
     async def send(
         self,
@@ -340,6 +341,7 @@ class AsyncClient(Client):
 
     async def _connect_websocket(self, handshake: WebSocketOpen) -> tuple[AsyncWebSocket, _core.Response]:
         bridge = self._loop_bridge()
+        self._end_lost_handshakes()  # also those of another loop than the last one
         if self._pinning:
             pin, opts = await self._connect_to(handshake.pool, handshake.url, handshake.options)
             fut = bridge.loop.create_future()
@@ -349,15 +351,18 @@ class AsyncClient(Client):
         else:
             fut = bridge.loop.create_future()
             handle = handshake.pool.websocket(*handshake.native_args, bridge.native, fut, forward=handshake.forward)
-        self._handshakes[handle] = bridge
+        ongoing = self._handshakes.setdefault(bridge, set())
+        ongoing.add(handle)
         try:
             native_ws, response, protocol, extensions = await fut
         except (asyncio.CancelledError, GeneratorExit):  # GeneratorExit: the coroutine is closed
             # The handshake may just have succeeded: then nobody else ends the session.
             handle.discard()
+            with contextlib.suppress(RuntimeError):  # the event loop is closed
+                fut.cancel()  # nobody asks it for the error
             raise
         finally:
-            self._handshakes.pop(handle, None)
+            ongoing.discard(handle)
             del fut
         self._check_upgrade(response)
         handshake.check_subprotocol(native_ws, protocol)

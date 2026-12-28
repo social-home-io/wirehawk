@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import gc
 import hashlib
 import os
 import signal
@@ -292,7 +293,7 @@ async def test_cancelled_as_the_handshake_succeeds(gated, monkeypatch):  # noqa:
 
 
 @pytest.mark.parametrize("limits", [ONE, {}], ids=["limit", "none"])
-@pytest.mark.parametrize("then", ["cancelled", "used", "closed"])
+@pytest.mark.parametrize("then", ["cancelled", "used", "used in a second loop", "closed"])
 def test_the_event_loop_closes_before_it_hears_of_the_success(gated, then, limits):  # noqa: F811
     """Nobody gets the WebSocket. It ends when its caller is cancelled, or with the next use of the client."""
     answered, ended = threading.Event(), threading.Event()
@@ -311,7 +312,8 @@ def test_the_event_loop_closes_before_it_hears_of_the_success(gated, then, limit
 
     async def main() -> None:
         call = asyncio.ensure_future(connects())
-        await until_async(lambda: bool(c._handshakes))
+        await asyncio.sleep(0)
+        assert any(c._handshakes.values())  # it has begun
         if then == "cancelled":
             call.cancel()
         until(answered.is_set)  # this blocks the event loop
@@ -329,25 +331,39 @@ def test_the_event_loop_closes_before_it_hears_of_the_success(gated, then, limit
         loop.set_exception_handler(lambda *_: None)  # (a task that was left alone)
         with pytest.raises(Leave):
             loop.run_until_complete(main())
-        loop.close()
-        if then == "cancelled":
+        with asyncio.Runner() as second:
+            if then == "used in a second loop":  # which is the client's last one before the first is closed
+                assert second.run(c.get(gated.url("/"))).status_code == 200
+            loop.close()
+            if then == "cancelled":
+                assert ended.wait(8)
+            if then != "closed":
+                second.run(uses())
+                assert ended.wait(8)
+            second.run(c.close())
             assert ended.wait(8)
-        if then != "closed":
-            asyncio.run(uses())
-            assert ended.wait(8)
-        asyncio.run(c.close())
-        assert ended.wait(8)
 
 
-async def test_the_coroutine_of_a_handshake_is_closed(gated):  # noqa: F811
+@pytest.mark.parametrize("answered", [True, False])
+async def test_the_coroutine_of_a_handshake_is_closed(gated, answered):  # noqa: F811
+    errors: list[object] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _, context: errors.append(context))
     async with AsyncClient(config=gated.config(ONE)) as c:
         call = c.websocket(gated.url("/slow"))
         call.send(None)
         await until_async(lambda: gated.ongoing == 1)
-        gated.gate.set()
-        until(lambda: connections(c) == 0)  # the handshake is over; this blocks the event loop
+        if answered:
+            gated.gate.set()
+            until(lambda: gated.open == 1)
+            until(lambda: connections(c) == 0)  # the handshake is over; this blocks the event loop
         call.close()
         await (await c.websocket(gated.url("/ws"))).close()
+        gated.gate.set()
+        await until_async(lambda: gated.open == 0)  # the server hears of the end
+        await until_async(lambda: connections(c) == 0)
+    del call
+    gc.collect()
+    assert not errors
 
 
 @pytest.mark.skipif(not hasattr(signal, "pthread_kill"), reason="needs signal.pthread_kill")

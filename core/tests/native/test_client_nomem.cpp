@@ -291,14 +291,15 @@ void test_each_allocation(uint16_t port, uint16_t tls_port, Case c) {
 
 // cancel() gives the place of a WebSocket back on the calling thread, and the I/O thread learns of it later: here
 // never, for lack of memory. A handshake that succeeds meanwhile gives nobody a session that has no place.
-void test_a_cancel_that_success_overtakes() {
+// Without a limit there is no place that tells: then it is discard() that ends the session.
+void test_a_cancel_that_success_overtakes(bool limited) {
   using asio::ip::tcp;
   asio::io_context ctx;
   tcp::acceptor listener(ctx, {asio::ip::address_v4::loopback(), 0});
   tcp::socket peer(ctx);
   auto engine = Engine::create(1);
   PoolOptions o;
-  o.websocket_limit = std::make_shared<WebSocketLimit>(1);
+  if (limited) o.websocket_limit = std::make_shared<WebSocketLimit>(1);
   auto pool = Pool::create(engine, o);
   ClientRequest req;
   req.origin = {"ws", "127.0.0.1", listener.local_endpoint().port(), {}, {}};
@@ -311,12 +312,15 @@ void test_a_cancel_that_success_overtakes() {
   std::string head;
   asio::read_until(peer, asio::dynamic_buffer(head), "\r\n\r\n");
   t_fail_in = 1;
+  bool lost = false;
   try {
-    handle->cancel();
+    limited ? handle->cancel() : handle->discard();
   } catch (const std::bad_alloc&) {
+    lost = true;
   }
   t_fail_in = 0;
-  CHECK_EQ(o.websocket_limit->open(), size_t{0});
+  CHECK(lost);
+  if (limited) CHECK_EQ(o.websocket_limit->open(), size_t{0});
   const std::string field = "Sec-WebSocket-Key: ";
   const std::string key = head.substr(head.find(field) + field.size(), 24);
   asio::write(peer, asio::buffer("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -333,7 +337,7 @@ void test_a_cancel_that_success_overtakes() {
   peer.async_read_some(asio::buffer(&c, 1), [&](asio::error_code e, size_t) { ec = e; });
   ctx.run_for(seconds(5));  // closed
   CHECK(ec == asio::error::eof || ec == asio::error::connection_reset);
-  CHECK_EQ(o.websocket_limit->open(), size_t{0});
+  if (limited) CHECK_EQ(o.websocket_limit->open(), size_t{0});
 }
 
 }  // namespace
@@ -354,7 +358,7 @@ int main(int argc, char** argv) {
   const int only = argc > 1 ? std::atoi(argv[1]) : -1;
   if (argc > 2) first = std::strtoul(argv[2], nullptr, 10);
   int i = 0;
-  test_a_cancel_that_success_overtakes();
+  for (bool limited : {true, false}) test_a_cancel_that_success_overtakes(limited);
   for (Kind kind : {Kind::http1, Kind::tls, Kind::http2, Kind::websocket, Kind::wss})
     for (bool stays : {false, true})
       for (bool kept : {false, true})
