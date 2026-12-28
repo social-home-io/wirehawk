@@ -236,3 +236,16 @@ def test_threaded_mode_goes_on(warnings: Callable[[], int]) -> None:
         assert b"200" in peer.recv(100)
     asyncio.run(server.stop())
     assert not server.running
+
+
+def test_one_that_cannot_end_does_not_hinder_the_new_loop(caplog: pytest.LogCaptureFixture) -> None:
+    class Broken:
+        def _loop_closed(self, bridge: LoopBridge) -> None:
+            raise RuntimeError("broken")
+
+    broken = Broken()
+    loop = asyncio.new_event_loop()  # held, as a server holds its loop
+    LoopBridge.for_loop(loop).users.add(broken)
+    loop.close()
+    asyncio.run(uses_a_bridge())
+    assert [r.message for r in caplog.records if "cannot end" in r.message]
