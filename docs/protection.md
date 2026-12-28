@@ -449,7 +449,7 @@ def login(request: SyncRequest) -> Response:
   16 bytes. A long user name takes no more memory than a short one, and a password typed into
   the wrong field isn't kept. Everything else is kept as it is,
   with any text in it: other objects such as a `frozenset` or a `memoryview`, and a `str`, `bytes` or
-  `tuple` subclass with its own `__hash__`. These don't equal a plain key that holds text.
+  `tuple` subclass with its own `__hash__`. These don't equal a plain `str` or `bytes` with the same text.
 - If all keys have reached their limit, the one hit longest ago is forgotten, and
   a lockout can end early. With `when_full=WhenFull.REFUSE` it never does: `hit()`
   refuses *new* keys instead, and returns the seconds until the first of the

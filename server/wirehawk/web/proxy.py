@@ -321,8 +321,7 @@ class ProxyResponse(StreamResponse):
                     "a ProxyResponse cannot pass on a partly read body: read all of it with request.read(), or nothing"
                 )
             return None
-        taken = request._reader()._at.taken  # 0: a body that no read of this request took (a mocked one's)
-        if taken and taken != len(body):
+        if request._reader()._at.taken != len(body):
             raise RuntimeError("a ProxyResponse cannot pass on a partly read body: request.read() got only the rest")
         return body
 
