@@ -357,6 +357,7 @@ H3Exchange* H3ServerConn::open_request_stream(int64_t sid) {
   ex->head.version_major = 3;
   ex->head.version_minor = 0;
   ex->set_body_timeout(cfg_.timeouts.body_read);
+  ex->set_body_total(cfg_.timeouts.body_total);
   ex->set_write_timeout(cfg_.timeouts.write);
   ex->init_body_limit(cfg_.limits.max_body_size);
   streams_.emplace(sid, ex);
@@ -423,6 +424,7 @@ void H3ServerConn::on_req_headers_end(H3Exchange* ex, bool fin) {
   auto& h = ex->head;
   if (fin) ex->req_fin = true;
   ex->headers_done = true;
+  ex->begin_at = Clock::now();  // from here on: of the body
   if (ex->aborted) return;
   ex->reject = ex->fields.finish(h, /*tls=*/true, cfg_.allowed_hosts);  // QUIC is always TLS
   if (ex->reject) {
@@ -671,9 +673,10 @@ void H3ServerConn::on_stream_timer() {
     if (!ex->headers_done) {
       if (to.request_header > 0 && since(ex->begin_at) > to.request_header)
         expired.emplace_back(ex, "request header timeout");
-    } else if (ex->inline_body && !ex->dispatched && !ex->req_fin && to.body_read > 0 &&
-               since(ex->last_in) > to.body_read) {
-      expired.emplace_back(ex, "request body read timeout");  // inline body stopped arriving
+    } else if (ex->inline_body && !ex->dispatched && !ex->req_fin &&
+               ((to.body_read > 0 && since(ex->last_in) > to.body_read) ||
+                (to.body_total > 0 && since(ex->begin_at) > to.body_total))) {
+      expired.emplace_back(ex, "request body read timeout");  // inline body stopped arriving, or took too long
     } else if (unsent && ex->write_timeout() > 0 && since(ex->last_out) > ex->write_timeout()) {
       ex->lost_to(Loss::write_timeout);
       expired.emplace_back(ex, "response write timeout");  // peer stopped reading / acking

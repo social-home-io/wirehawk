@@ -386,15 +386,16 @@ time: add worker processes (`WorkersConfig`) or move CPU-heavy work elsewhere.
 numbers above 0 (`shutdown_grace` may be 0), as are `HTTP3Config.idle_timeout`
 and the durations of `WorkersConfig` (which may be 0): NaN and infinity raise
 `ValueError`. For "practically never", use a large number; the native timers
-use ten years for anything longer. Two of the timeouts can be changed for one
+use ten years for anything longer. `body_total` is off (`None`) by default. Three of the timeouts can be changed for one
 route, request or response:
 
 | `ServerTimeouts` | Bounds | Route option | For one exchange |
 | --- | --- | --- | --- |
 | `write` (60) | a client that takes none of a response | `write_timeout` | `response.write_timeout` |
 | `body_read` (60) | a body read that waits for the client | `body_read_timeout` | `request.set_body_read_timeout()` |
+| `body_total` (`None`) | all waits for one request's body together | `body_total_timeout` | `request.set_body_total_timeout()` |
 
-Both bound a stall, not the whole transfer: any progress starts them again.
+`write` and `body_read` bound a stall, not the whole transfer: any progress starts them again.
 For example, a browser stops reading while a video is paused, and a phone
 stops sending while it changes networks:
 
@@ -412,6 +413,32 @@ async def recording(request: AsyncRequest) -> FileResponse:
 @app.post("/recordings", body_read_timeout=300)
 async def upload(request: AsyncRequest) -> Response: ...
 ```
+
+(body-total)=
+#### Bodies that arrive very slowly
+
+A client that sends one byte every few seconds never stalls, so `body_read` alone
+lets it hold its handler for a long time, and for a `def` handler a worker thread.
+`body_total` ends that:
+
+```python
+config = ServerConfig(timeouts=ServerTimeouts(body_total=120))
+
+
+@app.post("/backups", max_body_size=2 * 1024**3, body_total_timeout=3600)
+def backup(request: SyncRequest) -> Response: ...
+```
+
+It adds up the time in which reads of the body wait for the client. What the
+handler does between two reads, such as writing to a slow disk, doesn't count. So
+choose the time that the largest allowed body needs over the slowest connection
+you want to serve: 64 MiB at 1 MiB/s take 64 seconds. Routes that take larger
+bodies, or keep a request body open to stream events, need a longer time of their
+own. A route can't turn the limit off, but `request.set_body_total_timeout(None)`
+can, for its request. The read fails like one that ran into `body_read`, with the
+message `request body took too long`.
+
+[`HardenedServerConfig`](security-profile.md) sets `body_total` to 300 seconds.
 
 Progress of a response over HTTP/1.1 and HTTP/2 means that the socket has room
 for more, which the kernel reports only once a good part of its buffer is free.
@@ -466,9 +493,9 @@ DEBUG line, `Aborted GET /videos/{name}: response write timeout`. That holds
 with [`ClientDisconnect.CANCEL`](client-disconnects) as well.
 
 Bodies up to `ServerLimits.inline_body_limit` with a declared length are
-received before the route is known: the server's `body_read` applies to them,
-and the server closes the connection (HTTP/1.1) or resets the stream without a
-response when it runs out.
+received before the route is known: the server's `body_read` and `body_total` (from
+the end of the headers on) apply to them, and the server closes the connection (HTTP/1.1) or resets the stream without a
+response when one runs out.
 WebSockets have their own timeouts. Over HTTP/2 and HTTP/3, `write` also ends
 one whose client takes nothing for that long, even without a
 [WebSocket write timeout](#websocket-write-timeout); on HTTP/1.1 it ends with

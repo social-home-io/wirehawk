@@ -26,6 +26,7 @@ from wirehawk.web.routing import RouteDef, RouteOptions
 VALUES: dict[str, Any] = {
     "max_body_size": 7,
     "body_read_timeout": 8.0,
+    "body_total_timeout": 8.5,
     "write_timeout": 9.0,
     "cors": CORSConfig(allowed_origins=["https://app.example"]),
     "permissions": frozenset({"read"}),

@@ -294,7 +294,7 @@ def registrations(path: str, **options: Any) -> Iterator[Callable[[], object]]:
     yield lambda: routes.view(path, **options)(handler)
 
 
-@pytest.mark.parametrize("option", ["write_timeout", "body_read_timeout"])
+@pytest.mark.parametrize("option", ["write_timeout", "body_read_timeout", "body_total_timeout"])
 @pytest.mark.parametrize(
     ("bad", "error"),
     [

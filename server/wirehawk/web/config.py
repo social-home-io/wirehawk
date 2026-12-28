@@ -273,6 +273,9 @@ class ServerTimeouts:
     #: A body read waits this long for the client; also per route (``body_read_timeout``)
     #: and request (``Request.set_body_read_timeout()``).
     body_read: float = 60.0
+    #: All waits for one request's body together, however steadily it arrives; ``None``: no limit.
+    #: Also per route (``body_total_timeout``) and request (``Request.set_body_total_timeout()``).
+    body_total: float | None = None
     #: The client may take none of a response for this long; also per route
     #: (``write_timeout``) and response (``StreamResponse.write_timeout``).
     write: float = 60.0
@@ -282,6 +285,8 @@ class ServerTimeouts:
     def __post_init__(self) -> None:
         for name in ("keepalive", "request_header", "body_read", "write", "tls_handshake"):
             check_duration(name, getattr(self, name))
+        if self.body_total is not None:
+            check_duration("body_total", self.body_total)
         check_duration("shutdown_grace", self.shutdown_grace, allow_zero=True)
 
     def to_native(self) -> _core.ServerTimeouts:
@@ -289,6 +294,7 @@ class ServerTimeouts:
         n.keepalive = self.keepalive
         n.request_header = self.request_header
         n.body_read = self.body_read
+        n.body_total = self.body_total or 0
         n.write = self.write
         n.tls_handshake = self.tls_handshake
         return n
@@ -847,6 +853,8 @@ class HardenedServerConfig(ServerConfig):
     limits: ServerLimits = field(
         default_factory=lambda: ServerLimits(max_body_size=1024 * 1024, max_connections_per_client=100)
     )
+    #: No client sends a body for hours: raise ``body_total_timeout`` for the routes that take large uploads.
+    timeouts: ServerTimeouts = field(default_factory=lambda: ServerTimeouts(body_total=300))
     #: No web page may open a WebSocket until its origin is listed; ``{"*"}`` allows every one.
     websocket: WebSocketConfig = field(default_factory=lambda: WebSocketConfig(allowed_origins=()))
     security_headers: SecurityHeadersConfig | None = field(default_factory=SecurityHeadersConfig)

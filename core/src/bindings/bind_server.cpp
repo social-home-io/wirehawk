@@ -442,6 +442,7 @@ void init_server(nb::module_& m) {
       .def_rw("keepalive", &wh::ServerTimeouts::keepalive)
       .def_rw("request_header", &wh::ServerTimeouts::request_header)
       .def_rw("body_read", &wh::ServerTimeouts::body_read)
+      .def_rw("body_total", &wh::ServerTimeouts::body_total)
       .def_rw("write", &wh::ServerTimeouts::write)
       .def_rw("tls_handshake", &wh::ServerTimeouts::tls_handshake);
   nb::class_<wh::Http1Settings>(m, "Http1Settings")
@@ -720,6 +721,9 @@ void init_server(nb::module_& m) {
       // Timeouts in seconds; the exchange starts with the server's.
       .def_prop_ro("body_read_timeout", [](const wh::Exchange& e) { return e.body_timeout(); })
       .def("set_body_read_timeout", [](wh::Exchange& e, double s) { e.set_body_timeout(s); }, nb::arg("seconds"))
+      .def_prop_ro("body_total_timeout", [](const wh::Exchange& e) { return e.body_total(); })
+      .def("set_body_total_timeout", [](wh::Exchange& e, double s) { e.set_body_total(s); }, nb::arg("seconds"),
+           "Limit for all waits for the body together (0 = unlimited).")
       .def("set_write_timeout", [](wh::Exchange& e, double s) { e.set_write_timeout(s); }, nb::arg("seconds"),
            "For a response that brings no write timeout of its own.")
       .def_prop_ro("remote", [](const wh::Exchange& e) { return nb::make_tuple(e.peer.address, e.peer.port); },

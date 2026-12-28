@@ -125,6 +125,7 @@ struct H1Callbacks {
     c->cur_->peer.listener_tag = c->t_->listener_tag();
     c->cur_->head.scheme = c->tls_ ? "https" : "http";
     c->cur_->set_body_timeout(c->cfg_.timeouts.body_read);
+    c->cur_->set_body_total(c->cfg_.timeouts.body_total);
     c->cur_->set_write_timeout(c->cfg_.timeouts.write);
     c->cur_->init_body_limit(c->cfg_.limits.max_body_size);
     return 0;
@@ -284,7 +285,8 @@ struct H1Callbacks {
     }
     c->streaming_ = false;
     c->phase_ = H1ServerConn::Phase::body_inline;
-    c->set_deadline(c->cfg_.timeouts.body_read);
+    c->body_from_ = Clock::now();
+    c->arm_inline_deadline();
     ex.body.reserve(static_cast<size_t>(h.content_length));
     // Within the server-wide cap and small: the go-ahead comes at once and
     // the body is read inline (with a route that lowered the cap, the
@@ -418,6 +420,16 @@ void H1ServerConn::start(std::string initial) {
 }
 
 void H1ServerConn::set_deadline(double seconds) { deadline_.expire_after(seconds); }
+
+// An inline body: body_read from the last progress on, but at most body_total from its start.
+void H1ServerConn::arm_inline_deadline() {
+  double seconds = cfg_.timeouts.body_read;
+  if (const double total = cfg_.timeouts.body_total; total > 0) {
+    const double left = total - std::chrono::duration<double>(Clock::now() - body_from_).count();
+    seconds = std::min(seconds > 0 ? seconds : total, std::max(left, 0.001));  // 0 would be no deadline
+  }
+  set_deadline(seconds);
+}
 
 void H1ServerConn::on_deadline() {
   if (lingering_) {
@@ -568,6 +580,7 @@ void H1ServerConn::parse_once() {
     if (err == HPE_OK) {
       rbeg_ = rend_;
       if (streaming_ && cur_) cur_->pump();
+      if (phase_ == Phase::body_inline) arm_inline_deadline();
       break;
     }
     if (err == HPE_PAUSED || err == HPE_PAUSED_UPGRADE) {

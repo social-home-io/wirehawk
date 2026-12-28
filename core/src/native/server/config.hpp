@@ -30,6 +30,7 @@ struct ServerTimeouts {
   double keepalive = 75.0;      // idle keep-alive connection
   double request_header = 30.0; // first byte -> complete head (slowloris)
   double body_read = 60.0;      // idle gap while receiving a request body
+  double body_total = 0;        // all waits for one request body together; 0 = unlimited
   double write = 60.0;          // idle gap while sending a response
   double tls_handshake = 10.0;
 };

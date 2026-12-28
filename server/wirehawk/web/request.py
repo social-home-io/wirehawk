@@ -404,6 +404,26 @@ class Request:
         """
         self._channel.exchange.set_body_read_timeout(check_timeout("body_read_timeout", seconds))
 
+    @property
+    def body_total_timeout(self) -> float | None:
+        """Seconds that reads of this body may wait for the client in total; ``None``: no limit.
+
+        The route's ``body_total_timeout`` if it has one, else the server's
+        ``ServerTimeouts.body_total``, unless changed by :meth:`set_body_total_timeout`.
+        """
+        return self._channel.exchange.body_total_timeout or None
+
+    def set_body_total_timeout(self, seconds: float | None) -> None:
+        """Change how long reads of this body may wait for the client in total (``None``: no limit).
+
+        Only the time in which a read waits counts, not the handler's own
+        work. It applies from the next read on that has to wait, and counts
+        the earlier waits that had a limit. Beyond it the read raises
+        :class:`wirehawk.exceptions.ReadTimeout`, as for :meth:`set_body_read_timeout`.
+        """
+        value = 0.0 if seconds is None else check_timeout("body_total_timeout", seconds)
+        self._channel.exchange.set_body_total_timeout(value)
+
     def _body_too_large(self) -> bool:
         """The declared ``Content-Length`` exceeds the body cap."""
         ex = self._channel.exchange

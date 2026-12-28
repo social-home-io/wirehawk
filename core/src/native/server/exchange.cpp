@@ -429,6 +429,7 @@ void Exchange::pump() {
       auto cb = std::move(waiter_);
       waiter_ = nullptr;
       if (deadline_) deadline_->clear();
+      body_wait_over();
       if (attached()) on_body_consumed(p.size);
       cb(std::move(p), false, {});
     } else if (error_ || eof_) {
@@ -462,9 +463,23 @@ void Exchange::out_of_memory() noexcept {
   if (!attached()) abandon();
 }
 
+void Exchange::body_wait_over() noexcept {
+  if (!body_wait_counts_) return;
+  body_wait_counts_ = false;
+  body_waited_ += std::chrono::duration<double>(Clock::now() - body_wait_from_).count();
+}
+
 void Exchange::arm_body_deadline() {
-  const double timeout = body_timeout();
+  double timeout = body_timeout();
   if (timeout <= 0) return;
+  body_total_next_ = false;
+  if (const double total = body_total(); total > 0) {
+    body_wait_from_ = Clock::now();
+    body_wait_counts_ = true;
+    const double left = std::max(total - body_waited_, 0.001);  // 0 would be no deadline
+    body_total_next_ = left < timeout;
+    timeout = std::min(timeout, left);
+  }
   if (!deadline_) {
     deadline_ = std::make_unique<Deadline>(io_);
     std::weak_ptr<Exchange> weak = weak_from_this();
@@ -472,7 +487,8 @@ void Exchange::arm_body_deadline() {
       auto ex = weak.lock();
       if (!ex || !ex->waiter_ || ex->body_finished()) return;
       ex->run_step([&] {
-        ex->body_fail(Error::make(ErrorKind::timeout, "request body read timeout"));
+        ex->body_fail(Error::make(ErrorKind::timeout, ex->body_total_next_ ? "request body took too long"
+                                                                           : "request body read timeout"));
         if (ex->attached()) ex->on_body_rejected();
         ex->pump();
       });

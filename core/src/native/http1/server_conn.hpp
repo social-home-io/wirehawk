@@ -108,6 +108,7 @@ class H1ServerConn final : public ServerConnection,
   void finish_linger();
   void close_after_output(bool graceful = false);
   void set_deadline(double seconds);
+  void arm_inline_deadline();
   void on_deadline();
   void on_write_deadline();
   void release_exchange(H1Exchange& ex, const char* why);
@@ -123,6 +124,7 @@ class H1ServerConn final : public ServerConnection,
   // Read side: keep-alive idle / request head / inline body (one at a time,
   // by phase). Handler time is unbounded.
   Deadline deadline_;
+  Clock::time_point body_from_;  // Phase::body_inline: when it began
   // Write side: armed while a write is in flight, cleared when the output
   // queue drains (a paused streamed response is not a stalled peer).
   Deadline write_deadline_;

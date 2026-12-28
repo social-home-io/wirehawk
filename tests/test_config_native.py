@@ -115,6 +115,8 @@ SPECS: list[ConfigSpec] = [
         _core.ServerTimeouts,
         _same(ServerTimeouts, "shutdown_grace"),
         python_only={"shutdown_grace": "drives Server.stop() / native stop(grace)"},
+        convert={"body_total": lambda v: v or 0},
+        values={"body_total": 45.0},
     ),
     ConfigSpec(HTTP1Config, lambda c: c.to_native(), _core.Http1Settings, _same(HTTP1Config)),
     ConfigSpec(
