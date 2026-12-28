@@ -5,11 +5,13 @@ from __future__ import annotations
 import logging
 import math
 import random
+import threading
 from ipaddress import IPv4Network, IPv6Network, ip_network
 from typing import Any
 
 import pytest
 from wirehawk.client import SyncClient
+from wirehawk.testing import make_mocked_sync_request
 from wirehawk.web import (
     Application,
     AsyncRequest,
@@ -167,6 +169,67 @@ def test_unban_of_one_by_hand_lifts_no_others() -> None:
     assert names(bans) == {str(v6(1, 0))}
 
 
+def test_a_wider_ban_changed_by_hand_is_lifted_as_a_whole(clock: Clock) -> None:
+    bans = BanList(strikes=1, widen=True, clock=clock)
+    strike(bans, *(v6(1, n) for n in range(4)))
+    bans.ban("2001:db8:0:100::/56", 60)
+    assert bans.active()[ip_network("2001:db8:0:100::/56")] == 60
+    assert bans.unban("2001:db8:0:100::/56") and not bans.active()
+
+
+def test_a_ban_by_hand_stays_when_a_larger_one_is_lifted() -> None:
+    bans = BanList(strikes=1, widen=True)
+    for customer in range(4):
+        strike(bans, *(v6(customer, n) for n in range(4)))
+    bans.ban("2001:db8::/56", math.inf)  # was an automatic one
+    assert bans.unban("2001:db8::/48")
+    assert names(bans) == {"2001:db8::/56"}
+
+
+def test_the_steps_stay_as_they_are() -> None:
+    """The counts depend on them."""
+    bans = BanList()
+    with pytest.raises(AttributeError):
+        bans.widen = True  # type: ignore[misc, assignment]
+
+
+def test_threads(caplog: pytest.LogCaptureFixture) -> None:
+    bans = BanList(strikes=1, widen=True)
+    start = threading.Barrier(8)
+    banned: list[int] = []
+
+    def worker() -> None:
+        start.wait()
+        banned.append(sum(bans.strike(v6(customer, n)) for customer in range(3) for n in range(8)))
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sum(banned) == 12  # four of each customer, once
+    assert len(caplog.records) == 3 and len(bans.active()) == 15
+    assert set(bans._inside.values()) == {4, 12}
+
+
+@pytest.mark.parametrize("widen", [False, True])
+def test_a_failed_login_calls_the_strike_of_a_subclass(widen: bool) -> None:
+    struck: list[Any] = []
+
+    class Noted(BanList):
+        def strike(self, client: Any) -> bool:
+            struck.append(client)
+            return super().strike(client)
+
+    protection = LoginProtection(
+        networks=RateLimiter(9, 60), accounts=RateLimiter(9, 60), bans=Noted(strikes=1, widen=widen)
+    )
+    request = make_mocked_sync_request("GET", "/", remote=v4(1), app=Application(login_protection=protection))
+    with request.login_attempt(None) as attempt:
+        assert attempt.failed()
+    assert struck == [ip_network(v4(1))]
+
+
 def test_exempt_clients_keep_their_larger_networks_from_a_ban() -> None:
     bans = BanList(strikes=1, widen=True, exempt=["203.0.113.200", "2001:db8:0:1ff::1"])
     strike(bans, *map(v4, range(20)), *(v6(1, n) for n in range(20)))
@@ -175,13 +238,23 @@ def test_exempt_clients_keep_their_larger_networks_from_a_ban() -> None:
 
 @pytest.mark.parametrize(
     "network",
-    ["10.0.0.0/24", "172.31.5.0/24", "192.168.1.0/24", "169.254.1.0/24", "100.64.0.0/24", "fd00::/48", "fe80::/48"],
+    [
+        "10.0.0.0/24",
+        "127.0.0.0/24",
+        "172.31.5.0/24",
+        "192.168.1.0/24",
+        "169.254.1.0/24",
+        "100.64.0.0/24",
+        "fd00::/48",
+        "fe80::/48",
+    ],
 )
 def test_a_local_network_is_never_banned_whole(network: str) -> None:
     """The administrator may be in there, too."""
     bans = BanList(strikes=1, widen=True)
     whole = ip_network(network)
     clients = list(whole.subnets(new_prefix=32 if whole.version == 4 else 56))[:60]
+    bans.exempt = ()
     strike(bans, *(c if c.version == 4 else IPv6Network((int(c.network_address), 64)) for c in clients))
     assert len(bans.active()) == len(clients)
 

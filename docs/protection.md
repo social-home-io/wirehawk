@@ -578,20 +578,30 @@ bans = BanList(
 :::{warning}
 A wider ban can hit people who did nothing. An IPv4 `/24` often belongs to many customers of a
 provider, and some mobile carriers, campuses and hosting companies give each customer one `/64` of a shared `/56` or `/48`.
+One attacker whose provider changes the address with every connection may collect 8 of them alone.
 Leave out IPv4, or raise the numbers, if locking them out is worse for you than more guesses.
+
+If a proxy is missing in `trusted_proxies`, its address collects the strikes of all its clients. If one is
+listed that passes on any `X-Forwarded-For` unchecked, a client can choose the addresses to get banned, and
+with `widen` a few of them take a whole network along.
 :::
 
 - **Only bans by strikes count**, those by login protection included. Bans by `ban()` don't, nor do
   those you restored after a restart. Strikes that didn't get their network banned don't count either, so limit
   the guesses per account as well.
-- **Never banned this way:** a network with an address in `exempt`, and local ones: private, link-local and shared
-  addresses such as `192.168.0.0/16`, `100.64.0.0/10` and `fd00::/8`. Everyone at home or in the office may be in there,
+- **Never banned this way:** a network with an address in `exempt`, and local ones: loopback, private, link-local and shared
+  addresses such as `192.168.0.0/16`, `100.64.0.0/10` and `fc00::/7`. Everyone at home or in the office may be in there,
   the administrator too. The clients in them are banned one by one as before.
+- **Networks are counted as you strike them.** With the default [`client_ipv6_prefix`](connections-per-client)
+  of 64, that is one `/64`. With 56, only the `/48` can follow, for 16 clients of a `/56` each. With more than 64,
+  IPv6 bans never widen: one client has many networks of that size.
 - **The wider ban** takes `duration` from its start. It is in `active()`, calls `on_change` once together with
   the ban that led to it, and the `wirehawk.web` logger warns about it. Failed logins also report it as a
-  [security event](security-events.md) (`BAN`, `IMPOSED`, `MANY_BANS`).
+  [security event](security-events.md) (`BAN`, `IMPOSED`, `MANY_BANS`). `strike()` only returns `True`, so if
+  you call it yourself, look into `active()` for the larger network.
 - **To lift it**, call `unban()` with the larger network, such as `bans.unban("2001:db8:0:100::/56")`.
   That also ends the bans inside it, except for those by `ban()`. Lifting the ban of one client inside doesn't help it.
+  A wider ban that you restored after a restart is one by `ban()`: lift those inside it one by one.
 
 (login-protection)=
 ## Protecting a login

@@ -146,7 +146,7 @@ class LoginAttempt:
         """
         self._settle()
         bans = self._protection.bans
-        banned = bans._strike(self._network) if bans is not None else ()
+        banned = bans is not None and bans.strike(self._network)
         emit(
             self._request,
             SecurityEventKind.AUTHENTICATION,
@@ -160,15 +160,16 @@ class LoginAttempt:
                 SecurityEventOutcome.IMPOSED,
                 SecurityEventReason.TOO_MANY_FAILURES,
             )
-        for wider in banned[1:]:
-            emit(
-                self._request,
-                SecurityEventKind.BAN,
-                SecurityEventOutcome.IMPOSED,
-                SecurityEventReason.MANY_BANS,
-                wider,
-            )
-        return bool(banned)
+            wider = bans._widened_by(self._network) if bans is not None else None
+            if wider is not None:
+                emit(
+                    self._request,
+                    SecurityEventKind.BAN,
+                    SecurityEventOutcome.IMPOSED,
+                    SecurityEventReason.MANY_BANS,
+                    wider,
+                )
+        return banned
 
     def succeeded(self) -> None:
         """The credentials are right: give this attempt back. Failures before it stay."""
