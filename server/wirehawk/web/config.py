@@ -158,8 +158,11 @@ def _allowed_host(value: str) -> str:
         raise TypeError(f"allowed_hosts: expected a string, got {type(value).__name__}")
     host = value.removeprefix("*.")
     below = host != value
+    host = host.removesuffix(".")
+    bracketed = host.startswith("[") and host.endswith("]")
     try:
-        address = ip_address(host.removeprefix("[").removesuffix("]"))
+        # Without the zone, which may be empty: ip_address() refuses that.
+        address = ip_address((host[1:-1] if bracketed else host).partition("%")[0])
     except ValueError:
         if ":" in host:
             raise ValueError(
@@ -170,9 +173,15 @@ def _allowed_host(value: str) -> str:
             raise ValueError(f"allowed_hosts: {shown(value)}: an IP address has no names below it")
         if "%" in host:
             raise ValueError(f"allowed_hosts: {shown(value)}: leave out the zone, browsers don't send it")
-        host = f"[{address}]" if address.version == 6 else str(address)
+        if address.version == 6:
+            host = f"[{address}]"
     try:
-        host = canonical_origin(f"http://{host}").removeprefix("http://").removesuffix(".")
+        if host.endswith("."):
+            raise ValueError("two final dots")
+        host = canonical_origin(f"http://{host}").removeprefix("http://")
+        for label in host.split("."):
+            if label.startswith("xn--") and label[4:].encode().decode("punycode").isascii():
+                raise ValueError("no international name")
     except ValueError:  # its text would show the URL made here
         raise ValueError(
             f"allowed_hosts: {shown(value)} is not a host such as 'app.example' or '*.app.example': "
@@ -180,6 +189,8 @@ def _allowed_host(value: str) -> str:
         ) from None
     if len(host) > (251 if below else 253):
         raise ValueError("allowed_hosts: a host name has at most 253 characters, with a label in place of '*'")
+    if host[0] != "[" and max(map(len, host.split("."))) > 63:
+        raise ValueError(f"allowed_hosts: {shown(value)}: a part between two dots has at most 63 characters")
     return f"*.{host}" if below else host
 
 
