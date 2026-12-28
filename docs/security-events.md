@@ -383,7 +383,8 @@ As elsewhere, `SystemExit` and `KeyboardInterrupt` are not caught.
 
 Give everything that an `async def` function waits for a timeout, such as a request to a webhook.
 Until a call returns, there are no further reports, which is logged as a warning at most once a
-minute, and the server can't finish its stop. If an application has
+minute, and the server can't finish its stop. The function can't call `server.stop()` itself, which
+would wait for it; `server.request_stop()` works. If an application has
 several servers, each one reports its own refusals.
 
 Failed TLS and QUIC handshakes, idle connections that time out and bodies past a limit are not

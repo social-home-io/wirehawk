@@ -366,6 +366,10 @@ class Server:
         dispatcher = self._dispatcher
         if task is not None and isinstance(dispatcher, AsyncDispatcher) and dispatcher.runs_handler(task):
             return True
+        if task is not None and dispatcher is not None:
+            reporter = dispatcher.refusals  # of RefusalConfig.on_refusals, which the stop waits for
+            if reporter is not None and task is reporter.task:
+                return True
         loop_thread = self._loop_thread
         if loop_thread is not None and loop_thread.is_current():
             return True

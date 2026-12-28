@@ -597,23 +597,25 @@ def test_a_report_of_refusals_that_waits() -> None:
             peer.sendall(b"nonsense\r\n\r\n")
             assert peer.recv(100).startswith(b"HTTP/1.1 400 ")
 
-    async def first() -> None:
+    async def first() -> weakref.ref[asyncio.Task[None]]:
         await server.start()
         await asyncio.to_thread(refused)
-        app.state["stop"] = asyncio.create_task(server.stop())
+        stop = asyncio.create_task(server.stop())
         while not called:
             await asyncio.sleep(0.01)
+        return weakref.ref(stop)
 
     loop = asyncio.new_event_loop()
     loop.set_exception_handler(lambda *_: None)
-    loop.run_until_complete(first())
+    left = loop.run_until_complete(first())
     loop.run_until_complete(loop.shutdown_default_executor())
     loop.close()
+    del loop
 
     async def second() -> None:
         await server.start()
-        del app.state["stop"]
-        gc.collect()  # what is left of the first stop
+        gc.collect()
+        assert left() is None  # what the closed loop left of the first stop ran its last steps
         assert hooks == []
         await asyncio.to_thread(refused)
         await server.stop()

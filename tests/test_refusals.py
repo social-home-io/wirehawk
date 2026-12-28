@@ -441,6 +441,32 @@ def test_interval_and_where_it_is_called(serve, mode):
     assert [t.name for t in reports.threads] == seen[:1]
 
 
+@pytest.mark.parametrize("last", [False, True], ids=["interval", "stop"])
+async def test_callback_cannot_stop_the_server(last):
+    """The stop would wait for the call, and the call for the stop."""
+    seen: list[str] = []
+
+    async def on_refusals(refusals: tuple[Refusals, ...]) -> None:
+        try:
+            await server.stop()  # while the server stops already, it does nothing, as in a hook
+            seen.append("nothing")
+        except RuntimeError as exc:
+            seen.append(str(exc))
+
+    app = make_app(AUTO, on_refusals, interval=NEVER if last else 0.02)
+    server = AsyncServer(app, ServerConfig(listen=(ListenConfig(host="127.0.0.1", port=0),)))
+    async with asyncio.timeout(8):
+        await server.start()
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.addresses[0].port)
+        writer.write(b"nonsense\r\n\r\n")
+        await reader.read()
+        writer.close()
+        while not last and not seen:
+            await asyncio.sleep(0.01)
+        await server.stop()
+    assert len(seen) == 1 and ("nothing" if last else "request_stop()") in seen[0]
+
+
 @modes
 def test_flood_of_clients_is_bounded(serve, mode):
     reports = Reports()
@@ -530,12 +556,14 @@ def test_async_callback(serve, mode, caplog):
     """No second call while one runs; the stop reports the rest and waits, then come the cleanup hooks."""
     done: list[int] = []
     running = 0
+    go_on = threading.Event()
 
     async def on_refusals(refusals: tuple[Refusals, ...]) -> None:
         nonlocal running
         running += 1
         assert running == 1
-        await asyncio.sleep(0.2)
+        while not go_on.is_set():
+            await asyncio.sleep(0.01)
         running -= 1
         done.append(sum(r.count for r in refusals))
 
@@ -551,6 +579,7 @@ def test_async_callback(serve, mode, caplog):
         for _ in range(3):
             exchange(srv, b"nonsense\r\n\r\n")
         wait_until(lambda: "still runs" in caplog.text)
+        go_on.set()
     assert done == [1, 3, -1]
     assert caplog.text.count("still runs") == 1  # at most one a minute
 

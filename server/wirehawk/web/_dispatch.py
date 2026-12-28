@@ -715,8 +715,12 @@ class AsyncDispatcher(_DispatchBase):
         """The event loop was closed with handlers waiting on it: they never go on.
 
         Those that can be cancelled hold this dispatcher, and it holds them through
-        the native hook, which Python's garbage collector can't see through.
+        the native hook, which Python's garbage collector can't see through. So does
+        a call of ``RefusalConfig.on_refusals`` for which a ``stop()`` waited.
         """
+        if self.refusals is not None:
+            self.refusals.task = None
+            self.refusals = None
         self.cancellable.stopping = True
         self.cancellable.tasks.clear()
         self.cancellable.ended.clear()
