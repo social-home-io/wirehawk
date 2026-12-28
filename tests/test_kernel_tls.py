@@ -358,6 +358,7 @@ def test_a_stream_without_end_hears_that_its_client_left(serve, pki, folder, fil
 
 
 @needs_kernel
+@pytest.mark.timeout(60)  # it waits for almost 10 s
 def test_a_slow_client(serve, pki, folder, files) -> None:
     timeouts = ServerTimeouts(write=3.0)
     with (

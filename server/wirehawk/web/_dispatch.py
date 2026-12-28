@@ -445,13 +445,11 @@ class AsyncDispatcher(_DispatchBase):
             await auth._check_async(request, permissions, optional)
             auth = None
         ctx: contextvars.Context | None = None
-        sreq: SyncRequest | None = None
         waits = _waits_for_body(request, route)
         if route.is_async or route._static is not None or waits:
             if (login := auth) is not None:
                 ctx = contextvars.copy_context()
-                sreq = _sync_view(request)
-                await self._in_thread(request, lambda r: login._check_sync(r, permissions, optional), ctx, sreq)
+                await self._in_thread(request, lambda sreq: login._check_sync(sreq, permissions, optional), ctx)
                 auth = None
             if waits:  # only now: strangers don't fill the memory
                 await request._channel.collect()
@@ -463,8 +461,7 @@ class AsyncDispatcher(_DispatchBase):
                 return _route_response(await cast("AsyncRouteHandler", route.call)(request))
         sync_handler = cast("SyncRouteHandler", route.call)
         if auth is None:
-            # In the login's context and with its view: it sees what the login set, and reads on where that stopped.
-            return _route_response(await self._in_thread(request, sync_handler, ctx, sreq))
+            return _route_response(await self._in_thread(request, sync_handler, ctx))  # it sees what the login set
 
         def guarded(sreq: SyncRequest) -> StreamResponse | HTTPException | None:
             auth._check_sync(sreq, permissions, optional)
@@ -473,18 +470,10 @@ class AsyncDispatcher(_DispatchBase):
         return _route_response(await self._in_thread(request, guarded))
 
     async def _in_thread[R](
-        self,
-        request: AsyncRequest,
-        function: Callable[[SyncRequest], R],
-        ctx: contextvars.Context | None = None,
-        sreq: SyncRequest | None = None,
+        self, request: AsyncRequest, function: Callable[[SyncRequest], R], ctx: contextvars.Context | None = None
     ) -> R:
-        """Run blocking code for ``request`` in the executor.
-
-        In ``ctx``, or a copy of this task's context, and with ``sreq``, or a new blocking view.
-        """
-        if sreq is None:
-            sreq = _sync_view(request)
+        """Run blocking code for ``request`` in the executor (in ``ctx``, or a copy of this task's context)."""
+        sreq = _sync_view(request)
         # copy_context(): the code sees the request's context variables (JSON codec, user vars).
         if ctx is None:
             ctx = contextvars.copy_context()
@@ -493,8 +482,6 @@ class AsyncDispatcher(_DispatchBase):
         try:
             return await self.loop.run_in_executor(self.executor, ctx.run, function, sreq)
         finally:
-            if request._body is None:
-                request._body = sreq._body  # a ProxyResponse, or the handler after a guard, uses it
             if sreq._websocket is not None:
                 request._websocket = sreq._websocket
 
@@ -877,11 +864,9 @@ def _raise_unmatched(request: Request) -> NoReturn:
 
 
 def _sync_view(request: AsyncRequest) -> SyncRequest:
-    """A blocking view of an async request (shares state and match info)."""
-    sreq = SyncRequest(SyncChannel(request._channel.exchange, request._channel), request.app, request.match_info)
-    sreq._state = request.state  # created here so both views share one dict
-    sreq._body = request._body  # read already, by a middleware or a guard
-    return sreq
+    """A blocking view of an async request (shares state, match info and the body)."""
+    channel = SyncChannel(request._channel.exchange, request._channel)
+    return SyncRequest(channel, request.app, request.match_info, request)
 
 
 def _abort(request: Request) -> None:
