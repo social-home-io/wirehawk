@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
 import heapq
-import inspect
 import logging
 import math
 import secrets
@@ -11,7 +11,7 @@ import threading
 import time
 from array import array
 from collections import OrderedDict
-from collections.abc import Callable, Hashable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Hashable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import blake2b
@@ -19,6 +19,8 @@ from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_net
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any, Self, TypeAlias, cast
 
+from ._callbacks import CallbackRunner
+from ._fields import is_async_callable
 from .config import networks
 from .exceptions import HTTPForbidden
 from .middleware import AsyncHandler, AsyncMiddleware, Middleware, SyncHandler, SyncMiddleware
@@ -403,6 +405,39 @@ def _steps(widen: bool | Sequence[WiderBan]) -> tuple[WiderBan, ...]:
     return tuple(steps)
 
 
+_CHANGE_ERROR = "error in BanList.on_change; the change to the bans stays"
+
+
+class _ChangeRunner:
+    """Calls an ``async def`` :attr:`BanList.on_change` on its event loop: once for all changes that wait."""
+
+    __slots__ = ("hook", "pending", "runner")
+
+    def __init__(self, hook: Callable[[], Awaitable[object]], loop: asyncio.AbstractEventLoop) -> None:
+        self.hook = hook
+        self.pending = False
+        self.runner = CallbackRunner(loop, self._take, self._cancelled)
+
+    def changed(self) -> None:
+        self.pending = True
+        self.runner.wake()
+
+    def _take(self) -> Coroutine[Any, Any, None] | None:
+        if not self.pending:
+            return None
+        self.pending = False  # before the call: a change made meanwhile is one more
+        return self._call()
+
+    async def _call(self) -> None:
+        try:
+            await self.hook()
+        except Exception:
+            log.exception(_CHANGE_ERROR)
+
+    def _cancelled(self) -> None:
+        log.error("BanList.on_change was cancelled; the change to the bans stays")
+
+
 class BanList:
     """Clients that are refused for a while; :class:`AsyncBanMiddleware` and :class:`SyncBanMiddleware` enforce it.
 
@@ -434,6 +469,7 @@ class BanList:
 
     __slots__ = (
         "_bans",
+        "_change_runner",
         "_clock",
         "_expiry",
         "_inside",
@@ -484,6 +520,7 @@ class BanList:
         # The bans by their end. Entries whose end isn't the one in _bans are stale.
         self._expiry: list[tuple[float, int, _Network]] = []
         self._order = 0  # breaks ties: IPv4 and IPv6 networks don't compare
+        self._change_runner: _ChangeRunner | None = None
         self.on_change = on_change
 
     @property
@@ -495,25 +532,38 @@ class BanList:
     def on_change(self) -> Callable[[], object] | None:
         """Called without arguments after a ban began, was replaced or was lifted, not when one expires.
 
-        It runs in the thread of the :meth:`strike`, :meth:`ban` or :meth:`unban`
-        that made the change, before that returns: on the event loop for ``async
-        def`` handlers. So it must not block; have it wake up whatever saves
-        :meth:`active`. Several threads may call it at once. It may use the list,
-        but a change made in it calls it again. An exception is logged, and the
-        change stays.
+        An ``async def`` runs on the event loop on which it was set, so set it in
+        an ``on_startup`` hook; elsewhere, that is a ``RuntimeError``. Any thread
+        may change the list. There is one call at a time, and all changes made
+        while it runs are one more call.
+
+        A plain ``def`` runs in the thread of the :meth:`strike`, :meth:`ban` or
+        :meth:`unban` that made the change, before that returns: on the event
+        loop for ``async def`` handlers. So it must not block; have it wake up
+        whatever saves :meth:`active`. Several threads may call it at once.
+
+        Both may use the list, but a change made in it calls it again. An
+        exception is logged, and the change stays.
         """
         return self._on_change
 
     @on_change.setter
     def on_change(self, hook: Callable[[], object] | None) -> None:
-        if hook is not None:
-            if not callable(hook):
-                raise TypeError(f"on_change must be callable or None, not {type(hook).__name__}")
-            if inspect.iscoroutinefunction(hook) or inspect.iscoroutinefunction(getattr(hook, "__call__", None)):  # noqa: B004
-                raise TypeError(
-                    "on_change must be a plain function: any thread may call it. "
-                    "Use loop.call_soon_threadsafe() in it to wake up a task"
-                )
+        if hook is not None and not callable(hook):
+            raise TypeError(f"on_change must be callable or None, not {type(hook).__name__}")
+        runner: _ChangeRunner | None = None
+        if is_async_callable(hook):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                raise RuntimeError(
+                    "an async def on_change runs on the event loop on which it is set, and none is running here: "
+                    "set BanList.on_change in an on_startup hook of the application"
+                ) from None
+            runner = _ChangeRunner(cast("Callable[[], Awaitable[object]]", hook), loop)
+        if self._change_runner is not None:
+            self._change_runner.runner.closed = True  # a call that runs already goes on
+        self._change_runner = runner
         self._on_change = hook
 
     def strike(self, client: str | _Address | _Network) -> bool:
@@ -624,10 +674,14 @@ class BanList:
         hook = self._on_change
         if hook is None:
             return
+        runner = self._change_runner
         try:
-            hook()
+            if runner is not None:
+                runner.changed()
+            else:
+                hook()
         except Exception:
-            log.exception("error in BanList.on_change; the change to the bans stays")
+            log.exception(_CHANGE_ERROR)
 
     def _exempts(self, network: _Network) -> bool:
         # overlaps(): the client network of ::1 is ::/64.

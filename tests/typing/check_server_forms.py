@@ -159,6 +159,9 @@ def is_middleware(obj: object) -> bool:
     return isinstance(obj, Middleware)
 
 
+async def async_changed() -> None: ...
+
+
 def throttled(
     request: Request, limiter: RateLimiter, bans: BanList, mw: BanMiddleware, loop: AbstractEventLoop
 ) -> None:
@@ -173,6 +176,7 @@ def throttled(
     assert_type(bans.active(), dict[IPv4Network | IPv6Network, float])
     bans.on_change = Event().set
     bans.on_change = lambda: loop.call_soon_threadsafe(print)  # the result is ignored
+    bans.on_change = async_changed
     bans.on_change = None
     assert_type(BanList(on_change=lambda: None).on_change, Callable[[], object] | None)
     assert_type(BanList(widen=[WiderBan(version=6, prefix=56, bans=8)]).widen, tuple[WiderBan, ...])

@@ -164,7 +164,7 @@ class _MockAsyncChannel(AsyncChannel):
         self.log_bridge = None
         self.head_result = None
         self.leave = None
-        self.refusals = None
+        self.reports = None
         self.scope = None
         self._loop = cast("asyncio.AbstractEventLoop", None)
         self._pending_read = None

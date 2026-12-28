@@ -29,6 +29,7 @@ from wirehawk.exceptions import ConnectionClosedError
 from wirehawk.http import Address
 
 from ._dispatch import AsyncDispatcher, ThreadedDispatcher, _handler_thread
+from ._reports import Reports
 from .auth import AuthPolicy
 from .config import ExecutionMode, ServerConfig, ip_version
 from .listener import (
@@ -41,7 +42,6 @@ from .listener import (
 )
 from .login import BanScope
 from .middleware import _is_async_middleware
-from .refusals import RefusalReporter
 from .routing import BodyDelivery
 from .throttle import BanMiddleware
 
@@ -182,8 +182,8 @@ class Server:
         self._stream_loops: dict[asyncio.AbstractEventLoop, tuple[_core.Server, _core.StreamLoop]] = {}
         #: Ends what a closed event loop left of the server (see _loop_closed(), which sets it under _listeners_lock).
         self._ending: threading.Thread | None = None
-        #: Counts for ``Application(refusals=...)`` while the server runs.
-        self._refusals: RefusalReporter | None = None
+        #: For ``Application(refusals=..., on_security_event=...)`` while the server runs.
+        self._reports: Reports | None = None
         _servers.add(self)
 
     def _after_fork(self) -> None:
@@ -208,9 +208,9 @@ class Server:
             self._stream_loops,
             self._loop_run,
             self._ending,
-            self._refusals,
+            self._reports,
         )
-        self._refusals = None
+        self._reports = None
         self._native = self._bridge = self._executor = self._workers = self._dispatcher = None
         self._loop_thread = self._stop_event = self._stop_loop = None
         self._stop_requested = self._starting = self._stopping = False
@@ -367,8 +367,8 @@ class Server:
         if task is not None and isinstance(dispatcher, AsyncDispatcher) and dispatcher.runs_handler(task):
             return True
         if task is not None and dispatcher is not None:
-            reporter = dispatcher.refusals  # of RefusalConfig.on_refusals, which the stop waits for
-            if reporter is not None and task is reporter.task:
+            reports = dispatcher.reports  # calls of on_refusals and on_security_event, which the stop waits for
+            if reports is not None and reports.runs(task):
                 return True
         loop_thread = self._loop_thread
         if loop_thread is not None and loop_thread.is_current():
@@ -758,13 +758,13 @@ class Server:
                 "kernel_tls: this system has no kernel TLS, files are sent with the server's own (%s)",
                 "is the kernel module `tls` loaded?" if sys.platform == "linux" else "it needs Linux",
             )
-        if self._refusals is not None:
-            native.refusals = self._refusals.counter
+        if self._reports is not None and self._reports.refusals is not None:
+            native.refusals = self._reports.refusals.counter
         return native
 
-    def _new_reporter(self) -> RefusalReporter | None:
-        self._refusals = None if self.app.refusals is None else RefusalReporter(self.app.refusals, self.config)
-        return self._refusals
+    def _new_reports(self, loop: asyncio.AbstractEventLoop) -> Reports | None:
+        self._reports = Reports.of(self.app, self.config, loop)
+        return self._reports
 
     def _mark_handler_thread(self) -> None:
         """Executor thread initializer: the thread runs this server's plain handlers (see :meth:`_own_caller`)."""
@@ -786,7 +786,7 @@ class Server:
             )
             workers = self._workers = _core.WorkerPool(threads)
             dispatcher = self._dispatcher = AsyncDispatcher(self.app, self._bridge, executor, workers)
-            reporter = dispatcher.refusals = self._new_reporter()
+            reports = dispatcher.reports = self._new_reports(loop)
             native = _core.Server(
                 self._engine(),
                 self._native_config(),
@@ -796,12 +796,12 @@ class Server:
             )
             self._listen(native)
             native.start()
-            if reporter is not None:
-                reporter.start(loop)
+            if reports is not None:
+                reports.start(loop)
         except BaseException:
             if loop.is_closed():  # in a startup hook, and this is collected; see _end_if_lost()
                 raise
-            self._refusals = None
+            self._reports = None
             if executor is not None:
                 executor.shutdown(wait=False)
             if workers is not None:
@@ -832,7 +832,7 @@ class Server:
         run, self._native = self._loop_run, None
         if run is None:  # pragma: no cover - both callers check first (no await in between, or a lock)
             return
-        reporter, self._refusals = self._refusals, None
+        reports, self._reports = self._reports, None
         self._forget_listeners()
         bridge = run.bridge
         loop = bridge.loop
@@ -859,8 +859,8 @@ class Server:
                 self._retire_stream_loops()
                 try:
                     try:
-                        if reporter is not None:
-                            await reporter.stop()
+                        if reports is not None:
+                            await reports.stop(grace, _CANCEL_WAIT)
                     finally:
                         if not bridge.closed:
                             await self.app.cleanup()
@@ -892,7 +892,7 @@ class Server:
             self._ending = ending
             bridge.users.discard(self)
             self._loop_run = self._native = self._bridge = None
-            self._executor = self._workers = self._dispatcher = self._refusals = None
+            self._executor = self._workers = self._dispatcher = self._reports = None
             self._listeners.clear()
             self._stop_requested = False
             if self._stop_loop is not None and self._stop_loop.is_closed():
@@ -946,7 +946,7 @@ class Server:
             # Async on_response_prepare hooks run on the lifecycle hook loop.
             self._dispatcher = ThreadedDispatcher(self.app, hooks.loop)
             self._dispatcher.log_bridge = log_bridge
-            reporter = self._dispatcher.refusals = self._new_reporter()
+            reports = self._dispatcher.reports = self._new_reports(hooks.loop)
             native = _core.Server(
                 self._engine(),
                 self._native_config(),
@@ -957,10 +957,10 @@ class Server:
             self._dispatcher.workers = native.workers
             self._listen(native)
             native.start()
-            if reporter is not None:
-                hooks.loop.call_soon_threadsafe(reporter.start, hooks.loop)
+            if reports is not None:
+                hooks.loop.call_soon_threadsafe(reports.start, hooks.loop)
         except BaseException:
-            self._refusals = None
+            self._reports = None
             # Startup hooks ran (maybe only some): give the app its shutdown/cleanup hooks too.
             self._stopping = True
             try:
@@ -980,16 +980,16 @@ class Server:
         native, self._native = self._native, None
         if native is None:  # pragma: no cover - every caller checks first, holding the lifecycle lock
             return
-        reporter, self._refusals = self._refusals, None
+        reports, self._reports = self._reports, None
         self._forget_listeners()
         hooks = self._loop_thread
         assert hooks is not None
+        grace = self.config.timeouts.shutdown_grace
 
         try:
             try:
                 hooks.run(self.app.shutdown)
             finally:
-                grace = self.config.timeouts.shutdown_grace
                 if self._dispatcher is not None:
                     # Async on_response_prepare hooks (run on the hook loop for the
                     # worker threads) get the grace period, then are cancelled.
@@ -1001,7 +1001,7 @@ class Server:
             self._stop_requested = False
             self._retire_stream_loops()
             try:
-                hooks.run(lambda: _clean_up(self.app, reporter))
+                hooks.run(lambda: _clean_up(self.app, reports, grace))
             finally:
                 self._release_routes()
                 self._close_loop_thread()
@@ -1806,11 +1806,11 @@ async def _finish(fut: asyncio.Future[None]) -> None:
             await asyncio.wait({fut})
 
 
-async def _clean_up(app: Application, reporter: RefusalReporter | None) -> None:
-    """The last report of refusals, then the ``on_cleanup`` hooks, which run whatever becomes of it."""
+async def _clean_up(app: Application, reports: Reports | None, grace: float) -> None:
+    """The last reports, then the ``on_cleanup`` hooks, which run whatever becomes of them."""
     try:
-        if reporter is not None:
-            await reporter.stop()
+        if reports is not None:
+            await reports.stop(grace, _CANCEL_WAIT)
     finally:
         await app.cleanup()
 

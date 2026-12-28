@@ -111,7 +111,7 @@ safe to keep.
 :::{note}
 The address of a client is personal data in many places. Decide how long you
 keep it, or leave it out. An event has no time: the function is called at
-the moment of the decision.
+the moment of the decision, an `async def` a little later.
 :::
 
 ## Reasons
@@ -173,55 +173,46 @@ the moment of the decision.
 
 ## Rules for the function
 
-It is called right after the decision took effect and before the response is sent, on the thread that decided: the
-event loop, or a worker thread. So it must not block, and it must be thread-safe. It holds
-none of wirehawk's locks and may use your `BanList` or `RateLimiter`.
+A plain `def` is called right after the decision took effect and before the response is sent, on the thread
+that decided: the event loop, or a worker thread. So it must not block, and it must be
+thread-safe. An `async def` can wait for a database or a webhook, and
+[no request waits for it](async-security-events).
 
+Either way it holds none of wirehawk's locks and may use your `BanList` or `RateLimiter`.
 If it raises an `Exception`, the decision stands and the response is the same.
 That event is lost, and the error is logged on `wirehawk.web`, at most once a minute with a
 count of the others. It can't refuse a request: do that in `verify`, `authorize` or a
 middleware. As elsewhere, `SystemExit` and `KeyboardInterrupt` are not caught.
 
-It is a plain `def`, also in an `asyncio` application, since `LoginProtection` decides
-where nothing can be awaited. An `async def` is refused with a `TypeError`. Wirehawk
-has no queue and starts no task for events. For slow work, such as a database or a
-webhook, hand them over to your own, and decide what happens when it is full:
+With several [worker processes](server.md), each one calls the function for its own requests.
 
-::::{tab-set}
+(async-security-events)=
+### An async function
 
-:::{tab-item} Async
-:sync: async
+An `async def` works in both execution modes. It runs on the server's event loop, or on that of the
+lifecycle hooks in `THREADED` mode, so it can use what an `on_startup` hook opened:
 
 ```python
 import asyncio
 
-from wirehawk.web import Application, SecurityEvent
-
-events: asyncio.Queue[SecurityEvent] = asyncio.Queue(maxsize=10_000)
-
-
-def enqueue(event: SecurityEvent) -> None:
-    if not events.full():  # else it is dropped
-        events.put_nowait(event)
-
-
-async def write_events() -> None:
-    while True:
-        await store(await events.get())  # yours
+from wirehawk.client import AsyncClient
+from wirehawk.web import Application, SecurityEvent, SecurityEventKind
 
 
 async def start(app: Application) -> None:
-    loop = asyncio.get_running_loop()
-    app.state["events"] = loop, asyncio.create_task(write_events())
+    app.state["client"] = AsyncClient()
 
 
 async def stop(app: Application) -> None:
-    app.state["events"][1].cancel()
+    await app.state["client"].close()
 
 
-def on_security_event(event: SecurityEvent) -> None:
-    loop, _ = app.state["events"]
-    loop.call_soon_threadsafe(enqueue, event)  # plain handlers and checks run on other threads
+async def on_security_event(event: SecurityEvent) -> None:
+    if event.kind is SecurityEventKind.BAN:
+        async with asyncio.timeout(5):
+            await app.state["client"].post(
+                "https://alerts.example/hook", json={"reason": event.reason, "client": str(event.client)}
+            )
 
 
 app = Application(on_security_event=on_security_event)
@@ -229,10 +220,23 @@ app.on_startup.append(start)
 app.on_cleanup.append(stop)
 ```
 
-:::
+- There is one call at a time, in the order of the decisions of each request. A slow call delays the events
+  behind it, so give everything it waits for a timeout.
+- Up to 10,000 events wait. More are dropped, which is logged as a warning at most once a
+  minute with a count. If a call takes 100 ms, a flood of more than ten events a second fills the
+  queue sooner or later. Return early for events you don't need, or put the
+  others into a list and write them together.
+- The server's stop waits for the events that are left, before the `on_cleanup` hooks and for at most
+  another `ServerTimeouts.shutdown_grace`. Then it cancels the call and logs how many events are lost. With
+  [worker processes](server.md), `WorkersConfig.kill_after` has to leave time for that.
+- It can't call `server.stop()` itself, which would wait for it; `server.request_stop()` works.
+- If an application has several servers, each one has its own queue.
+- It doesn't see the [context variables](https://docs.python.org/3/library/contextvars.html) of the request.
+- For a [mocked request](testing.md), which has no server, it runs in a task on the running event loop. Without one, it
+  runs before the decision returns.
 
-:::{tab-item} Sync
-:sync: sync
+In an application of `def` handlers, a plain `def` can hand slow work to a thread of yours instead. Decide what
+happens when its queue is full:
 
 ```python
 import queue
@@ -263,11 +267,7 @@ app = Application(on_security_event=on_security_event)
 app.on_startup.append(start)
 ```
 
-:::
-::::
-
-Both lose the events that are still waiting when the server stops; drain the queue
-in `on_cleanup` if you need them. With several [worker processes](server.md), each one calls the function for its own requests.
+This loses the events that still wait when the server stops; drain the queue in `on_cleanup` if you need them.
 
 (early-refusals)=
 ## Refusals before a handler

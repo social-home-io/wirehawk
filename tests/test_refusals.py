@@ -520,7 +520,7 @@ def test_restart_and_other_callbacks(serve, mode):
     other = Application(on_security_event=events.append)
     for app in (silent, other):
         with serve(app, mode=mode, strict_paths=True) as srv:
-            assert srv.server._refusals is None
+            assert srv.server._reports is None
             assert exchange(srv, b"nonsense\r\n\r\n").startswith(b"HTTP/1.1 400 ")
             assert exchange(srv, b"GET /a%2fb HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")[9:12] == b"404"
     assert events == []
@@ -534,7 +534,7 @@ def test_failed_start_leaves_no_reporter(mode):
         server = SyncServer(app, ServerConfig(listen=listen, execution=ExecutionConfig(mode=mode)))
         with pytest.raises(OSError):
             server.start()
-    assert server._refusals is None
+    assert server._reports is None
 
 
 @modes

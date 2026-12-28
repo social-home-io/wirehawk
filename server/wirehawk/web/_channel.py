@@ -18,7 +18,7 @@ from wirehawk.exceptions import ConnectionClosedError, ReadTimeout, WirehawkErro
 from .context import RequestScope
 
 if TYPE_CHECKING:
-    from .refusals import RefusalReporter
+    from ._reports import Reports
 
 __all__ = ["AsyncChannel", "Cancellable", "Loss", "SyncChannel"]
 
@@ -153,8 +153,8 @@ class AsyncChannel:
         "log_bridge",
         "lost",
         "prepare_state",
-        "refusals",
         "released",
+        "reports",
         "response",
         "scope",
         "watched",
@@ -169,8 +169,8 @@ class AsyncChannel:
         #: Gives back the request's place in ``max_requests_per_client``; None: it has none.
         self.leave: Callable[[], None] | None = None
         self.log_bridge: _core.Bridge | None = None
-        #: Counts a refused WebSocket origin; None: nobody asked for it.
-        self.refusals: RefusalReporter | None = None
+        #: What the server reports to its application; None: nobody asked for it.
+        self.reports: Reports | None = None
         self._bridge = bridge
         self._native = bridge.native
         self._loop = bridge.loop
@@ -463,7 +463,7 @@ class SyncChannel:
         "_response",
         "head_result",
         "log_bridge",
-        "refusals",
+        "reports",
         "scope",
     )
 
@@ -480,7 +480,7 @@ class SyncChannel:
         self._parent = parent
         self._ahead_until = 0.0  # (see AsyncChannel)
         self.log_bridge = parent.log_bridge if parent is not None else None
-        self.refusals = parent.refusals if parent is not None else None
+        self.reports = parent.reports if parent is not None else None
         self._aborted = False
         self._finished = False
         self._lost: weakref.ref[ConnectionClosedError] | None = None

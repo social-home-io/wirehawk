@@ -28,6 +28,7 @@ from wirehawk.web import (
     RefusalConfig,
     Refusals,
     Response,
+    SecurityEvent,
     ServerConfig,
     ServerTimeouts,
 )
@@ -617,6 +618,58 @@ def test_a_report_of_refusals_that_waits() -> None:
         gc.collect()
         assert left() is None  # what the closed loop left of the first stop ran its last steps
         assert hooks == []
+        await asyncio.to_thread(refused)
+        await server.stop()
+
+    asyncio.run(second())
+    assert called == [1, 1] and hooks == ["cleanup"]
+
+
+def test_security_events_that_wait() -> None:
+    """The loop is closed while the stop waits for ``on_security_event``: nothing of it is left for the next run."""
+    called: list[int] = []
+    hooks: list[str] = []
+
+    async def on_security_event(event: SecurityEvent) -> None:
+        called.append(1)
+        if len(called) == 1:
+            await asyncio.Event().wait()
+
+    async def cleanup(app: Application) -> None:
+        hooks.append("cleanup")
+
+    app = Application(on_security_event=on_security_event, networks=["192.0.2.0/24"])
+    app.on_cleanup.append(cleanup)
+    server = AsyncServer(app, ServerConfig(listen=[ListenConfig(host="127.0.0.1", port=0)]))
+
+    def refused() -> None:
+        with socket.create_connection(("127.0.0.1", server.addresses[0].port), 5) as peer:
+            peer.sendall(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            assert peer.recv(100).startswith(b"HTTP/1.1 403 ")
+
+    async def first() -> weakref.ref[asyncio.Task[None]]:
+        await server.start()
+        await asyncio.to_thread(refused)
+        await asyncio.to_thread(refused)
+        stop = asyncio.create_task(server.stop())
+        while server._reports is not None and not called:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.2)  # the stop waits for the call
+        assert not stop.done()
+        return weakref.ref(stop)
+
+    loop = asyncio.new_event_loop()
+    loop.set_exception_handler(lambda *_: None)
+    left = loop.run_until_complete(first())
+    loop.run_until_complete(loop.shutdown_default_executor())
+    loop.close()
+    del loop
+
+    async def second() -> None:
+        await server.start()
+        gc.collect()
+        assert left() is None
+        assert hooks == [] and called == [1]
         await asyncio.to_thread(refused)
         await server.stop()
 

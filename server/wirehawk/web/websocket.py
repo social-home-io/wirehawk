@@ -112,6 +112,6 @@ class WebSocketHandshake:
 
 
 def _origin_refused(request: Request, text: str) -> HTTPForbidden:
-    if (reporter := request._channel.refusals) is not None:
-        reporter.count(RefusalReason.WEBSOCKET_ORIGIN, str(request.client_ip))
+    if (reports := request._channel.reports) is not None and reports.refusals is not None:
+        reports.refusals.count(RefusalReason.WEBSOCKET_ORIGIN, str(request.client_ip))
     return HTTPForbidden(text=text)

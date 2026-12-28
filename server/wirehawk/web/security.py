@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
+import logging
 import sys
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from enum import StrEnum
 from http import HTTPMethod
 from ipaddress import IPv4Network, IPv6Network
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
+from ._callbacks import CallbackRunner
 from ._error_log import ERROR_INTERVAL, _ErrorRateLimit
 from ._fields import is_async_callable
 
@@ -18,6 +22,13 @@ if TYPE_CHECKING:
     from .request import Request
 
 __all__ = ["SecurityEvent", "SecurityEventKind", "SecurityEventOutcome", "SecurityEventReason"]
+
+log = logging.getLogger("wirehawk.web")
+
+#: How many events may wait for an ``async def`` callback. More are dropped.
+MAX_WAITING = 10_000
+#: Calls for requests without a server (mocked ones). The event loop holds its tasks weakly.
+_calls: set[asyncio.Task[None]] = set()
 
 
 class SecurityEventKind(StrEnum):
@@ -93,17 +104,13 @@ class SecurityEvent:
 class SecurityEvents:
     """The callback of an application, and what happens when it fails."""
 
-    __slots__ = ("callback", "errors")
+    __slots__ = ("callback", "errors", "is_async")
 
-    def __init__(self, callback: Callable[[SecurityEvent], None]) -> None:
+    def __init__(self, callback: Callable[[SecurityEvent], Awaitable[None] | None]) -> None:
         if not callable(callback):
             raise TypeError(f"on_security_event must be callable, got {type(callback).__name__}")
-        if is_async_callable(callback):
-            raise TypeError(
-                "on_security_event must be a plain def function: decisions are also made where nothing can be "
-                "awaited. To work with events asynchronously, put them into a queue that a task of yours reads"
-            )
         self.callback = callback
+        self.is_async = is_async_callable(callback)
         self.errors = _ErrorRateLimit(ERROR_INTERVAL, source="on_security_event, event dropped")
 
     def emit(
@@ -128,14 +135,87 @@ class SecurityEvents:
                 route=None if route is None else route._label,
                 client=request.client_network if client is None else client,
             )
-            result: Any = self.callback(event)  # Any: typed as None, but nobody checks that at runtime
+            if self.is_async:
+                reports = request._channel.reports
+                if reports is not None and reports.events is not None:
+                    reports.events.put(event)
+                else:
+                    self._call_without_server(event)
+                return
+            result = self.callback(event)
             if inspect.isawaitable(result):
                 if inspect.iscoroutine(result):
                     result.close()
-                raise TypeError(f"on_security_event returned {type(result).__name__}, which nothing awaits")
+                raise TypeError(
+                    f"on_security_event returned {type(result).__name__}, which nothing awaits: "
+                    "make the function itself an async def"
+                )
         except Exception as exc:  # the decision stands, whatever becomes of its event
             _detach(exc, handled)
             self.errors.report(exc)
+
+    async def call(self, event: SecurityEvent) -> None:
+        """Await an ``async def`` callback."""
+        try:
+            await cast("Awaitable[None]", self.callback(event))
+        except Exception as exc:
+            self.errors.report(exc)
+
+    def _call_without_server(self, event: SecurityEvent) -> None:
+        """For a mocked request: in a task on the running event loop, or right here if there is none."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(self.call(event))
+            return
+        task = loop.create_task(self.call(event))
+        _calls.add(task)
+        task.add_done_callback(_calls.discard)
+
+
+class SecurityEventQueue:
+    """Hands the events of one server to an ``async def`` callback on its event loop, one at a time and in order."""
+
+    __slots__ = ("events", "full", "runner", "waiting")
+
+    def __init__(self, events: SecurityEvents, loop: asyncio.AbstractEventLoop) -> None:
+        self.events = events
+        self.waiting: deque[SecurityEvent] = deque()
+        self.full = _ErrorRateLimit(ERROR_INTERVAL)
+        self.runner = CallbackRunner(loop, self._take, self._cancelled)
+
+    def put(self, event: SecurityEvent) -> None:
+        """On any thread."""
+        if self.runner.closed:  # a plain handler that outlived the stop
+            raise RuntimeError("the server has stopped")
+        if len(self.waiting) >= MAX_WAITING:  # unlocked: racing threads can exceed it by one each
+            if (missed := self.full.due()) is not None:
+                more = f" ({missed} more dropped)" if missed else ""
+                log.warning("%d events wait for on_security_event, event dropped%s", MAX_WAITING, more)
+            return
+        self.waiting.append(event)
+        try:
+            self.runner.wake()
+        except RuntimeError:  # the event loop is closed
+            self.waiting.clear()
+            raise
+
+    def _take(self) -> Coroutine[Any, Any, None] | None:
+        return self.events.call(self.waiting.popleft()) if self.waiting else None
+
+    def _cancelled(self) -> None:
+        self.events.errors.report(RuntimeError("the call was cancelled"))
+
+    async def stop(self, timeout: float, cancel_wait: float) -> None:
+        cancelled = await self.runner.stop(timeout, cancel_wait)
+        lost = len(self.waiting) + cancelled
+        self.waiting.clear()
+        if lost:
+            log.warning(
+                "%d security event(s) lost: on_security_event was not done with them %g s after the server had stopped",
+                lost,
+                timeout,
+            )
 
 
 def emit(
