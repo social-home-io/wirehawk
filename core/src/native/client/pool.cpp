@@ -82,6 +82,7 @@ Pool::~Pool() {
 }
 
 void RequestHandle::cancel() {
+  if (place_) place_->abandon();
   auto pool = pool_.lock();
   if (!pool) return;
   pool->io_.try_submit([pool, h = shared_from_this()] { pool->cancel(*h); });
@@ -1419,10 +1420,22 @@ RequestHandlePtr Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb 
   req.total_timeout = 0;
   auto opening = std::make_shared<WebSocketOpening>();
   opening->opts = opts;
+  if (auto& limit = opts_.websocket_limit) {
+    opening->place = limit->take();
+    if (!opening->place) {
+      cb({}, Error::make(ErrorKind::internal,
+                         "too many open WebSockets (max_websockets=" + std::to_string(limit->max()) + ")",
+                         ErrorDetail::websocket_limit));
+      return std::make_shared<RequestHandle>();
+    }
+  }
   req.websocket = opening;
-  return request(std::move(req), [opening, cb = std::move(cb)](std::shared_ptr<ClientResponse>, Error e) {
+  auto handle = request(std::move(req), [opening, cb = std::move(cb)](std::shared_ptr<ClientResponse>, Error e) {
+    if (e && opening->place) opening->place->leave();  // before the caller learns of it, and opens the next one
     cb(std::move(opening->result), std::move(e));
   });
+  handle->place_ = opening->place;
+  return handle;
 }
 
 RequestHandlePtr Pool::resolve(std::string host, double timeout, DnsCb cb) {

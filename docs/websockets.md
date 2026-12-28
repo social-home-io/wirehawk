@@ -699,6 +699,9 @@ open, it doesn't count any more. A handshake always needs a connection of its ow
 the limits are used up by long responses, a WebSocket has to wait for one of them, also
 over HTTP/2, where other requests can still share their connection.
 
+`Limits(max_websockets=)` [limits how many are open](client-websocket-limit). One more
+raises `WebSocketLimitError` at once.
+
 With [`unix_path=`](client-unix-socket) the client opens its WebSockets over a
 Unix domain socket; `ws://host/path` then gives the `Host` header and the path.
 

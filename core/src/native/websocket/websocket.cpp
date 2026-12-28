@@ -631,6 +631,7 @@ bool WebSocket::handle_frame(int opcode, bool fin, bool rsv1, std::string_view p
 }
 
 void WebSocket::deliver(WsMessage m) {
+  if (m.type == WsMessage::close) leave_place();
   if (waiter_) {
     auto cb = std::move(waiter_);
     waiter_ = nullptr;
@@ -1141,6 +1142,7 @@ void WebSocket::when_answered(std::function<void()> cb) {
 }
 
 void WebSocket::abort() {
+  leave_place();  // now: the caller may open the next one before the I/O thread gets here
   auto self = shared_from_this();
   on_io([self] { self->step([&] { self->finish_close(); }); });
 }
@@ -1148,6 +1150,7 @@ void WebSocket::abort() {
 void WebSocket::finish_close(bool aborted) {
   if (state_ == State::closed) return;
   state_ = State::closed;
+  leave_place();
   ping_timer_->cancel();
   close_timer_->cancel();
   end_write_timeout();

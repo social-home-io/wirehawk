@@ -77,6 +77,9 @@ struct ServerConfig {
   std::string server_header = "wirehawk";  // empty: omit
   bool date_header = true;
   unsigned file_threads = 4;  // see FileWorkers
+  // Kernel TLS (see kernel_tls.hpp) for files of at least this size, over
+  // HTTP/1.x. 0: never.
+  uint64_t kernel_tls_min_file = 0;
   std::string alt_svc;  // computed when HTTP/3 listeners exist
   HostList allowed_hosts;  // others get a 421
   // Added to the error responses the server answers itself, before (or

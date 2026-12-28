@@ -48,7 +48,14 @@ class H1ServerConn final : public ServerConnection,
   void send_head(H1Exchange* ex, int status, Headers headers, Exchange::DoneCb done);
   void send_chunk(H1Exchange* ex, Payload chunk, Exchange::DoneCb done);
   void send_file(H1Exchange* ex, int status, Headers headers, std::shared_ptr<FileBody> file, Exchange::DoneCb done);
-  bool can_send_file() const noexcept { return FileBody::supported() && !tls_ && !t_->is_memory(); }
+  // Whether send_file() can take a file of this size. With TLS only the kernel's (ServerConfig::kernel_tls_min_file):
+  // a large file is what makes the connection change to it, and then all files go that way.
+  bool can_send_file(uint64_t size) {
+    if (!FileBody::supported() || t_->is_memory()) return false;
+    if (!tls_ || t_->kernel_tls()) return true;
+    return cfg_.kernel_tls_min_file && size >= cfg_.kernel_tls_min_file && !writing_ && outq_.empty() &&
+           t_->start_kernel_tls();
+  }
   const std::shared_ptr<FileWorkers>& file_workers() const noexcept { return core_->file_workers; }
   // Close the connection unless the file was sent completely.
   void abort_file(const std::weak_ptr<FileBody>& file);
@@ -164,6 +171,8 @@ class H1ServerConn final : public ServerConnection,
   size_t linger_unsent_ = 0;    // response bytes in the socket at the last check
   double linger_stalled_ = 0;    // seconds since fewer were left
   bool linger_half_closed_ = false;  // close_notify (TLS) sent, then SHUT_WR
+  bool linger_eof_ = false;          // the client has closed, for sending at least (kernel TLS)
+  bool linger_fin_ = false;          // the FIN that had to wait is sent (kernel TLS)
   size_t linger_left_ = 0;
   bool shutting_down_ = false;
 
@@ -220,7 +229,7 @@ class H1Exchange final : public Exchange {
     file_ = file;
     file_conn_ = c;
     c->step([&] {
-      if (c->can_send_file())
+      if (c->can_send_file(file->remaining))
         c->send_file(this, status, std::move(headers), std::move(file), std::move(done));
       else
         Exchange::do_respond_file(status, std::move(headers), std::move(file), std::move(done));

@@ -19,6 +19,7 @@ from wirehawk.exceptions import (
     ReadTimeout,
     TimeoutException,
     WebSocketHandshakeError,
+    WebSocketLimitError,
     WirehawkError,
 )
 from wirehawk.http import URL, Headers, HeadersInput
@@ -34,6 +35,7 @@ from .exceptions import (
     HTTPNotImplemented,
     HTTPRequestEntityTooLarge,
     HTTPRequestTimeout,
+    HTTPServiceUnavailable,
 )
 from .request import AsyncRequest, Request, SyncRequest, _decode_path
 from .response import StreamResponse
@@ -186,7 +188,8 @@ class ProxyResponse(StreamResponse):
 
     A WebSocket handshake is passed on as well. Once the upstream has accepted
     it, messages and the closing go in both directions until both sides have
-    closed. An upstream that refuses it answers with its own status.
+    closed. An upstream that refuses it answers with its own status. If the
+    client has reached its ``Limits(max_websockets=)``, the answer is a 503.
     """
 
     __slots__ = ("_client", "_path", "_remove", "_sent", "_set", "_timeout", "_upstream", "_websocket")
@@ -423,6 +426,8 @@ class ProxyResponse(StreamResponse):
         # Over HTTP/2 and HTTP/3 a 2xx would accept the WebSocket.
         if status is None or status < 300:
             self._report(request, exc)
+            if isinstance(exc, WebSocketLimitError):
+                raise HTTPServiceUnavailable() from exc
             if isinstance(exc, TimeoutException):
                 raise HTTPGatewayTimeout() from exc
             raise HTTPBadGateway() from exc

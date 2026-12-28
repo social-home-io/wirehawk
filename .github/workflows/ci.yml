@@ -60,6 +60,11 @@ jobs:
         if: ${{ matrix.os == 'ubuntu-latest' && matrix.python == '3.14' }}
         run: |
           pip install "$(grep -oE '^nanobind[^ #]*' requirements-dev.txt)"
+      - name: Kernel TLS (its tests skip without the module, and fail with this variable)
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.python == '3.14' }}
+        run: |
+          sudo modprobe tls
+          echo WIREHAWK_REQUIRE_KERNEL_TLS=1 >> "$GITHUB_ENV"
       - name: Test
         if: ${{ !(matrix.os == 'ubuntu-latest' && matrix.python == '3.14') }}
         run: python -m pytest -q -n 4
@@ -202,6 +207,10 @@ jobs:
           -Dnanobind_DIR=$(python -m nanobind --cmake_dir)
       - name: Build
         run: cmake --build core/build/asan -j4
+      - name: Kernel TLS (its tests skip without the module, and fail with this variable)
+        run: |
+          sudo modprobe tls
+          echo WIREHAWK_REQUIRE_KERNEL_TLS=1 >> "$GITHUB_ENV"
       - name: Native tests
         timeout-minutes: 30
         run: |
@@ -266,6 +275,10 @@ jobs:
           -DWIREHAWK_NATIVE_TESTS=ON -DWIREHAWK_PYTHON=OFF
       - name: Build
         run: cmake --build core/build/tsan -j4
+      - name: Kernel TLS (its tests skip without the module, and fail with this variable)
+        run: |
+          sudo modprobe tls
+          echo WIREHAWK_REQUIRE_KERNEL_TLS=1 >> "$GITHUB_ENV"
       - name: Native tests
         timeout-minutes: 30
         run: |

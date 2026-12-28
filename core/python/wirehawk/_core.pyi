@@ -701,10 +701,21 @@ class ServerConfig:
     def allowed_hosts(self, arg: Sequence[str], /) -> None: ...
 
     @property
+    def kernel_tls_min_file(self) -> int: ...
+
+    @kernel_tls_min_file.setter
+    def kernel_tls_min_file(self, arg: int, /) -> None: ...
+
+    @property
     def error_headers(self) -> list[tuple[str, str]]: ...
 
     @error_headers.setter
     def error_headers(self, arg: Sequence[tuple[str, str]], /) -> None: ...
+
+def kernel_tls_available() -> bool:
+    """
+    Whether this system has kernel TLS: Linux with its `tls` module loaded.
+    """
 
 class FileRange:
     """
@@ -1212,6 +1223,12 @@ class DnsOptions:
     @rotate.setter
     def rotate(self, arg: bool, /) -> None: ...
 
+class WebSocketLimit:
+    def __init__(self, max: int) -> None: ...
+
+    @property
+    def open(self) -> int: ...
+
 class PoolOptions:
     def __init__(self) -> None: ...
 
@@ -1244,6 +1261,12 @@ class PoolOptions:
 
     @max_connections_per_host.setter
     def max_connections_per_host(self, arg: int, /) -> None: ...
+
+    @property
+    def websocket_limit(self, /) -> WebSocketLimit | None: ...
+
+    @websocket_limit.setter
+    def websocket_limit(self, value: WebSocketLimit | None, /) -> None: ...
 
     @property
     def keepalive_expiry(self) -> float: ...

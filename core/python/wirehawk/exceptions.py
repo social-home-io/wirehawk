@@ -32,6 +32,7 @@ __all__ = [
     "WebSocketClosed",
     "WebSocketError",
     "WebSocketHandshakeError",
+    "WebSocketLimitError",
     "WirehawkError",
     "WriteTimeout",
 ]
@@ -65,6 +66,7 @@ class ErrorDetail(IntEnum):
     DECODING = 5
     TOTAL_TIMEOUT = 6
     RESOLVE = 7  # a connect error whose name was not resolved; no exception type of its own
+    WEBSOCKET_LIMIT = 8
 
 
 class WirehawkError(Exception):
@@ -203,6 +205,10 @@ class WebSocketHandshakeError(WebSocketError, ProtocolError):
         self.body = body
 
 
+class WebSocketLimitError(WebSocketError):
+    """The client has as many WebSockets open as its ``Limits(max_websockets=)`` allows. Nothing was sent."""
+
+
 class WebSocketClosed(WebSocketError):
     """The WebSocket is closed."""
 
@@ -231,6 +237,7 @@ _BY_DETAIL: dict[ErrorDetail, type[WirehawkError]] = {
     ErrorDetail.WRITE_TIMEOUT: WriteTimeout,
     ErrorDetail.TOTAL_TIMEOUT: TotalTimeout,
     ErrorDetail.DECODING: DecodingError,
+    ErrorDetail.WEBSOCKET_LIMIT: WebSocketLimitError,
 }
 
 

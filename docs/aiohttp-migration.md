@@ -144,7 +144,7 @@ exported by `wirehawk.client`.
 | aiohttp | wirehawk | Porting notes |
 | --- | --- | --- |
 | `ClientTimeout(total=600, sock_connect=15)` | `timeout=Timeout(total=600, connect=15, read=None, write=None, pool=None)` | The connect budget includes DNS. Pool waits have their own timeout. |
-| `TCPConnector(limit=100, limit_per_host=8)` | `limits=Limits(max_connections=100, max_connections_per_host=8)` | Each client owns its pool by default. A WebSocket counts during its handshake only, not while it is open. |
+| `TCPConnector(limit=100, limit_per_host=8)` | `limits=Limits(max_connections=100, max_connections_per_host=8)` | Each client owns its pool by default. A WebSocket counts during its handshake only, not while it is open; `max_websockets=` limits the open ones. |
 | `connector=connector, connector_owner=False` | `pool=pool` | {ref}`Share a ConnectionPool <shared-connection-pool>` across sync and async clients. Call `pool.close()` when all clients are done. |
 | `TCPConnector(force_close=True)` | `limits=Limits(keepalive=False)` | Disables connection reuse. For one request: `fresh_connection=True`. |
 | `UnixConnector(path="/run/api.sock")` | `unix_path="/run/api.sock"` | Every connection goes to the [Unix domain socket](client-unix-socket); URLs stay `http://host/...`. Unlike aiohttp, a redirect to another host is refused rather than sent to the socket, and proxies of the environment are not used. |

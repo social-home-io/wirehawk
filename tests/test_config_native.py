@@ -156,6 +156,7 @@ SPECS: list[ConfigSpec] = [
             "websocket": "per-connection WsOptions at the WebSocket handshake (see WebSocketConfig)",
             "json": "Python codec",
             "file_chunk_size": "FileResponse read size",
+            "kernel_tls": "ServerConfig.to_native() (native kernel_tls_min_file, test_kernel_tls.py)",
             "client_disconnect": "the dispatcher cancels; the engine gets a DisconnectHook (test_client_disconnect.py)",
             "trusted_proxies": "Request.client_ip; also added to the native exempt_clients (test_trusted_proxies.py)",
             "_trusted": "trusted_proxies, packed for _core.scan_forwarded (test_forwarded_scan.py)",
@@ -260,7 +261,11 @@ SPECS: list[ConfigSpec] = [
             "max_response_body": "1.max_body_size",
             "max_decompressed_body": "1.max_decoded_size",
         },
-        python_only={"pool_shards": "number of native pools (PoolGroup)"},
+        python_only={
+            "pool_shards": "number of native pools (PoolGroup)",
+            "max_websockets": "one WebSocketLimit for all native pools of a ConnectionPool "
+            "(tests/test_websocket_limit.py)",
+        },
         convert={"keepalive": lambda v: not v},
     ),
     ConfigSpec(

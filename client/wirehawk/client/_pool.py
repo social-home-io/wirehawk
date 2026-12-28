@@ -161,6 +161,7 @@ class ConnectionPool:
             EngineProvider.dedicated(cfg.io_threads) if cfg.io_threads else EngineProvider.shared()
         )
         self._groups: dict[str | None, PoolGroup] = {}
+        self._websocket_limit = self._new_websocket_limit()
         self._tls_contexts = TLSContextCache(cfg.tls)  # shared by every pool group
         self._pool_lock = threading.RLock()  # the garbage collector may run a finalizer that closes the pool
         self._closed = False
@@ -180,10 +181,16 @@ class ConnectionPool:
                 continue
             raise ValueError(f"{key} does not match the shared connection pool")
 
+    def _new_websocket_limit(self) -> _core.WebSocketLimit | None:
+        """Counts for all pool groups and their shards together."""
+        n = self._config.limits.max_websockets
+        return _core.WebSocketLimit(n) if n else None
+
     def _after_fork(self) -> None:
         abandon_after_fork(self._groups, self._engine)
         self._engine = None
         self._groups = {}
+        self._websocket_limit = self._new_websocket_limit()  # those that are open are the parent's
         self._pool_lock = threading.RLock()  # the garbage collector may run a finalizer that closes the pool
 
     def _pick(self, proxy: ProxyConfig | None, url: URL, stream: bool, alone: bool) -> _core.Pool:
@@ -202,7 +209,9 @@ class ConnectionPool:
                     shards = self._config.limits.pool_shards or engine.threads
                     # A finalizer may use or close this pool meanwhile, in this thread.
                     try:
-                        group = PoolGroup(engine, self._config.pool_options(proxy, self._tls_contexts), shards)
+                        options = self._config.pool_options(proxy, self._tls_contexts)
+                        options.websocket_limit = self._websocket_limit
+                        group = PoolGroup(engine, options, shards)
                     except BaseException:
                         self._drop_late_contexts()
                         raise
