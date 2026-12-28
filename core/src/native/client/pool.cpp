@@ -1430,7 +1430,17 @@ RequestHandlePtr Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb 
     }
   }
   req.websocket = opening;
-  auto handle = request(std::move(req), [opening, cb = std::move(cb)](std::shared_ptr<ClientResponse>, Error e) {
+  // Weak: a request that waits must not keep a stopped engine.
+  auto handle = request(std::move(req), [opening, engine = std::weak_ptr<Engine>(engine_), cb = std::move(cb)](
+                                            std::shared_ptr<ClientResponse>, Error e) {
+    if (auto& ws = opening->result.ws) {
+      if (auto alive = engine.lock()) {
+        ws->set_keepalive(std::move(alive));  // the application may hold it past the client's end
+      } else {  // its last owner waits for this very thread to end
+        std::exchange(ws, nullptr)->abort();
+        if (!e) e = Error::make(ErrorKind::cancelled, "request abandoned");
+      }
+    }
     if (e && opening->place) opening->place->leave();  // before the caller learns of it, and opens the next one
     cb(std::move(opening->result), std::move(e));
   });
