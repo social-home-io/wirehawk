@@ -417,7 +417,7 @@ class Request:
         """Change how long this body may take to arrive (``None``: no limit).
 
         It applies from the next read on. The time counts from the first read
-        that has a limit until the body is complete, but not while the server's
+        until the body is complete, but not between reads without a limit, or while the server's
         buffer is full because the handler is the slow one. Beyond it the next
         read raises :class:`wirehawk.exceptions.ReadTimeout`, as for
         :meth:`set_body_read_timeout`.

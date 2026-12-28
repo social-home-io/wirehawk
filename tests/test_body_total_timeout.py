@@ -140,7 +140,7 @@ async def test_off_by_default(serve, pki, version, sync, mode) -> None:
 @FORMS
 @VERSIONS
 async def test_a_slow_handler_is_not_the_clients_fault(serve, pki, version, sync, mode) -> None:
-    """The handler takes over 1.5 s for a body that its client would send at once."""
+    """The handler takes twice the total for a body that its client would send at once."""
     server, client = setup(version, pki)
     size = 64 * 1024
     http2 = HTTP2Config(initial_window_size=4 * size, connection_window_size=4 * size)
@@ -155,7 +155,7 @@ async def test_a_slow_handler_is_not_the_clients_fault(serve, pki, version, sync
         async with AsyncClient(config=client, base_url=srv.url(host="localhost") if server else srv.url()) as c:
             start = time.monotonic()
             assert (await c.post("/busy/0.05", content=body(), timeout=20)).text == str(32 * size)
-            assert time.monotonic() - start > 1.5
+            assert time.monotonic() - start > 1.2  # 32 pieces, a few of which may arrive as one
 
 
 @FORMS
@@ -211,6 +211,38 @@ async def test_a_cancelled_read_does_not_stop_the_clock(serve) -> None:
         assert (await asyncio.wait_for(reader.read(), 5)).startswith(b"HTTP/1.1 408 ")
         writer.close()
     assert outcome == ["request body took too long"]
+
+
+@FORMS
+def test_time_without_a_limit_does_not_count(serve, sync, mode) -> None:
+    app = Application()
+
+    def limit(request: Any, pieces: int) -> None:
+        if pieces == 1:
+            request.set_body_total_timeout(None)
+        elif pieces == 9:
+            request.set_body_total_timeout(0.7)
+
+    @app.post("/default", body_total_timeout=0.7)
+    async def handler(request: AsyncRequest) -> Response:
+        pieces = 0
+        async for _ in request.iter_chunks():
+            pieces += 1
+            limit(request, pieces)
+        return Response(text=str(pieces))
+
+    def handler_sync(request: SyncRequest) -> Response:
+        pieces = 0
+        for _ in request.iter_chunks():
+            pieces += 1
+            limit(request, pieces)
+        return Response(text=str(pieces))
+
+    if sync:
+        app = Application()
+        app.post("/default", body_total_timeout=0.7)(handler_sync)
+    with serve(app, mode=mode, limits=STREAMED, timeouts=ServerTimeouts(body_read=STALL)) as srv:
+        assert send_slowly(srv, [b"x"] * 10, 0.15).endswith(b"\r\n\r\n10")
 
 
 @VERSIONS

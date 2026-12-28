@@ -432,9 +432,15 @@ def backup(request: SyncRequest) -> Response: ...
 It counts from the handler's first read until the body has arrived, so a login check
 before that read doesn't count. Neither does a handler that is slower than its
 client, such as one that writes to a slow disk: the clock stands still while the
-server's buffer for the body is full (at least a quarter of
-`ServerLimits.body_high_water` and of the HTTP/2 or HTTP/3 windows). Tiny pieces
-that keep the handler busy don't fill it, so they count.
+server's buffer for the body is well filled: to a quarter of the smallest of
+`ServerLimits.body_high_water` and the HTTP/2 or HTTP/3 windows, 256 KiB by default.
+Tiny pieces that keep the handler busy don't fill it, so they count.
+
+Keep these sizes at 256 KiB or more if you rely on the limit: with much smaller
+ones, even a slow client fills the buffer. On HTTP/2 and HTTP/3, the uploads of one
+connection share its window (16 MiB by default). If slow handlers leave that much
+unread, the connection's other uploads have to wait, and their clocks run on. That
+can happen behind a proxy that sends many uploads over one connection.
 
 Choose the time that the largest allowed body needs over the slowest connection
 you want to serve: 64 MiB at 1 MiB/s take 64 seconds. Routes that take larger

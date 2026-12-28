@@ -478,7 +478,10 @@ void Exchange::stop_body_clock() noexcept {
 // buffer is full.
 bool Exchange::body_took_too_long() noexcept {
   const double total = body_total();
-  if (total <= 0 || body_timeout() <= 0 || body_finished()) return false;
+  if (total <= 0 || body_timeout() <= 0 || body_finished()) {
+    body_clock_runs_ = false;  // time without a limit doesn't count, should it get one again
+    return false;
+  }
   if (body_clock_runs_) stop_body_clock();
   if (body_took_ >= total) return true;
   if (queued_ < body_full_) {
