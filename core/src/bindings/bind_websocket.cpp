@@ -148,6 +148,7 @@ void init_websocket(nb::module_& m) {
       .def_prop_ro("closed", &wh::WebSocket::closed)
       .def_prop_ro("close_code", &wh::WebSocket::close_code)
       .def_prop_ro("close_reason", &wh::WebSocket::close_reason)
+      .def_prop_ro("ended", &wh::WebSocket::ended, "end() was called: no message is for the handler any more.")
       .def_prop_ro("failure", &wh::WebSocket::failure)
       .def("receive", [](WsPtr ws, std::shared_ptr<Bridge> b, nb::handle fut, bool drain) {
         auto f = ref(fut);
@@ -214,6 +215,10 @@ void init_websocket(nb::module_& m) {
       .def("close_sync", [](WsPtr ws, uint16_t code, std::string reason) {
         done_sync([&](wh::WebSocket::DoneCb cb) { ws->close(code, std::move(reason), std::move(cb)); });
       }, nb::arg("code"), nb::arg("reason"))
+      .def("end", [](WsPtr ws, uint16_t code, std::string reason) { ws->end(code, std::move(reason)); },
+           nb::arg("code"), nb::arg("reason"),
+           "Close the session from outside of its handler: nothing the peer sent reaches a receive() any more, "
+           "which gets CLOSE at once. Never blocks.")
       .def("abort", [](WsPtr ws) { ws->abort(); });
 
   m.def("relay_websockets", [](WsPtr a, WsPtr b, std::shared_ptr<Bridge> bridge, nb::handle fut) {

@@ -1131,9 +1131,128 @@ def change(request: SyncRequest) -> Response:
 - It doesn't block, and any thread may call it. `lan.networks` is a tuple of the
   current networks.
 - The next check uses the new networks. Handlers that already run go on, and so do open
-  WebSockets and streams: close them yourself if they must end.
+  WebSockets and streams. To end them, keep them in an [`ActiveRequests`](ending-sessions).
 - With several [worker processes](server.md), each one has its own copy. Tell all of them
   about a change.
+
+(ending-sessions)=
+## Ending what a session still has open
+
+A logout refuses the next request. What is already under way goes on: a WebSocket, an
+event stream, a camera picture, a long download. `ActiveRequests` knows the running
+requests of each session and ends them:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import (
+    ActiveRequests,
+    Application,
+    AsyncRequest,
+    AuthConfig,
+    RequestKey,
+    Response,
+)
+
+USER = RequestKey("user", str)
+sessions: dict[str, str] = {}  # yours: the user of each session id
+active = ActiveRequests()
+
+
+async def verify(request: AsyncRequest) -> str | None:
+    session = request.cookies.get("session")
+    if session is None:
+        return None
+    active.add(request, session)  # before the lookup
+    return sessions.get(session)
+
+
+app = Application(auth=AuthConfig(principal=USER, verify=verify, challenges=["Session"]))
+
+
+@app.post("/logout")
+async def logout(request: AsyncRequest) -> Response:
+    session = request.cookies["session"]
+    sessions.pop(session, None)
+    active.close(session, keep=request, reason="logged out")
+    return Response(status=204)
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import (
+    ActiveRequests,
+    Application,
+    AuthConfig,
+    RequestKey,
+    Response,
+    SyncRequest,
+)
+
+USER = RequestKey("user", str)
+sessions: dict[str, str] = {}  # yours: the user of each session id
+active = ActiveRequests()
+
+
+def verify(request: SyncRequest) -> str | None:
+    session = request.cookies.get("session")
+    if session is None:
+        return None
+    active.add(request, session)  # before the lookup
+    return sessions.get(session)
+
+
+app = Application(auth=AuthConfig(principal=USER, verify=verify, challenges=["Session"]))
+
+
+@app.post("/logout")
+def logout(request: SyncRequest) -> Response:
+    session = request.cookies["session"]
+    sessions.pop(session, None)
+    active.close(session, keep=request, reason="logged out")
+    return Response(status=204)
+```
+
+:::
+::::
+
+`add(request, *keys)` notes what a running request belongs to: a session id, a user, a
+token, any hashable value. Wirehawk forgets the request when it is over. `close(*keys)` ends
+all that run under these keys and returns how many it ended. It doesn't wait for them.
+`count(key)` tells how many are running. Nothing is kept for an application that doesn't use
+it, and the [hardened profile](security-profile.md) can't turn it on for you: only your
+application knows its sessions.
+
+- **Add before you look the session up.** If the logout comes between the two, `close()`
+  finds the request. The other way round, a request that was let in just before the logout
+  would stay.
+- **`keep=request`** spares the logout request itself, which would otherwise lose its own
+  answer.
+- **To log a user out everywhere,** remove all of the user's sessions and pass all of their ids to `close()`.
+- **A WebSocket** is closed with `code` (default 1008, policy violation) and `reason`. The
+  handler's next `receive()` returns the CLOSE message. It gets nothing more that the client sent, not even
+  what had arrived before. For a login by message, call `add()` when you check the message.
+- **Every other request** loses its connection, or on HTTP/2 and HTTP/3 only its stream, so
+  the client's other requests go on. That includes a `FileResponse`, and a
+  [`ProxyResponse`](proxying.md), which also ends its request or WebSocket to the upstream.
+- **The handler** sees [a client that went away](client-disconnects): `request.disconnected`
+  is `True`, reads and writes raise `ConnectionClosedError`, and `ClientDisconnect.CANCEL` cancels
+  an `async def` handler. Otherwise a handler that is only computing something runs to
+  its end, and its answer is discarded.
+- **What was handed over is sent.** A `Response` whose body is in memory is no longer
+  running once the handler has returned it.
+- **One process.** Each [worker process](server.md) knows its own requests only. With
+  several of them, tell all about a logout, for example through your database or message
+  broker, and call `close()` in each.
+
+The methods are the same in both forms. They never block, and any thread may call them.
 
 ## Answers
 

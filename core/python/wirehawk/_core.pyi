@@ -330,6 +330,10 @@ class WebSocket:
     def close_reason(self) -> str | None: ...
 
     @property
+    def ended(self) -> bool:
+        """end() was called: no message is for the handler any more."""
+
+    @property
     def failure(self) -> str | None: ...
 
     def receive(self, bridge: Bridge, future: asyncio.Future[tuple[int, str | bytes | None, int, str]], drain: bool = False) -> int: ...
@@ -357,6 +361,11 @@ class WebSocket:
     def close(self, code: int, reason: str, bridge: Bridge, future: asyncio.Future[None] | None) -> None: ...
 
     def close_sync(self, code: int, reason: str) -> None: ...
+
+    def end(self, code: int, reason: str) -> None:
+        """
+        Close the session from outside of its handler: nothing the peer sent reaches a receive() any more, which gets CLOSE at once. Never blocks.
+        """
 
     def abort(self) -> None: ...
 
@@ -990,7 +999,7 @@ class Exchange:
     @property
     def loss(self) -> str:
         """
-        Why, once `disconnected` is true: 'client disconnected', 'response write timeout' (the client took none of the response for its write timeout), 'listener stopped' (the server closed the connection) or 'connection closed' (nothing says who ended it). Empty until then.
+        Why, once `disconnected` is true: 'client disconnected', 'response write timeout' (the client took none of the response for its write timeout), 'listener stopped' (the server closed the connection), 'ended by the application' (end()) or 'connection closed' (nothing says who ended it). Empty until then.
         """
 
     @property
@@ -1052,6 +1061,11 @@ class Exchange:
     def accept_websocket_sync(self, headers: Iterable[tuple[str | bytes, str | bytes]], options: WsOptions) -> WebSocket: ...
 
     def abort(self, connection: bool = False) -> None: ...
+
+    def end(self) -> None:
+        """
+        Drop the exchange from outside of its handler, for which the client is gone then. Never blocks.
+        """
 
 UNIX_PATH_MAX: int
 

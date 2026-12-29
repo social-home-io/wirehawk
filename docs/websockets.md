@@ -249,8 +249,8 @@ def device(request: SyncRequest) -> None:
 ::::
 
 Don't put tokens in the URL, where they end up in logs. An open WebSocket outlives
-a logout or an expired session: check again before sensitive actions, or close the user's
-sockets when the session ends.
+a logout or an expired session: check again before sensitive actions, or
+[close the session's sockets](ending-sessions) when it ends.
 
 (websocket-login)=
 ### A login by message, with limits

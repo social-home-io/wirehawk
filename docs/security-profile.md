@@ -53,6 +53,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Public origin](public-origin) | That of the connection | `public_origin` or `forwarded_origin` |
 | [Allowed hosts](allowed-hosts) | **A site whose name resolves to your server can read what needs no login** | `allowed_hosts` |
 | [Authentication](authentication.md) | **No login required** | `Application(auth=...)` |
+| [Ending what a session has open](ending-sessions) | WebSockets, streams and downloads under way go on after a logout | `ActiveRequests`, with `add()` in `verify` and `close()` in the logout |
 | [Allowed networks](route-networks) | **Every address can call the routes** | `Application(networks=...)`, `networks=...` on the route |
 | [Signed links](signed-routes) | No route needs one | `signed=links` on a route |
 | [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |

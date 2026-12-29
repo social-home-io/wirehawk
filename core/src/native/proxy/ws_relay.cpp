@@ -109,6 +109,13 @@ class Direction : public std::enable_shared_from_this<Direction> {
           if (auto f = from.lock(); !f || !f->peer_closed()) drop_told(to);
         });
       }
+    } else if (m.type == WsMessage::close && from_->ended() && !from_->peer_closed() && !from_->failure()) {
+      in_turn([to = to_, code = m.close_code, reason = m.reason] { to->close(code, reason, nullptr); });
+      // Its peer answers, or the close timeout runs out: a cut before that could take our close frame with it.
+      if (!from_->closed()) {
+        from_->add_on_close([both = both_] { both->ended(); });
+        return;
+      }
     } else if (m.type != WsMessage::close || !from_->peer_closed() || from_->failure()) {
       bool idle;
       {

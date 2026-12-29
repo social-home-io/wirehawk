@@ -929,6 +929,9 @@ def _release(request: Request) -> StreamResponse | None:
     if (leave := channel.leave) is not None:
         channel.leave = None
         leave()
+    if (active := channel.active) is not None:
+        channel.active = None
+        active.over()
     if channel.watched is not None:  # no longer to be cancelled when the client goes away
         channel.watched.forget(channel.exchange)
         channel.watched = None

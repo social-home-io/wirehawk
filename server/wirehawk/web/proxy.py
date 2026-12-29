@@ -579,9 +579,8 @@ class ProxyResponse(StreamResponse):
             except ConnectionClosedError:  # the client is gone
                 request.abort()
                 return
-            ws = request._websocket = AsyncWebSocket(
-                native, ch._bridge, subprotocol=handshake.subprotocol, extensions=handshake.extensions
-            )
+            ws = AsyncWebSocket(native, ch._bridge, subprotocol=handshake.subprotocol, extensions=handshake.extensions)
+            request._accepted(ws)
             try:
                 done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
                 _core.relay_websockets(native, upstream._native, ch._native, done)
@@ -630,9 +629,8 @@ class ProxyResponse(StreamResponse):
             except ConnectionClosedError:
                 request.abort()
                 return
-            ws = request._websocket = SyncWebSocket(
-                native, subprotocol=handshake.subprotocol, extensions=handshake.extensions
-            )
+            ws = SyncWebSocket(native, subprotocol=handshake.subprotocol, extensions=handshake.extensions)
+            request._accepted(ws)
             try:
                 _core.relay_websockets_sync(native, upstream._native)
             finally:

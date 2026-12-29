@@ -19,6 +19,7 @@ from .context import RequestScope
 
 if TYPE_CHECKING:
     from ._reports import Reports
+    from .active import ActiveRequest
 
 __all__ = ["AsyncChannel", "Cancellable", "Loss", "SyncChannel"]
 
@@ -82,6 +83,8 @@ class Loss(enum.StrEnum):
     WRITE_TIMEOUT = "response write timeout"
     #: The server closed the connection because its listener stops.
     STOPPED = "listener stopped"
+    #: The application did, from outside of the handler (:meth:`~wirehawk.web.ActiveRequests.close`).
+    ENDED = "ended by the application"
 
     # Only ``CLIENT`` is the client's leaving. After every other loss the reads and writes of the
     # request keep their own errors (see ``AsyncChannel._ended``).
@@ -146,6 +149,7 @@ class AsyncChannel:
         "_pending_read",
         "_reading",
         "aborted",
+        "active",
         "body_timeout",
         "finished",
         "head_result",
@@ -158,6 +162,7 @@ class AsyncChannel:
         "response",
         "scope",
         "watched",
+        "websocket",
     )
 
     is_async = True
@@ -168,6 +173,10 @@ class AsyncChannel:
         self.scope: RequestScope | None = None  # current_request(), if the application uses it
         #: Gives back the request's place in ``max_requests_per_client``; None: it has none.
         self.leave: Callable[[], None] | None = None
+        #: The request in the application's :class:`~wirehawk.web.ActiveRequests`; None: it is in none.
+        self.active: ActiveRequest | None = None
+        #: The WebSocket that the exchange became.
+        self.websocket: _core.WebSocket | None = None
         self.log_bridge: _core.Bridge | None = None
         #: What the server reports to its application; None: nobody asked for it.
         self.reports: Reports | None = None
@@ -438,6 +447,9 @@ class AsyncChannel:
         self._ex.accept_websocket(headers, options, self._native, fut)
         try:
             return await fut
+        except ConnectionClosedError as exc:
+            _lost(self, exc)
+            raise
         finally:
             del fut
 
@@ -451,6 +463,7 @@ class SyncChannel:
 
     __slots__ = (
         "_aborted",
+        "_active",
         "_ahead_until",
         "_body_timeout",
         "_ex",
@@ -461,6 +474,7 @@ class SyncChannel:
         "_prepare_state",
         "_released",
         "_response",
+        "_websocket",
         "head_result",
         "log_bridge",
         "reports",
@@ -487,6 +501,8 @@ class SyncChannel:
         self._body_timeout: weakref.ref[ReadTimeout] | None = None
         self._released = False
         self._leave: Callable[[], None] | None = None
+        self._active: ActiveRequest | None = None
+        self._websocket: _core.WebSocket | None = None
         self._prepare_state: tuple[Any, int] | None = None
         self._response: Any = None
 
@@ -540,6 +556,30 @@ class SyncChannel:
             self._leave = value
         else:
             self._parent.leave = value
+
+    @property
+    def active(self) -> ActiveRequest | None:
+        """(see AsyncChannel), shared with the async request."""
+        return self._active if self._parent is None else self._parent.active
+
+    @active.setter
+    def active(self, value: ActiveRequest | None) -> None:
+        if self._parent is None:
+            self._active = value
+        else:
+            self._parent.active = value
+
+    @property
+    def websocket(self) -> _core.WebSocket | None:
+        """(see AsyncChannel), shared with the async request."""
+        return self._websocket if self._parent is None else self._parent.websocket
+
+    @websocket.setter
+    def websocket(self, value: _core.WebSocket | None) -> None:
+        if self._parent is None:
+            self._websocket = value
+        else:
+            self._parent.websocket = value
 
     @property
     def response(self) -> Any:
@@ -704,7 +744,11 @@ class SyncChannel:
         self.finished = True
 
     def accept_websocket(self, headers: HeaderList, options: _core.WsOptions) -> _core.WebSocket:
-        return self._ex.accept_websocket_sync(headers, options)
+        try:
+            return self._ex.accept_websocket_sync(headers, options)
+        except ConnectionClosedError as exc:
+            _lost(self, exc)
+            raise
 
     def abort(self, connection: bool = False) -> None:
         self.aborted = True
