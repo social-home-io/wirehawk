@@ -482,7 +482,8 @@ void init_server(nb::module_& m) {
       .def_rw("alt_svc_max_age", &wh::Http3Settings::alt_svc_max_age)
       .def_rw("alt_svc_port", &wh::Http3Settings::alt_svc_port)
       .def_rw("enable_connect_protocol", &wh::Http3Settings::enable_connect_protocol);
-  nb::class_<wh::HostList>(m, "HostList", "The hosts of ServerConfig.allowed_hosts, normalized as in there.")
+  nb::class_<wh::HostList>(
+      m, "HostList", "The hosts of ServerConfig.allowed_hosts, normalized as in there; \"[*]\" is every IP address.")
       .def(nb::init<std::vector<std::string>>(), nb::arg("hosts"))
       .def(
           "allows", [](const wh::HostList& h, const std::string& authority) { return h.allows(authority); },

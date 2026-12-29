@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from wirehawk import _core
 
 from ._running import RunningRequests
-from .config import SecurityPolicy, ServerConfig
+from .config import SecurityPolicy, ServerConfig, native_hosts
 from .cross_site import CrossSite, CrossSiteConfig
 from .routing import MatchInfo, RouteMatch
 from .security import SecurityEventKind, SecurityEventOutcome, SecurityEventReason, emit
@@ -32,7 +32,7 @@ class ReportOnly:
         policies = config.report_only
         #: Those of the policies that are only reported; None: enforced elsewhere, or not set.
         self.hosts = (
-            _core.HostList(list(config.allowed_hosts or ())) if SecurityPolicy.ALLOWED_HOSTS in policies else None
+            _core.HostList(native_hosts(config.allowed_hosts)) if SecurityPolicy.ALLOWED_HOSTS in policies else None
         )
         self.cross_site = cross_site if SecurityPolicy.CROSS_SITE in policies else None
         self.running = running if SecurityPolicy.MAX_REQUESTS_PER_CLIENT in policies else None

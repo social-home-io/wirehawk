@@ -6,19 +6,24 @@
 #include <unordered_set>
 #include <vector>
 
-#include "base/common.hpp"
+#include "base/io.hpp"
 
 namespace wh {
 
-// Names, IPv4 addresses, "[IPv6]" and "*.name" for all names below one. The
-// Python side has normalized them: lower case, IDNA, no port, no final dot.
-// Empty: every host is allowed.
+// Names, IPv4 addresses, "[IPv6]", "*.name" for all names below one, and
+// kIpAddresses. The Python side has normalized them: lower case, IDNA, no
+// port, no final dot. Empty: every host is allowed.
 class HostList {
  public:
+  // The entry for every IP address. No host is written like this.
+  static constexpr std::string_view kIpAddresses = "[*]";
+
   HostList() = default;
   explicit HostList(std::vector<std::string> hosts) : hosts_(std::move(hosts)) {
     for (const auto& host : hosts_) {
-      if (host.rfind("*.", 0) == 0)
+      if (host == kIpAddresses)
+        ip_addresses_ = true;
+      else if (host.rfind("*.", 0) == 0)
         below_.insert(host.substr(1));  // ".name"
       else
         exact_.insert(host);
@@ -48,6 +53,7 @@ class HostList {
     std::string name(host);
     for (char& c : name) c = ascii_lower(c);
     if (exact_.count(name)) return true;
+    if (ip_addresses_ && is_ip_address(name)) return true;
     if (below_.empty()) return false;
     // Here the client chooses a part of the name, which has to be labels: Host may hold more ("a,b", "%61").
     for (size_t i = 0; i < name.size(); ++i) {
@@ -63,9 +69,23 @@ class HostList {
   }
 
  private:
+  // "[IPv6]" without a zone, or four decimal numbers. What only some resolvers take for an IPv4 address
+  // ("127.1", "0x7f.0.0.1", "010.0.0.1") is a name here.
+  static bool is_ip_address(const std::string& host) {
+    asio::error_code ec;
+    if (host[0] != '[') {
+      const auto address = asio::ip::make_address_v4(host, ec);
+      return !ec && address.to_string() == host;
+    }
+    if (host.back() != ']' || host.find('%') != std::string::npos) return false;
+    asio::ip::make_address_v6(host.substr(1, host.size() - 2), ec);
+    return !ec;
+  }
+
   std::vector<std::string> hosts_;
   std::unordered_set<std::string> exact_;
   std::unordered_set<std::string> below_;
+  bool ip_addresses_ = false;
 };
 
 }  // namespace wh

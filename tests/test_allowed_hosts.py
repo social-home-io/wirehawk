@@ -14,8 +14,11 @@ from wirehawk.web import (
     AsyncRequest,
     ExecutionMode,
     HardenedServerConfig,
+    HostGroup,
     Request,
     Response,
+    SecurityEvent,
+    SecurityPolicy,
     ServerConfig,
     SyncRequest,
     UnixListenConfig,
@@ -276,9 +279,86 @@ def test_the_errors_say_what_to_write() -> None:
 
 
 def test_wrong_types_and_an_empty_list_are_refused() -> None:
-    with pytest.raises(TypeError, match="allowed_hosts must be a collection of strings"):
+    with pytest.raises(TypeError, match="allowed_hosts must be a collection of strings and HostGroup members"):
         ServerConfig(allowed_hosts="app.example")
     with pytest.raises(TypeError, match="allowed_hosts: expected a string"):
         ServerConfig(allowed_hosts=[1])  # type: ignore[list-item]
     with pytest.raises(ValueError, match="allowed_hosts is empty"):
         ServerConfig(allowed_hosts=())
+
+
+ADDRESSES = HostGroup.IP_ADDRESSES
+
+
+@forms
+def test_every_ip_address(serve, mode, is_async) -> None:
+    """In the spelling that browsers send. What only a resolver takes for an address is a name."""
+    calls: list[str] = []
+    app = make_app(is_async, calls, allowed_hosts=["app.local", ADDRESSES])
+    allowed = [
+        "app.local",
+        "192.168.1.20",
+        "192.168.1.20:8080",
+        "192.168.1.20.",
+        "[fd00::1]",
+        "[FD00::1]:8443",
+        "[::ffff:c0a8:114]",
+    ]
+    refused = [
+        "evil.example",
+        "192.168.1.20.evil.example",
+        "2130706433",
+        "0x7f.1",
+        "127.1",
+        "0177.0.0.1",
+        "192.168.1.020",
+        "192.168.1.256",
+        "192.168.1.20..",
+        "fd00::1",
+        "[fd00::1",
+        "[fe80::1%25eth0]",
+        "[192.168.1.20]",
+        "[*]",
+        "",
+    ]
+    with serve(app, mode=mode) as srv:
+        port = srv.server.addresses[0].port
+        assert {host: ask(port, host) for host in allowed} == dict.fromkeys(allowed, 200)
+        assert {host: ask(port, host) for host in refused} == dict.fromkeys(refused, 421)
+    assert len(calls) == len(allowed)
+
+
+def test_ip_addresses_with_names_below_one(serve) -> None:
+    app = make_app(True, [], allowed_hosts=[ADDRESSES, "*.dev.example"])
+    with serve(app) as srv:
+        port = srv.server.addresses[0].port
+        assert [ask(port, host) for host in ("a.dev.example", "10.0.0.1", "app.example")] == [200, 200, 421]
+
+
+@pytest.mark.parametrize("version", [HTTPVersion.HTTP_1_1, HTTPVersion.HTTP_2, HTTPVersion.HTTP_3])
+def test_ip_addresses_in_every_version(serve, pki, version) -> None:
+    h3 = version is HTTPVersion.HTTP_3
+    config = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=h3, http_version=version)
+    app = make_app(True, [], allowed_hosts=[ADDRESSES])
+    with serve(app, tls=pki.server_tls(), http3=h3) as srv, SyncClient(config=config) as c:
+        codes = [c.get(srv.url(host=host)).status_code for host in ("127.0.0.1", "localhost")]
+    assert codes == [200, 421]
+
+
+def test_ip_addresses_that_are_only_reported(serve) -> None:
+    events: list[SecurityEvent] = []
+    config = ServerConfig(allowed_hosts=["app.example", ADDRESSES], report_only=[SecurityPolicy.ALLOWED_HOSTS])
+    app = Application(config=config, on_security_event=events.append)
+    with serve(app) as srv:
+        port = srv.server.addresses[0].port
+        assert ask(port, "192.0.2.1") == 404 and not events
+        assert ask(port, "evil.example") == 404 and len(events) == 1
+
+
+def test_a_group_is_kept_as_its_member() -> None:
+    config = ServerConfig(allowed_hosts=["App.Example.", ADDRESSES, "app.example", "::1", ADDRESSES])
+    assert config.allowed_hosts == ("app.example", ADDRESSES, "[::1]")
+    with pytest.raises(ValueError, match="allowed_hosts"):  # what the core calls all IP addresses
+        ServerConfig(allowed_hosts=["[*]"])
+    with pytest.raises(TypeError, match="allowed_hosts"):
+        ServerConfig(allowed_hosts=ADDRESSES)  # type: ignore[arg-type]

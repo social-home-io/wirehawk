@@ -1028,6 +1028,41 @@ void test_websocket_places_of_a_server() {
   CHECK_EQ(failed.load(), 3);
 }
 
+// HostGroup.IP_ADDRESSES: only what is an address in its plain spelling, which no DNS name can be.
+void test_hosts_ip_addresses() {
+  HostList hosts({"app.example", std::string(HostList::kIpAddresses)});
+  for (const char* ok : {"app.example", "192.0.2.1", "192.0.2.1:80", "192.0.2.1.", "0.0.0.0", "255.255.255.255",
+                         "[::1]", "[::1]:8443", "[2001:DB8::1]", "[::ffff:c000:201]", "[::ffff:192.0.2.1]"})
+    CHECK(hosts.allows(ok));
+  for (const char* bad : {"evil.example",
+                          "192.0.2.1.evil.example",
+                          "2130706433",
+                          "0x7f.1",
+                          "0x7f000001",
+                          "127.1",
+                          "0177.0.0.1",
+                          "192.0.2.01",
+                          "192.0.2.256",
+                          "192.0.2",
+                          "192.0.2.1.1",
+                          "192.0.2.1..",
+                          "192.0.2.1,a",
+                          "+1.2.3.4",
+                          "::1",
+                          "[::1",
+                          "[]",
+                          "[*]",
+                          "[::g]",
+                          "[192.0.2.1]",
+                          "[fe80::1%25eth0]",
+                          "[fe80::1%1]",
+                          "[::1].",
+                          "[::1]x",
+                          "*",
+                          ""})
+    CHECK(!hosts.allows(bad));
+}
+
 // Over HTTP/1: an http(s) absolute-form target is still served (rewritten to
 // origin-form first); any other absolute-form or a bare name is a 400.
 void test_h1_request_target_forms() {
@@ -1150,6 +1185,7 @@ int main() {
   std::fprintf(stderr, "[request-target forms]\n");
   test_check_request_target();
   test_check_request_host();
+  test_hosts_ip_addresses();
   test_h1_request_target_forms();
   std::fprintf(stderr, "[places of WebSockets]\n");
   test_websocket_places();

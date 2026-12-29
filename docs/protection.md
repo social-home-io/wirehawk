@@ -317,11 +317,13 @@ that you build from `request.url`.
 | `"app.example"` | This name only. Write international names as the address bar of a browser shows them. |
 | `"*.app.example"` | All names below it, at any depth, but not `app.example` itself |
 | `"192.168.1.20"`, `"::1"` | This address, without a zone such as `%eth0` |
+| `HostGroup.IP_ADDRESSES` | [Every IP address](allowed-ip-addresses) |
 
 - **Ports don't matter:** `app.example` includes `app.example:8443`. Entries with a scheme or port
   are refused with a `ValueError`. Letter case and a final dot don't matter either.
 - **List every way in.** That includes `localhost` and the IP addresses that users type. An
-  address isn't allowed just because the server listens on it.
+  address isn't allowed just because the server listens on it. If you don't know the addresses, allow
+  [all of them](allowed-ip-addresses).
 - **Health checks and monitoring** often name an IP address. Give them a `Host` from the list. An
   HTTP/1.0 request without `Host` is refused.
 - **All HTTP versions** are checked, by `:authority` in HTTP/2 and HTTP/3, and so are WebSocket handshakes. So are all listeners:
@@ -335,6 +337,27 @@ that you build from `request.url`.
 - The answer is one of the server's [native errors](native-errors): no hook runs for it, and it is
   neither in the access log nor a [security event](security-events.md).
 - To find the entries you forgot, [try the list out](report-only) first.
+
+(allowed-ip-addresses)=
+### Any IP address
+
+On a home network, users often open a server by an address that it doesn't know: DHCP and IPv6 prefixes change it, and a
+container doesn't see the one of its host. `HostGroup.IP_ADDRESSES` allows them all:
+
+```python
+from wirehawk.web import Application, HostGroup, ServerConfig
+
+app = Application(config=ServerConfig(allowed_hosts=["home.local", HostGroup.IP_ADDRESSES]))
+```
+
+This still stops DNS rebinding, which takes a host **name**: a page under `http://192.168.1.20/` came from that address.
+
+- **What it gives up:** a request to an address that you never meant is served, too. Clients other than browsers can
+  send any address, so links that you build from `request.url` can lead to one that isn't yours. For links in emails, such
+  as password resets, set a [`public_origin`](public-origin).
+- **Only the usual spelling counts:** four decimal numbers, or IPv6 in brackets, both with or without a port. Others that
+  some resolvers understand, such as `2130706433`, `127.1` or `0x7f.0.0.1`, are refused. Browsers send the usual one,
+  whatever the user typed.
 
 (report-only)=
 ## Trying out a policy

@@ -23,7 +23,7 @@ import logging
 import os
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from enum import StrEnum
+from enum import Enum, StrEnum
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 
 from wirehawk import _core
@@ -50,6 +50,7 @@ __all__ = [
     "HTTP2Config",
     "HTTP3Config",
     "HardenedServerConfig",
+    "HostGroup",
     "ListenConfig",
     "ListenerTLS",
     "ReferrerPolicy",
@@ -148,18 +149,33 @@ def networks(name: str, values: Sequence[str | IPv4Network | IPv6Network]) -> tu
     return tuple(_network(name, value) for value in values)
 
 
-def _allowed_hosts(values: Collection[str]) -> tuple[str, ...]:
+class HostGroup(Enum):
+    """Hosts that :attr:`ServerConfig.allowed_hosts` can have without naming each. No strings: those are hosts."""
+
+    #: Every IPv4 and IPv6 address, as browsers write it, without a zone. A site can't get its pages under
+    #: the address of your server with DNS rebinding, since that takes a name.
+    IP_ADDRESSES = "ip_addresses"
+
+
+def _allowed_hosts(values: Collection[str | HostGroup]) -> tuple[str | HostGroup, ...]:
     if isinstance(values, (str, bytes)) or not isinstance(values, Collection):
-        raise TypeError(f"allowed_hosts must be a collection of strings or None, not {type(values).__name__}")
+        raise TypeError(
+            f"allowed_hosts must be a collection of strings and HostGroup members or None, not {type(values).__name__}"
+        )
     if not values:
         raise ValueError("allowed_hosts is empty, so the server would refuse every request: list a host, or pass None")
-    return tuple(dict.fromkeys(map(_allowed_host, values)))
+    return tuple(dict.fromkeys(v if isinstance(v, HostGroup) else _allowed_host(v) for v in values))
+
+
+def native_hosts(allowed: Collection[str | HostGroup] | None) -> list[str]:
+    """What the core takes for checked ``allowed_hosts``. ``"[*]"``, which no host is, stands for every IP address."""
+    return ["[*]" if isinstance(host, HostGroup) else host for host in allowed or ()]
 
 
 def _allowed_host(value: str) -> str:
     """The host as browsers write it and the core compares it: lower case, IDNA, IPv6 in brackets, no final dot."""
     if not isinstance(value, str):
-        raise TypeError(f"allowed_hosts: expected a string, got {type(value).__name__}")
+        raise TypeError(f"allowed_hosts: expected a string or a HostGroup member, got {type(value).__name__}")
     host = value.removeprefix("*.")
     below = host != value
     host = host.removesuffix(".")
@@ -877,10 +893,11 @@ class ServerConfig:
     strict_paths: bool = False
 
     #: The hosts that requests may name in ``Host`` or ``:authority``: names, ``"*.app.example"`` for all
-    #: below one (but not itself) and IP addresses, without a port. The server answers others with 421
-    #: before the application sees them. That stops sites whose name resolves to this server's address
-    #: (DNS rebinding). Normalized (lower case, IDNA). ``None``: every host.
-    allowed_hosts: Collection[str] | None = None
+    #: below one (but not itself) and IP addresses, without a port, or ``HostGroup.IP_ADDRESSES`` for all
+    #: of these. The server answers others with 421 before the application sees them. That stops sites
+    #: whose name resolves to this server's address (DNS rebinding). Normalized (lower case, IDNA).
+    #: ``None``: every host.
+    allowed_hosts: Collection[str | HostGroup] | None = None
 
     #: Policies to try out: what they would refuse is served, and ``Application(on_security_event=...)``
     #: gets an event with the outcome ``REPORTED``. They protect nothing meanwhile. Empty: all are enforced.
@@ -1025,7 +1042,7 @@ class ServerConfig:
             errors += self.security_headers._missing(errors)
         n.error_headers = errors
         if SecurityPolicy.ALLOWED_HOSTS not in self.report_only:  # otherwise the dispatcher looks at the host
-            n.allowed_hosts = list(self.allowed_hosts or ())
+            n.allowed_hosts = native_hosts(self.allowed_hosts)
         return n
 
     def alpn(self) -> list[str]:
