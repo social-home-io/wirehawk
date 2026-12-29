@@ -62,8 +62,8 @@ the waiting requests may not use are closed to make room.
   `client.clear_dns_cache(host=None)` (one host, or every host; on `SyncClient`
   and `AsyncClient`) never affect another client. After a clear, an answer
   from a lookup that was already running is used but not cached.
-* Resolving, and an `async def` filter, count against the connect timeout, which also ends
-  them: what they took is
+* Resolving and the filter count against the connect timeout, which also ends an
+  `async def` filter: what they took is
   taken off the connect's budget, so lookup plus connect stay within
   `Timeout.connect`. If `Timeout.total` expires first during lookup or
   connect, the request raises `TotalTimeout`. Each retry resolves and

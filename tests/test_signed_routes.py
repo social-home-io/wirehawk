@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.exceptions import WebSocketHandshakeError
+from wirehawk.testing import make_mocked_sync_request
 from wirehawk.web import (
     Application,
     AsyncRequest,
@@ -34,6 +35,7 @@ from wirehawk.web import (
     SyncRequest,
     SyncView,
 )
+from wirehawk.web._dispatch import _DispatchBase
 
 AUTO, THREADED = ExecutionMode.AUTO, ExecutionMode.THREADED
 #: A synthetic key, for these tests only.
@@ -572,3 +574,13 @@ def test_threaded_mode_needs_a_plain_check_subject(serve, clock):
         with pytest.raises(TypeError, match=r"threaded mode.*check_subject.*GET /a"):
             app.router.add_route("GET", "/a", handler, signed=links)
         assert len(app.router) == 1
+
+
+def test_a_guard_that_cannot_await_lets_nobody_in(clock):
+    """The server refuses such routes at the start. This is for a path that misses that."""
+    links = SignedLinks(KEY, clock=clock, check_subject=Sessions("s1").check)
+    app = Application()
+    route = app.add_route("GET", "/a", lambda request: Response(), signed=links)
+    request = make_mocked_sync_request("GET", links.sign("/a", 60, subject="s1"))
+    with pytest.raises(TypeError, match="check_subject is an async def"):
+        _DispatchBase(app, None).guard(request, route)

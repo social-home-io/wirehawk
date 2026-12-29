@@ -340,7 +340,14 @@ class MockRoute:
                 return False
             if body != self.match_json:
                 return False
-        return self.match is None or bool(self.match(request))
+        if self.match is None:
+            return True
+        result: object = self.match(request)
+        if inspect.isawaitable(result):  # true, whatever it would answer
+            if inspect.iscoroutine(result):
+                result.close()
+            raise TypeError(f"match of {self.describe()} returned an awaitable, and nothing awaits it")
+        return bool(result)
 
     def _take_response(self) -> Any:
         spec = self.responses[min(self._served, len(self.responses) - 1)]

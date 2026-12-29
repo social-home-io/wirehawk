@@ -169,9 +169,8 @@ class AuthConfig[P]:
     so after the middlewares, a 404 or 405, and the answers to CORS
     preflights. :attr:`verify` and :attr:`authorize` are both ``async def``
     or both plain ``def``. Plain functions run on worker threads. The
-    threaded execution mode needs plain ones. A function for
-    :attr:`challenges` and :attr:`identify` are written like them, or as a
-    plain ``def`` that doesn't wait next to ``async def`` ones.
+    threaded execution mode needs plain ones. :attr:`identify` and a function
+    for :attr:`challenges` are written like them, or as a plain ``def`` that doesn't wait next to ``async def`` ones.
     """
 
     #: Where handlers find what :attr:`verify` returned: ``request[principal]``.

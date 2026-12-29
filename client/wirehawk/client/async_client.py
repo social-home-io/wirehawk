@@ -224,6 +224,7 @@ class AsyncClient(Client):
         end = connect_deadline if deadline is None else min(deadline, connect_deadline)
         if literal is not None:
             pin = await self._vet(url, literal, end, deadline, connect_deadline)
+            self._check_lookup_deadline(url, deadline, connect_deadline)
             return pin, self._charge_lookup(url, options, time.monotonic() - started)
         try:
             if isinstance(resolver, NativeResolver):
@@ -282,7 +283,7 @@ class AsyncClient(Client):
                 return await vet_async(url.host, url.effective_port, candidates, address_filter)
         except TimeoutError as exc:  # not the filter's own: that is an AddressBlockedError
             self._check_lookup_deadline(url, deadline, connect_deadline)
-            raise ConnectTimeout(f"timed out checking the addresses of {url.host}") from exc
+            raise ConnectTimeout(f"timed out resolving or checking {url.host}") from exc
 
     async def _intercept_with_deadline(
         self, interceptor: RequestInterceptor, request: Request, stream: bool, remaining: float

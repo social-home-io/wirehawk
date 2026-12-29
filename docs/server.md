@@ -1796,7 +1796,7 @@ Callbacks come in both forms as well. Write them like your handlers, and don't m
 A plain `def` next to `async def` handlers often works, but may run on the event loop, where one that waits
 holds up every other request. An `async def` next to `def` handlers costs a change between threads for each call.
 
-This goes for lifecycle hooks, [`on_response_prepare`](response-hooks), [`on_security_event`](security-events.md),
+This goes for lifecycle hooks, [`on_response_prepare`](response-hooks), [`on_security_event`](security-events.md) and `on_refusals`,
 the functions of an [`AuthConfig`](authentication.md), `check_subject` of [`SignedLinks`](signed-link-subject),
 `claim` of [`SignedRequests`](signed-requests-repeats), and `on_change` of a [`BanList`](storing-bans). Functions that only compute
 something are a plain `def` everywhere: the access log `formatter`, and `message` of `SignedRequests`.

@@ -193,12 +193,14 @@ class SyncClient(Client):
         ``AsyncClient._connect_to``; only the waiting differs.
         """
         literal = self._literal(url)
-        if literal is not None:
-            return vet(url.host, url.effective_port, literal, self.config.address_filter), options
         resolver = self.config.resolver
         started = time.monotonic()
         connect_deadline = started + options.connect_timeout
         end = connect_deadline if deadline is None else min(deadline, connect_deadline)
+        if literal is not None:
+            pin = vet(url.host, url.effective_port, literal, self.config.address_filter)
+            self._check_lookup_deadline(url, deadline, connect_deadline)
+            return pin, self._charge_lookup(url, options, time.monotonic() - started)
         try:
             if isinstance(resolver, NativeResolver):
                 # Natively, bounded by the same deadline (queued for a lookup

@@ -67,8 +67,9 @@ streaming and context-manager behaviour.
     A coroutine is true, so check the result of a deciding callback for `bool`.
   - Only functions that compute a value from their arguments and have nothing to wait for
     stay plain `def` in both forms: clocks, the access log `formatter`, `message` of
-    `SignedRequests`, `match` of a mock route. They refuse `async def` at construction, too
-    (clocks are not checked).
+    `SignedRequests`, `match` of a mock route, `default` of the JSON codec, `loop_factory`.
+    Those that a user may take for a callback (`formatter`, `message`, `match`) refuse
+    `async def` at construction.
   - Docs show each callback in both forms and tell users not to mix them: `async def`
     callbacks with `async def` handlers, plain `def` ones with `def` handlers.
 - Pairs:

@@ -717,7 +717,7 @@ class Client:
     def _check_lookup_deadline(url: URL, deadline: float | None, connect_deadline: float) -> None:
         """A blocking resolver may return after both deadlines. The earlier one wins."""
         if deadline is not None and deadline < connect_deadline and time.monotonic() >= deadline:
-            raise TotalTimeout("total timeout") from ConnectTimeout(f"timed out resolving {url.host}")
+            raise TotalTimeout("total timeout") from ConnectTimeout(f"timed out resolving or checking {url.host}")
 
     @staticmethod
     def _charge_lookup(url: URL, options: _core.RequestOptions, elapsed: float) -> _core.RequestOptions:
@@ -726,7 +726,7 @@ class Client:
             return options  # cached answer or IP literal: keep the shared options object
         remaining = options.connect_timeout - elapsed
         if remaining <= 0:
-            raise ConnectTimeout(f"timed out resolving {url.host}")
+            raise ConnectTimeout(f"timed out resolving or checking {url.host}")
         charged = options.copy()
         charged.connect_timeout = remaining
         return charged
