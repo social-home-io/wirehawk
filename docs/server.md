@@ -485,7 +485,7 @@ async def add_note(request: AsyncRequest) -> Response:
 - Each body is kept in memory, up to the route's `max_body_size` (or the server's).
   Choose it with the number of uploads at a time in mind. There has to be a limit: 0 is
   refused, on the route or when the server starts. For large files, keep the default and
-  write the chunks to disk as they arrive.
+  [save them to disk](saving-uploads) as they arrive.
 - A body that is too large, stalls or takes longer than [`body_total`](body-total) gets
   its 413 or 408, and if the client leaves, nothing is sent. The handler doesn't run then;
   a middleware sees the error as if the handler had raised it.

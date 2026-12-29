@@ -141,6 +141,9 @@ don't use them.
 `python benchmarks/security_events_bench.py` measures the route guard without and
 with `Application(on_security_event=...)`.
 
+Run `python benchmarks/save_uploads.py` for `part.save()` and `request.save_body()`: throughput and
+server CPU next to a server that only reads the uploads. `--dir` chooses the disk.
+
 Run `python benchmarks/login_protection_bench.py` for `Application(login_protection=...)`:
 the ban check of every request with and without bans, a login attempt, and
 a `RateLimiter` hit for several kinds of key.

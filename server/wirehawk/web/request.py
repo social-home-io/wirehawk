@@ -20,6 +20,7 @@ from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
 from ._channel import AsyncChannel, SyncChannel
 from ._fields import check_timeout
 from ._forwarded import client_ip, forwarded_host, forwarded_scheme, origin_of, peer_ip
+from ._save import StrPath, save_async, save_sync
 from .exceptions import HTTPBadRequest, HTTPUnsupportedMediaType
 from .forms import FormData, _parse_pairs
 from .keys import RequestKey, RequestState
@@ -621,6 +622,13 @@ class Request:
         """Body bytes remain to be read (``False`` without a body or once it was read)."""
         return not self._reader().at_eof()
 
+    def _to_save(self) -> int:
+        """The bytes of the body still to come, as far as they are known (0 otherwise)."""
+        at = self._reader()._at
+        if at.taken and self._reader().at_eof():  # an empty file would look like an empty upload
+            raise RuntimeError("the body was read already: there is nothing left to save")
+        return max((self.content_length or 0) - at.taken, 0)
+
     def _multipart_boundary(self) -> str:
         ct = self.headers.get("content-type", "")
         media, params = _parse_content_type(ct)
@@ -702,6 +710,29 @@ class AsyncRequest(Request):
         content = self.content
         while chunk := await content.readany():
             yield chunk
+
+    async def save_body(self, path: StrPath, *, max_size: int | None = None, replace: bool = False) -> int:
+        """Write the body to the new file ``path`` as it arrives; returns its size in bytes.
+
+        The file appears under its name once it is complete: until then it is
+        a hidden file (``.wirehawk-*.part``) in the same directory, removed if
+        this fails or is cancelled, for example because the client left.
+
+        More than ``max_size`` bytes raise :class:`HTTPRequestEntityTooLarge`,
+        as does more than :attr:`max_body_size`; a larger ``Content-Length``
+        does so before the body is read. If ``path`` exists, that is a
+        ``FileExistsError``, or with ``replace`` the new file takes its place
+        and its permission bits; if this is cancelled during that last step, it can
+        be done already.
+        Other errors of the file system, such as a full disk, are an ``OSError``.
+
+        The body is not kept, unless :meth:`read` did already. After reads
+        from :attr:`content` the rest is saved; if there is none, that is a
+        ``RuntimeError``.
+        """
+        if self._body is not None:
+            return await save_async(AsyncBodyReader._buffered(self._body).readany, path, max_size, replace)
+        return await save_async(self.content.readany, path, max_size, replace, self._to_save())
 
     async def multipart(
         self,
@@ -808,6 +839,15 @@ class SyncRequest(Request):
                 yield self._body
             return
         yield from self.content.iter_any()
+
+    def save_body(self, path: StrPath, *, max_size: int | None = None, replace: bool = False) -> int:
+        """Write the body to the new file ``path`` as it arrives (see :meth:`AsyncRequest.save_body`)."""
+        kept = self._body
+        if kept is None and self._origin is not None:
+            kept = self._origin._body
+        if kept is not None:
+            return save_sync(SyncBodyReader._buffered(kept).readany, path, max_size, replace)
+        return save_sync(self.content.readany, path, max_size, replace, self._to_save())
 
     def multipart(
         self,
