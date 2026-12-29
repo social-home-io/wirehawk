@@ -666,7 +666,10 @@ class AsyncDispatcher(_DispatchBase):
             ws = request._websocket
             if channel.finished:
                 response = channel.response
-            elif ws is None or not ws.closed:
+            elif ws is None:
+                channel.abort()
+            elif not ws.closed:  # the exchange ended with the upgrade: only this ends the session
+                ws.abort()
                 channel.abort()
             if self.gone is not None and not self.cancellable.stopping and (why := channel.exchange.loss):
                 # Not an error of the handler's, and anyone can cause it: the client that left, or a

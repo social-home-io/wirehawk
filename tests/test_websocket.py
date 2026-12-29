@@ -124,6 +124,28 @@ async def test_failed_session_closes_although_peer_stopped_reading(serve):
         assert "error" in state, "the failed session never closed"
 
 
+def test_a_cancelled_handler_ends_the_session(serve):
+    """At once, also while something still holds the task, and with it the WebSocket."""
+    tasks: list[asyncio.Task[object]] = []
+    waiting = threading.Event()
+    app = Application()
+
+    @app.websocket("/ws")
+    async def ws(request: AsyncRequest) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        tasks.append(task)
+        session = await request.websocket()
+        asyncio.get_running_loop().call_soon(waiting.set)
+        await session.receive()
+
+    with serve(app) as srv, SyncClient(trust_env=False) as c, c.websocket(srv.url() + "/ws") as w:
+        assert waiting.wait(5)
+        tasks[0].get_loop().call_soon_threadsafe(tasks[0].cancel)
+        assert w.receive(timeout=5).type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR)
+    assert tasks[0].cancelled()
+
+
 def test_an_accept_cancelled_as_it_completes_leaves_no_open_connection(serve):
     """The handler never gets the WebSocket, so nobody else would close it."""
     app = Application()
