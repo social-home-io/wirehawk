@@ -23,6 +23,7 @@ from .security import SecurityEvent, SecurityEvents
 
 if TYPE_CHECKING:
     from ._prepare import ResponsePrepare
+    from .protection import ProtectionReport
     from .server import AsyncServer, SyncServer
 
 __all__ = ["Application", "LifecycleHook", "ResponsePrepareHook"]
@@ -228,6 +229,17 @@ class Application(RouteMethods):
 
     def url_for(self, name: str, **params: str) -> str:
         return self.router.named(name).url_for(**params)
+
+    def protection_report(self, config: ServerConfig | None = None) -> ProtectionReport:
+        """What the server checks before each route's handler runs, after all defaults.
+
+        For a review, or a test that compares it with an approved copy. It
+        covers the routes registered so far. ``config`` is that of the server
+        if it has one of its own, as in :meth:`run`; by default :attr:`config`.
+        """
+        from .protection import make_report  # import cycle
+
+        return make_report(self, self.config if config is None else config)
 
     # ------------------------------------------------------------ lifecycle
     def freeze(self) -> None:

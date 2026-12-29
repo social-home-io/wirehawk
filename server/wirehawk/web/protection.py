@@ -1,0 +1,160 @@
+"""What protects each route of an application: :meth:`Application.protection_report`."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Collection, Iterator, Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+from ipaddress import IPv4Network, IPv6Network
+from typing import TYPE_CHECKING, Any, cast
+
+from ._dispatch import _view_methods
+from .auth import AuthPolicy, CheckedNetworks, NetworkList
+from .cors import CORSConfig
+from .cross_site import CrossSite
+from .signed_links import SignedLinks
+
+if TYPE_CHECKING:
+    from .app import Application
+    from .config import ServerConfig
+    from .routing import Route
+
+__all__ = ["ProtectionReport", "RouteProtection", "SignatureKind"]
+
+
+class SignatureKind(StrEnum):
+    """What ``signed=`` of a route requires."""
+
+    #: A link of :class:`SignedLinks`.
+    LINK = "link"
+    #: A body signed as :class:`SignedRequests` say.
+    REQUEST = "request"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RouteProtection:
+    """What the server checks before the handler of one route runs, after all defaults."""
+
+    #: The path as registered; a file tree ends with ``/{tail}``.
+    path: str
+    #: ``"*"``: every method. A view has an entry for each method it implements.
+    method: str
+    #: ``PUBLIC`` also where the application has no ``auth`` config, as nobody then checks a login.
+    auth_policy: AuthPolicy
+    #: Sorted.
+    permissions: tuple[str, ...]
+    #: Of the route, or else of the application. ``None``: every client. A :class:`NetworkList`
+    #: is given with what it holds now.
+    networks: tuple[IPv4Network | IPv6Network, ...] | None
+    #: ``None``: no signature is needed.
+    signed: SignatureKind | None
+    #: ``ALLOW`` also where the application has no ``cross_site`` config.
+    cross_site: CrossSite
+    #: Of the route, or else of the application. ``None``: no CORS headers.
+    cors: CORSConfig | None
+    #: In bytes. ``None``: no limit, as for the tunnel (``CONNECT``) of a WebSocket.
+    max_body_size: int | None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ProtectionReport:
+    """The routes of an application with what protects them, sorted by path and method.
+
+    It can't see checks that middlewares and handlers make themselves, and doesn't
+    tell which of several routes matches a path.
+    """
+
+    routes: tuple[RouteProtection, ...]
+    #: Whose pages may open WebSockets, sorted. ``None``: those of every site. A handler can pass a config of its own.
+    websocket_origins: tuple[str, ...] | None
+    #: Whether a WebSocket handshake needs an ``Origin`` header.
+    websocket_require_origin: bool
+
+    def __iter__(self) -> Iterator[RouteProtection]:
+        return iter(self.routes)
+
+    def __len__(self) -> int:
+        return len(self.routes)
+
+    def to_json(self) -> str:
+        """The report as indented JSON with a final newline: the same text for the same protection."""
+        data = {
+            "websocket_origins": self.websocket_origins,
+            "websocket_require_origin": self.websocket_require_origin,
+            "routes": [_route_data(route) for route in self.routes],
+        }
+        return json.dumps(data, indent=2) + "\n"
+
+
+def make_report(app: Application, config: ServerConfig) -> ProtectionReport:
+    origins = config.websocket.allowed_origins
+    table = app.router._table  # one state, also if the routes change meanwhile
+    routes = [entry for route in table for entry in _entries(app, config, route, table.siblings)]
+    routes.sort(key=lambda entry: (entry.path, entry.method))
+    return ProtectionReport(
+        routes=tuple(routes),
+        websocket_origins=None if origins is None or "*" in origins else tuple(sorted(origins)),
+        websocket_require_origin=bool(config.websocket.require_origin),
+    )
+
+
+def _entries(
+    app: Application, config: ServerConfig, route: Route, siblings: Mapping[str, frozenset[str]]
+) -> Iterator[RouteProtection]:
+    methods: Collection[str] = (route.method,)
+    if route.method == "*" and (implemented := _view_methods(route)) is not None:
+        # The path's routes for one method go before the view, and that for GET also answers HEAD.
+        others = siblings.get(route.path, frozenset())
+        methods = implemented - others - ({"HEAD"} if "GET" in others else set())
+    networks = route.networks if route.networks is not None else app.networks
+    limit = config.limits.max_body_size if route.max_body_size is None else route.max_body_size
+    for method in methods:
+        yield RouteProtection(
+            path=route._label,
+            method=method,
+            auth_policy=AuthPolicy.PUBLIC if app.auth is None else route.auth_policy,
+            permissions=tuple(sorted(route.permissions)),
+            networks=None if networks is None else _networks(cast("CheckedNetworks", networks)),
+            signed=_signature(route),
+            cross_site=CrossSite.ALLOW if app.cross_site is None else route.cross_site,
+            cors=route.cors if route.cors is not None else app.cors,
+            max_body_size=None if method == "CONNECT" else limit or None,
+        )
+
+
+def _networks(networks: CheckedNetworks) -> tuple[IPv4Network | IPv6Network, ...]:
+    if isinstance(networks, NetworkList):
+        networks = networks.networks
+    return tuple(sorted(networks, key=lambda n: (n.version, int(n.network_address), n.prefixlen)))
+
+
+def _signature(route: Route) -> SignatureKind | None:
+    if route.signed is None:
+        return None
+    return SignatureKind.LINK if isinstance(route.signed, SignedLinks) else SignatureKind.REQUEST
+
+
+def _route_data(route: RouteProtection) -> dict[str, Any]:
+    cors = route.cors
+    return {
+        "path": route.path,
+        "method": route.method,
+        "auth_policy": route.auth_policy,
+        "permissions": route.permissions,
+        "networks": None if route.networks is None else [str(network) for network in route.networks],
+        "signed": route.signed,
+        "cross_site": route.cross_site,
+        "cors": None if cors is None else _cors_data(cors),
+        "max_body_size": route.max_body_size,
+    }
+
+
+def _cors_data(cors: CORSConfig) -> dict[str, Any]:
+    return {
+        "allowed_origins": sorted(cors.allowed_origins),
+        "allowed_methods": None if cors.allowed_methods is None else sorted(cors.allowed_methods),
+        "allowed_headers": sorted(cors.allowed_headers),
+        "expose_headers": sorted(cors.expose_headers),
+        "allow_credentials": cors.allow_credentials,
+    }

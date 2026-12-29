@@ -1,0 +1,333 @@
+"""``Application.protection_report()``: what protects each route, after all defaults."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from ipaddress import ip_network
+from pathlib import Path
+from typing import Any
+
+import pytest
+from wirehawk.client import SyncClient
+from wirehawk.web import (
+    Application,
+    AsyncRequest,
+    AsyncView,
+    AuthConfig,
+    AuthPolicy,
+    CORSConfig,
+    CrossSite,
+    CrossSiteConfig,
+    HardenedServerConfig,
+    NetworkList,
+    ProtectionReport,
+    RequestKey,
+    Response,
+    RouteProtection,
+    ServerConfig,
+    ServerLimits,
+    SignatureKind,
+    SignedLinks,
+    SignedRequests,
+    SyncRequest,
+    SyncView,
+    WebSocketConfig,
+)
+
+USER = RequestKey("user", str)
+KEY = bytes(range(32))
+LINKS = SignedLinks(KEY)
+HOOK = SignedRequests(KEY, signature_header="X-S", timestamp_header=None)
+CORS = CORSConfig(allowed_origins=["https://b.example", "https://a.example"])
+
+
+async def ahandler(request: AsyncRequest) -> Response:
+    return Response()
+
+
+def shandler(request: SyncRequest) -> Response:
+    return Response()
+
+
+@pytest.fixture(params=[ahandler, shandler], ids=["async", "sync"])
+def handler(request: pytest.FixtureRequest) -> Callable[..., Any]:
+    function: Callable[..., Any] = request.param
+    return function
+
+
+async def verify(request: AsyncRequest) -> str | None:
+    return None
+
+
+async def authorize(request: AsyncRequest, user: str, permissions: frozenset[str]) -> bool:
+    return False  # pragma: no cover
+
+
+AUTH = AuthConfig(principal=USER, verify=verify, authorize=authorize, challenges=["Test"])
+
+
+def only(app: Application, config: ServerConfig | None = None) -> RouteProtection:
+    (route,) = app.protection_report(config)
+    return route
+
+
+def test_an_open_route(handler):
+    app = Application()
+    app.get("/a")(handler)
+    assert only(app) == RouteProtection(
+        path="/a",
+        method="GET",
+        auth_policy=AuthPolicy.PUBLIC,  # nobody checks a login
+        permissions=(),
+        networks=None,
+        signed=None,
+        cross_site=CrossSite.ALLOW,
+        cors=None,
+        max_body_size=64 * 1024 * 1024,
+    )
+
+
+def test_the_defaults_of_the_application(handler):
+    app = Application(auth=AUTH, networks=["10.0.0.0/8"], cors=CORS, cross_site=CrossSiteConfig())
+    app.get("/a")(handler)
+    route = only(app)
+    assert route.auth_policy is AuthPolicy.REQUIRED
+    assert route.networks == (ip_network("10.0.0.0/8"),)
+    assert route.cors is CORS
+    assert route.cross_site is CrossSite.CHECK
+
+
+def test_the_options_of_a_route_win(handler):
+    app = Application(auth=AUTH, networks=["10.0.0.0/8"], cors=CORS, cross_site=CrossSiteConfig())
+    cors = CORSConfig(allowed_origins=[])
+    app.get(
+        "/a",
+        auth_policy=AuthPolicy.OPTIONAL,
+        networks=["::1", "192.168.0.0/16", "127.0.0.1"],
+        cors=cors,
+        cross_site=CrossSite.ALLOW,
+        max_body_size=10,
+    )(handler)
+    route = only(app)
+    assert route.auth_policy is AuthPolicy.OPTIONAL
+    assert route.networks == tuple(map(ip_network, ("127.0.0.1", "192.168.0.0/16", "::1")))
+    assert route.cors is cors
+    assert route.cross_site is CrossSite.ALLOW
+    assert route.max_body_size == 10
+
+
+def test_permissions_and_signatures(handler):
+    app = Application(auth=AUTH)
+    app.get("/a", permissions={"write", "read"})(handler)
+    app.get("/b", signed=LINKS)(handler)
+    app.post("/c", signed=HOOK, auth_policy=AuthPolicy.PUBLIC)(handler)
+    a, b, c = app.protection_report()
+    assert (a.permissions, a.signed) == (("read", "write"), None)
+    assert (b.signed, b.auth_policy) == (SignatureKind.LINK, AuthPolicy.REQUIRED)
+    assert (c.signed, c.auth_policy) == (SignatureKind.REQUEST, AuthPolicy.PUBLIC)
+
+
+def test_a_network_list_is_given_as_it_is_now(handler):
+    lan = NetworkList()
+    app = Application(networks=lan)
+    app.get("/a")(handler)
+    assert only(app).networks == ()
+    lan.replace(["10.0.0.1"])
+    assert only(app).networks == (ip_network("10.0.0.1"),)
+
+
+def test_the_config_of_the_server(handler):
+    app = Application()
+    app.post("/a")(handler)
+    assert only(app, HardenedServerConfig()).max_body_size == 1024 * 1024
+    assert only(app, ServerConfig(limits=ServerLimits(max_body_size=0))).max_body_size is None
+    app = Application(config=HardenedServerConfig())
+    app.post("/a", max_body_size=0)(handler)
+    assert only(app).max_body_size is None
+
+
+@pytest.mark.parametrize(
+    ("config", "origins", "require"),
+    [
+        (ServerConfig(), None, False),
+        (HardenedServerConfig(), (), False),
+        (ServerConfig(websocket=WebSocketConfig(allowed_origins=["*", "same-origin"])), None, False),
+        (
+            ServerConfig(
+                websocket=WebSocketConfig(allowed_origins=["same-origin", "https://a.example"], require_origin=True)
+            ),
+            ("https://a.example", "same-origin"),
+            True,
+        ),
+    ],
+)
+def test_websocket_origins(config, origins, require):
+    report = Application(config=config).protection_report()
+    assert (report.websocket_origins, report.websocket_require_origin) == (origins, require)
+    assert len(report) == 0
+
+
+def test_the_order_does_not_depend_on_the_registration(handler):
+    entries = [("GET", "/b/{x}"), ("POST", "/a"), ("GET", "/a"), ("GET", "/b/c"), ("*", "/")]
+    reports = []
+    for order in (entries, entries[::-1]):
+        app = Application()
+        for method, path in order:
+            app.add_route(method, path, handler)
+        reports.append(app.protection_report())
+    assert reports[0] == reports[1]
+    assert reports[0].to_json() == reports[1].to_json()
+    assert [(r.path, r.method) for r in reports[0]] == [
+        ("/", "*"),
+        ("/a", "GET"),
+        ("/a", "POST"),
+        ("/b/c", "GET"),
+        ("/b/{x}", "GET"),
+    ]
+
+
+class AView(AsyncView):
+    async def get(self) -> Response:
+        return Response(text="view")
+
+    async def head(self) -> Response:
+        return Response(headers={"X-By": "view"})
+
+    async def post(self) -> Response:
+        return Response(text="view")
+
+
+class SView(SyncView):
+    def get(self) -> Response:
+        return Response(text="view")
+
+    def head(self) -> Response:
+        return Response(headers={"X-By": "view"})
+
+    def post(self) -> Response:
+        return Response(text="view")
+
+
+@pytest.mark.parametrize("view", [AView, SView])
+@pytest.mark.parametrize("path", ["/v", "/v/{x}"])
+def test_a_view_has_an_entry_for_each_method(serve, handler, view, path):
+    app = Application(auth=AUTH)
+    app.add_view(path, view, auth_policy=AuthPolicy.PUBLIC)
+    assert [r.method for r in app.protection_report()] == ["GET", "HEAD", "POST"]
+    # A route of its own goes first, and answers HEAD as well.
+    app.get(path)(handler)
+    report = app.protection_report()
+    assert [(r.method, r.auth_policy) for r in report] == [
+        ("GET", AuthPolicy.REQUIRED),
+        ("POST", AuthPolicy.PUBLIC),
+    ]
+    url = path.format(x=1)
+    with serve(app) as srv, SyncClient(trust_env=False, base_url=srv.url()) as c:
+        assert c.get(url).status_code == 401
+        assert c.head(url).status_code == 401
+        assert c.post(url).text == "view"
+
+
+def test_a_view_that_decides_itself():
+    class Any_(SyncView):
+        def dispatch(self) -> Response:
+            return Response()
+
+    app = Application()
+    app.add_view("/v", Any_)
+    assert only(app).method == "*"
+
+
+def test_files_and_websockets(handler, tmp_path: Path):
+    app = Application()
+    app.add_static("/files", tmp_path, signed=LINKS)
+    app.websocket("/ws", networks=["10.0.0.0/8"])(handler)
+    report = app.protection_report()
+    assert [(r.path, r.method, r.max_body_size is None) for r in report] == [
+        ("/files/{tail}", "GET", False),
+        ("/ws", "CONNECT", True),  # a tunnel has no end
+        ("/ws", "GET", False),
+    ]
+    assert report.routes[0].signed is SignatureKind.LINK
+    assert report.routes[1].networks == report.routes[2].networks == (ip_network("10.0.0.0/8"),)
+
+
+def test_routes_that_change_at_runtime(serve, handler):
+    app = Application(runtime_routes=True)
+    app.get("/a")(handler)
+    with serve(app):
+        before = app.protection_report()
+        with app.update_routes() as update:
+            update.add_route("GET", "/b", handler)
+        assert [r.path for r in before] == ["/a"]
+        assert [r.path for r in app.protection_report()] == ["/a", "/b"]
+
+
+def test_json(handler):
+    app = Application(auth=AUTH)
+    app.get("/a", permissions=["read"], networks=["10.0.0.0/8", "::1"], cors=CORS, signed=LINKS)(handler)
+    app.get("/ü", auth_policy=AuthPolicy.PUBLIC)(handler)
+    text = app.protection_report().to_json()
+    assert text.endswith("}\n")
+    assert json.loads(text) == {
+        "websocket_origins": None,
+        "websocket_require_origin": False,
+        "routes": [
+            {
+                "path": "/a",
+                "method": "GET",
+                "auth_policy": "required",
+                "permissions": ["read"],
+                "networks": ["10.0.0.0/8", "::1/128"],
+                "signed": "link",
+                "cross_site": "allow",
+                "cors": {
+                    "allowed_origins": ["https://a.example", "https://b.example"],
+                    "allowed_methods": None,
+                    "allowed_headers": [],
+                    "expose_headers": [],
+                    "allow_credentials": False,
+                },
+                "max_body_size": 67108864,
+            },
+            {
+                "path": "/ü",
+                "method": "GET",
+                "auth_policy": "public",
+                "permissions": [],
+                "networks": None,
+                "signed": None,
+                "cross_site": "allow",
+                "cors": None,
+                "max_body_size": 67108864,
+            },
+        ],
+    }
+
+
+def test_json_does_not_depend_on_the_order_of_options(handler):
+    texts = set()
+    for flip in (1, -1):
+        app = Application(auth=AUTH)
+        app.get(
+            "/a",
+            permissions=["a", "b"][::flip],
+            networks=["10.0.0.0/8", "::1"][::flip],
+            cors=CORSConfig(
+                allowed_origins=["https://a.example", "https://b.example"][::flip],
+                allowed_methods=["GET", "PUT"][::flip],
+                allowed_headers=["x-a", "x-b"][::flip],
+                expose_headers=["x-c", "x-d"][::flip],
+            ),
+        )(handler)
+        texts.add(app.protection_report().to_json())
+    assert len(texts) == 1
+
+
+def test_the_report_changes_nothing(handler):
+    app = Application()
+    app.get("/a")(handler)
+    assert isinstance(app.protection_report(), ProtectionReport)
+    app.get("/b")(handler)  # not frozen
+    assert not app.frozen

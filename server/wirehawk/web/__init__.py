@@ -57,6 +57,7 @@ from .multipart import (
     SyncMultipartReader,
     parse_content_disposition,
 )
+from .protection import ProtectionReport, RouteProtection, SignatureKind
 from .proxy import ProxyCredentials, ProxyResponse
 from .refusals import RefusalConfig, RefusalReason, Refusals
 from .request import AsyncRequest, Request, SyncRequest
@@ -142,6 +143,7 @@ __all__ = [
     "MultipartError",
     "MultipartReader",
     "NetworkList",
+    "ProtectionReport",
     "ProxyCredentials",
     "ProxyResponse",
     "RateLimiter",
@@ -153,6 +155,7 @@ __all__ = [
     "Response",
     "ResponsePrepareHook",
     "Route",
+    "RouteProtection",
     "RouteTableDef",
     "RouteUpdate",
     "Router",
@@ -167,6 +170,7 @@ __all__ = [
     "ServerSentEvent",
     "ServerTimeouts",
     "SignatureEncoding",
+    "SignatureKind",
     "SignedLinks",
     "SignedRequests",
     "StaticFiles",
