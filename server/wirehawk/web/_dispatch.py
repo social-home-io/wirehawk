@@ -579,7 +579,8 @@ class AsyncDispatcher(_DispatchBase):
             ):
                 handler = self._call_route
             elif not route.is_async and route._awaited_links is None:
-                self.workers.submit(self._run_sync, request, route)
+                # In a context of its own, or what this request sets would reach the next one in the thread's queue.
+                self.workers.submit(contextvars.copy_context().run, self._run_sync, request, route)
                 return
             elif route.signed is not None:
                 handler = self._call_route
@@ -823,7 +824,11 @@ class ThreadedDispatcher(_DispatchBase):
                 request, cast("frozenset[str]", route.permissions), route.auth_policy is AuthPolicy.OPTIONAL
             )
 
-    def __call__(self, ex: _core.Exchange, admitted: tuple[SyncRequest, Route, float] | None = None) -> None:
+    def __call__(self, ex: _core.Exchange) -> None:
+        """Serve a request in a context of its own: what its code sets doesn't reach the next one in the queue."""
+        contextvars.copy_context().run(self._serve, ex)
+
+    def _serve(self, ex: _core.Exchange, admitted: tuple[SyncRequest, Route, float] | None = None) -> None:
         """Serve a request, or go on with one that was ``admitted`` and waited for its body without a thread."""
         _handler_thread.dispatcher = self
         if admitted is None:
@@ -871,7 +876,7 @@ class ThreadedDispatcher(_DispatchBase):
                         ):
                             self._admit(request, route)  # only now: strangers don't fill the memory
                             ctx = contextvars.copy_context()  # the handler sees what the login set
-                            go_on = functools.partial(self.__call__, admitted=(request, route, start))
+                            go_on = functools.partial(self._serve, admitted=(request, route, start))
                             ex.collect_then(self.workers, functools.partial(ctx.run, go_on))
                             return
                     result = self.chain(request)
