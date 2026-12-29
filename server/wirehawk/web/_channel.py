@@ -447,6 +447,11 @@ class AsyncChannel:
         self._ex.accept_websocket(headers, options, self._native, fut)
         try:
             return await fut
+        except asyncio.CancelledError:
+            # Cancelled just as it was accepted: nobody else has the WebSocket to close it.
+            if fut.done() and not fut.cancelled() and fut.exception() is None:
+                fut.result().abort()
+            raise
         except ConnectionClosedError as exc:
             _lost(self, exc)
             raise
