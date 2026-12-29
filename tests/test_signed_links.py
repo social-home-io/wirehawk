@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
+import time
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote, urlencode
 
 import pytest
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
-from wirehawk.exceptions import WebSocketHandshakeError
+from wirehawk.exceptions import WebSocketHandshakeError, WirehawkError
 from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
 from wirehawk.web import (
     AccessLogConfig,
+    ActiveRequests,
     Application,
     AsyncRequest,
+    AsyncStreamResponse,
     AuthConfig,
     AuthPolicy,
     ExecutionMode,
@@ -25,6 +29,7 @@ from wirehawk.web import (
     Response,
     SignedLinks,
     SyncRequest,
+    SyncStreamResponse,
 )
 
 #: Synthetic keys, for these tests only.
@@ -248,6 +253,139 @@ def test_a_changed_link(links: SignedLinks, make: Callable[..., Request], change
     assert not links.is_valid(make("GET", changed))
 
 
+# ---------------------------------------------------------------- subject
+def with_subjects(clock: Clock, *valid: str) -> SignedLinks:
+    return SignedLinks(KEY, clock=clock, check_subject=lambda request, subject: subject in valid)
+
+
+@pytest.mark.parametrize("target", ["/a", "/a?v=1", "/a?next=/b?link_x=1"])
+@pytest.mark.parametrize("subject", ["ann", "a b&c=d/é?#%25+'\n", "link_expires=1", ".", "0"])
+def test_subject(clock: Clock, make: Callable[..., Request], target: str, subject: str) -> None:
+    asked: list[tuple[Request, str]] = []
+    valid = True
+
+    def check(request: Request, subject: str) -> bool:
+        asked.append((request, subject))
+        return valid
+
+    links = SignedLinks(KEY, clock=clock, check_subject=check)
+    link = links.sign(target, 60, subject=subject)
+    assert link.startswith(target + ("&" if "?" in target else "?") + "link_subject=")
+    request = make("GET", link)
+    assert links.is_valid(request)
+    links.check(request)
+    assert asked == [(request, subject)] * 2
+    valid = False
+    assert not links.is_valid(request)
+    with pytest.raises(HTTPForbidden):
+        links.check(request)
+    assert links.subject(request) == subject  # doesn't ask
+    assert len(asked) == 4
+
+
+def test_a_subject_that_nothing_checks_is_refused(
+    links: SignedLinks, clock: Clock, make: Callable[..., Request]
+) -> None:
+    """Otherwise a forgotten check_subject would keep the links of ended sessions alive."""
+    request = make("GET", links.sign("/a", 60, subject="ann"))
+    assert not links.is_valid(request)
+    with pytest.raises(HTTPForbidden):
+        links.check(request)
+    assert links.subject(request) == "ann"  # for a check of the handler's own
+
+
+def test_a_link_without_a_subject_is_not_asked_about(clock: Clock, make: Callable[..., Request]) -> None:
+    links = with_subjects(clock)
+    request = make("GET", links.sign("/a", 60))
+    assert links.is_valid(request)
+    assert links.subject(request) is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda link: link.replace("=ann", "=bob"),
+        lambda link: link.replace("=ann", "=%61nn"),
+        lambda link: link.replace("=ann", "="),
+        lambda link: link.replace("link_subject=ann&", ""),
+        lambda link: link.replace("link_subject=ann&", "link_subject=ann&link_subject=bob&"),
+        lambda link: link.replace("link_subject", "link%5Fsubject"),
+        lambda link: link.replace("&link_expires", "&x=1&link_expires"),
+        lambda link: link + "&link_subject=bob",
+    ],
+)
+def test_a_changed_subject(clock: Clock, make: Callable[..., Request], change: Callable[[str], str]) -> None:
+    links = with_subjects(clock, "ann", "bob", "")
+    link = links.sign("/a", 60, subject="ann")
+    request = make("GET", change(link))
+    assert change(link) != link
+    assert links.is_valid(make("GET", link))
+    assert not links.is_valid(request)
+    assert links.subject(request) is None
+
+
+def test_the_subject_of_an_invalid_link_is_not_told(clock: Clock, make: Callable[..., Request]) -> None:
+    """And check_subject isn't asked about it: what it does may cost something."""
+
+    def check(request: Request, subject: str) -> bool:
+        raise AssertionError("asked")
+
+    links = SignedLinks(KEY, clock=clock, check_subject=check)
+    link = links.sign("/a", 60, subject="ann")
+    refused = [make("POST", link), make("GET", link, WS_HEADERS), make("GET", link[:-43] + "A" * 43), make("GET", "/a")]
+    clock.now += 60
+    for request in (*refused, make("GET", link)):
+        assert links.subject(request) is None
+        assert not links.is_valid(request)
+
+
+@pytest.mark.parametrize("subject", [7, b"ann", True])
+def test_subject_type(links: SignedLinks, subject: Any) -> None:
+    with pytest.raises(TypeError, match="subject must be a str or None"):
+        links.sign("/a", 60, subject=subject)
+
+
+@pytest.mark.parametrize("subject", ["", "\ud800"])
+def test_subject_value(links: SignedLinks, subject: str) -> None:
+    """An empty one is an id that is missing, not a link without a subject."""
+    with pytest.raises(ValueError, match="subject"):
+        links.sign("/a", 60, subject=subject)
+
+
+@pytest.mark.parametrize("name", ["link_subject", "link%5Fsubject"])
+def test_the_target_has_no_subject_of_its_own(links: SignedLinks, name: str) -> None:
+    with pytest.raises(ValueError, match="link_subject"):
+        links.sign(f"/a?{name}=ann", 60)
+
+
+@pytest.mark.parametrize("target", ["/a?next=/b?link_subject=ann", "/a/link_subject=ann", "/a?xlink_subject=ann"])
+def test_what_only_looks_like_a_subject(clock: Clock, make: Callable[..., Request], target: str) -> None:
+    """Such a value may come from a client, who must not choose the subject with it."""
+    links = with_subjects(clock)
+    request = make("GET", links.sign(target, 60))
+    assert links.subject(request) is None
+    assert links.is_valid(request)
+    assert links.subject(make("GET", links.sign(target, 60, subject="bob"))) == "bob"
+
+
+def test_check_subject_is_a_plain_function() -> None:
+    async def later(request: Request, subject: str) -> bool:
+        return False
+
+    with pytest.raises(TypeError, match="check_subject must be a plain def"):
+        SignedLinks(KEY, check_subject=later)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="check_subject must be callable"):
+        SignedLinks(KEY, check_subject="ann")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("answer", [None, "ann", 1, object()])
+def test_only_a_bool_is_an_answer(clock: Clock, make: Callable[..., Request], answer: Any) -> None:
+    """A coroutine, for example, is true, and would let everybody in."""
+    links = SignedLinks(KEY, clock=clock, check_subject=lambda request, subject: answer)
+    with pytest.raises(TypeError, match="check_subject must return a bool"):
+        links.is_valid(make("GET", links.sign("/a", 60, subject="ann")))
+
+
 # ---------------------------------------------------------------- logging
 def test_refusals_are_logged_without_the_link(
     links: SignedLinks, clock: Clock, make: Callable[..., Request], caplog: pytest.LogCaptureFixture
@@ -269,6 +407,14 @@ def test_refusals_are_logged_without_the_link(
         ("DEBUG", "Refused signed link for GET (no route): wrong signature"),
         ("DEBUG", "Refused signed link for GET (no route): malformed"),
         ("DEBUG", "Refused signed link for GET (no route): expired"),
+    ]
+    caplog.clear()
+    link = links.sign("/files/secret-name", 60, subject="hidden-subject")
+    links.is_valid(make("GET", link))
+    with_subjects(clock).is_valid(make("GET", link))
+    assert [r.getMessage() for r in caplog.records] == [
+        "Refused signed link for GET (no route): it has a subject, and there is no check_subject",
+        "Refused signed link for GET (no route): check_subject refused its subject",
     ]
 
 
@@ -345,6 +491,60 @@ def test_served(
     assert "Refused signed link for POST /files/{name}: only GET and HEAD are allowed" in messages
     assert any(m.startswith('127.0.0.1 "GET /files/') for m in messages)  # the access log
     assert not any("link_signature" in m or link[-43:] in m for m in messages)
+
+
+@modes
+@pytest.mark.parametrize("version", [HTTPVersion.HTTP_1_1, HTTPVersion.HTTP_2])
+def test_a_route_ends_its_links_and_downloads_with_the_session(
+    serve, mode: ExecutionMode, version: HTTPVersion, clock: Clock
+) -> None:
+    """``check_subject`` gets the request, so that ActiveRequests knows what a link has running."""
+    sessions = {"s1", "s2"}
+    active = ActiveRequests()
+
+    def check(request: Request, session: str) -> bool:
+        active.add(request, session)
+        return session in sessions
+
+    links = SignedLinks(KEY, clock=clock, check_subject=check)
+    app = Application()
+    if mode is ExecutionMode.AUTO:
+
+        @app.get("/feed", signed=links)
+        async def feed(request: AsyncRequest) -> AsyncStreamResponse:
+            response = AsyncStreamResponse()
+            await response.prepare(request)
+            await response.write(b"x")
+            while not request.disconnected:
+                await asyncio.sleep(0.01)
+            return response
+    else:
+
+        @app.get("/feed", signed=links)
+        def sync_feed(request: SyncRequest) -> SyncStreamResponse:
+            response = SyncStreamResponse()
+            response.prepare(request)
+            response.write(b"x")
+            while not request.disconnected:
+                time.sleep(0.01)
+            return response
+
+    config = ClientConfig(trust_env=False, http_version=version)
+    with (
+        serve(app, mode=mode) as srv,
+        SyncClient(config=config, base_url=srv.url()) as client,
+        client.stream("GET", links.sign("/feed", 60, subject="s1")) as first,
+        client.stream("GET", links.sign("/feed", 60, subject="s2")) as second,
+    ):
+        chunks = first.iter_bytes()
+        assert next(chunks) == b"x"
+        assert next(second.iter_bytes()) == b"x"
+        sessions.remove("s1")
+        assert active.close("s1") == 1
+        with pytest.raises(WirehawkError):
+            next(chunks)
+        assert client.get(links.sign("/feed", 60, subject="s1")).status_code == 403
+        assert active.count("s2") == 1
 
 
 @modes

@@ -56,6 +56,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Ending what a session has open](ending-sessions) | WebSockets, streams and downloads under way go on after a logout | `ActiveRequests`, with `add()` in `verify` and `close()` in the logout |
 | [Allowed networks](route-networks) | **Every address can call the routes** | `Application(networks=...)`, `networks=...` on the route |
 | [Signed links](signed-routes) | No route needs one | `signed=links` on a route |
+| [Links that end with a session](signed-link-subject) | A link works until it expires, also after a logout | `sign(..., subject=...)` and `SignedLinks(check_subject=...)` |
 | [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |
 | [Running requests per client](requests-per-client) | **One client can keep all handler threads busy** | `limits.max_requests_per_client` |
 | [Requests from other sites](cross-site-requests) | **A page on any site can make a browser send requests, with cookies as their `SameSite` allows** | `Application(cross_site=...)`, `cross_site=...` on the route |
