@@ -923,3 +923,66 @@ def test_routes_that_come_while_the_server_runs(serve, client, form) -> None:
         if form.mode is THREADED:
             with pytest.raises(TypeError, match="refusal"):
                 service.add("/async", rate_limit=RateLimit(1, 60, refusal=refuse))
+
+
+class Name(str):
+    """Equal to the plain text, as a principal of an application may be."""
+
+
+@forms
+@pytest.mark.parametrize(
+    ("principal", "kept"),
+    [("ann", "ann"), ("a" * 64, "a" * 64), (7, 7), ("a" * 65, bytes), (Name("ann"), "ann"), (b"ann", bytes)],
+    ids=["text", "64", "number", "65", "subclass", "bytes"],
+)
+def test_what_is_kept_of_a_principal(serve, client, form, principal, kept) -> None:
+    """Short names of who has logged in as they are, for speed. Of everything else that has text, a digest."""
+    limit = RateLimit(1, 60)
+    service = Service(form)
+    service.principal = lambda name: principal
+    service.add("/", rate_limit=[limit, RateLimit(1, 60, key=everybody)])
+    with serve(service.app, mode=form.mode) as srv:
+        ask = asker(client, srv.url())
+        assert [ask(user="ann"), ask(user="ann")] == [200, 429]
+    ((of, key),) = limit._limiter._used_up
+    assert of is USER and type(key) in (int, str, bytes)
+    assert len(key) == 16 and type(key) is bytes if kept is bytes else key == kept
+
+
+@forms
+def test_text_of_a_key_function_is_never_kept(serve, client, form) -> None:
+    limit = RateLimit(1, 60, key=lambda request: request.query["name"])
+    service = Service(form)
+    service.add("/", rate_limit=limit)
+    with serve(service.app, mode=form.mode) as srv:
+        ask = asker(client, srv.url())
+        assert [ask("/?name=secret", "ann"), ask("/?name=secret", "ann")] == [200, 429]
+    (key,) = limit._limiter._used_up
+    assert type(key) is bytes and len(key) == 16
+
+
+@forms
+@pytest.mark.parametrize("length", [3, 100])
+def test_equal_principals_share_a_count(serve, client, form, length) -> None:
+    kinds = iter([Name, str, Name])
+    service = Service(form)
+    service.principal = lambda name: next(kinds)("a" * length)
+    service.add("/", rate_limit=RateLimit(2, 60))
+    with serve(service.app, mode=form.mode) as srv:
+        ask = asker(client, srv.url())
+        assert [ask(user="ann") for _ in range(3)] == [200, 200, 429]
+
+
+@forms
+def test_a_long_principal_takes_its_hit_back(serve, client, form) -> None:
+    """Whatever is kept of the key: a limit that refuses leaves nothing in the others."""
+    clock = Clock()
+    for name in ("ann", "a" * 100):
+        first, second = timed(RateLimit(2, 60), clock), timed(RateLimit(1, 60, key=everybody), clock)
+        service = Service(form)
+        service.add("/", rate_limit=[first, second])
+        service.add("/first", rate_limit=first)
+        with serve(service.app, mode=form.mode) as srv:
+            ask = asker(client, srv.url())
+            assert [ask(user=name) for _ in range(4)] == [200, 429, 429, 429]
+            assert [ask("/first", name), ask("/first", name)] == [200, 429]

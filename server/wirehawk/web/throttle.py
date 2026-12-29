@@ -208,8 +208,10 @@ class RateLimiter:
 
     def retry_after(self, key: Hashable, limit: int | None = None) -> float:
         """What :meth:`hit` would return, without counting a hit."""
-        limit = self._limit(limit)
-        key = _stored(key)
+        return self._wait_of(_stored(key), self._limit(limit))
+
+    def _wait_of(self, key: Hashable, limit: int) -> float:
+        """:meth:`retry_after` for a key as it is stored."""
         with self._lock:
             now = self._time()
             hits = self._live(key, now)
@@ -237,7 +239,10 @@ class RateLimiter:
 
     def _reserve(self, key: Hashable, limit: int) -> tuple[float, float]:
         """:meth:`hit`, and the time of the hit for :meth:`_take_back`."""
-        key = _stored(key)
+        return self._hit_stored(_stored(key), limit)
+
+    def _hit_stored(self, key: Hashable, limit: int) -> tuple[float, float]:
+        """:meth:`_reserve` for a key as it is stored."""
         with self._lock:
             now = self._time()
             hits = self._live(key, now)
@@ -256,7 +261,10 @@ class RateLimiter:
 
     def _take_back(self, key: Hashable, hit: float | None = None) -> None:
         """Take back the hit of that time, unless it is gone already; ``None``: the newest."""
-        key = _stored(key)
+        self._undo_stored(_stored(key), hit)
+
+    def _undo_stored(self, key: Hashable, hit: float | None) -> None:
+        """:meth:`_take_back` for a key as it is stored."""
         with self._lock:
             hits = self._live(key, self._time())
             if hits is None:

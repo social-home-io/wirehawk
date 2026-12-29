@@ -12,13 +12,16 @@ from typing import TYPE_CHECKING, Any, TypeAlias, cast
 from ._fields import is_async_callable
 from .exceptions import HTTPException, HTTPTooManyRequests
 from .response import StreamResponse
-from .throttle import RateLimiter
+from .throttle import RateLimiter, _stored
 
 if TYPE_CHECKING:
     from .auth import AuthConfig
     from .request import AsyncRequest, Request, SyncRequest
 
 __all__ = ["RateLimit", "RateLimitKey"]
+
+#: A principal's name up to this length is kept as it is. A digest, as of other text, takes longer than the counting.
+_SHORT = 64
 
 
 class RateLimitKey(StrEnum):
@@ -94,27 +97,30 @@ class RateLimit:
         object.__setattr__(self, "_awaits", is_async_callable(self.refusal))
 
     def _current(self) -> int:
-        """The limit now. :class:`RateLimiter` checks what a function returned, but takes ``None`` for its own limit."""
+        """The limit now, checked if a function returned it."""
         if not callable(self.limit):
             return self.limit
         limit = self.limit()
         if limit is None:
             raise TypeError("RateLimit.limit returned None, expected an int")
-        return limit
+        return self._limiter._limit(limit)
 
     def _key(self, request: Request, auth: AuthConfig[Any] | None) -> Hashable:
-        """What ``request`` counts for. ``auth``: the config that verified it, if any did."""
+        """What ``request`` counts for, as the limiter stores it. ``auth``: the config that verified it, if any did."""
         by = self.key
         if by is RateLimitKey.PRINCIPAL:
             principal = None if auth is None else request.get(auth.principal)
             if principal is None:
-                return request.client_network
+                return _stored(request.client_network)
             # With the kind of principal: a user and a device can have the same number.
-            return cast("AuthConfig[Any]", auth).principal, _checked(principal, "the principal")
+            of = cast("AuthConfig[Any]", auth).principal
+            if isinstance(principal, str) and len(principal) <= _SHORT and type(principal).__hash__ is str.__hash__:
+                return of, str.__str__(principal)  # plain text also of a subclass, which equals it
+            return of, _stored(_checked(principal, "the principal"))
         if by is RateLimitKey.CLIENT:
-            return request.client_network
+            return _stored(request.client_network)
         key = cast("Callable[[Request], Hashable]", by)(request)
-        return request.client_network if key is None else _checked(key, "what RateLimit.key returned")
+        return _stored(request.client_network if key is None else _checked(key, "what RateLimit.key returned"))
 
     def _refuse(self, request: SyncRequest, wait: float) -> StreamResponse:
         """The answer of a plain ``refusal``, or without one an :class:`HTTPTooManyRequests`, which is raised."""
@@ -208,6 +214,10 @@ def count(
     limits: tuple[RateLimit, ...], request: Request, auth: AuthConfig[Any] | None
 ) -> tuple[RateLimit, float] | None:
     """Count ``request`` for all ``limits``, or for none: then the one that refuses it, and the seconds to wait."""
+    if len(limits) == 1:  # as most: nothing to take back
+        limit = limits[0]
+        wait = limit._limiter._hit_stored(limit._key(request, auth), limit._current())[0]
+        return (limit, wait) if wait else None
     counted: list[tuple[RateLimiter, Hashable, float]] = []
     refused: tuple[RateLimit, float] | None = None
     passed = False
@@ -215,9 +225,9 @@ def count(
         for limit in limits:
             limiter, key = limit._limiter, limit._key(request, auth)
             if refused is not None:  # neither may this one refuse the request that comes after the wait
-                refused = refused[0], max(refused[1], limiter.retry_after(key, limit._current()))
+                refused = refused[0], max(refused[1], limiter._wait_of(key, limit._current()))
                 continue
-            wait, hit = limiter._reserve(key, limiter._limit(limit._current()))
+            wait, hit = limiter._hit_stored(key, limit._current())
             if wait:
                 refused = limit, wait
             else:
@@ -226,5 +236,5 @@ def count(
     finally:  # also if a function of the application raises
         if not passed:
             for limiter, key, hit in counted:
-                limiter._take_back(key, hit)
+                limiter._undo_stored(key, hit)
     return refused

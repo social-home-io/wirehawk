@@ -339,8 +339,6 @@ class _DispatchBase:
 
     def limited(self, request: Request, route: Route, limits: tuple[RateLimit, ...]) -> tuple[RateLimit, float] | None:
         """Count ``request`` for ``limits``; the one that refuses it and the seconds to wait, or ``None``: go on."""
-        if not limits:
-            return None
         if _view_methods(route) is not None:  # a 405, as in guard(): it doesn't count
             cast("type[View]", route.handler)._handler_name(request)
         auth = (route.auth or self.auth) if route.auth_policy is not AuthPolicy.PUBLIC else None
@@ -354,7 +352,7 @@ class _DispatchBase:
     def admit(self, request: SyncRequest, route: Route) -> StreamResponse | None:
         """The route's rate limits, guard and login in blocking code; the answer if a limit refuses the request."""
         limits = self.limits_of(route)
-        if limits is not None and (refused := self.limited(request, route, limits.before)) is not None:
+        if limits is not None and (first := limits.before) and (refused := self.limited(request, route, first)):
             return refused[0]._refuse(request, refused[1])
         auth = self.guard(request, route)
         if (refused := self.enter(request, route, auth, () if limits is None else limits.after)) is not None:
@@ -563,7 +561,7 @@ class AsyncDispatcher(_DispatchBase):
         if route is None:
             _raise_unmatched(request)
         limits = self.limits_of(route)
-        if limits is not None and (refused := self.limited(request, route, limits.before)) is not None:
+        if limits is not None and (first := limits.before) and (refused := self.limited(request, route, first)):
             return await self._refuse(request, route, *refused)
         auth = self.guard(request, route, awaits=True)
         if route._awaited_links is not None:
