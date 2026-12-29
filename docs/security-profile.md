@@ -506,7 +506,7 @@ and the later ones don't run.
 | 9 | [`max_requests_per_client`](requests-per-client), also if no route matches | 429 |
 | 10 | [`max_websockets`](server-websocket-limit) for a WebSocket handshake, also if no route matches | 503 |
 | 11 | Middlewares, in the order of the list: put a ban middleware of your own first | 403 for a banned client |
-| 12 | A route for the path and method. A request for a [decoy](decoys) was counted before step 11. | 404, 405 |
+| 12 | A route for the path and method. A request for a [decoy](decoys) that passed step 10 was counted before step 11. | 404, 405 |
 | 13 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
 | 14 | Optional `identify`, then `verify` with login limits, each for the config and its [`fallbacks`](alternative-credentials), then `authorize`. On an [optional route](optional-login) the handler runs without a principal too. | 401, 429, 403 |
 | 15 | The handler checks the query and reads the body | 400, 408, 413 |

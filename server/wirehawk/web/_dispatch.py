@@ -666,11 +666,8 @@ class AsyncDispatcher(_DispatchBase):
             ws = request._websocket
             if channel.finished:
                 response = channel.response
-            elif ws is None:
-                channel.abort()
-            elif not ws.closed:  # the exchange ended with the upgrade: only this ends the session
-                ws.abort()
-                channel.abort()
+            elif not channel.aborted and (ws is None or not ws.closed):
+                request.abort()  # the exchange ended with an upgrade: this ends the session, too
             if self.gone is not None and not self.cancellable.stopping and (why := channel.exchange.loss):
                 # Not an error of the handler's, and anyone can cause it: the client that left, or a
                 # timeout of the server's, which the line names. Shutdown cancels without this line.
@@ -704,7 +701,7 @@ class AsyncDispatcher(_DispatchBase):
             else:  # a sync handler behind async middlewares accepted it
                 await self.loop.run_in_executor(self.executor, ws.close, code)
         except asyncio.CancelledError:
-            ws.abort()
+            request.abort()
             raise
         except Exception:
             ws.abort()
