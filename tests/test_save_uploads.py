@@ -417,6 +417,75 @@ def test_a_replaced_file_keeps_its_permissions(tmp_path):
     assert seen == [0o600, 0o664]
 
 
+@pytest.mark.parametrize(
+    ("old", "new"), [(0o660, 0o600), (0o664, 0o644), (0o604, 0o600), (0o640, 0o600), (0o666, 0o666)], ids=oct
+)
+def test_a_replaced_file_of_another_group(tmp_path, monkeypatch, old, new):
+    """The new file belongs to the process's group, so that group gets no more than everyone had."""
+    target = tmp_path / "saved"
+    target.write_bytes(b"old")
+    target.chmod(old)
+    original = os.lstat
+
+    def lstat(path: Any) -> os.stat_result:
+        fields = list(original(path))
+        fields[stat.ST_GID] += 1
+        return os.stat_result(fields)
+
+    request = make_mocked_sync_request("POST", "/", body=b"new")
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "lstat", lstat)
+        request.save_body(target, replace=True)
+    assert target.read_bytes() == b"new"
+    assert stat.S_IMODE(target.stat().st_mode) == new
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o666])
+def test_a_file_system_that_refuses_chmod(tmp_path, monkeypatch, mode):
+    """Such as a network share with one owner for all files: the save succeeds, and opens the file to nobody."""
+    target = tmp_path / "saved"
+    target.write_bytes(b"old")
+    target.chmod(mode)
+
+    def refused(*args: Any) -> None:
+        raise PermissionError(errno.EPERM, "refused")
+
+    request = make_mocked_sync_request("POST", "/", body=b"new")
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fchmod", refused)
+        request.save_body(target, replace=True)
+    assert target.read_bytes() == b"new"
+    assert stat.S_IMODE(target.stat().st_mode) & ~mode == 0
+
+
+async def test_a_file_that_took_the_place_of_the_new_one_stays(tmp_path, monkeypatch):
+    """A cancelled save removes only its own file."""
+    target = tmp_path / "saved"
+    other = tmp_path / "other"
+    other.write_bytes(b"other")
+    entered, go_on = threading.Event(), threading.Event()
+    original = os.link
+
+    def link(*args: Any) -> None:
+        original(*args)
+        os.replace(other, target)
+        entered.set()
+        assert go_on.wait(10)
+
+    request = make_mocked_async_request("POST", "/", body=b"new")
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", link)
+        task = asyncio.create_task(request.save_body(target))
+        assert await asyncio.to_thread(entered.wait, 10)
+        task.cancel()
+        await asyncio.sleep(0.02)
+        go_on.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert os.listdir(tmp_path) == ["saved"]
+    assert target.read_bytes() == b"other"
+
+
 @pytest.mark.parametrize("replace", [False, True])
 def test_a_directory_as_target(tmp_path, replace):
     """Refused before the upload is read."""

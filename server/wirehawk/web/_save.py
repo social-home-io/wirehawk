@@ -45,22 +45,32 @@ class _Upload:
             old = self._existing()
             if old is not None and not self._replace:
                 raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), self._target)
-            if old is not None and stat.S_ISDIR(old):
+            if old is not None and stat.S_ISDIR(old.st_mode):
                 raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), self._target)
-            keep = stat.S_IMODE(old) & 0o777 if old is not None and stat.S_ISREG(old) else None
+            mode, keep = 0o666, None
+            if old is not None and stat.S_ISREG(old.st_mode):
+                keep = old
+                # Right whatever group the new file gets: its members may do no more than everyone could.
+                shared = (old.st_mode >> 3) & old.st_mode & 0o7
+                mode = old.st_mode & 0o700 | shared << 3 | shared
             temporary = os.path.join(self._directory, f".wirehawk-{secrets.token_hex(8)}.part")
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
             with self._names_target():
-                self._fd = os.open(temporary, flags, 0o666 if keep is None else keep)
+                self._fd = os.open(temporary, flags, mode)
                 self._temporary = temporary
-                if keep is not None and hasattr(os, "fchmod"):
-                    os.fchmod(self._fd, keep)  # what the umask took away
+            if keep is not None and hasattr(os, "fchmod"):
+                with contextlib.suppress(OSError):  # some network shares refuse it; the mode is never too open
+                    new = os.fstat(self._fd)
+                    if new.st_gid == keep.st_gid:
+                        mode = keep.st_mode & 0o777
+                    if stat.S_IMODE(new.st_mode) != mode:  # also what the umask took away
+                        os.fchmod(self._fd, mode)
 
-    def _existing(self) -> int | None:
-        """The mode of what has the name now; ``None``: nothing."""
+    def _existing(self) -> os.stat_result | None:
+        """What has the name now; ``None``: nothing."""
         with self._names_target():
             try:
-                return os.lstat(self._target).st_mode
+                return os.lstat(self._target)
             except FileNotFoundError:
                 return None
 
@@ -78,8 +88,8 @@ class _Upload:
             if self._over:
                 return
             with self._names_target():
+                status = os.fstat(self._fd)
                 fd, self._fd = self._fd, -1
-                status = os.fstat(fd)
                 os.close(fd)  # some file systems report a full disk only here
                 if self._replace:
                     os.replace(self._temporary, self._target)
