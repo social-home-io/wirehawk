@@ -670,3 +670,28 @@ async def test_what_is_no_digest(tmp_path, digest):
         part.save(tmp_path / "saved", digest=digest)
     assert part.read() == b"abc"
     assert os.listdir(tmp_path) == []
+
+
+async def test_an_async_digest_is_refused(tmp_path):
+    """Nobody would await it, and the hash would be that of no data."""
+
+    class Async:
+        async def update(self, data: bytes, /) -> None:
+            raise AssertionError
+
+    digest: Any = Async()
+    request = make_mocked_async_request("POST", "/", body=b"new")
+    with pytest.raises(TypeError, match=r"update\(\) must be a plain def"):
+        await request.save_body(tmp_path / "saved", digest=digest)
+    with pytest.raises(TypeError, match=r"update\(\) must be a plain def"):
+        make_mocked_sync_request("POST", "/", body=b"new").save_body(tmp_path / "saved", digest=digest)
+    assert os.listdir(tmp_path) == []
+
+
+@forms
+def test_a_wrong_digest_is_not_hidden_by_a_large_upload(serve, tmp_path, form):
+    errors: list[BaseException] = []
+    app = make_app(form, tmp_path / "saved", errors, max_size=1, digest="sha256")
+    with serve(app, mode=form[0]) as srv, SyncClient(config=CFG) as c:
+        assert c.post(srv.url() + "/body", content=b"large").status_code == 500
+    assert isinstance(errors[0], TypeError)

@@ -12,6 +12,7 @@ import threading
 from collections.abc import Awaitable, Callable, Iterator
 from typing import Protocol, TypeAlias
 
+from ._fields import is_async_callable
 from .exceptions import HTTPRequestEntityTooLarge
 
 StrPath: TypeAlias = "str | os.PathLike[str]"
@@ -24,7 +25,17 @@ _write = os.write
 class Digest(Protocol):
     """What ``digest=`` takes: an object of :mod:`hashlib` or :mod:`hmac`, or any other with their ``update()``."""
 
-    def update(self, data: bytes, /) -> object: ...
+    def update(self, data: bytes, /) -> None: ...
+
+
+def _check_digest(digest: Digest | None) -> None:
+    if digest is None:
+        return
+    update = None if isinstance(digest, type) else getattr(digest, "update", None)
+    if not callable(update):
+        raise TypeError(f"digest must be a hash object such as hashlib.sha256(), or None, not {type(digest).__name__}")
+    if is_async_callable(update):  # called by the thread that writes: nobody could await it
+        raise TypeError("digest: its update() must be a plain def, as that of hashlib.sha256(), not async def")
 
 
 class _Upload:
@@ -33,10 +44,6 @@ class _Upload:
     __slots__ = ("_digest", "_directory", "_fd", "_lock", "_named", "_over", "_replace", "_target", "_temporary")
 
     def __init__(self, path: StrPath, replace: bool, digest: Digest | None) -> None:
-        if digest is not None and (isinstance(digest, type) or not callable(getattr(digest, "update", None))):
-            raise TypeError(
-                f"digest must be a hash object such as hashlib.sha256(), or None, not {type(digest).__name__}"
-            )
         self._digest = digest
         self._target = os.fspath(path)
         self._directory = os.path.dirname(self._target)
@@ -198,6 +205,7 @@ async def save_async(
     ``digest`` gets what is written. ``declared``: the bytes that are known to come. The file is written by
     threads of the event loop's default executor, one step at a time.
     """
+    _check_digest(digest)
     limit = _Limit(max_size, declared)
     upload = _Upload(path, replace, digest)
     loop = asyncio.get_running_loop()
@@ -239,6 +247,7 @@ def save_sync(
     declared: int = 0,
 ) -> int:
     """:func:`save_async` for blocking code: the calling thread writes the file."""
+    _check_digest(digest)
     limit = _Limit(max_size, declared)
     upload = _Upload(path, replace, digest)
     try:

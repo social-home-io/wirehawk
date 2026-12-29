@@ -300,6 +300,10 @@ assert_type(app.on_response_prepare, list[ResponsePrepareHook])
 
 
 # ------------------------------------------------------------------ body streams and multipart
+class AsyncDigest:
+    async def update(self, data: bytes, /) -> None: ...
+
+
 async def body_streams(request: AsyncRequest) -> None:
     assert_type(request.content, AsyncBodyReader)
     assert_type(await request.content.readexactly(4), bytes)
@@ -329,6 +333,7 @@ async def body_streams(request: AsyncRequest) -> None:
     await request.save_body(b"backup")  # type: ignore[arg-type]
     await request.save_body("backup", digest=hashlib.sha256())
     await request.save_body("backup", digest="sha256")  # type: ignore[arg-type]
+    await request.save_body("backup", digest=AsyncDigest())  # type: ignore[arg-type]
 
 
 def sync_body_streams(request: SyncRequest) -> None:
