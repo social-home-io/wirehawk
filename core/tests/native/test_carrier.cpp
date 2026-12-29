@@ -18,6 +18,18 @@ using namespace wh;
 using namespace wh::test;
 using namespace std::chrono_literals;
 
+namespace wh {
+struct CarrierTest {
+  // The end of a tell() whose `told_` was cleared already.
+  static void wake_only([[maybe_unused]] Carrier& carrier) {
+#if defined(__linux__)
+    const uint64_t one = 1;
+    CHECK(::write(carrier.event_, &one, sizeof(one)) == sizeof(one));
+#endif
+  }
+};
+}  // namespace wh
+
 namespace {
 
 template <class F>
@@ -76,6 +88,18 @@ void a_sleeping_thread_hears_of_everything() {
     CHECK(f.wait_for(10s) == std::future_status::ready);
   }
   CHECK_EQ(rig.loops[0]->busy() > 0ns, true);
+}
+
+// Two tell() at once: the second one's write can come after commands() has read the eventfd, and its
+// `told_` before that is cleared. The eventfd stays readable, and nobody seems to have said anything.
+void a_late_wake_up_does_not_keep_it_awake() {
+  Rig rig(2, 1);
+  for (auto& loop : rig.loops) CHECK(rig.ran(*loop));
+  CarrierTest::wake_only(*rig.carriers[0]);
+  std::this_thread::sleep_for(20ms);
+  const auto before = rig.carriers[0]->cpu();
+  std::this_thread::sleep_for(200ms);
+  CHECK(rig.carriers[0]->cpu() - before < 50ms);
 }
 
 void sleeps_without_work() {
@@ -319,6 +343,7 @@ int main() {
       {"sleep", a_sleeping_thread_hears_of_everything},
       {"idle", sleeps_without_work},
       {"fair", one_loop_does_not_keep_the_others_waiting},
+      {"late wake-up", a_late_wake_up_does_not_keep_it_awake},
       {"first", moves_only_after_its_thread_took_it},
       {"moves", moves_under_load},
       {"end", ends_during_a_move},

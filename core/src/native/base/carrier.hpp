@@ -47,22 +47,27 @@ class Carrier {
   void abandon();
 
   // CPU time of the thread so far.
-  std::chrono::nanoseconds cpu() const { return clock_.now().value_or(std::chrono::nanoseconds()); }
+  std::chrono::nanoseconds cpu() const {
+    std::lock_guard lk(mu_);
+    return clock_.now().value_or(std::chrono::nanoseconds());
+  }
 
  private:
+  friend struct CarrierTest;  // the native tests
   void run();
   bool commands();
   void let_go(IoThread& loop);
   static void free(IoThread& loop);
   void adopt(IoThread& loop);
   void tell();
+  bool add(IoThread& loop);
   void watch(IoThread& loop);
   void unwatch(IoThread& loop);
   bool serve(IoThread& loop);
 
   const Engine* const engine_;
   int epoll_ = -1, event_ = -1;
-  std::mutex mu_;
+  mutable std::mutex mu_;
   std::vector<std::pair<IoThread*, Carrier*>> leaving_;  // under mu_
   std::vector<IoThread*> coming_;                        // under mu_
   bool quit_ = false;                                    // under mu_
@@ -70,7 +75,7 @@ class Carrier {
   // The thread's own.
   std::vector<IoThread*> loops_, ready_, unwatched_;
   std::thread thread_;
-  CpuClock clock_;
+  CpuClock clock_;  // under mu_
 };
 
 }  // namespace wh

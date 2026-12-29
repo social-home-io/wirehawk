@@ -121,6 +121,7 @@ void Carrier::take_first(IoThread& loop) {
 }
 
 void Carrier::start() {
+  std::lock_guard lk(mu_);  // the thread, and cpu() on another carrier, may be quicker
   thread_ = std::thread([this] { run(); });
   clock_ = CpuClock(thread_.native_handle());
 }
@@ -165,12 +166,16 @@ void Carrier::tell() {
   }
 }
 
-void Carrier::watch(IoThread& loop) {
+bool Carrier::add(IoThread& loop) {
   epoll_event ev{};
   ev.events = EPOLLIN;
   ev.data.ptr = &loop;
+  return ::epoll_ctl(epoll_, EPOLL_CTL_ADD, epoll_of(loop.ctx_), &ev) == 0;
+}
+
+void Carrier::watch(IoThread& loop) {
   // Without memory for it: the loop is looked at every millisecond, and this is tried again.
-  if (::epoll_ctl(epoll_, EPOLL_CTL_ADD, epoll_of(loop.ctx_), &ev) != 0) unwatched_.push_back(&loop);
+  if (!add(loop)) unwatched_.push_back(&loop);
 }
 
 void Carrier::unwatch(IoThread& loop) {
@@ -179,11 +184,12 @@ void Carrier::unwatch(IoThread& loop) {
 
 // At the top of a round: no handler is on the stack. True: the thread ends.
 bool Carrier::commands() {
-  std::unique_lock lk(mu_);
+  // Before the lists are read: who adds to them later tells again.
   uint64_t n;
   while (::read(event_, &n, sizeof(n)) < 0 && errno == EINTR) {
   }
   told_.store(false, std::memory_order_relaxed);
+  std::unique_lock lk(mu_);
   while (!leaving_.empty()) {
     auto [loop, to] = leaving_.back();
     leaving_.pop_back();
@@ -283,9 +289,12 @@ void Carrier::run() {
     if (ready_.empty()) {
       const int n = ::epoll_wait(epoll_, events, kEvents, unwatched_.empty() ? -1 : 1);
       for (int i = 0; i < n; ++i)
-        if (auto* loop = static_cast<IoThread*>(events[i].data.ptr)) ready_.push_back(loop);
+        if (auto* loop = static_cast<IoThread*>(events[i].data.ptr))
+          ready_.push_back(loop);
+        else  // even if `told_` was cleared since: until somebody reads it, the eventfd wakes this thread
+          told_.store(true, std::memory_order_relaxed);
       if (!unwatched_.empty()) {
-        for (auto* loop : std::exchange(unwatched_, {})) watch(*loop);
+        std::erase_if(unwatched_, [this](IoThread* loop) { return add(*loop); });  // keeps its memory
         ready_ = loops_;
       }
     }
