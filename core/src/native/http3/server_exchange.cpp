@@ -80,6 +80,8 @@ std::function<void()> H3Exchange::connection_abort() {
 
 std::shared_ptr<FileWorkers> H3Exchange::file_workers() const { return conn->file_workers(); }
 
+const std::shared_ptr<WebSocketLimit>& H3Exchange::websocket_limit() const { return conn->websocket_limit(); }
+
 void H3Exchange::do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
   auto c = conn;
   c->step([&] {

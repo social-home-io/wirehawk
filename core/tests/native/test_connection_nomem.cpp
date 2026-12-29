@@ -242,6 +242,11 @@ struct Rig {
   }
   size_t of_listener() { return srv->server->core()->connection_count(id); }
   size_t of_server() { return srv->server->connection_count(); }
+  // No connection is counted, and no WebSocket has a place.
+  bool empty() {
+    const auto& websockets = *srv->server->core()->websockets;
+    return of_listener() == 0 && of_server() == 0 && websockets.open() == 0 && websockets.sessions() == 0;
+  }
 };
 
 // One client connection of the adopted listener, of either kind, from kPeer.
@@ -371,7 +376,7 @@ bool served(Rig& rig, Kind kind, const std::string& request, const char* alpn) {
   c.send(request, 0);
   const bool ok = wait_for([&] { return c.answered_or_closed(); }, 3000) && c.got.find(kAnswer) != std::string::npos;
   c.leave();
-  return ok && wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, 3000);
+  return ok && wait_for([&] { return rig.empty(); }, 3000);
 }
 
 // `next`: the request that fails is the second of its connection, this one, after `request` was
@@ -414,14 +419,14 @@ void test_every_allocation(Kind kind, const std::string& request, const char* wh
         std::lock_guard lk(c.seen->mu);
         resets += c.seen->reset;
       }
-      if (stays && hit && !whole && !wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, 2000)) {
+      if (stays && hit && !whole && !wait_for([&] { return rig.empty(); }, 2000)) {
         kept += " " + std::to_string(n);
         break;
       }
       c.leave();
     }
     failed += hit;
-    if (!wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, 2000)) {
+    if (!wait_for([&] { return rig.empty(); }, 2000)) {
       kept += " " + std::to_string(n);
       break;  // the counts never come back: nothing after this would tell anything
     }
@@ -478,7 +483,7 @@ void test_dropped_completion(bool resume, bool stays, Waits waits) {
   CHECK(served(rig, Kind::memory, kHttp1, "http/1.1"));
   int failed = 0;
   std::string kept, refused, waited;
-  const auto gone = [&] { return wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, 2000); };
+  const auto gone = [&] { return wait_for([&] { return rig.empty(); }, 2000); };
   for (size_t n = 1; n < 100; ++n) {
     bool hit = false;
     {
@@ -580,6 +585,7 @@ void test_upgrade_from_a_task(Kind kind, const char* what) {
           3000));
       on_io(rig.io, [&] {
         const auto ex = std::exchange(rig.held, nullptr);
+        CHECK(ex->reserve_websocket(rig.srv->server->core()->websockets));
         t_fail_in = n;
         try {
           ex->accept_websocket({}, WsOptions{}, [](std::shared_ptr<WebSocket> ws, Error) {
@@ -601,7 +607,7 @@ void test_upgrade_from_a_task(Kind kind, const char* what) {
       c.leave();
     }
     failed += hit;
-    if (!wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, 2000)) {
+    if (!wait_for([&] { return rig.empty(); }, 2000)) {
       kept += " " + std::to_string(n);
       break;
     }
@@ -630,9 +636,7 @@ void test_upgrade_from_a_task(Kind kind, const char* what) {
 void test_lost_inside_output(const std::string& request, const char* what, bool resumed = false) {
   Rig rig(Kind::memory);
   CHECK(served(rig, Kind::memory, kHttp1, "http/1.1"));
-  const auto gone = [&](int ms) {
-    return wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, ms);
-  };
+  const auto gone = [&](int ms) { return wait_for([&] { return rig.empty(); }, ms); };
   int failures = 0;
   bool went = false;
   {
@@ -680,9 +684,7 @@ void test_lost_inside_output(const std::string& request, const char* what, bool 
 void test_lost_and_memory_stays_out(const std::string& request, const char* what, bool from_a_task, bool stays) {
   Rig rig(Kind::memory);
   CHECK(served(rig, Kind::memory, kHttp1, "http/1.1"));
-  const auto gone = [&](int ms) {
-    return wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, ms);
-  };
+  const auto gone = [&](int ms) { return wait_for([&] { return rig.empty(); }, ms); };
   bool went = false, threw = false;
   int failures = 0;
   {
@@ -771,7 +773,7 @@ void test_a_watched_session_outlives_its_receiver(Kind kind, const char* what) {
   }
   CHECK_EQ(rig.of_listener(), size_t{1});
   c.leave();
-  CHECK(wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, 3000));
+  CHECK(wait_for([&] { return rig.empty(); }, 3000));
   rig.srv->stop(0.0);
 }
 
@@ -802,7 +804,7 @@ void test_a_watched_session_never_reads_on(Kind kind, const char* what) {
       c.leave();
     }
     failed += hit;
-    CHECK(wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, 2000));
+    CHECK(wait_for([&] { return rig.empty(); }, 2000));
     if (!hit) break;
   }
   CHECK(failed >= 2);
@@ -816,9 +818,7 @@ void test_ws_peer_goes(Kind kind, const char* what) {
   Rig rig(kind);
   CHECK(served(rig, kind, kHttp1, "http/1.1"));
   const std::string keptreq = "GET /ws-kept" + kWs.substr(kWs.find(" HTTP/1.1"));
-  const auto gone = [&](int ms) {
-    return wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, ms);
-  };
+  const auto gone = [&](int ms) { return wait_for([&] { return rig.empty(); }, ms); };
   int failed = 0;
   std::string counted, untold, refused;
   for (size_t n = 1; n < 60; ++n) {
@@ -1182,7 +1182,7 @@ void test_whoever_waits_is_told(Kind kind, bool http2, Answer how, Lacks who) {
       c.leave();
     }
     failed += hit;
-    if (!wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, 2000)) {
+    if (!wait_for([&] { return rig.empty(); }, 2000)) {
       kept += " " + std::to_string(n);
       break;
     }

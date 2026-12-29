@@ -254,12 +254,19 @@ class ServerLimits:
     #: WebSocket until its handler ends.
     #: 0 = off.
     max_requests_per_client: int = 0
+    #: Open WebSockets per server process, over all connections and versions
+    #: of HTTP, with those whose handshake is not decided yet. More handshakes
+    #: get a 503 with ``Retry-After`` before middlewares, login and handler.
+    #: ``Server.websocket_count`` tells how many are open. 0 = off.
+    max_websockets: int = 0
     client_ipv6_prefix: int = 64
     #: Networks and addresses without a per-client limit. The
     #: ``ServerConfig.trusted_proxies`` have none either.
     exempt_clients: Sequence[str | IPv4Network | IPv6Network] = ()
 
     def __post_init__(self) -> None:
+        if not isinstance(self.max_websockets, int) or isinstance(self.max_websockets, bool):
+            raise TypeError(f"max_websockets must be an int, not {type(self.max_websockets).__name__}")
         for name in ("max_request_line", "max_header_size", "max_headers", "body_high_water"):
             _positive(name, getattr(self, name))
         for name in (
@@ -268,6 +275,7 @@ class ServerLimits:
             "max_connections",
             "max_connections_per_client",
             "max_requests_per_client",
+            "max_websockets",
         ):
             _positive(name, getattr(self, name), allow_zero=True)
         if not 1 <= self.client_ipv6_prefix <= 128:
@@ -284,6 +292,7 @@ class ServerLimits:
         n.body_high_water = self.body_high_water
         n.max_connections = self.max_connections
         n.max_connections_per_client = self.max_connections_per_client
+        n.max_websockets = self.max_websockets
         n.client_ipv6_prefix = self.client_ipv6_prefix
         n.exempt_clients = [str(network) for network in self.exempt_clients]
         return n

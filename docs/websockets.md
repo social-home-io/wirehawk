@@ -62,6 +62,9 @@ and the access log shows `101`. The upgrade is the handler's response: a
 `Response` (or any other response) returned after `request.websocket()` is
 ignored the same way, in `async def` and `def` handlers alike.
 
+To keep room for other requests, [limit how many are open](server-websocket-limit) with
+`ServerLimits(max_websockets=)`. `server.websocket_count` tells how many there are.
+
 (websocket-origins)=
 ## Origins and authentication
 

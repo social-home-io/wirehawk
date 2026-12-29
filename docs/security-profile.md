@@ -59,6 +59,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Links that end with a session](signed-link-subject) | A link works until it expires, also after a logout | `sign(..., subject=...)` and `SignedLinks(check_subject=...)` |
 | [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |
 | [Running requests per client](requests-per-client) | **One client can keep all handler threads busy** | `limits.max_requests_per_client` |
+| [Open WebSockets](server-websocket-limit) | **They can take all of `max_connections`**, and over HTTP/2 and HTTP/3 there is no limit at all | `limits.max_websockets`; the right number depends on the memory each one takes and the room you keep for other requests |
 | [Requests from other sites](cross-site-requests) | **A page on any site can make a browser send requests, with cookies as their `SameSite` allows** | `Application(cross_site=...)`, `cross_site=...` on the route |
 | [Unix domain sockets](unix-listeners) | None is opened; one you start is owner-only (`0o600`) | `start_unix_listener()`, `request.listener` |
 | [Adopted connections](adopted-listeners) and [streams](adopted-streams) | None is taken; the address you declare for one is believed | `start_adopted_listener()`, `adopt_connection(..., remote_address=...)`, `adopt_stream(..., remote_address=...)` |
@@ -501,12 +502,13 @@ and the later ones don't run.
 | 7 | The [`networks`](route-networks) of the route, or else the application, also if no route matches | 403 |
 | 8 | [Requests from other sites](cross-site-requests), with `cross_site`, also if no route matches | 403 |
 | 9 | [`max_requests_per_client`](requests-per-client), also if no route matches | 429 |
-| 10 | Middlewares, in the order of the list: put a ban middleware of your own first | 403 for a banned client |
-| 11 | A route for the path and method. A request for a [decoy](decoys) was counted before step 10. | 404, 405 |
-| 12 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
-| 13 | Optional `identify`, then `verify` with login limits, each for the config and its [`fallbacks`](alternative-credentials), then `authorize`. On an [optional route](optional-login) the handler runs without a principal too. | 401, 429, 403 |
-| 14 | The handler checks the query and reads the body | 400, 408, 413 |
-| 15 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
+| 10 | [`max_websockets`](server-websocket-limit) for a WebSocket handshake, also if no route matches | 503 |
+| 11 | Middlewares, in the order of the list: put a ban middleware of your own first | 403 for a banned client |
+| 12 | A route for the path and method. A request for a [decoy](decoys) was counted before step 11. | 404, 405 |
+| 13 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
+| 14 | Optional `identify`, then `verify` with login limits, each for the config and its [`fallbacks`](alternative-credentials), then `authorize`. On an [optional route](optional-login) the handler runs without a principal too. | 401, 429, 403 |
+| 15 | The handler checks the query and reads the body | 400, 408, 413 |
+| 16 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
 
 Every response from step 4 on then gets, in this order, the changes of your
 [`on_response_prepare` hooks](response-hooks), the security headers it doesn't have

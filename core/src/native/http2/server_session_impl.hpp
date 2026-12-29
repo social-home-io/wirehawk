@@ -112,6 +112,7 @@ class H2Exchange final : public Exchange {
   std::function<void()> connection_abort() override;
   bool finish_resets() const noexcept override;
   std::shared_ptr<FileWorkers> file_workers() const override;
+  const std::shared_ptr<WebSocketLimit>& websocket_limit() const override;
   void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) override;
   void on_body_consumed(size_t n) override;
   void on_body_rejected() override;

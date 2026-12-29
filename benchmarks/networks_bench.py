@@ -1,5 +1,6 @@
-"""Time per request that ``networks``, ``cross_site`` and ``max_requests_per_client`` take, from the resolved route on.
+"""Time per request that the checks before middlewares take, from the resolved route on.
 
+``networks``, ``cross_site``, ``max_requests_per_client`` and ``max_websockets``.
 No network. ``no networks`` is what every request without the feature pays.
 """
 
@@ -48,6 +49,7 @@ CASES: dict[str, tuple[dict[str, Any], Any, Any, str, str | None]] = {
         PROXY,
         CLIENT,
     ),
+    "WebSocket limit, ordinary request": ({"limits": ServerLimits(max_websockets=1)}, None, None, CLIENT, None),
     "refused": ({}, None, LAN, OUTSIDE, None),
 }
 

@@ -50,6 +50,8 @@ class RefusalReason(enum.StrEnum):
     #: ``WebSocketConfig.allowed_origins`` or ``require_origin`` refused the
     #: handshake. The client can be a visitor, as for ``UNKNOWN_HOST``.
     WEBSOCKET_ORIGIN = "websocket_origin"
+    #: The server had ``ServerLimits.max_websockets`` WebSockets already, whoever opened them.
+    WEBSOCKETS = "websockets"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

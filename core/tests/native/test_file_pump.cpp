@@ -90,6 +90,8 @@ class FakeExchange final : public Exchange {
   }
   std::shared_ptr<FileWorkers> file_workers() const override { return workers; }
   void do_accept_websocket(Headers, WsOptions, WsCb) override {}
+  const std::shared_ptr<WebSocketLimit>& websocket_limit() const override { return websockets; }
+  std::shared_ptr<WebSocketLimit> websockets;
 
  public:
   void complete(Error e) {

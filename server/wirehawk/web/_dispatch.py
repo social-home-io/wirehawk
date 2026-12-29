@@ -39,6 +39,7 @@ from .exceptions import (
     HTTPNotFound,
     HTTPRequestEntityTooLarge,
     HTTPRequestTimeout,
+    HTTPServiceUnavailable,
     HTTPTooManyRequests,
 )
 from .login import BanScope
@@ -49,6 +50,7 @@ from .routing import AsyncRouteHandler, BodyDelivery, MatchInfo, Route, RouteMat
 from .security import SecurityEventKind, SecurityEventOutcome, SecurityEventReason, emit
 from .throttle import _bars
 from .view import AsyncView, SyncView, View, _serving_method
+from .websocket import WebSocketHandshake
 
 if TYPE_CHECKING:
     from ._reports import Reports
@@ -122,10 +124,12 @@ class _DispatchBase:
                 self.cross_site = None
             if SecurityPolicy.MAX_REQUESTS_PER_CLIENT in policies:
                 self.running = None
-        #: Whether bans, networks, the cross-site check or the limit of running requests can refuse or
+        #: The places of ServerLimits.max_websockets; None: no limit, nothing to look at per request.
+        self.websockets: _core.WebSocketLimit | None = None
+        #: Whether bans, networks, the cross-site check or one of these limits can refuse or
         #: report any request. Without, only the networks of a route can (``_RouteTable.networks``).
         checks = (self.bans, self.networks, self.cross_site, self.running, self.report_only)
-        self.bars = any(x is not None for x in checks)
+        self.bars = any(x is not None for x in checks) or self.config.limits.max_websockets > 0
         #: Paths that count towards a ban where no route matches; None: nothing to look up.
         self.decoys = app._decoys
         self.request_context = app.request_context
@@ -137,6 +141,11 @@ class _DispatchBase:
         self.access_level = access.level
         self.access_formatter = access.formatter
         self.formatter_errors = _ErrorRateLimit(ERROR_INTERVAL)
+
+    def set_websockets(self, websockets: _core.WebSocketLimit) -> None:
+        """What counts the server's WebSockets. Before it starts."""
+        if self.config.limits.max_websockets:
+            self.websockets = websockets
 
     def refusal(self, request: Request) -> Response | None:
         """The answer to a request that no middleware or handler may see; ``None``: go on.
@@ -242,7 +251,7 @@ class _DispatchBase:
     def barred(self, request: Request, match: RouteMatch) -> Response | None:
         """The 403 for a client that is banned or in none of the allowed networks, or for a request
         that another site made its browser send, or the 429 for one too many running requests of a
-        client; ``None``: go on.
+        client, or the 503 for one WebSocket too many; ``None``: go on.
 
         Before the middlewares, the route's guard and the handler, also where no route matches: what
         a client learns there must not depend on whether the path exists (a CORS preflight, answered
@@ -263,6 +272,14 @@ class _DispatchBase:
         elif self.running is not None and not self.running.enter(request):
             kind, reason = SecurityEventKind.THROTTLING, SecurityEventReason.REQUEST_LIMIT
         else:  # with a limit, the request counts now, until _release()
+            if (
+                self.websockets is not None
+                and WebSocketHandshake.is_opening(request)
+                and not request._channel.exchange.reserve_websocket(self.websockets)
+            ):
+                if self.reports is not None and self.reports.refusals is not None:
+                    self.reports.refusals.count(RefusalReason.WEBSOCKETS, str(request.client_ip))
+                return HTTPServiceUnavailable(headers={"Retry-After": "1"}).to_response()
             if self.report_only is not None:
                 self.report_only.check(request, match)
             return None

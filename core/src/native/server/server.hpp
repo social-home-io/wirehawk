@@ -135,7 +135,9 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
         engine(std::move(e)),
         file_workers(std::make_shared<FileWorkers>(config.file_threads)),
         connections(std::make_shared<ConnectionLimiter>(config.limits.max_connections)),
-        clients(std::make_shared<ClientLimiter>(config.limits)) {}
+        clients(std::make_shared<ClientLimiter>(config.limits)),
+        websockets(
+            std::make_shared<WebSocketLimit>(config.limits.max_websockets ? config.limits.max_websockets : SIZE_MAX)) {}
   ~ServerCore() {
     for (auto& ticket : parked_) ticket.release();
   }
@@ -147,6 +149,8 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   const std::shared_ptr<FileWorkers> file_workers;
   const std::shared_ptr<ConnectionLimiter> connections;
   const std::shared_ptr<ClientLimiter> clients;
+  // Counts them without a limit, too.
+  const std::shared_ptr<WebSocketLimit> websockets;
   void refused(RefusalReason reason, const asio::ip::address& peer) const {
     if (config.refusals) config.refusals->count(reason, peer);
   }

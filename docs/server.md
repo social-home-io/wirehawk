@@ -649,6 +649,53 @@ A refusal is a [security event](security-events.md) (`THROTTLING`, `REQUEST_LIMI
 [only report](report-only) what it would refuse. The limit works the same for `async def`
 and `def` handlers.
 
+(server-websocket-limit)=
+### Open WebSockets
+
+`max_connections` counts every connection alike. Where clients hold a [WebSocket](websockets.md) open for hours, WebSockets
+can use all of it, and the server then closes new connections without an answer: pages, API calls and
+health checks too. Over HTTP/2 and HTTP/3 one connection carries several WebSockets, so there
+`max_connections` doesn't bound them at all. Give them a limit of their own:
+
+```python
+ServerConfig(limits=ServerLimits(max_connections=50_000, max_websockets=45_000))
+```
+
+One handshake more gets a 503 with `Retry-After: 1` at once, before middlewares, login and the handler. 0, the
+default, turns the limit off. It works the same for `async def` and `def` handlers.
+
+- **What counts:** a WebSocket from its handshake until it is closed, however it ended: by either side, a
+  lost connection or a timeout. Its place is free then, even if the handler goes on. The limit holds for the
+  whole server process, over all listeners, clients and HTTP versions.
+- **Handshakes count, too**, or many could log in at once for the last place. So a slow login or a slow handler
+  holds a place before the WebSocket is open. If its client leaves meanwhile, the place is free when the handler
+  ends. Any other answer, such as a 401, gives it back at once.
+- **Any request that asks for a WebSocket** needs a place, whatever its path. When all are taken, it gets the 503 even where a
+  handler would have ignored the upgrade. Other requests are never affected.
+- **Leave room for the rest.** Over HTTP/1.1 every WebSocket takes a connection. The difference to
+  `max_connections` is what remains for ordinary requests.
+- **In a `def` handler** each open WebSocket also holds a thread. `handler_threads` is the limit then, unless it
+  is higher, and in threaded mode a request needs a thread to get its 503.
+- **Clients that come back:** most try again after a refusal. Have yours wait longer each time, by a
+  random amount, so that they don't all come at once.
+- [`max_requests_per_client`](requests-per-client) limits what one client can take of it. It is checked first.
+- A WebSocket that a [`ProxyResponse`](proxying.md) passes on counts once here. The one to the upstream counts towards
+  the [client's limit](client-websocket-limit).
+- With several worker processes, each one counts for itself.
+
+`server.websocket_count` is the number of open WebSockets, for your metrics. It works without a limit, too,
+so you can look at it before you choose one. Handshakes are left out. `AsyncServer` and `SyncServer` both have it:
+
+```python
+from wirehawk.web import AsyncServer, SyncServer
+
+
+def metrics(server: AsyncServer | SyncServer) -> dict[str, int]:
+    return {"connections": server.connection_count, "websockets": server.websocket_count}
+```
+
+To hear of the refusals, use [`RefusalConfig`](early-refusals): their reason is `RefusalReason.WEBSOCKETS`.
+
 (http-versions)=
 ### HTTP versions
 
@@ -1509,7 +1556,7 @@ return, including `SIG_IGN` and (`AsyncServer`) a handler the loop had for
 the signal.
 
 `Server` is their common base: `app`, `config`, `addresses`, `mode`,
-`running`, `connection_count` and `request_stop()` (thread- and
+`running`, `connection_count`, `websocket_count` and `request_stop()` (thread- and
 signal-safe; a request made before or during startup is honoured once the
 server serves). Use it in annotations that accept either form;
 `Server(app)` raises `TypeError`.

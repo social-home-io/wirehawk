@@ -210,6 +210,7 @@ class PyServer {
     }
   }
   size_t connection_count() { return srv_->connection_count(); }
+  const std::shared_ptr<wh::WebSocketLimit>& websockets() const { return srv_->core()->websockets; }
   std::shared_ptr<WorkerPool> workers() const { return pool_; }
 
   // Returns the listener's id, for close_unix_sync() of this server only. `listener` is Exchange.listener
@@ -335,6 +336,7 @@ void op_async(std::shared_ptr<Bridge> b, nb::handle fut, Op&& op) {
 // Claims the response for this caller; only then does its write timeout count.
 bool claim_response(wh::Exchange& ex, std::optional<double> write_timeout) {
   if (!ex.try_claim_response()) return false;
+  ex.release_websocket();
   if (write_timeout) ex.set_write_timeout(*write_timeout);
   return true;
 }
@@ -443,6 +445,7 @@ void init_server(nb::module_& m) {
       .def_rw("body_high_water", &wh::ServerLimits::body_high_water)
       .def_rw("max_connections", &wh::ServerLimits::max_connections)
       .def_rw("max_connections_per_client", &wh::ServerLimits::max_connections_per_client)
+      .def_rw("max_websockets", &wh::ServerLimits::max_websockets)
       .def_rw("client_ipv6_prefix", &wh::ServerLimits::client_ipv6_prefix)
       .def_rw("exempt_clients", &wh::ServerLimits::exempt_clients);
   nb::class_<wh::ServerTimeouts>(m, "ServerTimeouts")
@@ -710,6 +713,7 @@ void init_server(nb::module_& m) {
            nb::sig("def stop(self, grace: float, bridge: Bridge, future: " WH_FUTURE("None") ") -> None"))
       .def("stop_sync", &PyServer::stop_sync, nb::arg("grace"))
       .def_prop_ro("connection_count", &PyServer::connection_count)
+      .def_prop_ro("websockets", &PyServer::websockets, "Counts the open WebSockets, also without a limit.")
       .def_prop_ro("workers", &PyServer::workers, nb::sig("def workers(self) -> WorkerPool | None"),
                    "The threads that run the handler; ``None`` with a bridge.")
       .def("listen_unix", &PyServer::listen_unix, nb::arg("path"), nb::arg("mode") = 0600,
@@ -1070,6 +1074,9 @@ void init_server(nb::module_& m) {
              if (r.e) raise_error(r.e);
              return chunk_to_py(r.p, r.eof);
            })
+      .def("reserve_websocket", &wh::Exchange::reserve_websocket, nb::arg("limit"),
+           "Take a place for the WebSocket that the request asks for, before anything else of it runs. False: none is "
+           "free. Any other response, abort() and the end of the session give it back.")
       .def(
           "accept_websocket",
           [](ExPtr ex, nb::handle headers, wh::WsOptions opts, std::shared_ptr<Bridge> b, nb::handle fut) {

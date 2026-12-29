@@ -119,7 +119,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   // out; released once the session has ended and nothing of it is in flight,
   // see release_io().
   void set_keepalive(std::shared_ptr<void> k) { keepalive_ = std::move(k); }
-  // Client side: given back when the session ends, before anybody is told. After the close frame of the peer nothing
+  // Given back when the session ends, before anybody is told. After the close frame of the peer nothing
   // comes any more, so that is the end too, although the connection may stay for a moment. Set before start().
   void set_place(std::shared_ptr<WebSocketPlace> p) { place_ = std::move(p); }
   bool closed() const noexcept { return state_ == State::closed; }

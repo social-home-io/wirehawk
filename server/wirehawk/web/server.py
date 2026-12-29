@@ -257,6 +257,16 @@ class Server:
         """
         return self._native.connection_count if self._native else 0
 
+    @property
+    def websocket_count(self) -> int:
+        """The WebSockets that are open now, over all versions of HTTP; 0 while the server is not running.
+
+        Also without ``ServerLimits.max_websockets``. Those still in their
+        handshake are left out, although they count against that limit.
+        """
+        native = self._native
+        return native.websockets.sessions if native is not None else 0
+
     def request_stop(self) -> None:
         """Ask a running ``serve_forever()`` / ``run()`` to stop (thread- and signal-safe, never blocks).
 
@@ -822,6 +832,7 @@ class Server:
                 self._bridge.native,
                 on_disconnect=self._dispatcher.gone,
             )
+            dispatcher.set_websockets(native.websockets)
             self._listen(native)
             native.start()
             if reports is not None:
@@ -983,6 +994,7 @@ class Server:
                 self.config.execution.resolved_handler_threads,
             )
             self._dispatcher.workers = native.workers
+            self._dispatcher.set_websockets(native.websockets)
             self._listen(native)
             native.start()
             if reports is not None:

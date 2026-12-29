@@ -364,13 +364,14 @@ app = Application(
 | `AMBIGUOUS_PATH` | [`strict_paths`](strict-paths) refused the path |
 | `FORWARDING_HEADERS` | [`strict_forwarded`](strict-forwarded) refused the forwarding headers |
 | `WEBSOCKET_ORIGIN` | [`allowed_origins` or `require_origin`](websockets.md) refused the handshake |
+| `WEBSOCKETS` | The server had [`ServerLimits.max_websockets`](server-websocket-limit) WebSockets already, whoever opened them |
 
 `client` is the `IPv4Network` or `IPv6Network` that `request.client_network` would be. It is
 `None` if the server can't tell who it was:
 
 - The peer is one of your `trusted_proxies`. The server refuses most of these requests before it
-  believes any header, so they count for the proxy. `AMBIGUOUS_PATH` and `WEBSOCKET_ORIGIN` name the
-  client behind it.
+  believes any header, so they count for the proxy. `AMBIGUOUS_PATH`, `WEBSOCKET_ORIGIN` and `WEBSOCKETS`
+  name the client behind it.
 - The connection came through a Unix domain socket.
 - A QUIC connection was refused before the client had proved its address.
 - There were more than `max_clients` entries.
@@ -379,7 +380,7 @@ app = Application(
 Don't ban a client for every reason:
 
 - `UNKNOWN_HOST` and `WEBSOCKET_ORIGIN`: it can be a visitor whose browser another site made send the request.
-- `CONNECTIONS`: it is anyone who came while the server was full.
+- `CONNECTIONS` and `WEBSOCKETS`: it is anyone who came while the server was full.
 - `FORWARDING_HEADERS`: it can be a visitor whose company's web proxy adds such a header.
 - `SLOW_HEAD`: it can be on a bad connection.
 - `CLIENT_CONNECTIONS`: it can be many users behind one address.
