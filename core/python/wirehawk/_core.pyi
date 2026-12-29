@@ -24,9 +24,28 @@ class Engine:
     @property
     def threads(self) -> int: ...
 
+    @property
+    def serving(self) -> tuple[int, int, int]:
+        """
+        How many threads serve the loops now, and how often one was added and taken away.
+        """
+
+    def count_python(self, workers: WorkerPool | None, this_thread: bool) -> None:
+        """
+        The threads that run Python code for what the engine serves: `workers`, and the calling one. While
+        they are the limit, the engine adds no I/O threads.
+        """
+
     def stop(self) -> None: ...
 
-def new_engine(threads: int) -> Engine: ...
+def can_scale() -> bool:
+    """new_engine() takes `least` and `most` here."""
+
+def new_engine(threads: int, least: int = 0, most: int = 0) -> Engine:
+    """
+    `threads` event loops. Each has a thread of its own, or, with `most`, between `least` and `most`
+    threads serve them all, by the load (where can_scale() is false: as without).
+    """
 
 class Bridge:
     def __init__(self) -> None: ...
@@ -879,6 +898,10 @@ class Server:
 
     @property
     def connection_count(self) -> int: ...
+
+    @property
+    def io_threads(self) -> tuple[int, int, int]:
+        """Engine.serving of its engine."""
 
     @property
     def websockets(self) -> WebSocketLimit:

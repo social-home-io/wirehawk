@@ -309,8 +309,8 @@ def with_engines_kept(patience: str) -> None:
     engines = []
     dedicated = EngineProvider.dedicated
 
-    def keeping_it(threads: int) -> Any:
-        engines.append(dedicated(threads))
+    def keeping_it(*args: Any) -> Any:
+        engines.append(dedicated(*args))
         return engines[-1]
 
     EngineProvider.dedicated = staticmethod(keeping_it)  # type: ignore[method-assign]

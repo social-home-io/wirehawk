@@ -110,6 +110,17 @@ class _RunningListener:
     tls: TLSConfig | None = None
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class IoThreadStats:
+    """:attr:`Server.io_threads`: what became of ``ExecutionConfig.io_threads``."""
+
+    #: Those that serve connections now. The others sleep.
+    active: int = 0
+    #: How often one more was put to work since the server started, and how often one was sent to sleep.
+    grown: int = 0
+    shrunk: int = 0
+
+
 @dataclass(slots=True, eq=False)
 class _LoopRun:
     """What serves an application on an event loop (AUTO mode), from the start to the end of the stop."""
@@ -270,6 +281,18 @@ class Server:
         """
         native = self._native
         return native.websockets.sessions if native is not None else 0
+
+    @property
+    def io_threads(self) -> IoThreadStats:
+        """How many I/O threads serve connections now (``ExecutionConfig.io_scaling``); all 0 while not running.
+
+        With ``WorkersConfig(processes=...)``: those of this worker process.
+        """
+        native = self._native
+        if native is None:
+            return IoThreadStats()
+        active, grown, shrunk = native.io_threads
+        return IoThreadStats(active=active, grown=grown, shrunk=shrunk)
 
     def request_stop(self) -> None:
         """Ask a running ``serve_forever()`` / ``run()`` to stop (thread- and signal-safe, never blocks).
@@ -821,7 +844,10 @@ class Server:
             loop.retire()
 
     def _engine(self) -> _core.Engine:
-        return EngineProvider.dedicated(self.config.execution.resolved_io_threads)
+        execution = self.config.execution
+        return EngineProvider.dedicated(
+            execution.resolved_io_threads, execution._io_scale(self.config.workers.processes)
+        )
 
     def _native_config(self) -> _core.ServerConfig:
         """The native configuration, for a server that starts now."""
@@ -861,8 +887,10 @@ class Server:
             workers = self._workers = _core.WorkerPool(threads)
             dispatcher = self._dispatcher = AsyncDispatcher(self.app, self._bridge, executor, workers, self.config)
             reports = dispatcher.reports = self._new_reports(loop)
+            engine = self._engine()
+            engine.count_python(workers, this_thread=True)
             native = _core.Server(
-                self._engine(),
+                engine,
                 self._native_config(),
                 self._dispatcher,
                 self._bridge.native,
@@ -1022,14 +1050,16 @@ class Server:
             self._dispatcher = ThreadedDispatcher(self.app, hooks.loop, self.config)
             self._dispatcher.log_bridge = log_bridge
             reports = self._dispatcher.reports = self._new_reports(hooks.loop)
+            engine = self._engine()
             native = _core.Server(
-                self._engine(),
+                engine,
                 self._native_config(),
                 self._dispatcher,
                 None,
                 self.config.execution.resolved_handler_threads,
             )
             self._dispatcher.workers = native.workers
+            engine.count_python(native.workers, this_thread=False)
             self._dispatcher.set_websockets(native.websockets)
             self._listen(native)
             native.start()

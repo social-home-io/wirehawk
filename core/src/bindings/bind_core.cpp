@@ -1,10 +1,28 @@
 // Engine, Bridge, TLS contexts, codecs.
 #include "pyutil.hpp"  // first: includes Python.h
 
+#include "base/adaptive.hpp"
 #include "codec/decoder.hpp"
 #include "tls/tls.hpp"
+#include "worker_pool.hpp"
 
 namespace whpy {
+
+namespace {
+void count_python(wh::Engine& e, const WorkerPool* workers, bool this_thread) {
+  std::vector<wh::PythonThreads> threads;
+  if (workers) threads.push_back({.clocks = workers->clocks(), .at_once = 1});
+#ifdef Py_GIL_DISABLED
+  if (workers) threads.back().at_once = threads.back().clocks.size();
+  if (this_thread) threads.push_back({.clocks = {wh::CpuClock::mine()}, .at_once = 1});
+#else
+  // One at a time, whoever it is.
+  if (!workers) threads.emplace_back();
+  if (this_thread) threads.back().clocks.push_back(wh::CpuClock::mine());
+#endif
+  e.count_python(std::move(threads));
+}
+}  // namespace
 
 void init_core(nb::module_& m) {
   m.def(
@@ -12,20 +30,36 @@ void init_core(nb::module_& m) {
       nb::sig("def set_error_factory(factory: collections.abc.Callable[[int, str, int, int], BaseException]) -> None"),
       "Register factory(kind: int, message: str, detail: int, os_errno: int) -> Exception used for native errors.");
 
-  nb::class_<wh::Engine>(m, "Engine").def_prop_ro("threads", &wh::Engine::size).def("stop", [](wh::Engine& e) {
-    GilRelease r;
-    e.stop();
-  });
+  nb::class_<wh::Engine>(m, "Engine")
+      .def_prop_ro("threads", &wh::Engine::size)
+      .def_prop_ro(
+          "serving",
+          [](const wh::Engine& e) {
+            const auto t = e.serving();
+            return nb::make_tuple(t.active, t.grown, t.shrunk);
+          },
+          nb::sig("def serving(self) -> tuple[int, int, int]"),
+          "How many threads serve the loops now, and how often one was added and taken away.")
+      .def("count_python", &count_python, nb::arg("workers").none(), nb::arg("this_thread"),
+           "The threads that run Python code for what the engine serves: `workers`, and the calling one. While\n"
+           "they are the limit, the engine adds no I/O threads.")
+      .def("stop", [](wh::Engine& e) {
+        GilRelease r;
+        e.stop();
+      });
+  m.def("can_scale", &wh::Engine::can_scale, "new_engine() takes `least` and `most` here.");
   // Engines are shared between servers/pools via shared_ptr.
   m.def(
       "new_engine",
-      [](unsigned threads) {
+      [](unsigned threads, unsigned least, unsigned most) {
         check_running();  // after the exit hook, new threads could outlive it
-        auto e = wh::Engine::create(threads);
+        auto e = wh::Engine::create(threads, most ? std::optional(wh::IoRange{least, most}) : std::nullopt);
         register_engine(e);
         return e;
       },
-      nb::arg("threads"));
+      nb::arg("threads"), nb::arg("least") = 0, nb::arg("most") = 0,
+      "`threads` event loops. Each has a thread of its own, or, with `most`, between `least` and `most`\n"
+      "threads serve them all, by the load (where can_scale() is false: as without).");
 
   nb::class_<Bridge>(m, "Bridge")
       .def(nb::init<>())

@@ -210,6 +210,10 @@ class PyServer {
     }
   }
   size_t connection_count() { return srv_->connection_count(); }
+  nb::tuple io_threads() const {
+    const auto t = srv_->core()->engine->serving();
+    return nb::make_tuple(t.active, t.grown, t.shrunk);
+  }
   const std::shared_ptr<wh::WebSocketLimit>& websockets() const { return srv_->core()->websockets; }
   std::shared_ptr<WorkerPool> workers() const { return pool_; }
 
@@ -714,6 +718,8 @@ void init_server(nb::module_& m) {
            nb::sig("def stop(self, grace: float, bridge: Bridge, future: " WH_FUTURE("None") ") -> None"))
       .def("stop_sync", &PyServer::stop_sync, nb::arg("grace"))
       .def_prop_ro("connection_count", &PyServer::connection_count)
+      .def_prop_ro("io_threads", &PyServer::io_threads, nb::sig("def io_threads(self) -> tuple[int, int, int]"),
+                   "Engine.serving of its engine.")
       .def_prop_ro("websockets", &PyServer::websockets, "Counts the open WebSockets, also without a limit.")
       .def_prop_ro("workers", &PyServer::workers, nb::sig("def workers(self) -> WorkerPool | None"),
                    "The threads that run the handler; ``None`` with a bridge.")

@@ -452,6 +452,12 @@ class HTTP3Config:
         return n
 
 
+def _usable_cpus() -> int:
+    if hasattr(os, "sched_getaffinity"):  # fewer than the machine has, in some containers
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1  # pragma: no cover - not on Linux
+
+
 class ExecutionMode(StrEnum):
     """How handlers run.
 
@@ -484,10 +490,28 @@ class ClientDisconnect(StrEnum):
     CANCEL = "cancel"
 
 
+class IoThreadScaling(StrEnum):
+    """How many of the ``ExecutionConfig.io_threads`` serve connections.
+
+    * ``ADAPTIVE``: two at first, one more whenever they are busy and Python
+      still keeps up, and fewer again when the load falls. All of them are
+      started; those that are not needed sleep. Never more than the process
+      has CPUs, divided by ``WorkersConfig.processes``; one at first if that
+      leaves two or fewer. Linux only: elsewhere the same as ``FIXED``.
+    * ``FIXED``: all of them, always.
+    """
+
+    ADAPTIVE = "adaptive"
+    FIXED = "fixed"
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ExecutionConfig:
     mode: ExecutionMode = ExecutionMode.AUTO
-    io_threads: int = 0  # native I/O threads; 0 = min(4, cpu count)
+    #: Native I/O threads, at most (see ``io_scaling``); 0: ``min(4, cpu count)``.
+    io_threads: int = 0
+    #: How many of them serve connections: as many as the load asks for, or all.
+    io_scaling: IoThreadScaling = IoThreadScaling.ADAPTIVE
     #: Threads for ``def`` handlers; 0: ``min(32, cpu + 4)``. In ``AUTO`` mode as many native ones find
     #: static files, and read the small ones.
     handler_threads: int = 0
@@ -500,12 +524,29 @@ class ExecutionConfig:
                 "mode must be an ExecutionMode (ExecutionMode.AUTO or ExecutionMode.THREADED), "
                 f"not {type(self.mode).__name__}"
             )
+        if not isinstance(self.io_scaling, IoThreadScaling):
+            raise TypeError(
+                "io_scaling must be an IoThreadScaling (IoThreadScaling.ADAPTIVE or IoThreadScaling.FIXED), "
+                f"not {type(self.io_scaling).__name__}"
+            )
+        if not 0 <= self.io_threads <= 1024:
+            raise ValueError("io_threads must be in [0, 1024]")
         if not 1 <= self.file_threads <= 1024:
             raise ValueError("file_threads must be in [1, 1024]")
 
     @property
     def resolved_io_threads(self) -> int:
         return self.io_threads or max(1, min(4, os.cpu_count() or 1))
+
+    def _io_scale(self, processes: int) -> tuple[int, int] | None:
+        """The fewest and the most threads that serve connections; None: all, always."""
+        threads = self.resolved_io_threads
+        if self.io_scaling is IoThreadScaling.FIXED or not _core.can_scale():
+            return None
+        cpus = max(1, _usable_cpus() // processes)
+        most = min(threads, cpus)
+        least = min(most, 2 if cpus > 2 else 1)
+        return None if least == threads else (least, most)
 
     @property
     def resolved_handler_threads(self) -> int:
