@@ -24,6 +24,7 @@ from wirehawk.web import (
     CORSConfig,
     ExecutionMode,
     HTTPException,
+    HTTPForbidden,
     ProxyResponse,
     Request,
     Response,
@@ -304,6 +305,33 @@ def test_a_middleware_that_reads_the_body(serve, form, signed, client):
 
 
 @forms
+@pytest.mark.parametrize("then_all", [True, False])
+def test_a_middleware_that_reads_part_of_the_body(serve, form, then_all, signed, client, caplog):
+    """The signature could only be compared with the rest, which is not what the sender signed."""
+
+    async def aread(request: AsyncRequest, handler: Any) -> Any:
+        await request.content.read(4)
+        if then_all:
+            await request.read()
+        return await handler(request)
+
+    def sread(request: SyncRequest, handler: Any) -> Any:
+        request.content.read(4)
+        if then_all:
+            request.read()
+        return handler(request)
+
+    hook = Hook(form)
+    app = Application(middlewares=[sread if form.mode is THREADED else aread])
+    app.post("/hook", signed=signed)(hook.call)
+    with serve(app, mode=form.mode) as srv:
+        for part in (b"EVILpayload", b"payload"):
+            assert client(srv).post("/hook", content=b"EVILpayload", headers=headers(part)).status_code == 500
+    assert hook.bodies == []
+    assert "partly read body" in caplog.text
+
+
+@forms
 def test_passed_on_to_another_server(serve, form, signed, client):
     async def echo(request: AsyncRequest) -> Response:
         return Response(body=await request.read())
@@ -416,6 +444,47 @@ def test_a_format_must_return_bytes(make, result):
     signed = SignedRequests(KEY, signature_header=SIG, timestamp_header=None, message=lambda *a: result)
     with pytest.raises(TypeError, match=r"message returned .*, expected bytes"):
         accepted(signed, make, b"", {SIG: "0" * 64})
+
+
+@forms
+@pytest.mark.parametrize(
+    ("sent", "status"), [({"X-Id": "7"}, 200), ({}, 403), ({"X-Id": "x"}, 403), ({"X-Id": "0"}, 500)]
+)
+def test_a_format_that_trips_over_what_a_stranger_sent(serve, form, sent, status, client):
+    def message(request: Request, timestamp: str, body: bytes) -> bytes:
+        return b"%d." % (7 // int(request.headers["X-Id"])) + body
+
+    events: list[Any] = []
+    hook = Hook(form)
+    app = make_app(form, on_security_event=events.append)
+    signed = SignedRequests(KEY, signature_header=SIG, timestamp_header=None, message=message)
+    app.post("/hook", signed=signed)(hook.call)
+    good = hmac.new(KEY, b"1.a", hashlib.sha256).hexdigest()
+    with serve(app, mode=form.mode) as srv:
+        assert client(srv).post("/hook", content=b"a", headers={SIG: good} | sent).status_code == status
+    assert [(e.outcome, e.reason) for e in events] == {
+        200: [],
+        403: [(SecurityEventOutcome.DENIED, SecurityEventReason.INVALID_SIGNATURE)],
+        500: [(SecurityEventOutcome.ERROR, SecurityEventReason.CHECK_FAILED)],
+    }[status]
+    assert len(hook.bodies) == (status == 200)
+
+
+def test_is_valid_reports_no_event(make, signed):
+    from wirehawk.testing import make_mocked_sync_request
+
+    events: list[Any] = []
+    request = make_mocked_sync_request("POST", "/", app=Application(on_security_event=events.append))
+    assert not signed.is_valid(request, b"")
+    assert events == []
+
+
+def test_a_tunnel_is_refused(make, signed):
+    """What it carries is not signed. No route reaches this: another check has to fail first."""
+    good = headers(b"")
+    signed._check_head(make(good))
+    with pytest.raises(HTTPForbidden):
+        signed._check_head(make(good, method="CONNECT"))
 
 
 def test_several_keys(make, clock):

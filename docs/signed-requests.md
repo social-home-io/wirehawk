@@ -104,7 +104,8 @@ webhook = SignedRequests(
 - **Include the timestamp** in the result if there is a `timestamp_header`. Otherwise anybody can
   put a new one on a recorded request. The same goes for every other header that your handler relies on.
 - It is a plain `def` in both kinds of handlers and must not block. It runs before the signature is
-  checked, so don't trust what it reads.
+  checked, so don't trust what it reads. If a header is missing or malformed, let the `KeyError` or
+  `ValueError` pass: any `LookupError` or `ValueError` is a 403. Other errors are a 500.
 - The signature and the timestamp each need a header of their own, and the signature one value.
   Check formats that put several into one header in your handler.
 
@@ -115,7 +116,8 @@ webhook = SignedRequests(
 2. The [login and permissions](authentication.md), if the application has an `AuthConfig` and the
    route isn't public. Most services can't log in: give the route `auth_policy=AuthPolicy.PUBLIC`. That
    skips the login, not the signature.
-3. The body, up to [`max_body_size`](request-body-limits). A larger one is a 413. No thread waits while it arrives.
+3. The body, up to [`max_body_size`](request-body-limits). A larger one is a 413. No thread waits while it arrives, except in
+   `ExecutionMode.THREADED` with middlewares.
 4. The signature, in constant time, and the age again.
 5. `claim`, if there is one.
 
@@ -124,6 +126,8 @@ not through `request.content`, which is at its end.
 
 - Anybody can make up headers that pass the first step, so the server receives and keeps their body
   until the signature turns out wrong. Set a small `max_body_size` on the route.
+  It also bounds the time for the signature, about half a millisecond per MiB, which an `async def` handler's
+  event loop spends.
 - The body is always complete before the handler starts, as with
   [`BodyDelivery.COMPLETE`](body-delivery).
 - Path, query and method aren't signed unless `message` adds them. Use one key per service, and
@@ -131,6 +135,8 @@ not through `request.content`, which is at its end.
 - Every route decorator, `add_route()` and `add_view()` take the option, for every method except `CONNECT`.
   WebSocket handshakes are refused.
 - Middlewares run before the check. One that stores or passes on the body does so unchecked.
+  A middleware that reads the body has to read all of it with `request.read()`: after a partial read the signature can't
+  be checked, which is a 500.
 - If [requests from other sites](cross-site-requests) are refused, that doesn't concern a service, only browsers.
 
 (signed-requests-repeats)=
@@ -202,5 +208,5 @@ decide themselves, for example because the key depends on the path. It never blo
 ## Logs and events
 
 The response never tells why a request was refused. The `wirehawk.web` logger does at DEBUG level, with
-the route and without anything the client sent: `Refused signed request for POST /hook: wrong signature`.
+the method and the route, but nothing else that the client sent: `Refused signed request for POST /hook: wrong signature`.
 Each refusal is a [security event](security-events.md) as well.

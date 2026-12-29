@@ -57,6 +57,7 @@ class SignedRequests:
     * ``encoding``: of the signature.
     * ``message``: a plain function that returns the signed bytes from the request, the timestamp ("" without
       a ``timestamp_header``) and the body. By default these are the timestamp, a dot and the body, or only the body.
+      A ``LookupError`` or ``ValueError`` in it refuses the request.
     * ``claim``: a function, ``async def`` or ``def``, that gets an ID of what was signed, once the
       signature is found valid. It stores it and returns ``True``, or ``False`` if it was there already:
       then the answer is 409.
@@ -138,7 +139,16 @@ class SignedRequests:
 
     def _check_body(self, request: Request, body: bytes) -> str | None:
         """Raise unless the signature is valid; returns the ID to claim (``None``: nobody wants to know)."""
-        reason, message = self._verify(request, body)
+        if request._reader()._at.taken != len(body):  # nobody can sign the rest of a body
+            raise RuntimeError(
+                "the signature of a partly read body cannot be checked: a middleware must read all of it "
+                "with request.read(), or nothing"
+            )
+        try:
+            reason, message = self._verify(request, body)
+        except Exception as exc:
+            _emit_refusal(request, SecurityEventKind.SIGNED_REQUEST, exc)
+            raise
         if reason is not None:
             _refuse(request, reason)
         return None if self._claim is None else hashlib.sha256(message).hexdigest()
@@ -189,7 +199,10 @@ class SignedRequests:
             return head, b""
         signature, timestamp = head
         if self._message is not None:
-            message = self._message(request, timestamp, body)
+            try:
+                message = self._message(request, timestamp, body)
+            except (LookupError, ValueError) as exc:  # a header that anybody can leave out or fill with anything
+                return f"message raised {type(exc).__name__}", b""
             if not isinstance(message, bytes):
                 raise TypeError(f"SignedRequests: message returned {type(message).__name__}, expected bytes")
         else:
