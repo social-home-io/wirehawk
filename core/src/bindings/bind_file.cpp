@@ -89,7 +89,7 @@ class FileRing {
       waiting_ = true;
       bool ok;
       {
-        nb::gil_scoped_release release;
+        GilRelease release;
         ok = wait();
       }
       waiting_ = false;

@@ -86,7 +86,7 @@ std::optional<wh::WsMessage> receive_sync(const WsPtr& ws, double timeout, bool 
   for (;;) {
     bool done;
     {
-      nb::gil_scoped_release r;
+      GilRelease r;
       std::unique_lock lk(st->mu);
       auto until = Clock::now() + std::chrono::milliseconds(200);
       if (bounded && deadline < until) until = deadline;

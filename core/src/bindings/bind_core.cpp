@@ -14,7 +14,7 @@ void init_core(nb::module_& m) {
   nb::class_<wh::Engine>(m, "Engine")
       .def_prop_ro("threads", &wh::Engine::size)
       .def("stop", [](wh::Engine& e) {
-        nb::gil_scoped_release r;
+        GilRelease r;
         e.stop();
       });
   // Engines are shared between servers/pools via shared_ptr.
@@ -72,7 +72,7 @@ void init_core(nb::module_& m) {
         wh::Error err;
         std::shared_ptr<wh::TlsContext> ctx;
         {
-          nb::gil_scoped_release r;
+          GilRelease r;
           ctx = wh::TlsContext::create(o, err);
         }
         if (!ctx) raise_error(err);
@@ -105,7 +105,7 @@ void init_core(nb::module_& m) {
     wh::Error e;
     {
       std::string_view in(data.c_str(), data.size());
-      nb::gil_scoped_release r;
+      GilRelease r;
       e = wh::codec::encode(enc, in, out, level);
     }
     if (e) raise_error(e);

@@ -30,9 +30,8 @@ void engine_blocking(void (*fn)(void*), void* arg) {
     fn(arg);
     return;
   }
-  PyThreadState* ts = PyEval_SaveThread();
+  whpy::GilRelease release;
   fn(arg);
-  PyEval_RestoreThread(ts);
 }
 }  // namespace
 

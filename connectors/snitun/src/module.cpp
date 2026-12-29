@@ -26,6 +26,9 @@ whsnitun::Handle* handle_of(PyObject* capsule) {
 }
 
 // Runs `call` without the GIL: the host's functions take locks of their own, and wait() blocks.
+// Never call this below a noexcept function, a destructor or a catch (...): Python 3.12 and 3.13 end a
+// thread that takes the GIL back at exit with pthread_exit(), and unwinding it through one of those aborts
+// the process. The core has whpy::GilRelease for that.
 template <typename Call>
 auto without_gil(Call&& call) {
   PyThreadState* const saved = PyEval_SaveThread();
