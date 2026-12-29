@@ -211,7 +211,8 @@ def test_protection_is_as_approved():
 | --- | --- |
 | `path`, `method` | As registered. `"*"` is every method for which the path has no route of its own. A view has an entry for each method it implements, unless the path has a route of its own for it. |
 | `file_tree` | Whether these are the files of `add_static()`, which also answer `HEAD` |
-| `auth_policy` | An [`AuthPolicy`](authentication.md). `PUBLIC` for all routes if the application has no `AuthConfig` |
+| `auth_policy` | An [`AuthPolicy`](authentication.md). `PUBLIC` if neither the route nor the application has an `AuthConfig` |
+| `auth` | The `AuthConfig` that is asked for the route: [its own](route-groups) or else the application's. `None` on public routes. The JSON has the names of its `verify` functions, those of the `fallbacks` last |
 | `permissions` | What the caller must have |
 | `networks` | [Those](route-networks) of the route or else of the application. `None`: every client. For a `NetworkList`, what it holds now |
 | `signed` | `SignatureKind.LINK` for [signed links](signed-routes), `SignatureKind.REQUEST` for [signed requests](signed-requests.md), or `None` |

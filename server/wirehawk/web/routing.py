@@ -13,10 +13,10 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING, NoReturn, Self, TypeAlias, TypedDict, Unpack, cast
+from typing import TYPE_CHECKING, Any, NoReturn, Self, TypeAlias, TypedDict, Unpack, cast
 
 from ._fields import check_timeout, is_async_callable, is_token
-from .auth import AuthPolicy, NetworksOption, check_access, check_networks
+from .auth import AuthConfig, AuthPolicy, NetworksOption, check_access, check_auth, check_networks
 from .cors import CORSConfig, check_cors
 from .cross_site import CrossSite, check_route_cross_site
 from .view import AsyncView, SyncView, View, _call_sync_view, _handler_attribute, _serving_method
@@ -76,33 +76,50 @@ class BodyDelivery(StrEnum):
     COMPLETE = "complete"
 
 
-class RouteOptions(TypedDict, total=False):
+class AccessOptions(TypedDict, total=False):
+    """The options of a route that say who may call it, WebSocket routes too: see :meth:`RouteDecorators.websocket`."""
+
+    permissions: Collection[str]
+    networks: NetworksOption
+    auth_policy: AuthPolicy
+    auth: AuthConfig[Any] | None
+
+
+class StaticOptions(AccessOptions, total=False):
+    """The options of a route for files, see :meth:`RouteMethods.add_static`."""
+
+    write_timeout: float | None
+    cors: CORSConfig | None
+    signed: SignedLinks | SignedRequests | None
+
+
+class RouteOptions(StaticOptions, total=False):
     """The options of a route, see :meth:`RouteDecorators.route`.
 
     Every way to register a route passes them on as they are. A new one
-    belongs here, in :class:`Route`, in :class:`RouteDef` and in
-    :meth:`RouteDecorators.route`.
+    belongs here, or in one of the classes above, in :class:`Route` and in
+    :class:`RouteDef`.
     """
 
     max_body_size: int | None
     body_read_timeout: float | None
     body_total_timeout: float | None
     body: BodyDelivery
-    write_timeout: float | None
-    cors: CORSConfig | None
-    permissions: Collection[str]
-    networks: NetworksOption
-    signed: SignedLinks | SignedRequests | None
-    auth_policy: AuthPolicy
     cross_site: CrossSite
 
 
+_ACCESS_OPTIONS = frozenset(AccessOptions.__annotations__)
+_STATIC_OPTIONS = frozenset(StaticOptions.__annotations__)
 _ROUTE_OPTIONS = tuple(RouteOptions.__annotations__)
 
 
-def _route(method: str, path: str, handler: Handler, name: str | None, options: RouteOptions) -> Route:
-    if unknown := options.keys() - set(_ROUTE_OPTIONS):  # Route has fields that are none of them
+def _check_known(options: Mapping[str, object], known: Collection[str] = _ROUTE_OPTIONS) -> None:
+    if unknown := options.keys() - set(known):  # Route has fields that are none of them
         raise TypeError(f"unknown route options: {', '.join(sorted(unknown))}")
+
+
+def _route(method: str, path: str, handler: Handler, name: str | None, options: RouteOptions) -> Route:
+    _check_known(options)
     return Route(method, path, handler, name, **options)
 
 
@@ -186,8 +203,10 @@ class Route:
     #: Requires a valid link of these, or a signature that these find valid, besides what ``auth_policy``
     #: and ``permissions`` ask for. :class:`SignedRequests` make ``body`` ``BodyDelivery.COMPLETE``.
     signed: SignedLinks | SignedRequests | None = None
-    #: Whether the application's ``auth`` config must find a principal.
+    #: Whether ``auth`` must find a principal.
     auth_policy: AuthPolicy = AuthPolicy.REQUIRED
+    #: Who may call it, in place of the application's ``auth`` (``None``: that one). Only this config is asked then.
+    auth: AuthConfig[Any] | None = None
     #: Whether the application's ``cross_site`` config refuses requests of other sites.
     cross_site: CrossSite = CrossSite.CHECK
     #: What each path of a dynamic route begins with, up to a "/" (a file tree also has its root, without it).
@@ -207,6 +226,7 @@ class Route:
         self.method = _route_method(self.method)
         self.permissions = check_access(self.permissions, self.auth_policy)
         self.networks = check_networks(self.networks)
+        check_auth(self.auth)
         self._signature = _check_signed(self.signed, self.method, self.max_body_size, self.handler)
         if self._signature is not None:
             self.body = BodyDelivery.COMPLETE
@@ -243,7 +263,7 @@ class Route:
 
     @property
     def public(self) -> bool:
-        """Callable without credentials, although the application has an ``auth`` config."""
+        """Callable without credentials, although the route or the application has an ``auth`` config."""
         return self.auth_policy is AuthPolicy.PUBLIC
 
     @property
@@ -735,6 +755,7 @@ class RouteDef:
     signed: SignedLinks | SignedRequests | None = None
     auth_policy: AuthPolicy = AuthPolicy.REQUIRED
     cross_site: CrossSite = CrossSite.CHECK
+    auth: AuthConfig[Any] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "method", _route_method(self.method))
@@ -770,23 +791,12 @@ class RouteDecorators(ABC):
         **options: Unpack[RouteOptions],
     ) -> None: ...
 
+    def _options(self, options: RouteOptions) -> RouteOptions:
+        """The options of a route: those given for it, and the defaults of a table for the others."""
+        return {**options}
+
     def route[H: Handler](
-        self,
-        method: str,
-        path: str,
-        *,
-        name: str | None = None,
-        max_body_size: int | None = None,
-        body_read_timeout: float | None = None,
-        body_total_timeout: float | None = None,
-        body: BodyDelivery = BodyDelivery.STREAM,
-        write_timeout: float | None = None,
-        cors: CORSConfig | None = None,
-        permissions: Collection[str] = (),
-        networks: NetworksOption = None,
-        signed: SignedLinks | SignedRequests | None = None,
-        auth_policy: AuthPolicy = AuthPolicy.REQUIRED,
-        cross_site: CrossSite = CrossSite.CHECK,
+        self, method: str, path: str, *, name: str | None = None, **options: Unpack[RouteOptions]
     ) -> Callable[[H], H]:
         """Register a handler.
 
@@ -802,6 +812,8 @@ class RouteDecorators(ABC):
         must have. A route with ``auth_policy=AuthPolicy.PUBLIC`` needs no
         credentials, and ``AuthPolicy.OPTIONAL`` verifies them without
         requiring them: the handler decides (:meth:`AuthConfig.identity`).
+        ``auth`` replaces the application's ``auth`` config: only this one is
+        asked then.
         ``networks`` refuses clients whose :attr:`Request.client_ip` is in none
         of them, whatever the ``auth_policy``. A :class:`~wirehawk.web.NetworkList` can
         change at runtime. ``None``: the application's ``networks``.
@@ -811,29 +823,17 @@ class RouteDecorators(ABC):
         starts once it is there.
         With a :class:`~wirehawk.web.CrossSiteConfig`, ``cross_site=CrossSite.ALLOW``
         accepts the requests of other sites.
+
+        On a :class:`RouteTableDef`, an option that isn't given is that of the table, and
+        ``permissions`` add to those of the table.
         """
         _check_path(path)
-        _check_options(max_body_size, body_read_timeout, body_total_timeout, write_timeout, cors)
-        check_access(permissions, auth_policy)
-        _check_signed(signed, method, max_body_size)
-        check_route_cross_site(cross_site)
-        _check_body_delivery(body, method, max_body_size)
-        options: RouteOptions = {
-            "max_body_size": max_body_size,
-            "body_read_timeout": body_read_timeout,
-            "body_total_timeout": body_total_timeout,
-            "body": body,
-            "write_timeout": write_timeout,
-            "cors": cors,
-            "permissions": permissions,
-            "networks": check_networks(networks),
-            "signed": signed,
-            "auth_policy": auth_policy,
-            "cross_site": cross_site,
-        }
+        _check_known(options)
+        resolved = self._options(options)
+        _check_route_options(resolved, method)
 
         def decorator(handler: H) -> H:
-            self._register(method, path, handler, name, **options)
+            self._register(method, path, handler, name, **resolved)
             return handler
 
         return decorator
@@ -881,25 +881,18 @@ class RouteDecorators(ABC):
         return self.route("*", path, name=name, **options)
 
     def websocket[H: Handler](
-        self,
-        path: str,
-        *,
-        name: str | None = None,
-        permissions: Collection[str] = (),
-        networks: NetworksOption = None,
-        auth_policy: AuthPolicy = AuthPolicy.REQUIRED,
+        self, path: str, *, name: str | None = None, **options: Unpack[AccessOptions]
     ) -> Callable[[H], H]:
         """Route for WebSocket handlers (GET upgrades and HTTP/2-3 extended CONNECT).
 
-        ``permissions``, ``networks`` and ``auth_policy`` as in :meth:`route`: a refusal answers the handshake.
+        ``permissions``, ``networks``, ``auth_policy`` and ``auth`` as in :meth:`route`: a refusal answers the
+        handshake. Of the defaults of a :class:`RouteTableDef`, those for the body and the
+        response don't apply.
         """
         _check_path(path)
-        check_access(permissions, auth_policy)
-        access: RouteOptions = {
-            "permissions": permissions,
-            "networks": check_networks(networks),
-            "auth_policy": auth_policy,
-        }
+        _check_known(options, _ACCESS_OPTIONS)
+        access = self._websocket_options(options)
+        _check_route_options(access, "GET")
 
         def decorator(handler: H) -> H:
             self._register("GET", path, handler, name, **access)
@@ -909,29 +902,31 @@ class RouteDecorators(ABC):
 
         return decorator
 
+    def _websocket_options(self, options: AccessOptions) -> RouteOptions:
+        return cast("RouteOptions", {**options})
 
-@dataclass(slots=True)
-class RouteTableDef(RouteDecorators):
-    """Decorator-based route collection (``routes = RouteTableDef(); @routes.get("/")``)."""
 
-    routes: list[RouteDef] = field(default_factory=list)
-
-    def _register(
-        self,
-        method: str,
-        path: str,
-        handler: Handler,
-        name: str | None,
-        **options: Unpack[RouteOptions],
-    ) -> None:
-        self.routes.append(RouteDef(method, path, handler, name, **options))
-
-    def __iter__(self) -> Iterator[RouteDef]:
-        return iter(self.routes)
+def _check_route_options(options: RouteOptions, method: str) -> None:
+    """Refuse options at the decorator, where the mistake is, not when the handler follows. Parses ``networks``."""
+    max_body_size = options.get("max_body_size")
+    _check_options(
+        max_body_size,
+        options.get("body_read_timeout"),
+        options.get("body_total_timeout"),
+        options.get("write_timeout"),
+        options.get("cors"),
+    )
+    check_access(options.get("permissions", ()), options.get("auth_policy", AuthPolicy.REQUIRED))
+    check_auth(options.get("auth"))
+    if "networks" in options:
+        options["networks"] = check_networks(options["networks"])
+    _check_signed(options.get("signed"), method, max_body_size)
+    check_route_cross_site(options.get("cross_site", CrossSite.CHECK))
+    _check_body_delivery(options.get("body", BodyDelivery.STREAM), method, max_body_size)
 
 
 class RouteMethods(RouteDecorators):
-    """What :class:`~wirehawk.web.Application` and :class:`RouteUpdate` register routes with."""
+    """What :class:`~wirehawk.web.Application`, :class:`RouteUpdate` and :class:`RouteTableDef` register routes with."""
 
     __slots__ = ()
 
@@ -970,6 +965,7 @@ class RouteMethods(RouteDecorators):
         the caller must have. A route with ``auth_policy=AuthPolicy.PUBLIC``
         needs no credentials, and ``AuthPolicy.OPTIONAL`` verifies them without
         requiring them: the handler decides, see :meth:`AuthConfig.identity`.
+        ``auth`` replaces the application's config: only this one is asked then.
 
         ``networks``: only clients whose :attr:`Request.client_ip` is in one of
         them may call the route, whatever its ``auth_policy``. A :class:`NetworkList` can
@@ -985,7 +981,7 @@ class RouteMethods(RouteDecorators):
         If the application has a ``cross_site`` config, a route with
         ``cross_site=CrossSite.ALLOW`` accepts the requests of other sites.
         """
-        return self._add(_route(method, path, handler, name, options))
+        return self._add(_route(method, path, handler, name, self._options(options)))
 
     def add_view(
         self,
@@ -997,11 +993,12 @@ class RouteMethods(RouteDecorators):
     ) -> Route:
         """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`."""
         # An AsyncView (an AsyncRouteHandler) or a SyncView: _check_view() verifies it.
-        return self._add(_route("*", path, cast("Handler", view), name, options))
+        return self._add(_route("*", path, cast("Handler", view), name, self._options(options)))
 
-    def add_routes(self, routes: Iterable[RouteDef]) -> None:
+    def add_routes(self, routes: Iterable[RouteDef | Route]) -> None:
+        """Register the routes of a :class:`RouteTableDef`, or any others."""
         for r in routes:
-            self.add_route(r.method, r.path, r.handler, name=r.name, **r._options())
+            self._add(r if isinstance(r, Route) else _route(r.method, r.path, r.handler, r.name, r._options()))
 
     def _register(
         self,
@@ -1011,7 +1008,7 @@ class RouteMethods(RouteDecorators):
         name: str | None,
         **options: Unpack[RouteOptions],
     ) -> None:
-        self.add_route(method, path, handler, name=name, **options)
+        self._add(_route(method, path, handler, name, options))
 
     def add_static(
         self,
@@ -1024,20 +1021,17 @@ class RouteMethods(RouteDecorators):
         index: str | None = "index.html",
         chunk_size: int | None = None,
         cache_control: str | None = None,
-        write_timeout: float | None = None,
-        cors: CORSConfig | None = None,
-        permissions: Collection[str] = (),
-        networks: NetworksOption = None,
-        signed: SignedLinks | SignedRequests | None = None,
-        auth_policy: AuthPolicy = AuthPolicy.REQUIRED,
+        **options: Unpack[StaticOptions],
     ) -> Route:
         """Serve files below ``directory`` at ``prefix/...`` (options: see :class:`StaticFiles`).
 
-        ``write_timeout``, ``cors``, ``permissions``, ``networks``, ``signed`` and
-        ``auth_policy`` as in :meth:`add_route`, but not ``AuthPolicy.OPTIONAL``: no
+        ``write_timeout``, ``cors``, ``permissions``, ``networks``, ``signed``,
+        ``auth_policy`` and ``auth`` as in :meth:`add_route`, but not ``AuthPolicy.OPTIONAL``: no
         handler of yours would decide about a request without a principal.
         """
-        if auth_policy is AuthPolicy.OPTIONAL:
+        _check_known(options, _STATIC_OPTIONS)
+        given = self._static_options(options)
+        if given.get("auth_policy") is AuthPolicy.OPTIONAL:
             raise ValueError(
                 "files cannot have AuthPolicy.OPTIONAL: no handler decides about requests without a principal; "
                 "pass AuthPolicy.PUBLIC or AuthPolicy.REQUIRED"
@@ -1052,21 +1046,111 @@ class RouteMethods(RouteDecorators):
             chunk_size=chunk_size,
             cache_control=cache_control,
         )
-        return self._add(
-            Route(
-                "GET",
-                "/" + prefix.strip("/"),
-                files,
-                name,
-                prefix=True,
-                write_timeout=write_timeout,
-                cors=cors,
-                permissions=permissions,
-                networks=networks,
-                signed=signed,
-                auth_policy=auth_policy,
+        return self._add(Route("GET", "/" + prefix.strip("/"), files, name, prefix=True, **given))
+
+    def _static_options(self, options: StaticOptions) -> RouteOptions:
+        return cast("RouteOptions", {**options})
+
+
+#: The options of a table that its WebSocket routes and its files also get.
+_TABLE_WEBSOCKET = _ACCESS_OPTIONS | {"cors", "cross_site"}
+_TABLE_STATIC = _STATIC_OPTIONS | {"cross_site"}
+
+
+class RouteTableDef(RouteMethods):
+    """Routes to register together, with options that they share.
+
+    >>> admin = RouteTableDef(auth=AuthConfig(...), networks=["10.0.0.0/8"])
+    >>> @admin.get("/admin/clients")
+    ... async def clients(request): ...
+    >>> app.add_routes(admin)
+
+    Every option of :meth:`route` can be given for the table: it is the default
+    of the routes registered with it, and a route's own value replaces it, also
+    a ``None``. Only ``permissions`` add up: a route needs those of the table and
+    its own. Register one that needs less outside the table. With ``auth``, only
+    that config is asked for these routes, never the application's. ``auth_policy``
+    stays ``AuthPolicy.REQUIRED`` unless the table or the route says otherwise.
+
+    It has the decorators and the methods of an application (``add_route()``,
+    ``add_view()``, ``add_static()``). They check the options at once, and nothing
+    is served before ``app.add_routes()``. Changes after that have no effect.
+    """
+
+    __slots__ = ("_defaults", "routes")
+
+    def __init__(self, routes: Iterable[RouteDef | Route] = (), **options: Unpack[RouteOptions]) -> None:
+        _check_known(options)
+        #: In the order of their registration. To read: a route put here directly gets no option of the table.
+        self.routes: list[Route] = []
+        self._defaults: RouteOptions = {}
+        self.add_routes(routes)
+        if self.routes and options:
+            raise ValueError(_NO_DEFAULTS)
+        if options.get("permissions") and options.get("auth_policy") in (AuthPolicy.PUBLIC, AuthPolicy.OPTIONAL):
+            raise ValueError("a RouteTableDef with permissions needs AuthPolicy.REQUIRED: they apply to all its routes")
+        # The method is not known yet: each route checks how the options fit it.
+        _check_route_options(options, "GET")
+        if "permissions" in options:
+            options["permissions"] = frozenset(options["permissions"])
+        self._defaults = options
+
+    def _options(self, options: RouteOptions) -> RouteOptions:
+        return cast("RouteOptions", self._merged(self._defaults, options))
+
+    def _merged(self, defaults: Mapping[str, object], options: Mapping[str, object]) -> dict[str, object]:
+        """What a route gets: its own ``options`` in place of the ``defaults``, but the ``permissions`` of both."""
+        merged = {**defaults, **options}
+        shared = self._defaults.get("permissions")
+        if shared:
+            policy = merged.get("auth_policy", AuthPolicy.REQUIRED)
+            if policy is AuthPolicy.PUBLIC or policy is AuthPolicy.OPTIONAL:
+                raise ValueError(
+                    f"a route with AuthPolicy.{policy.name} cannot have permissions, and those of the table "
+                    f"({', '.join(sorted(shared))}) apply to all its routes: register it outside the table"
+                )
+            merged["permissions"] = check_access(options.get("permissions", ()), AuthPolicy.REQUIRED) | frozenset(
+                shared
             )
-        )
+        return merged
+
+    def _websocket_options(self, options: AccessOptions) -> RouteOptions:
+        if self._defaults.get("signed") is not None:
+            raise ValueError(
+                "a table with signed= cannot have WebSocket routes: they take no signature, and would be open "
+                "without one. Register them in another table or with the application"
+            )
+        return cast("RouteOptions", self._merged(_only(self._defaults, _TABLE_WEBSOCKET), options))
+
+    def _static_options(self, options: StaticOptions) -> RouteOptions:
+        return cast("RouteOptions", self._merged(_only(self._defaults, _TABLE_STATIC), options))
+
+    def _add(self, route: Route) -> Route:
+        self.routes.append(route)
+        return route
+
+    def add_routes(self, routes: Iterable[RouteDef | Route]) -> None:
+        """Add the routes of another table. Only without options: they have their own already."""
+        routes = tuple(routes)
+        if routes and self._defaults:
+            raise ValueError(_NO_DEFAULTS)
+        super().add_routes(routes)
+
+    def __iter__(self) -> Iterator[Route]:
+        return iter(self.routes)
+
+    def __len__(self) -> int:
+        return len(self.routes)
+
+
+_NO_DEFAULTS = (
+    "the options of a RouteTableDef are for the routes registered with it: routes made elsewhere have their own, and "
+    "would not get them. Register them with its decorators or add_route(), or add them to the application"
+)
+
+
+def _only(options: RouteOptions, names: Collection[str]) -> dict[str, object]:
+    return {name: value for name, value in options.items() if name in names}
 
 
 class RouteUpdate(RouteMethods):
@@ -1082,8 +1166,8 @@ class RouteUpdate(RouteMethods):
     once: a request sees all of them or none. If the block raises, or a
     route is refused (a duplicate path or name, a route to remove that is
     not registered, an ``async def`` handler in threaded mode, ``permissions``
-    without ``AuthConfig.authorize``, ``AuthPolicy.OPTIONAL`` without
-    ``AuthConfig.identify``), the routes stay as they were.
+    where the config asked for the route has no ``authorize``, ``AuthPolicy.OPTIONAL``
+    where it has no ``identify``), the routes stay as they were.
 
     Removals come first, so one update can replace a route by another with
     the same method and path, or the same name. Requests that already run

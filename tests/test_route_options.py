@@ -9,11 +9,13 @@ import pytest
 from wirehawk.web import (
     Application,
     AsyncView,
+    AuthConfig,
     AuthPolicy,
     BodyDelivery,
     CORSConfig,
     CrossSite,
     NetworkList,
+    RequestKey,
     Response,
     Route,
     Router,
@@ -36,6 +38,7 @@ VALUES: dict[str, Any] = {
     "signed": SignedLinks(bytes(32)),
     "auth_policy": AuthPolicy.PUBLIC,
     "cross_site": CrossSite.ALLOW,
+    "auth": AuthConfig(principal=RequestKey("user", str), verify=lambda request: None, challenges=["Test"]),
 }
 
 
@@ -71,6 +74,15 @@ def of_table(register: Callable[..., Any]) -> Callable[..., Route]:
     return of_app(table)
 
 
+def of_table_defaults(register: Callable[..., Any]) -> Callable[..., Route]:
+    def table(app: Application, **options: Any) -> None:
+        routes = RouteTableDef(**options)
+        register(routes)
+        app.add_routes(routes)
+
+    return of_app(table)
+
+
 def of_update(register: Callable[..., Any]) -> Callable[..., Route]:
     def add(**options: Any) -> Route:
         app = Application()
@@ -93,6 +105,11 @@ ENTRY_POINTS: dict[str, Callable[..., Route]] = {
     "router.add_view": of_app(lambda app, **o: app.router.add_view("/", SView, **o)),
     "table.get": of_table(lambda table, **o: table.get("/", **o)(handler)),
     "table.view": of_table(lambda table, **o: table.view("/", **o)(SView)),
+    "table.add_route": of_table(lambda table, **o: table.add_route("GET", "/", handler, **o)),
+    "table.add_view": of_table(lambda table, **o: table.add_view("/", SView, **o)),
+    "defaults.get": of_table_defaults(lambda table: table.get("/")(handler)),
+    "defaults.add_route": of_table_defaults(lambda table: table.add_route("GET", "/", handler)),
+    "defaults.add_view": of_table_defaults(lambda table: table.add_view("/", SView)),
     "update.get": of_update(lambda update, **o: update.get("/", **o)(handler)),
     "update.add_route": of_update(lambda update, **o: update.add_route("GET", "/", handler, **o)),
 }
@@ -114,17 +131,22 @@ def test_an_option_reaches_the_route(add: Callable[..., Route], option: str) -> 
         assert getattr(route, other) == getattr(plain, other), other
 
 
-@pytest.mark.parametrize("option", ["write_timeout", "cors", "permissions", "networks", "signed", "auth_policy"])
+@pytest.mark.parametrize(
+    "option", ["write_timeout", "cors", "permissions", "networks", "signed", "auth_policy", "auth"]
+)
 def test_an_option_of_files(option: str) -> None:
-    route = Application().add_static("/files", ".", **{option: VALUES[option]})
-    assert getattr(route, option) == VALUES[option]
+    given = {option: VALUES[option]}
+    for route in (Application().add_static("/f", ".", **given), RouteTableDef(**given).add_static("/f", ".")):
+        assert getattr(route, option) == VALUES[option]
 
 
-@pytest.mark.parametrize("option", ["permissions", "networks", "auth_policy"])
+@pytest.mark.parametrize("option", ["permissions", "networks", "auth_policy", "auth"])
 def test_an_option_of_a_websocket(option: str) -> None:
-    app = Application()
+    app, table = Application(), RouteTableDef(**{option: VALUES[option]})
     app.websocket("/", **{option: VALUES[option]})(handler)
-    assert [getattr(route, option) for route in app.router] == [VALUES[option]] * 2  # GET and CONNECT
+    table.websocket("/")(handler)
+    for routes in (app.router, table):
+        assert [getattr(route, option) for route in routes] == [VALUES[option]] * 2  # GET and CONNECT
 
 
 @pytest.mark.parametrize("name", ["public", "is_async", "prefix", "regex"])

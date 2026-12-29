@@ -341,3 +341,17 @@ with app.update_routes() as update:
     update.add_routes(routes)
     update.get("/", auth_policy="optional")  # type: ignore[arg-type]
     update.add_static("/static", ".", auth_policy=AuthPolicy.PUBLIC)
+
+
+# ---------------------------------------------------------------- groups of routes
+own = AuthConfig(principal=USER, verify=verify_async, challenges=["Bearer"])
+table = RouteTableDef(auth=own, auth_policy=AuthPolicy.REQUIRED, networks=["10.0.0.0/8"], max_body_size=10)
+assert_type(table.add_route("GET", "/group", async_handler), Route)
+assert_type(table.add_static("/group-files", ".", auth=None), Route)
+assert_type(table.routes, list[Route])
+table.websocket("/group-ws", auth=own)
+Application().add_routes(table)
+Application().get("/own", auth=own)
+RouteTableDef(auth="x")  # type: ignore[arg-type]
+RouteTableDef(name="x")  # type: ignore[call-arg]
+table.websocket("/group-ws", body=None)  # type: ignore[call-arg]

@@ -410,10 +410,9 @@ def test_a_route_for_every_method_is_refused(links):
         with pytest.raises(ValueError, match=r"signed.*GET and HEAD.*Form.*POST"):
             app.add_view("/", view, signed=links)
     routes = RouteTableDef()
-    routes.view("/", signed=links)(AsyncForm)
     with pytest.raises(ValueError, match="signed"):
-        app.add_routes(routes)
-    assert len(app.router) == 0
+        routes.view("/", signed=links)(AsyncForm)
+    assert len(app.router) == len(routes) == 0
 
 
 @pytest.mark.parametrize("value", [True, False, KEY, SignedLinks, "links", object()])

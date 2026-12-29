@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator
+from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from ipaddress import IPv4Address, IPv6Address, ip_address
@@ -56,6 +56,8 @@ if TYPE_CHECKING:
 __all__ = ["AsyncServer", "BoundAddress", "Server", "SyncServer", "run_app"]
 
 log = logging.getLogger("wirehawk.web")
+
+_ASYNC_AUTH = "threaded mode needs an AuthConfig with plain def functions; async def needs ExecutionMode.AUTO"
 
 
 def _listen_addresses(host: str, *, ipv6_only: bool) -> list[str]:
@@ -419,9 +421,7 @@ class Server:
                     "AsyncMiddleware needs ExecutionMode.AUTO"
                 )
             if auth is not None and auth._is_async:
-                raise TypeError(
-                    "threaded mode needs an AuthConfig with plain def functions; async def needs ExecutionMode.AUTO"
-                )
+                raise TypeError(_ASYNC_AUTH)
         elif any(not _is_async_middleware(mw) for mw in self.app.middlewares):
             raise TypeError(
                 "async mode needs async middlewares (AsyncMiddleware or async def mw(request, handler)); "
@@ -441,26 +441,45 @@ class Server:
             raise ValueError("report_only needs Application(on_security_event=...): nobody would hear of the reports")
         log.warning("not enforced, only reported (ServerConfig.report_only): %s", ", ".join(sorted(policies)))
 
+    def _check_route_auth(self, routes: Collection[Route]) -> None:
+        """Each route against the config that is asked for it: its own, or else the application's."""
+        default = self.app.auth
+        unchecked, undecided, uncounted, awaited = [], [], [], []
+        for route in routes:
+            auth, name = default if route.auth is None else route.auth, f"{route.method} {route.path}"
+            if route.permissions and (auth is None or auth.authorize is None):  # nobody would check them
+                unchecked.append(name)
+            if route.auth_policy is AuthPolicy.OPTIONAL and (auth is None or not auth._managed):
+                undecided.append(name)  # nothing would tell absent credentials from wrong ones
+            if route.auth is not None and route.auth._managed and self.app.login_protection is None:
+                uncounted.append(name)
+            if route.auth is not None and route.auth._is_async:
+                awaited.append(name)
+        if unchecked:
+            raise ValueError(
+                f"routes with permissions: {', '.join(unchecked)}; "
+                "they need Application(auth=AuthConfig(..., authorize=...)), or such a config of their own"
+            )
+        if undecided:
+            raise ValueError(
+                f"routes with AuthPolicy.OPTIONAL: {', '.join(undecided)}; they need "
+                "Application(auth=AuthConfig(..., identify=...), login_protection=...), or such a config of their "
+                "own: identify tells a request without credentials from one with wrong ones"
+            )
+        if uncounted:
+            raise ValueError(
+                f"routes with an AuthConfig that has identify: {', '.join(uncounted)}; they need "
+                "Application(login_protection=LoginProtection(...)): it counts the attempts"
+            )
+        if awaited and self.mode is ExecutionMode.THREADED:
+            raise TypeError(f"{_ASYNC_AUTH}. Routes: {', '.join(awaited)}")
+
     def _check_routes(self, routes: Iterable[Route]) -> None:
         """Refuse routes this server cannot serve: at the start, and for each update while it runs."""
         if self.app._decoys is not None:
             self.app._decoys.check(routes)
-        auth = self.app.auth
-        if auth is None or auth.authorize is None:  # nobody would check them
-            unchecked = [f"{r.method} {r.path}" for r in routes if r.permissions]
-            if unchecked:
-                raise ValueError(
-                    f"routes with permissions: {', '.join(unchecked)}; "
-                    "they need Application(auth=AuthConfig(..., authorize=...))"
-                )
-        if auth is None or not auth._managed:  # nothing would tell absent credentials from wrong ones
-            undecided = [f"{r.method} {r.path}" for r in routes if r.auth_policy is AuthPolicy.OPTIONAL]
-            if undecided:
-                raise ValueError(
-                    f"routes with AuthPolicy.OPTIONAL: {', '.join(undecided)}; they need "
-                    "Application(auth=AuthConfig(..., identify=...), login_protection=...): identify tells a "
-                    "request without credentials from one with wrong ones"
-                )
+        routes = tuple(routes)
+        self._check_route_auth(routes)
         if self.config.limits.max_body_size == 0:
             unbounded = [
                 f"{r.method} {r.path}" for r in routes if r.body is BodyDelivery.COMPLETE and r.max_body_size is None
