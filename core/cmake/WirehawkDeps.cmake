@@ -8,6 +8,10 @@
 #
 # Set WIREHAWK_DEPS_CACHE to a directory holding the archives (same file
 # names as below) to build offline.
+#
+# DOWNLOAD_EXTRACT_TIMESTAMP is FALSE everywhere: with the times of the archive, the sources of a new
+# version can be older than the objects of the last build. An incremental build would then compile
+# nothing and link the old library with the new headers.
 
 include(ExternalProject)
 include(FetchContent)
@@ -40,20 +44,20 @@ endfunction()
 # --------------------------------------------------------------------------
 # Versions + hashes
 # --------------------------------------------------------------------------
-set(WH_AWSLC_VERSION   5.18.0)
-set(WH_AWSLC_SHA256    f42816a0882ad20bf6d510d5fbafc5976840aa1e6127736d2907ee41b0d06f13)
+set(WH_AWSLC_VERSION   5.19.0)
+set(WH_AWSLC_SHA256    c11806b5b53c781916d31e1e966ba68ee76d5c3ec30e0b11fab25702736a2929)
 set(WH_NGHTTP2_VERSION 1.72.0)
 set(WH_NGHTTP2_SHA256  443b05d6cae9ffe934257d350c6fb93a68d0a082503f09030a08f4b32d798dcd)
 set(WH_NGHTTP3_VERSION 1.20.0)
 set(WH_NGHTTP3_SHA256  ecc01ef634268eddc7a6e817466aa919cb9b7695606ab2aaf5f19d67da38fdd7)
-set(WH_NGTCP2_VERSION  1.27.0)
-set(WH_NGTCP2_SHA256   de9ca2a5b23715d465af6345272155a629fff0c4cd61e2cf4d60d1605dd22f77)
+set(WH_NGTCP2_VERSION  1.27.1)
+set(WH_NGTCP2_SHA256   dc5dce3e5ac1085af046f0d2f1fd8ef8a1e84d697fdad785893c334aba3ed9f8)
 set(WH_LLHTTP_VERSION  9.5.0)
 set(WH_LLHTTP_SHA256   956d68fbe263eecd774aadc4e8880fdb380526f712745ab4ee1402d251a3b362)
 set(WH_ADA_VERSION     4.1.1)
 set(WH_ADA_SHA256      d87de673260243306f2a20d3a761de7cca8119b9491ac6b4ccdb3c88d731ef5c)
-set(WH_URING_VERSION 2.12)
-set(WH_URING_SHA256 f1d10cb058c97c953b4c0c446b11e9177e8c8b32a5a88b309f23fdd389e26370)
+set(WH_URING_VERSION 2.15)
+set(WH_URING_SHA256 8d052f2622dcb3678cbaee5ff582a87572672a6c0a56533cdda5b65cb636120a)
 set(WH_ASIO_VERSION    1.40.0)
 set(WH_ASIO_SHA256     804a4650416f63be74d429ce1ce72d39df9409ed8af4ab23346193561ff5bb97)
 set(WH_ZLIBNG_VERSION  2.3.3)
@@ -127,7 +131,7 @@ wh_dep_url(_u aws-lc-${WH_AWSLC_VERSION}.tar.gz
   https://github.com/aws/aws-lc/archive/refs/tags/v${WH_AWSLC_VERSION}.tar.gz ${WH_AWSLC_SHA256})
 ExternalProject_Add(ep_awslc
   URL ${_u} URL_HASH SHA256=${WH_AWSLC_SHA256}
-  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  DOWNLOAD_EXTRACT_TIMESTAMP FALSE
   CMAKE_ARGS ${WH_EP_COMMON_ARGS}
     -DBUILD_TOOL=OFF -DBUILD_LIBSSL=ON -DDISABLE_GO=ON -DDISABLE_PERL=ON
     -DENABLE_DIST_PKG=OFF
@@ -139,7 +143,7 @@ wh_dep_url(_u nghttp2-${WH_NGHTTP2_VERSION}.tar.gz
   https://github.com/nghttp2/nghttp2/releases/download/v${WH_NGHTTP2_VERSION}/nghttp2-${WH_NGHTTP2_VERSION}.tar.gz ${WH_NGHTTP2_SHA256})
 ExternalProject_Add(ep_nghttp2
   URL ${_u} URL_HASH SHA256=${WH_NGHTTP2_SHA256}
-  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  DOWNLOAD_EXTRACT_TIMESTAMP FALSE
   CMAKE_ARGS ${WH_EP_COMMON_ARGS}
     -DENABLE_LIB_ONLY=ON -DBUILD_STATIC_LIBS=ON -DENABLE_DOC=OFF
     -DENABLE_FAILMALLOC=OFF -DWITH_LIBXML2=OFF -DWITH_JEMALLOC=OFF
@@ -151,7 +155,7 @@ wh_dep_url(_u nghttp3-${WH_NGHTTP3_VERSION}.tar.gz
   https://github.com/ngtcp2/nghttp3/releases/download/v${WH_NGHTTP3_VERSION}/nghttp3-${WH_NGHTTP3_VERSION}.tar.gz ${WH_NGHTTP3_SHA256})
 ExternalProject_Add(ep_nghttp3
   URL ${_u} URL_HASH SHA256=${WH_NGHTTP3_SHA256}
-  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  DOWNLOAD_EXTRACT_TIMESTAMP FALSE
   CMAKE_ARGS ${WH_EP_COMMON_ARGS}
     -DENABLE_LIB_ONLY=ON -DENABLE_STATIC_LIB=ON -DENABLE_SHARED_LIB=OFF
   BUILD_BYPRODUCTS ${WH_LIB_NGHTTP3}
@@ -163,7 +167,7 @@ wh_dep_url(_u ngtcp2-${WH_NGTCP2_VERSION}.tar.gz
 ExternalProject_Add(ep_ngtcp2
   DEPENDS ep_awslc
   URL ${_u} URL_HASH SHA256=${WH_NGTCP2_SHA256}
-  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  DOWNLOAD_EXTRACT_TIMESTAMP FALSE
   LIST_SEPARATOR |
   CMAKE_ARGS ${WH_EP_COMMON_ARGS}
     -DENABLE_LIB_ONLY=ON -DENABLE_STATIC_LIB=ON -DENABLE_SHARED_LIB=OFF
@@ -179,7 +183,7 @@ wh_dep_url(_u zlib-ng-${WH_ZLIBNG_VERSION}.tar.gz
   https://github.com/zlib-ng/zlib-ng/archive/refs/tags/${WH_ZLIBNG_VERSION}.tar.gz ${WH_ZLIBNG_SHA256})
 ExternalProject_Add(ep_zlibng
   URL ${_u} URL_HASH SHA256=${WH_ZLIBNG_SHA256}
-  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  DOWNLOAD_EXTRACT_TIMESTAMP FALSE
   CMAKE_ARGS ${WH_EP_COMMON_ARGS}
     -DZLIB_COMPAT=OFF -DZLIB_ENABLE_TESTS=OFF -DZLIBNG_ENABLE_TESTS=OFF
     -DWITH_GTEST=OFF -DWITH_GZFILEOP=OFF
@@ -191,7 +195,7 @@ wh_dep_url(_u brotli-${WH_BROTLI_VERSION}.tar.gz
   https://github.com/google/brotli/archive/refs/tags/v${WH_BROTLI_VERSION}.tar.gz ${WH_BROTLI_SHA256})
 ExternalProject_Add(ep_brotli
   URL ${_u} URL_HASH SHA256=${WH_BROTLI_SHA256}
-  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  DOWNLOAD_EXTRACT_TIMESTAMP FALSE
   CMAKE_ARGS ${WH_EP_COMMON_ARGS}
     -DBROTLI_DISABLE_TESTS=ON -DBROTLI_BUILD_TOOLS=OFF
   BUILD_BYPRODUCTS ${WH_LIB_BROTLIENC} ${WH_LIB_BROTLIDEC} ${WH_LIB_BROTLICOMMON}
@@ -202,7 +206,7 @@ wh_dep_url(_u zstd-${WH_ZSTD_VERSION}.tar.gz
   https://github.com/facebook/zstd/releases/download/v${WH_ZSTD_VERSION}/zstd-${WH_ZSTD_VERSION}.tar.gz ${WH_ZSTD_SHA256})
 ExternalProject_Add(ep_zstd
   URL ${_u} URL_HASH SHA256=${WH_ZSTD_SHA256}
-  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  DOWNLOAD_EXTRACT_TIMESTAMP FALSE
   SOURCE_SUBDIR build/cmake
   CMAKE_ARGS ${WH_EP_COMMON_ARGS}
     -DZSTD_BUILD_PROGRAMS=OFF -DZSTD_BUILD_SHARED=OFF -DZSTD_BUILD_STATIC=ON
@@ -218,7 +222,7 @@ wh_dep_url(_u c-ares-${WH_CARES_VERSION}.tar.gz
   https://github.com/c-ares/c-ares/releases/download/v${WH_CARES_VERSION}/c-ares-${WH_CARES_VERSION}.tar.gz ${WH_CARES_SHA256})
 ExternalProject_Add(ep_cares
   URL ${_u} URL_HASH SHA256=${WH_CARES_SHA256}
-  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  DOWNLOAD_EXTRACT_TIMESTAMP FALSE
   CMAKE_ARGS ${WH_EP_COMMON_ARGS}
     -DCARES_STATIC=ON -DCARES_SHARED=OFF -DCARES_STATIC_PIC=ON -DCARES_INSTALL=ON
     -DCARES_BUILD_TOOLS=OFF -DCARES_BUILD_TESTS=OFF -DCARES_BUILD_CONTAINER_TESTS=OFF
@@ -230,16 +234,16 @@ ExternalProject_Add(ep_cares
 wh_dep_url(_u llhttp-${WH_LLHTTP_VERSION}.tar.gz
   https://github.com/nodejs/llhttp/archive/refs/tags/release/v${WH_LLHTTP_VERSION}.tar.gz ${WH_LLHTTP_SHA256})
 FetchContent_Declare(llhttp_src URL ${_u} URL_HASH SHA256=${WH_LLHTTP_SHA256}
-  DOWNLOAD_EXTRACT_TIMESTAMP ON)
+  DOWNLOAD_EXTRACT_TIMESTAMP FALSE)
 wh_dep_url(_u ada-${WH_ADA_VERSION}-singleheader.zip
   https://github.com/ada-url/ada/releases/download/v${WH_ADA_VERSION}/singleheader.zip ${WH_ADA_SHA256})
 FetchContent_Declare(ada_src URL ${_u} URL_HASH SHA256=${WH_ADA_SHA256}
-  DOWNLOAD_EXTRACT_TIMESTAMP ON)
+  DOWNLOAD_EXTRACT_TIMESTAMP FALSE)
 string(REPLACE "." "-" _wh_asio_tag "${WH_ASIO_VERSION}")
 wh_dep_url(_u asio-${WH_ASIO_VERSION}.tar.gz
   https://github.com/chriskohlhoff/asio/archive/refs/tags/asio-${_wh_asio_tag}.tar.gz ${WH_ASIO_SHA256})
 FetchContent_Declare(asio_src URL ${_u} URL_HASH SHA256=${WH_ASIO_SHA256}
-  DOWNLOAD_EXTRACT_TIMESTAMP ON)
+  DOWNLOAD_EXTRACT_TIMESTAMP FALSE)
 FetchContent_Populate(llhttp_src)
 FetchContent_Populate(ada_src)
 FetchContent_Populate(asio_src)
@@ -294,7 +298,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     https://github.com/axboe/liburing/archive/refs/tags/liburing-${WH_URING_VERSION}.tar.gz ${WH_URING_SHA256})
   find_program(WH_MAKE NAMES gmake make REQUIRED)
   ExternalProject_Add(ep_uring URL ${_u} URL_HASH SHA256=${WH_URING_SHA256}
-    DOWNLOAD_EXTRACT_TIMESTAMP ON BUILD_IN_SOURCE ON
+    DOWNLOAD_EXTRACT_TIMESTAMP FALSE BUILD_IN_SOURCE ON
     CONFIGURE_COMMAND <SOURCE_DIR>/configure --cc=${CMAKE_C_COMPILER}
     BUILD_COMMAND ${WH_MAKE} -C src liburing.a LIBURING_CFLAGS=-fPIC
     INSTALL_COMMAND ""

@@ -9,6 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 from check_native_deps import (
+    _DEP_URL_RE,
     ALL_DEPS_CMAKE,
     DEPS_CMAKE,
     PLUGIN_DEPS_CMAKE,
@@ -127,3 +128,14 @@ def test_plugin_pins_are_read_with_the_core() -> None:
         assert all("not pinned yet" in p for p in problems), problems
         assert [d.key for d in deps if d.source == source] == [d.key for d in found]
         assert [e for e in errors if e.startswith(source)] == [f"{source}: {p}" for p in problems]
+
+
+def test_archives_are_unpacked_with_the_current_time() -> None:
+    # The times in an archive are older than the objects of an earlier build: after an update of a
+    # pin, an incremental build would compile nothing and link the old library with the new headers.
+    for path in ALL_DEPS_CMAKE:
+        text = path.read_text(encoding="utf-8")
+        downloads = len(_DEP_URL_RE.findall(text))
+        assert downloads
+        assert text.count("DOWNLOAD_EXTRACT_TIMESTAMP FALSE") == downloads, path
+        assert "DOWNLOAD_EXTRACT_TIMESTAMP ON" not in text, path
