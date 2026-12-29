@@ -38,7 +38,13 @@ def port_closed(port):
         try:
             if not stat.S_ISSOCK(os.fstat(int(fd)).st_mode):
                 continue
-            with socket.socket(fileno=os.dup(int(fd))) as s:
+            copy = os.dup(int(fd))
+            try:
+                s = socket.socket(fileno=copy)
+            except OSError:  # one of macOS's own, which Python can't take
+                os.close(copy)
+                continue
+            with s:
                 if s.family not in (socket.AF_INET, socket.AF_INET6) or s.getsockname()[1] != port:
                     continue
                 try:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import gc
 import os
 import socket
@@ -117,7 +118,13 @@ def described(fd: int) -> str:
             return os.readlink(f"/proc/self/fd/{fd}")
         except OSError:  # no /proc: macOS
             return stat.filemode(mode)
-    with socket.socket(fileno=os.dup(fd)) as s:
+    copy = os.dup(fd)
+    try:
+        s = socket.socket(fileno=copy)
+    except OSError:  # one of macOS's own, which Python can't take
+        os.close(copy)
+        raise
+    with s:
         ends = []
         for end in (s.getsockname, s.getpeername):
             try:
@@ -137,6 +144,18 @@ def descriptors() -> dict[int, str]:
         except OSError:  # the one that listed the directory, or one that a thread closed meanwhile
             continue
     return found
+
+
+def test_describing_descriptors_keeps_nothing_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(**kwargs: object) -> None:
+        raise OSError(errno.EINVAL, "refused")
+
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        before = len(os.listdir("/dev/fd"))
+        with monkeypatch.context() as patch:
+            patch.setattr(socket, "socket", refuse)
+            assert server.fileno() not in descriptors()
+        assert len(os.listdir("/dev/fd")) == before
 
 
 def settled() -> dict[int, str]:
