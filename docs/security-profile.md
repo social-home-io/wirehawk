@@ -507,8 +507,9 @@ and the later ones don't run.
 | 11 | A route for the path and method. A request for a [decoy](decoys) was counted before step 10. | 404, 405 |
 | 12 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
 | 13 | Optional `identify`, then `verify` with login limits, each for the config and its [`fallbacks`](alternative-credentials), then `authorize`. On an [optional route](optional-login) the handler runs without a principal too. | 401, 429, 403 |
-| 14 | The handler checks the query and reads the body | 400, 408, 413 |
-| 15 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
+| 14 | [Guarded middlewares](guarded-middlewares), in the order of the list, for a route whose checks have passed | What they raise |
+| 15 | The handler checks the query and reads the body | 400, 408, 413 |
+| 16 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
 
 Every response from step 4 on then gets, in this order, the changes of your
 [`on_response_prepare` hooks](response-hooks), the security headers it doesn't have
@@ -520,7 +521,7 @@ yet, and the CORS headers. So a script of an allowed origin can read the status 
   the others let pass.
 - A ban doesn't stop preflights or refused paths: they are answered before the
   bans and the middlewares, and reach no code of yours but the hooks.
-- A login attempt in a handler is part of step 14. Like one in `verify`, it refuses a client whose ban
+- A login attempt in a handler is part of step 15. Like one in `verify`, it refuses a client whose ban
   began after step 6.
 - Choose the allowed networks based on your deployment. They belong to the application
   and its routes, not to the server configuration, and the profile sets none: a public

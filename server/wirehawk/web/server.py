@@ -401,19 +401,25 @@ class Server:
             log.warning("starting a server without routes")
         auth = self.app.auth
         protection = self.app.login_protection
+        middlewares = (*self.app.middlewares, *self.app.guarded_middlewares)
+        if self.app.guarded_middlewares and auth is None:
+            raise ValueError(
+                "Application(guarded_middlewares=...) needs auth=AuthConfig(...): they run after its check. "
+                "Without one, pass them as middlewares"
+            )
         if (
             protection is not None
             and protection.ban_scope is BanScope.APPLICATION
-            and any(isinstance(mw, BanMiddleware) and mw.bans is protection.bans for mw in self.app.middlewares)
+            and any(isinstance(mw, BanMiddleware) and mw.bans is protection.bans for mw in middlewares)
         ):
             raise ValueError(
-                "a ban middleware in Application(middlewares=...) checks the bans of login_protection a second "
+                "a ban middleware of the application checks the bans of login_protection a second "
                 "time: the application refuses banned clients itself (BanScope.APPLICATION). Remove the "
                 "middleware, or pass LoginProtection(ban_scope=BanScope.LOGIN) to enforce the bans with it"
             )
         self._check_report_only()
         if self.mode is ExecutionMode.THREADED:
-            if any(_is_async_middleware(mw) for mw in self.app.middlewares):
+            if any(_is_async_middleware(mw) for mw in middlewares):
                 raise TypeError(
                     "threaded mode needs blocking middlewares (SyncMiddleware or def mw(request, handler)); "
                     "AsyncMiddleware needs ExecutionMode.AUTO"
@@ -422,7 +428,7 @@ class Server:
                 raise TypeError(
                     "threaded mode needs an AuthConfig with plain def functions; async def needs ExecutionMode.AUTO"
                 )
-        elif any(not _is_async_middleware(mw) for mw in self.app.middlewares):
+        elif any(not _is_async_middleware(mw) for mw in middlewares):
             raise TypeError(
                 "async mode needs async middlewares (AsyncMiddleware or async def mw(request, handler)); "
                 "SyncMiddleware needs ExecutionMode.THREADED"

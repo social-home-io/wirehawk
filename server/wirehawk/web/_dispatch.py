@@ -10,7 +10,7 @@ import re
 import threading
 import time
 import traceback
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from concurrent.futures import Executor, Future
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from ._reports import Reports
     from .app import Application
     from .config import ServerConfig
+    from .middleware import MiddlewareFunc
     from .signed_links import SignedLinks
 
 __all__ = ["AsyncDispatcher", "ThreadedDispatcher"]
@@ -105,6 +106,8 @@ class _DispatchBase:
         #: table can make it a preflight to answer (``_RouteTable.cors``).
         self.cors = app.cors is not None
         self.auth = app.auth
+        #: Whether middlewares run between the guard and the handler (Application.guarded_middlewares).
+        self.wraps = bool(app.guarded_middlewares)
         #: Of the routes that have none of their own.
         self.networks = app.networks
         self.unlisted_proxies = _ErrorRateLimit(ERROR_INTERVAL)
@@ -286,10 +289,11 @@ class _DispatchBase:
 
         A method that a view does not implement is a 405 before that, as one
         without a route. The cheap check comes first: a client that it
-        refuses costs no login attempt. Nor is a body received for it first.
+        refuses costs no login attempt. Nor is a body received for it first,
+        and no guarded middleware runs.
         """
         guards = self.guards(route)
-        if not guards and route.signed is None and route.body is not _COMPLETE:
+        if not guards and route.signed is None and route.body is not _COMPLETE and not self.wraps:
             return None
         if _view_methods(route) is not None:
             cast("type[View]", route.handler)._handler_name(request)
@@ -457,7 +461,9 @@ class AsyncDispatcher(_DispatchBase):
         self.workers = workers  # native pool: sync handlers that send their own response
         #: Finds static files. These threads never take the GIL, so they don't compete with the event loop.
         self.files = _core.FileWorkers(self.config.execution.resolved_handler_threads)
-        self.chain = self._build_chain()
+        self.chain = _chain_async(app.middlewares, self._call_route)
+        #: ``Application.guarded_middlewares`` around the handler alone; None: there are none.
+        self.guarded = _chain_async(app.guarded_middlewares, self._call_handler)
         #: The tasks to cancel when their client goes away. Empty unless
         #: ``ServerConfig.client_disconnect`` is ``CANCEL``.
         self.cancellable = Cancellable()
@@ -469,22 +475,8 @@ class AsyncDispatcher(_DispatchBase):
             else None
         )
 
-    def _build_chain(self) -> Callable[[AsyncRequest], Awaitable[Any]] | None:
-        """Compose middlewares around the route handler; ``None`` when there are none (fast path)."""
-        if not self.app.middlewares:
-            return None
-
-        handler: Callable[[AsyncRequest], Awaitable[Any]] = self._call_route
-        for mw in reversed(self.app.middlewares):
-            # Async mode: every middleware is async (the Server checks it), so the
-            # partial is the async rest of the chain. A Callable type cannot name
-            # its parameters: mypy does not know about `handler=`.
-            chained = functools.partial(mw, handler=handler)  # type: ignore[call-arg]
-            handler = cast("Callable[[AsyncRequest], Awaitable[Any]]", chained)
-        return handler
-
     async def _call_route(self, request: AsyncRequest) -> Any:
-        """The end of the chain: the guard, then the route's handler."""
+        """The end of the chain: the guard, the guarded middlewares, then the route's handler."""
         route = request.match_info.route
         if route is None:
             _raise_unmatched(request)
@@ -499,7 +491,8 @@ class AsyncDispatcher(_DispatchBase):
         ctx: contextvars.Context | None = None
         waits = _waits_for_body(request, route)
         signature = route._signature
-        if route.is_async or route._static is not None or waits or signature is not None:
+        guarded = self.guarded
+        if route.is_async or route._static is not None or waits or signature is not None or guarded is not None:
             if (login := auth) is not None:
                 ctx = contextvars.copy_context()
                 await self._in_thread(request, lambda sreq: login._check_sync(sreq, permissions, optional), ctx)
@@ -513,6 +506,10 @@ class AsyncDispatcher(_DispatchBase):
                     await signature._claim_with_await(request, delivery)
                 else:
                     await self._in_thread(request, lambda sreq: signature._claim_blocking(sreq, delivery))
+            if guarded is not None:
+                if ctx is not None:
+                    _take_over(ctx)  # the middlewares and the handler see what the login set
+                return await guarded(request)
             if route._static is not None:
                 return await route._static._serve(request, self.files, self.bridge)
             if route.is_async:
@@ -521,11 +518,20 @@ class AsyncDispatcher(_DispatchBase):
         if auth is None:
             return _route_response(await self._in_thread(request, sync_handler, ctx))  # it sees what the login set
 
-        def guarded(sreq: SyncRequest) -> StreamResponse | HTTPException | None:
+        def checked(sreq: SyncRequest) -> StreamResponse | HTTPException | None:
             auth._check_sync(sreq, permissions, optional)
             return sync_handler(sreq)
 
-        return _route_response(await self._in_thread(request, guarded))
+        return _route_response(await self._in_thread(request, checked))
+
+    async def _call_handler(self, request: AsyncRequest) -> Any:
+        """The end of the guarded middlewares: the handler of a route whose checks are done."""
+        route = cast("Route", request.match_info.route)
+        if route._static is not None:
+            return await route._static._serve(request, self.files, self.bridge)
+        if route.is_async:
+            return _route_response(await cast("AsyncRouteHandler", route.call)(request))
+        return _route_response(await self._in_thread(request, cast("SyncRouteHandler", route.call)))
 
     async def _in_thread[R](
         self, request: AsyncRequest, function: Callable[[SyncRequest], R], ctx: contextvars.Context | None = None
@@ -574,6 +580,7 @@ class AsyncDispatcher(_DispatchBase):
                 return
             if (
                 route._static is not None
+                or self.wraps
                 or self.guards(route)
                 or (route.body is _COMPLETE and (route._signature is not None or _waits_for_body(request, route)))
             ):
@@ -796,13 +803,9 @@ class ThreadedDispatcher(_DispatchBase):
         super().__init__(app, loop, config)
         self.log_bridge: _core.Bridge | None = None
         self.workers: _core.WorkerPool | None = None  # the threads that call this (set by the server)
-        handler: Callable[[SyncRequest], Any] = self._call_route
-        for mw in reversed(app.middlewares):
-            # Threaded mode: every middleware is blocking (the Server checks it).
-            # A Callable type cannot name its parameters: mypy does not know about `handler=`.
-            chained = functools.partial(mw, handler=handler)  # type: ignore[call-arg]
-            handler = cast("Callable[[SyncRequest], Any]", chained)
-        self.chain = handler
+        self.chain = _chain_sync(app.middlewares, self._call_route)
+        #: ``Application.guarded_middlewares`` around the handler, or the handler alone.
+        self.guarded = _chain_sync(app.guarded_middlewares, self._call_handler)
 
     def _call_route(self, request: SyncRequest) -> Any:
         route = request.match_info.route
@@ -813,7 +816,11 @@ class ThreadedDispatcher(_DispatchBase):
             request._channel.collect()
             _check_collected(request)
         _check_signature(request, route)
-        return _route_response(cast("SyncRouteHandler", route.call)(request))
+        return self.guarded(request)
+
+    def _call_handler(self, request: SyncRequest) -> Any:
+        """The end of the guarded middlewares: the handler of a route whose checks are done."""
+        return _route_response(cast("SyncRouteHandler", cast("Route", request.match_info.route).call)(request))
 
     def _admit(self, request: SyncRequest, route: Route) -> None:
         """The route's guard and login."""
@@ -847,7 +854,7 @@ class ThreadedDispatcher(_DispatchBase):
             if admitted is not None:
                 _check_collected(request)
                 _check_signature(request, admitted[1])
-                result = _route_response(cast("SyncRouteHandler", admitted[1].call)(request))
+                result = self.guarded(request)
             elif self.strict and (refusal := self.refusal(request)) is not None:
                 result = refusal
             elif (self.cors or table.cors) and (preflight := self.preflight(request, table)) is not None:
@@ -894,6 +901,43 @@ class ThreadedDispatcher(_DispatchBase):
             if scope is not None:
                 request_scope.reset(scope)
         self.log_access(request, response, start)
+
+
+def _chain_async(
+    middlewares: Collection[MiddlewareFunc], end: Callable[[AsyncRequest], Awaitable[Any]]
+) -> Callable[[AsyncRequest], Awaitable[Any]] | None:
+    """The middlewares around ``end``; ``None`` when there are none (fast path)."""
+    if not middlewares:
+        return None
+    handler = end
+    for mw in reversed(tuple(middlewares)):
+        # Async mode: every middleware is async (the Server checks it), so the
+        # partial is the async rest of the chain. A Callable type cannot name
+        # its parameters: mypy does not know about `handler=`.
+        chained = functools.partial(mw, handler=handler)  # type: ignore[call-arg]
+        handler = cast("Callable[[AsyncRequest], Awaitable[Any]]", chained)
+    return handler
+
+
+def _chain_sync(
+    middlewares: Collection[MiddlewareFunc], end: Callable[[SyncRequest], Any]
+) -> Callable[[SyncRequest], Any]:
+    """The middlewares around ``end``: all are blocking in threaded mode (the Server checks it)."""
+    handler = end
+    for mw in reversed(tuple(middlewares)):
+        chained = functools.partial(mw, handler=handler)  # type: ignore[call-arg]  # as in _chain_async()
+        handler = cast("Callable[[SyncRequest], Any]", chained)
+    return handler
+
+
+def _take_over(ctx: contextvars.Context) -> None:
+    """Set the context variables of this task to what code in ``ctx`` changed them to."""
+    current = contextvars.copy_context()
+    for var, value in ctx.items():
+        if var is request_scope:  # ended with the call in the thread
+            continue
+        if current.get(var, ctx) is not value:  # `ctx`: no variable has that value
+            var.set(value)
 
 
 def _waits_for_body(request: Request, route: Route) -> bool:

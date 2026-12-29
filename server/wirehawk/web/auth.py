@@ -165,9 +165,9 @@ def _check_source(owner: str, verify: object, identify: object) -> None:
 class AuthConfig[P]:
     """Protects every route without :attr:`AuthPolicy.PUBLIC` (``Application(auth=...)``).
 
-    The guard runs right before the handler of the route that was resolved,
-    so after the middlewares, a 404 or 405, and the answers to CORS
-    preflights. :attr:`verify` and :attr:`authorize` are both ``async def``
+    The guard runs right before the handler of the route that was resolved
+    and the ``guarded_middlewares`` around it, so after the middlewares, a 404
+    or 405, and the answers to CORS preflights. :attr:`verify` and :attr:`authorize` are both ``async def``
     or both plain ``def``. Plain functions run on worker threads. The
     threaded execution mode needs plain ones. :attr:`identify` and a function
     for :attr:`challenges` are written like them, or as a plain ``def`` that doesn't wait next to ``async def`` ones.
@@ -277,7 +277,7 @@ class AuthConfig[P]:
         if found is None:
             raise LookupError(
                 "the credentials of this request were not verified: its route is public, or the guard has not "
-                "run yet (it runs after the middlewares, right before the handler)"
+                "run yet (it runs after the middlewares, before the guarded middlewares and the handler)"
             )
         return found
 

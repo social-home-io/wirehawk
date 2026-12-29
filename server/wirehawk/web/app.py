@@ -61,6 +61,7 @@ class Application(RouteMethods):
         *,
         config: ServerConfig | None = None,
         middlewares: Iterable[MiddlewareFunc] = (),
+        guarded_middlewares: Iterable[MiddlewareFunc] = (),
         cors: CORSConfig | None = None,
         auth: AuthConfig[Any] | None = None,
         networks: NetworksOption = None,
@@ -97,6 +98,9 @@ class Application(RouteMethods):
         self.config = config or ServerConfig()
         self.router = Router(runtime_routes=runtime_routes)
         self.middlewares: list[MiddlewareFunc] = list(middlewares)
+        #: Middlewares that run after the guard, directly around the handler: they find the principal that ``auth``
+        #: verified. Only for requests that the guard let pass, on public routes too. They need ``auth``.
+        self.guarded_middlewares: list[MiddlewareFunc] = list(guarded_middlewares)
         self.on_startup: list[LifecycleHook] = []
         self.on_shutdown: list[LifecycleHook] = []
         self.on_cleanup: list[LifecycleHook] = []

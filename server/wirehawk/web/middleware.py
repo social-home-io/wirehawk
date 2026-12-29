@@ -31,7 +31,7 @@ SyncHandler: TypeAlias = "Callable[[SyncRequest], StreamResponse]"
 AsyncMiddlewareFunc: TypeAlias = "Callable[[AsyncRequest, AsyncHandler], Awaitable[StreamResponse]]"
 #: ``def mw(request: SyncRequest, handler: SyncHandler) -> StreamResponse`` (threaded mode)
 SyncMiddlewareFunc: TypeAlias = "Callable[[SyncRequest, SyncHandler], StreamResponse]"
-#: Anything ``Application(middlewares=...)`` accepts. The chain passes
+#: Anything ``Application(middlewares=..., guarded_middlewares=...)`` accepts. The chain passes
 #: ``handler`` by keyword, so the parameter must be named ``handler``.
 MiddlewareFunc: TypeAlias = "AsyncMiddlewareFunc | SyncMiddlewareFunc"
 

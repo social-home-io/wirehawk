@@ -9,6 +9,7 @@ from typing import Any, assert_type
 
 from wirehawk.web import (
     Application,
+    AsyncMiddleware,
     AsyncRequest,
     AsyncView,
     AuthConfig,
@@ -26,8 +27,11 @@ from wirehawk.web import (
     Response,
     Route,
     RouteTableDef,
+    StreamResponse,
+    SyncMiddleware,
     SyncRequest,
 )
+from wirehawk.web.middleware import AsyncHandler, MiddlewareFunc, SyncHandler
 
 
 class User:
@@ -341,3 +345,28 @@ with app.update_routes() as update:
     update.add_routes(routes)
     update.get("/", auth_policy="optional")  # type: ignore[arg-type]
     update.add_static("/static", ".", auth_policy=AuthPolicy.PUBLIC)
+
+
+# ---------------------------------------------------------------- guarded middlewares
+async def guarded_async(request: AsyncRequest, handler: AsyncHandler) -> StreamResponse:
+    assert_type(request.get(USER), User | None)
+    return await handler(request)
+
+
+def guarded_sync(request: SyncRequest, handler: SyncHandler) -> StreamResponse:
+    return handler(request)
+
+
+class GuardedAsync(AsyncMiddleware):
+    async def __call__(self, request: AsyncRequest, handler: AsyncHandler) -> StreamResponse:
+        return await handler(request)
+
+
+class GuardedSync(SyncMiddleware):
+    def __call__(self, request: SyncRequest, handler: SyncHandler) -> StreamResponse:
+        return handler(request)
+
+
+Application(guarded_middlewares=[guarded_async, GuardedAsync()])
+assert_type(Application(guarded_middlewares=[guarded_sync, GuardedSync()]).guarded_middlewares, list[MiddlewareFunc])
+Application(guarded_middlewares=[1])  # type: ignore[list-item]

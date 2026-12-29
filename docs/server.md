@@ -495,7 +495,7 @@ async def add_note(request: AsyncRequest) -> Response:
   in its thread.
 - In `AUTO` mode, middlewares wait on the event loop and take no thread. In threaded mode
   they run around the handler in the same thread, so with `Application(middlewares=...)`
-  that thread does wait for the body.
+  that thread does wait for the body. The [guarded middlewares](guarded-middlewares) start when it is there.
 
 Progress of a response over HTTP/1.1 and HTTP/2 means that the socket has room
 for more, which the kernel reports only once a good part of its buffer is free.
@@ -1893,6 +1893,117 @@ The chain passes `handler` by keyword, so the parameter must be named
 `handler`. `Middleware` is the common base of the two classes, for
 `isinstance()` checks and annotations; it declares no `__call__` and cannot be
 instantiated.
+
+(guarded-middlewares)=
+### After the login
+
+`middlewares` run before the [guard](how-the-guard-runs) and see requests that nobody has verified. Code that has to know
+who is signed in goes into `guarded_middlewares`: a limit per user, a check that the user belongs to
+the space named in the path, a lock screen, the renewal of a session cookie. They have the same form and signature:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+import math
+
+from wirehawk.web import (
+    Application,
+    AsyncRequest,
+    AuthConfig,
+    HTTPTooManyRequests,
+    RateLimiter,
+    RequestKey,
+    StreamResponse,
+)
+from wirehawk.web.middleware import AsyncHandler
+
+USER = RequestKey("user", str)
+requests_per_user = RateLimiter(600, 60)
+
+
+async def limit_user(request: AsyncRequest, handler: AsyncHandler) -> StreamResponse:
+    user = request.get(USER)  # None on a public route
+    if user is not None and (wait := requests_per_user.hit(user)):
+        raise HTTPTooManyRequests(headers={"Retry-After": str(math.ceil(wait))})
+    return await handler(request)
+
+
+async def renew_session(request: AsyncRequest, handler: AsyncHandler) -> StreamResponse:
+    response = await handler(request)
+    if (user := request.get(USER)) is not None:
+        response.set_cookie("session", new_session(user), secure=True, httponly=True)
+    return response
+
+
+app = Application(
+    auth=AuthConfig(principal=USER, verify=find_user, challenges=['Cookie realm="app"']),
+    guarded_middlewares=[limit_user, renew_session],
+)
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+import math
+
+from wirehawk.web import (
+    Application,
+    AuthConfig,
+    ExecutionConfig,
+    ExecutionMode,
+    HTTPTooManyRequests,
+    RateLimiter,
+    RequestKey,
+    ServerConfig,
+    StreamResponse,
+    SyncRequest,
+)
+from wirehawk.web.middleware import SyncHandler
+
+USER = RequestKey("user", str)
+requests_per_user = RateLimiter(600, 60)
+
+
+def limit_user(request: SyncRequest, handler: SyncHandler) -> StreamResponse:
+    user = request.get(USER)  # None on a public route
+    if user is not None and (wait := requests_per_user.hit(user)):
+        raise HTTPTooManyRequests(headers={"Retry-After": str(math.ceil(wait))})
+    return handler(request)
+
+
+def renew_session(request: SyncRequest, handler: SyncHandler) -> StreamResponse:
+    response = handler(request)
+    if (user := request.get(USER)) is not None:
+        response.set_cookie("session", new_session(user), secure=True, httponly=True)
+    return response
+
+
+app = Application(
+    config=ServerConfig(execution=ExecutionConfig(mode=ExecutionMode.THREADED)),
+    auth=AuthConfig(principal=USER, verify=find_user, challenges=['Cookie realm="app"']),
+    guarded_middlewares=[limit_user, renew_session],
+)
+```
+
+:::
+::::
+
+- They run once everything the route asks for has passed, directly around its handler and in the order of the list:
+  after `verify` and `authorize`, the [signature](signed-links.md), and the body of a route with `BodyDelivery.COMPLETE`.
+- They also run for `PUBLIC` routes, for `OPTIONAL` ones without a login, and for `add_static()`. `request.get()` returns
+  `None` for the principal where nobody is signed in, so decide there what that means.
+- They don't run when the guard refuses, nor for a 404 or 405.
+- An HTTP error they raise is an ordinary answer: it counts as no failed login, has no challenge and causes no
+  [security event](security-events.md). The `middlewares` see it as if the handler had raised it.
+- For a WebSocket they run before the handler accepts it, so they can still refuse the handshake.
+- Context variables that `verify` sets are visible in them and in the handler, whatever their forms.
+- They need `Application(auth=...)`; without it the server doesn't start. With none in the list, nothing costs more.
 
 See [authentication](authentication.md), [signed links](signed-links.md), [signed requests](signed-requests.md), [CORS](cors.md), [rate limits and bans](protection.md), [security events](security-events.md), [request limits and state](requests.md), [the current request](current-request), [class-based views](views.md) and [access logging](logging.md).
 

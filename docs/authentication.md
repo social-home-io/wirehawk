@@ -1285,12 +1285,15 @@ without credentials. With `CORSConfig`, scripts can read the status of a 401 or
 ## Order and execution
 
 The [`networks`](route-networks) are checked before the middlewares. The rest of the guard,
-the signed link and the login, runs after all of them, right before the handler:
+the signed link and the login, runs after all of them, right before the
+[guarded middlewares](guarded-middlewares) and the handler:
 
 - Middlewares see requests that are not verified yet. They can load a session for
   `verify`, [refuse banned clients](bans), and replace the 401 page: it reaches
   them as an exception. After `await handler(request)`, `request.get(USER)`
   is the principal.
+- Code that has to know who is signed in before the handler runs goes into
+  [`guarded_middlewares`](guarded-middlewares), not into `verify`: an error there is no failed login.
 - The guard doesn't protect what a middleware answers itself. One that caches responses
   must not hand those of protected routes to others.
 
