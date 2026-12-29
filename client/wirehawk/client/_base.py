@@ -136,6 +136,8 @@ class ClientOptions(ConnectionPoolOptions, total=False):
     a CA file, which also turns verification on and must not be an empty
     path), ``cert`` (a file or ``(cert, key[, password])``), ``timeout`` as
     seconds, ``proxy`` as a URL, ``follow_redirects`` and ``max_redirects``.
+    ``verify`` and ``cert`` win over the fields of ``tls``, the last two over
+    those of ``redirects``, in whatever order they are given.
     """
 
     base_url: str | None
