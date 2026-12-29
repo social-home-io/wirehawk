@@ -141,8 +141,8 @@ class SignedRequests:
         """Raise unless the signature is valid; returns the ID to claim (``None``: nobody wants to know)."""
         if request._reader()._at.taken != len(body):  # nobody can sign the rest of a body
             raise RuntimeError(
-                "the signature of a partly read body cannot be checked: a middleware must read all of it "
-                "with request.read(), or nothing"
+                "the signature cannot be checked: something before it, such as a middleware, read the body in "
+                "another way than with request.read()"
             )
         try:
             reason, message = self._verify(request, body)

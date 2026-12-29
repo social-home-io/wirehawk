@@ -140,7 +140,7 @@ the moment of the decision, an `async def` a little later.
 | `CROSS_SITE` | `DENIED` | `FOREIGN_ORIGIN` | The application's [`cross_site`](cross-site-requests) config refused a request that comes from another site |
 | `SIGNED_REQUEST` | `DENIED` | `INVALID_SIGNATURE` | A route with [`SignedRequests`](signed-requests.md) refused the request: its signature is missing or wrong, or it is too old |
 | | `DENIED` | `REPEATED` | Its `claim` returned `False`: the same request came before |
-| | `DENIED` | `REFUSED` | `claim` raised an HTTP exception below 500 |
+| | `DENIED` | `REFUSED` | `claim` or `message` raised an HTTP exception below 500 |
 | | `ERROR` | `CHECK_FAILED` | `claim` raised anything else, `message` raised something other than a `LookupError` or `ValueError`, or one of them returned something wrong |
 
 - One request can cause several events: `VERIFIED` comes before `PERMITTED` or

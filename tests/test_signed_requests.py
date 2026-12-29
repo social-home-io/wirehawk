@@ -328,7 +328,7 @@ def test_a_middleware_that_reads_part_of_the_body(serve, form, then_all, signed,
         for part in (b"EVILpayload", b"payload"):
             assert client(srv).post("/hook", content=b"EVILpayload", headers=headers(part)).status_code == 500
     assert hook.bodies == []
-    assert "partly read body" in caplog.text
+    assert "another way than with request.read()" in caplog.text
 
 
 @forms

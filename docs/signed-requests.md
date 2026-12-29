@@ -105,7 +105,9 @@ webhook = SignedRequests(
   put a new one on a recorded request. The same goes for every other header that your handler relies on.
 - It is a plain `def` in both kinds of handlers and must not block. It runs before the signature is
   checked, so don't trust what it reads. If a header is missing or malformed, let the `KeyError` or
-  `ValueError` pass: any `LookupError` or `ValueError` is a 403. Other errors are a 500.
+  `ValueError` pass: any `LookupError` or `ValueError` is a 403. Other errors are a 500, or the
+  answer of the `HTTPException` that you raise. If the log says `message raised KeyError` for requests of the
+  service itself, look for a mistake in the function.
 - The signature and the timestamp each need a header of their own, and the signature one value.
   Check formats that put several into one header in your handler.
 
@@ -135,8 +137,8 @@ not through `request.content`, which is at its end.
 - Every route decorator, `add_route()` and `add_view()` take the option, for every method except `CONNECT`.
   WebSocket handshakes are refused.
 - Middlewares run before the check. One that stores or passes on the body does so unchecked.
-  A middleware that reads the body has to read all of it with `request.read()`: after a partial read the signature can't
-  be checked, which is a 500.
+  If a middleware or `verify` reads the body, it has to use `request.read()` or what builds on it, such as `json()`:
+  after `request.content`, `iter_chunks()` or `save_body()`, the signature can't be checked, which is a 500.
 - If [requests from other sites](cross-site-requests) are refused, that doesn't concern a service, only browsers.
 
 (signed-requests-repeats)=
