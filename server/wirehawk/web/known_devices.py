@@ -49,8 +49,8 @@ class KnownDevices:
     stays known after a login, at most 400 days. ``cookie`` is what the names of
     the cookies begin with. ``secure=False`` is for a server without TLS:
     browsers take the cookies over HTTPS only otherwise. ``secure=None`` is for
-    one reached over both, and goes by ``request.secure``: a device is then
-    known over HTTP and over HTTPS separately. ``network_limit=False`` leaves
+    one reached over both, and goes by the scheme of ``request.public_origin``:
+    a device is then known over HTTP and over HTTPS separately. ``network_limit=False`` leaves
     ``LoginProtection.networks`` out for the attempts of a known device, so that
     others behind the same address can't use them up. ``clock`` returns the
     seconds since the epoch.
@@ -125,7 +125,9 @@ class KnownDevices:
         )
 
     def _is_secure(self, request: Request) -> bool:
-        return request.secure if self._secure is None else self._secure
+        if self._secure is not None:
+            return self._secure
+        return request._public_authority()[0] == "https"  # the browser's scheme, not that of a proxy's connection
 
     def _prefix(self, secure: bool) -> str:
         """What the name begins with. Nobody but this host can set a __Host- cookie, also no other subdomain."""

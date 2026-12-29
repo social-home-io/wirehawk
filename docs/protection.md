@@ -1195,6 +1195,8 @@ protection = LoginProtection(
 - It stays limited: by `accounts` for the device, and five times that for all known devices of the account.
 - It goes for the account that the device is known for. Its attempts for others count for the network, and so
   does a [guard's](limiting-guesses) attempt that names several accounts unless the device is known for all.
+- Someone who knew an old password can still have valid cookies. They get up to five times `accounts` guesses per window
+  with them, from any network and without its limit, until the cookies expire or the `key` changes.
 - Bans are the same for known devices: each failure is a strike for the network, and a banned network is refused.
   With `bans`, somebody behind the shared address can still get all of it banned. Leave them out there, or
   put the address into `exempt`.
@@ -1203,14 +1205,16 @@ protection = LoginProtection(
 #### Over HTTP and HTTPS
 
 A server at home is often reached over plain HTTP inside and over HTTPS from outside. `secure=None` makes each
-cookie for the request that it answers: with `request.secure`, it is `Secure` and has the `__Host-` prefix, else
-neither.
+cookie for the request that it answers: if the scheme of [`request.public_origin`](public-origin) is `https`, it is
+`Secure` and has the `__Host-` prefix, else neither.
 
 - The two are separate: a device that logged in over HTTP isn't known over HTTPS until it logs in there, and the
   other way round. A cookie that went over plain HTTP, where others can read it, is worth nothing over HTTPS.
 - Over plain HTTP, whoever reads the cookie has the attempts of that device, and the password as well.
-- Behind a proxy that ends TLS, `request.secure` is right only with [`trusted_proxies`](behind-a-reverse-proxy). Without it,
-  every cookie is made as for plain HTTP.
+- **Behind a proxy that ends TLS, the server has to be told.** Otherwise it sees plain HTTP only, and every cookie is made
+  for that, also those that go over HTTPS. Set [`forwarded_origin=True`](public-origin) with `trusted_proxies` and let the
+  proxy set `X-Forwarded-Proto`. A fixed `public_origin="https://..."` makes all cookies `Secure`, so over
+  plain HTTP no device is known.
 
 (clear-account)=
 ### Clearing failures
@@ -1229,6 +1233,7 @@ protection = LoginProtection(
 
 - It clears what the attempt was counted for: the account, or the [known device](known-devices) alone. The limit for
   all known devices of the account together stays used, and so do that of the network and the strikes.
+- It clears attempts under way too: a wrong guess that is still being checked then doesn't count for the account.
 - It is off by default because strangers gain by it: each login of the owner without a known device also clears their
   guesses, so they get `accounts` attempts more. The limit per network still holds them.
 - With a [second factor](second-factor), a right password clears the failures of the password only. Leave it off for

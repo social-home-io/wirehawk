@@ -184,7 +184,7 @@ def new(
         client_network=ip_network("203.0.113.7"),
         app=app,
         cookies=cookies or {},
-        secure=secure,
+        _public_authority=lambda: ("https" if secure else "http", "a.example"),
         _config=SimpleNamespace(trusted_proxies=[]),
     )
     return protection.attempt(request, account)
@@ -546,6 +546,31 @@ def test_secure_none_over_plain_http_and_tls(serve, sync, mode, pki) -> None:
             with client() as c:
                 assert [attempt(c, "ada", "wrong").status_code for _ in range(3)] == [401, 401, 429]
                 assert attempt(c, "ada", "right", cookie(response)).status_code == 200
+
+
+@FORMS
+def test_secure_none_behind_a_proxy_that_ends_tls(serve, sync, mode) -> None:
+    """By what the browser uses, if the server is told: the connection of the proxy is plain HTTP."""
+    trusted = {"trusted_proxies": ["127.0.0.0/8"]}
+
+    def names(protos: tuple[str | None, ...], **config: Any) -> list[str]:
+        found = []
+        app = make_app(protect(KnownDevices(KEY, secure=None)), sync=sync)
+        with serve(app, mode=mode, **config) as srv:
+            for proto in protos:
+                with fresh_client(srv) as c:
+                    forwarded = {} if proto is None else {"X-Forwarded-For": "203.0.113.9", "X-Forwarded-Proto": proto}
+                    headers = {"X-Password": "right", **forwarded}
+                    response = c.post("/login", params={"user": "ada"}, headers=headers)
+                    assert response.status_code == 200
+                    (line,) = response.headers.get_all("set-cookie")
+                    found.append(line.partition("_")[0] if line.startswith("known") else "secure")
+                    assert ("; Secure" in line) is (found[-1] == "secure")
+        return found
+
+    assert names(("https", "http", None), forwarded_origin=True, **trusted) == ["secure", "known", "known"]
+    assert names(("http", None), public_origin="https://app.example") == ["secure", "secure"]
+    assert names(("https",), **trusted) == ["known"]  # it doesn't know
 
 
 # ------------------------------------------------------------------ clearing
