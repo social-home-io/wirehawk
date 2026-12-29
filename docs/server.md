@@ -382,6 +382,10 @@ all other Python threads of the process, for a second or more in the worst
 case. That is true of any asyncio program. If it matters, leave the loop idle
 time: add worker processes (`WorkersConfig`) or move CPU-heavy work elsewhere.
 
+Requests share the loop with your own timers and tasks. Under a steady load the
+server starts new `async def` handlers for about 0.1 ms, or as long as the ones
+already waiting take, and then gives the loop its turn.
+
 (timeouts)=
 ### Timeouts
 

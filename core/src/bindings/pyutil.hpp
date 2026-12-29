@@ -174,6 +174,8 @@ class Bridge : public std::enable_shared_from_this<Bridge> {
   std::shared_ptr<wh::CompletionQueue> queue() const { return q_; }
   int fd() const noexcept { return q_->fd(); }
   void set_signal(nb::object fn);
+  // Runs what is queued, and what is queued meanwhile for about 100 µs:
+  // then the event loop has its turn, and is woken again for the rest.
   void drain();
   // drain() from inside a callback that drain() itself may be running (a
   // completion handler that feeds a connection served on this thread):
