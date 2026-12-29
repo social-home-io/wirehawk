@@ -36,42 +36,49 @@ Exchange::~Exchange() {
 // ------------------------------------------------------------- application
 void Exchange::respond(int status, Headers headers, Payload body, DoneCb done, bool notify_head) {
   Told* const told = wh::tell_once(done);
-  on_io([self = shared_from_this(), status, headers = std::move(headers), body = std::move(body),
-         done = std::move(done), notify_head](bool live) mutable {
-    if (!live || !self->attached()) {
-      if (done) done(closed_error());
-      return;
-    }
-    self->response_over();
-    self->do_respond(status, std::move(headers), std::move(body), std::move(done), notify_head);
-  }, told);
+  on_io(
+      [self = shared_from_this(), status, headers = std::move(headers), body = std::move(body), done = std::move(done),
+       notify_head](bool live) mutable {
+        if (!live || !self->attached()) {
+          if (done) done(closed_error());
+          return;
+        }
+        self->response_over();
+        self->do_respond(status, std::move(headers), std::move(body), std::move(done), notify_head);
+      },
+      told);
 }
 
 void Exchange::start_response(int status, Headers headers, DoneCb done) {
   Told* const told = wh::tell_once(done);
-  on_io([self = shared_from_this(), status, headers = std::move(headers), done = std::move(done)](bool live) mutable {
-    if (!live || !self->attached()) {
-      if (done) done(closed_error());
-      return;
-    }
-    self->do_start_response(status, std::move(headers), std::move(done));
-  }, told);
+  on_io(
+      [self = shared_from_this(), status, headers = std::move(headers), done = std::move(done)](bool live) mutable {
+        if (!live || !self->attached()) {
+          if (done) done(closed_error());
+          return;
+        }
+        self->do_start_response(status, std::move(headers), std::move(done));
+      },
+      told);
 }
 
 void Exchange::write(Payload chunk, DoneCb done) {
   Told* const told = wh::tell_once(done);
-  on_io([self = shared_from_this(), chunk = std::move(chunk), done = std::move(done)](bool live) mutable {
-    if (!live || self->ahead_error_ || !self->sendable()) {
-      if (done) done(live && self->ahead_error_ ? self->ahead_error_ : closed_error());
-      return;
-    }
-    if (!self->ahead_chunks_.load(std::memory_order_relaxed)) return self->do_write(std::move(chunk), std::move(done));
-    self->awaited_ = true;
-    self->do_write(std::move(chunk), [self, done = std::move(done)](Error e) {
-      self->awaited_ = false;
-      if (done) done(std::move(e));
-    });
-  }, told);
+  on_io(
+      [self = shared_from_this(), chunk = std::move(chunk), done = std::move(done)](bool live) mutable {
+        if (!live || self->ahead_error_ || !self->sendable()) {
+          if (done) done(live && self->ahead_error_ ? self->ahead_error_ : closed_error());
+          return;
+        }
+        if (!self->ahead_chunks_.load(std::memory_order_relaxed))
+          return self->do_write(std::move(chunk), std::move(done));
+        self->awaited_ = true;
+        self->do_write(std::move(chunk), [self, done = std::move(done)](Error e) {
+          self->awaited_ = false;
+          if (done) done(std::move(e));
+        });
+      },
+      told);
 }
 
 bool Exchange::write_ahead(Payload chunk) {
@@ -105,33 +112,37 @@ void Exchange::ahead_done(size_t size, Error e) {
 
 void Exchange::finish(Headers trailers, DoneCb done) {
   Told* const told = wh::tell_once(done);
-  on_io([self = shared_from_this(), trailers = std::move(trailers), done = std::move(done)](bool live) mutable {
-    if (!live || self->ahead_error_ || !self->sendable()) {
-      if (done) done(live && self->ahead_error_ ? self->ahead_error_ : closed_error());
-      return;
-    }
-    self->response_over();
-    if (self->ahead_chunks_.load(std::memory_order_relaxed) && self->finish_resets()) {
-      self->ahead_closed_.store(true, std::memory_order_relaxed);
-      self->abort_after_chunks(false);
-      if (done) done(short_response_error());
-      return;
-    }
-    self->do_finish(std::move(trailers), std::move(done));
-  }, told);
+  on_io(
+      [self = shared_from_this(), trailers = std::move(trailers), done = std::move(done)](bool live) mutable {
+        if (!live || self->ahead_error_ || !self->sendable()) {
+          if (done) done(live && self->ahead_error_ ? self->ahead_error_ : closed_error());
+          return;
+        }
+        self->response_over();
+        if (self->ahead_chunks_.load(std::memory_order_relaxed) && self->finish_resets()) {
+          self->ahead_closed_.store(true, std::memory_order_relaxed);
+          self->abort_after_chunks(false);
+          if (done) done(short_response_error());
+          return;
+        }
+        self->do_finish(std::move(trailers), std::move(done));
+      },
+      told);
 }
 
 void Exchange::respond_file(int status, Headers headers, std::shared_ptr<FileBody> file, DoneCb done) {
   Told* const told = wh::tell_once(done);
-  on_io([self = shared_from_this(), status, headers = std::move(headers), file = std::move(file),
-         done = std::move(done)](bool live) mutable {
-    if (!live || !self->attached()) {
-      if (done) done(closed_error());
-      return;
-    }
-    self->response_over();
-    self->do_respond_file(status, std::move(headers), std::move(file), std::move(done));
-  }, told);
+  on_io(
+      [self = shared_from_this(), status, headers = std::move(headers), file = std::move(file),
+       done = std::move(done)](bool live) mutable {
+        if (!live || !self->attached()) {
+          if (done) done(closed_error());
+          return;
+        }
+        self->response_over();
+        self->do_respond_file(status, std::move(headers), std::move(file), std::move(done));
+      },
+      told);
 }
 
 void Exchange::do_respond_file(int status, Headers headers, std::shared_ptr<FileBody> file, DoneCb done) {
@@ -207,15 +218,17 @@ void Exchange::accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
     cb(std::move(ws), std::move(e));
   };
   Told* const told = tell_once(cb);
-  on_io([self = shared_from_this(), headers = std::move(headers), opts, cb = std::move(cb)](bool live) mutable {
-    if (!live || !self->attached()) {
-      cb(nullptr, closed_error());
-      return;
-    }
-    self->response_over();
-    self->websocket_ = Upgrade::accepting;
-    self->do_accept_websocket(std::move(headers), opts, std::move(cb));
-  }, told);
+  on_io(
+      [self = shared_from_this(), headers = std::move(headers), opts, cb = std::move(cb)](bool live) mutable {
+        if (!live || !self->attached()) {
+          cb(nullptr, closed_error());
+          return;
+        }
+        self->response_over();
+        self->websocket_ = Upgrade::accepting;
+        self->do_accept_websocket(std::move(headers), opts, std::move(cb));
+      },
+      told);
 }
 
 void Exchange::watch_peer(std::function<void()> lost) {
@@ -298,62 +311,62 @@ void Exchange::watch_gone(GoneCb gone) {
 
 void Exchange::read_body(ChunkCb cb) {
   Told* const told = tell_once(cb);
-  on_io([self = shared_from_this(), cb = std::move(cb)](bool live) mutable {
-    if (self->body_complete) {
-      if (self->commit_body_limit()) {  // arrived whole, but over the cap
-        if (live && self->attached()) self->on_body_rejected();
-        cb({}, false, Error::make(ErrorKind::too_large, "request body too large"));
-        return;
-      }
-      // Delivered inline: hand it out once, then EOF.
-      self->body_taken();
-      if (!self->body.empty()) {
-        Payload p = Payload::from_string(std::move(self->body));
-        self->body.clear();
-        cb(std::move(p), false, {});
-      } else {
-        cb({}, true, {});
-      }
-      return;
-    }
-    if (!live) {  // no I/O thread left (see on_io): the queue is not ours to touch
-      cb({}, false, closed_error());
-      return;
-    }
-    if (self->waiter_) {
-      cb({}, false, Error::make(ErrorKind::invalid, "concurrent body reads"));
-      return;
-    }
-    self->waiter_ = std::move(cb);
-    bool rejected = false;
-    if (!self->attached()) {
-      self->body_fail(closed_error());
-    } else {
-      self->limit_committed_.store(true, std::memory_order_release);
-      // Bytes buffered before the commit may already be over the cap.
-      uint64_t lim = self->body_limit();
-      bool over = self->declared_over_limit() || (lim && self->head.method != "CONNECT" && self->received_ > lim);
-      if (over && self->fail_too_large()) {
-        rejected = true;
-        self->on_body_rejected();
-      }
-    }
-    if (!rejected && self->attached() && self->body_took_too_long()) {
-      rejected = true;
-      self->body_fail(Error::make(ErrorKind::timeout, kBodyTooSlow));
-      self->on_body_rejected();
-    }
-    self->pump();
-    if (!rejected && self->attached()) self->on_body_read();
-    if (self->waiter_ && !self->body_finished()) self->arm_body_deadline();
-  }, told);
+  on_io(
+      [self = shared_from_this(), cb = std::move(cb)](bool live) mutable {
+        if (self->body_complete) {
+          if (self->commit_body_limit()) {  // arrived whole, but over the cap
+            if (live && self->attached()) self->on_body_rejected();
+            cb({}, false, Error::make(ErrorKind::too_large, "request body too large"));
+            return;
+          }
+          // Delivered inline: hand it out once, then EOF.
+          self->body_taken();
+          if (!self->body.empty()) {
+            Payload p = Payload::from_string(std::move(self->body));
+            self->body.clear();
+            cb(std::move(p), false, {});
+          } else {
+            cb({}, true, {});
+          }
+          return;
+        }
+        if (!live) {  // no I/O thread left (see on_io): the queue is not ours to touch
+          cb({}, false, closed_error());
+          return;
+        }
+        if (self->waiter_) {
+          cb({}, false, Error::make(ErrorKind::invalid, "concurrent body reads"));
+          return;
+        }
+        self->waiter_ = std::move(cb);
+        bool rejected = false;
+        if (!self->attached()) {
+          self->body_fail(closed_error());
+        } else {
+          self->limit_committed_.store(true, std::memory_order_release);
+          // Bytes buffered before the commit may already be over the cap.
+          uint64_t lim = self->body_limit();
+          bool over = self->declared_over_limit() || (lim && self->head.method != "CONNECT" && self->received_ > lim);
+          if (over && self->fail_too_large()) {
+            rejected = true;
+            self->on_body_rejected();
+          }
+        }
+        if (!rejected && self->attached() && self->body_took_too_long()) {
+          rejected = true;
+          self->body_fail(Error::make(ErrorKind::timeout, kBodyTooSlow));
+          self->on_body_rejected();
+        }
+        self->pump();
+        if (!rejected && self->attached()) self->on_body_read();
+        if (self->waiter_ && !self->body_finished()) self->arm_body_deadline();
+      },
+      told);
 }
 
 void Exchange::collect_body(DoneCb done) {
   if (collecting()) {
-    return on_io([done = std::move(done)](bool) {
-      done(Error::make(ErrorKind::invalid, "concurrent body reads"));
-    });
+    return on_io([done = std::move(done)](bool) { done(Error::make(ErrorKind::invalid, "concurrent body reads")); });
   }
   if (body_complete) return on_io([done = std::move(done)](bool) { done({}); });
   const auto then = body_limit_committed() ? Collect::over : Collect::whole;  // over: it lacks what was read
@@ -363,16 +376,18 @@ void Exchange::collect_body(DoneCb done) {
   };
   Told* const told = tell_once(done);
   collect_.store(Collect::running, std::memory_order_release);
-  on_io([self = shared_from_this(), done = std::move(done)](bool live) mutable {
-    if (!live) return done(closed_error());
-    self->collect_next(std::make_shared<std::string>(), std::move(done));
-  }, told);
+  on_io(
+      [self = shared_from_this(), done = std::move(done)](bool live) mutable {
+        if (!live) return done(closed_error());
+        self->collect_next(std::make_shared<std::string>(), std::move(done));
+      },
+      told);
 }
 
 // I/O thread. pump() serves the reads that the callback starts, so they don't nest.
 void Exchange::collect_next(std::shared_ptr<std::string> into, DoneCb done) {
   read_body([self = shared_from_this(), into = std::move(into), done = std::move(done)](Payload p, bool eof,
-                                                                                         Error e) mutable {
+                                                                                        Error e) mutable {
     if (e) {
       into.reset();
       return done(std::move(e));
@@ -385,8 +400,8 @@ void Exchange::collect_next(std::shared_ptr<std::string> into, DoneCb done) {
     try {
       // Grow with what arrived, not to a length that is only announced, and never beyond it.
       if (const size_t need = into->size() + p.size; need > into->capacity()) {
-        const uint64_t most = self->head.content_length > 0 ? static_cast<uint64_t>(self->head.content_length)
-                                                            : self->body_limit();
+        const uint64_t most =
+            self->head.content_length > 0 ? static_cast<uint64_t>(self->head.content_length) : self->body_limit();
         size_t room = into->capacity() * 2;
         if (most && most < room) room = static_cast<size_t>(most);
         into->reserve(std::max(need, room));
@@ -495,7 +510,7 @@ void Exchange::pump() {
   }
   if (pumping_ || !waiter_) return;
   auto keep = shared_from_this();  // a callback may drop the last reference
-  struct Scope {  // also if a callback throws
+  struct Scope {                   // also if a callback throws
     bool& flag;
     ~Scope() { flag = false; }
   } scope{pumping_ = true};
@@ -579,7 +594,8 @@ void Exchange::arm_body_deadline() {
       auto ex = weak.lock();
       if (!ex || !ex->waiter_ || ex->body_finished()) return;
       ex->run_step([&] {
-        ex->body_fail(Error::make(ErrorKind::timeout, ex->body_total_next_ ? kBodyTooSlow : "request body read timeout"));
+        ex->body_fail(
+            Error::make(ErrorKind::timeout, ex->body_total_next_ ? kBodyTooSlow : "request body read timeout"));
         if (ex->attached()) ex->on_body_rejected();
         ex->pump();
       });
@@ -616,8 +632,8 @@ void Exchange::drop_deadline(std::unique_ptr<Deadline>& deadline) noexcept {
     }
   } catch (const std::bad_alloc&) {
   }
-  // Without memory it is still here, cancelled, and goes with the exchange. That may be inside its expiry callback, which
-  // then does nothing more: to let go of the exchange is the last thing it does.
+  // Without memory it is still here, cancelled, and goes with the exchange. That may be inside its expiry callback,
+  // which then does nothing more: to let go of the exchange is the last thing it does.
 }
 
 }  // namespace wh

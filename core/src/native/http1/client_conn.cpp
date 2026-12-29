@@ -16,8 +16,7 @@ bool valid_target(std::string_view t) {
 
 bool is_framing_header(std::string_view k) {
   return iequals(k, "content-length") || iequals(k, "transfer-encoding") || iequals(k, "connection") ||
-         iequals(k, "keep-alive") || iequals(k, "upgrade") || iequals(k, "te") ||
-         iequals(k, "proxy-connection");
+         iequals(k, "keep-alive") || iequals(k, "upgrade") || iequals(k, "te") || iequals(k, "proxy-connection");
 }
 
 bool method_has_body_semantics(std::string_view m) { return m == "POST" || m == "PUT" || m == "PATCH"; }
@@ -246,8 +245,10 @@ std::string H1ClientConn::serialize(const ClientRequest& r, Error& err) {
     out += "\r\n";
   }
   if (r.upload) {
-    if (r.upload->length.empty()) out += "Transfer-Encoding: chunked\r\n";
-    else out += "Content-Length: " + r.upload->length + "\r\n";
+    if (r.upload->length.empty())
+      out += "Transfer-Encoding: chunked\r\n";
+    else
+      out += "Content-Length: " + r.upload->length + "\r\n";
   } else if (r.has_body || method_has_body_semantics(r.method)) {
     char num[24];
     auto res = std::to_chars(num, num + sizeof(num), r.body.size);
@@ -436,8 +437,10 @@ void H1ClientConn::on_read(const asio::error_code& ec, size_t n) {
       closed_ = true;
       t_->close();
       auto o = owner.lock();
-      retry_or_fail(pr, write_error_ ? std::move(write_error_) : Error::make(ErrorKind::closed, "connection closed before response"),
-                    false);
+      retry_or_fail(
+          pr,
+          write_error_ ? std::move(write_error_) : Error::make(ErrorKind::closed, "connection closed before response"),
+          false);
       if (o) o->conn_closed(this);
       return;
     }
@@ -616,8 +619,9 @@ void on_answer(const std::shared_ptr<WsHs>& hs, const asio::error_code& ec, size
   resp->remote_port = hs->t->remote_port();
   if (hs->status != 101) {
     resp->body = std::move(hs->refusal);
-    hs->done(nullptr, resp, {},
-             Error::make(ErrorKind::protocol, "websocket handshake rejected with status " + std::to_string(hs->status)));
+    hs->done(
+        nullptr, resp, {},
+        Error::make(ErrorKind::protocol, "websocket handshake rejected with status " + std::to_string(hs->status)));
     return;
   }
   bool upgrade_ok = false, conn_ok = false, accept_ok = false;
@@ -638,14 +642,16 @@ void on_answer(const std::shared_ptr<WsHs>& hs, const asio::error_code& ec, size
     }
   }
   if (!upgrade_ok || !conn_ok || !accept_ok) {
-    hs->done(nullptr, resp, {}, Error::make(ErrorKind::protocol, "invalid websocket handshake (Upgrade/Connection/Accept)"));
+    hs->done(nullptr, resp, {},
+             Error::make(ErrorKind::protocol, "invalid websocket handshake (Upgrade/Connection/Accept)"));
     return;
   }
   WsOptions o2 = hs->opts;
   o2.compress = false;
   if (!ext.empty()) {
     if (ext_count > 1 || !hs->opts.compress || !ws::accept_deflate_client(ext, o2)) {
-      hs->done(nullptr, resp, {}, Error::make(ErrorKind::protocol, "server selected an unsupported websocket extension"));
+      hs->done(nullptr, resp, {},
+               Error::make(ErrorKind::protocol, "server selected an unsupported websocket extension"));
       return;
     }
   }
@@ -659,14 +665,13 @@ void on_answer(const std::shared_ptr<WsHs>& hs, const asio::error_code& ec, size
 }
 
 void read_answer(const std::shared_ptr<WsHs>& hs) {
-  hs->t->read_some(asio::buffer(hs->buf), [hs](const asio::error_code& ec, size_t n) {
-    hs->step([&] { on_answer(hs, ec, n); });
-  });
+  hs->t->read_some(asio::buffer(hs->buf),
+                   [hs](const asio::error_code& ec, size_t n) { hs->step([&] { on_answer(hs, ec, n); }); });
 }
 }  // namespace
 
-void h1_websocket_handshake(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> tls,
-                            const ClientRequest& req, WsOptions opts, WsHandshakeCb cb) {
+void h1_websocket_handshake(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> tls, const ClientRequest& req,
+                            WsOptions opts, WsHandshakeCb cb) {
   auto hs = std::make_shared<WsHs>();
   hs->t = std::move(t);
   hs->tls = std::move(tls);
@@ -689,13 +694,14 @@ void h1_websocket_handshake(std::shared_ptr<Transport> t, std::shared_ptr<const 
     if (iequals(k, "host")) has_host = true;
   }
   if (!has_host) o += "Host: " + req.origin.authority() + "\r\n";
-  o += "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + hs->key + "\r\n";
+  o += "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + hs->key +
+       "\r\n";
   if (opts.compress) o += "Sec-WebSocket-Extensions: " + ws::deflate_offer(opts) + "\r\n";
   for (auto& [k, v] : req.headers) {
     if (is_framing_header(k) || iequals(k, "sec-websocket-key") || iequals(k, "sec-websocket-version") ||
         iequals(k, "sec-websocket-extensions"))
       continue;
-    o += k + ": " + v + "\r\n";
+    o.append(k).append(": ").append(v).append("\r\n");
   }
   o += "\r\n";
 
@@ -734,9 +740,7 @@ void h1_websocket_handshake(std::shared_ptr<Transport> t, std::shared_ptr<const 
     body.append(at, std::min(n, cap - body.size()));
     return body.size() == cap ? int(HPE_PAUSED) : 0;
   };
-  hs->settings.on_message_complete = [](llhttp_t*) {
-    return int(HPE_PAUSED);
-  };
+  hs->settings.on_message_complete = [](llhttp_t*) { return int(HPE_PAUSED); };
   llhttp_init(&hs->parser, HTTP_RESPONSE, &hs->settings);
   hs->parser.data = hs.get();
 
@@ -844,14 +848,14 @@ void WebSocketDial::start() {
   if (!cur_) return;
   // Not kept by the handshake: with the pool, both are gone.
   std::weak_ptr<ClientConn> weak = shared_from_this();
-  h1_websocket_handshake(t_, tls_, cur_->req, cur_->req.websocket->opts,
-                         [weak](std::shared_ptr<WebSocket> ws, std::shared_ptr<ClientResponse> resp, std::string ext,
-                                Error e) {
-                           if (auto self = std::static_pointer_cast<WebSocketDial>(weak.lock()))
-                             self->answered(std::move(ws), std::move(resp), std::move(ext), std::move(e));
-                           else if (ws)
-                             ws->abort();
-                         });
+  h1_websocket_handshake(
+      t_, tls_, cur_->req, cur_->req.websocket->opts,
+      [weak](std::shared_ptr<WebSocket> ws, std::shared_ptr<ClientResponse> resp, std::string ext, Error e) {
+        if (auto self = std::static_pointer_cast<WebSocketDial>(weak.lock()))
+          self->answered(std::move(ws), std::move(resp), std::move(ext), std::move(e));
+        else if (ws)
+          ws->abort();
+      });
 }
 
 void WebSocketDial::answered(std::shared_ptr<WebSocket> ws, std::shared_ptr<ClientResponse> resp,

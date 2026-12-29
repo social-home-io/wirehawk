@@ -27,7 +27,8 @@ Origin origin(const char* host) {
 }
 const Origin A = origin("a"), B = origin("b");
 constexpr auto never = Sharing::never, maybe = Sharing::maybe, yes = Sharing::yes;
-constexpr auto none = Shortage::none, opens = Shortage::opens, evicts = Shortage::evicts, waits = Shortage::waits, streams = Shortage::streams;
+constexpr auto none = Shortage::none, opens = Shortage::opens, evicts = Shortage::evicts, waits = Shortage::waits,
+               streams = Shortage::streams;
 
 void test_without_limits() {
   auto s = std::make_shared<PoolSlots>(0, 0);
@@ -81,7 +82,7 @@ void test_a_connection_that_takes_no_more() {
   auto s = std::make_shared<PoolSlots>(2, 0);
   auto stream = s->take(A, true, yes);
   s->connections(A.key(), 1, 100);
-  s->connections(A.key(), 1, 1);  // GOAWAY: it has its stream only
+  s->connections(A.key(), 1, 1);   // GOAWAY: it has its stream only
   CHECK(s->shortage(A) == opens);  // another one may be opened
   auto next = s->take(A, false, yes);
   CHECK(s->shortage(B) == waits);
@@ -109,7 +110,7 @@ void test_idle_connections() {
   CHECK(s->shortage(A) == none && s->shortage(B) == none);  // they have one
   CHECK(s->shortage(origin("c")) == evicts);
   CHECK(s->shortage(A, true) == evicts);  // it shares none
-  auto use = s->take(A, false, maybe);  // on the idle one
+  auto use = s->take(A, false, maybe);    // on the idle one
   CHECK(s->shortage(A) == evicts && s->shortage(origin("c")) == evicts);
   auto more = s->take(A, false, maybe);  // in place of the one to B
   CHECK(s->shortage(A) == waits && s->shortage(origin("c")) == waits);

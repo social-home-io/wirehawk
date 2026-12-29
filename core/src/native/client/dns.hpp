@@ -159,7 +159,7 @@ class DnsResolver : public std::enable_shared_from_this<DnsResolver> {
   };
   std::deque<Queued> queue_;  // callers waiting for a lookup slot, oldest first
   bool drain_posted_ = false;
-  void* files_ = nullptr;   // ares_channel_t*: files-only, lives as long as the resolver
+  void* files_ = nullptr;  // ares_channel_t*: files-only, lives as long as the resolver
   bool files_tried_ = false;
   bool files_first_ = true;  // the system's order: hosts file before DNS
   bool use_files_ = true;    // the system consults the hosts file at all

@@ -19,7 +19,10 @@ class FilePump : public std::enable_shared_from_this<FilePump> {
  public:
   FilePump(std::shared_ptr<Exchange> ex, std::shared_ptr<FileWorkers> workers, std::shared_ptr<FileBody> file,
            Exchange::DoneCb done)
-      : ex_(std::move(ex)), workers_(std::move(workers)), file_(std::move(file)), done_(std::move(done)),
+      : ex_(std::move(ex)),
+        workers_(std::move(workers)),
+        file_(std::move(file)),
+        done_(std::move(done)),
         // Two parts take the memory of one chunk.
         part_(file_->remaining <= file_->chunk ? file_->remaining : (file_->chunk + 1) / 2) {
     file_->workers = workers_;
@@ -114,8 +117,7 @@ class FilePump : public std::enable_shared_from_this<FilePump> {
     if (error)
       return fail(Error::make(ErrorKind::internal,
                               "file read failed: " + asio::error_code(error, asio::system_category()).message()));
-    if (got < n)
-      return fail(short_response_error());
+    if (got < n) return fail(short_response_error());
     file_->offset += static_cast<int64_t>(n);
     file_->remaining -= n;
     Payload chunk;

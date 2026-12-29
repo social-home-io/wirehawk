@@ -17,7 +17,7 @@ constexpr size_t kTlsRecord = 16384;
 // (a head, a tag or an IV, a MAC and its padding). Only to choose when to
 // hand over: flush_tls() keeps to kOutputChunk whatever a record weighs.
 constexpr size_t kTlsRecordOverhead = 256;
-}
+}  // namespace
 
 MemoryTransport::Backlog::Block* MemoryTransport::Backlog::get(size_t room) noexcept {
   void* p = nullptr;
@@ -211,9 +211,7 @@ void MemoryTransport::give_up() {
   end(false);
 }
 
-size_t MemoryTransport::buffered() const {
-  return rx_.size() + (rbio_ ? BIO_ctrl_pending(rbio_) : 0);
-}
+size_t MemoryTransport::buffered() const { return rx_.size() + (rbio_ ? BIO_ctrl_pending(rbio_) : 0); }
 
 void MemoryTransport::emit(std::string_view data) {
   {

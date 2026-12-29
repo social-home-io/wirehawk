@@ -72,7 +72,8 @@ struct Fixture {
   std::shared_ptr<Exchange> ex;
   explicit Fixture(Headers headers = {})
       : srv(engine, ServerConfig{}, [this](std::shared_ptr<Exchange> e) { arrived.set_value(std::move(e)); }),
-        fd(connect_to(srv.port)), ex(arrived.get_future().get()) {
+        fd(connect_to(srv.port)),
+        ex(arrived.get_future().get()) {
     Result head;
     ex->start_response(200, std::move(headers), head.cb());
     CHECK(!head.get());

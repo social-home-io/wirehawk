@@ -58,8 +58,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   using DoneCb = std::function<void(Error)>;
   using RecvCb = std::function<void(WsMessage)>;
 
-  static std::shared_ptr<WebSocket> create(std::shared_ptr<ByteStream> s, WsOptions opts,
-                                           std::string leftover);
+  static std::shared_ptr<WebSocket> create(std::shared_ptr<ByteStream> s, WsOptions opts, std::string leftover);
   ~WebSocket();
 
   void start();
@@ -99,9 +98,9 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   void close(uint16_t code, std::string reason, DoneCb done);
   // Close the session from outside of its reader. Messages that no receive() has taken are dropped, and so is
   // all that the peer still sends: a receive() gets `close` at once, with this code and reason (with the
-  // peer's if it closed first). Once this returns, take() gives nothing any more. Nothing if a local close() runs, whose reader gets no messages either.
-  // An invalid code or reason (see close()) counts as 1008 without one. If this throws (no memory), the
-  // session still gives no messages, and the next call goes on with its end.
+  // peer's if it closed first). Once this returns, take() gives nothing any more. Nothing if a local close() runs,
+  // whose reader gets no messages either. An invalid code or reason (see close()) counts as 1008 without one. If this
+  // throws (no memory), the session still gives no messages, and the next call goes on with its end.
   void end(uint16_t code, std::string reason);
   void abort();
 
@@ -155,7 +154,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
 
   void do_read();
   void on_read(const asio::error_code& ec, size_t n);
-  bool process();             // parse frames from rbuf_; false on fatal error
+  bool process();  // parse frames from rbuf_; false on fatal error
   bool process_frames();
   bool handle_frame(int opcode, bool fin, bool rsv1, std::string_view payload);
   void deliver(WsMessage m);
@@ -166,8 +165,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   // Send our close frame, and give the peer the close timeout for its own.
   void begin_close(uint16_t code, std::string_view reason);
   void fail(uint16_t code, std::string reason);
-  void queue_frame(int opcode, std::string_view payload, Payload keep, bool rsv1, DoneCb done,
-                   bool keepalive = false);
+  void queue_frame(int opcode, std::string_view payload, Payload keep, bool rsv1, DoneCb done, bool keepalive = false);
   void flush();
   void write_timed_out();
   void end_write_timeout();
@@ -227,11 +225,11 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   void note_close(std::string_view reason, bool failed);
   std::string reason_now() const noexcept;
 
-  std::shared_ptr<void> keepalive_;  // first: destroyed after every I/O object below
-  std::shared_ptr<ByteStream> stream_;  // null after release_io()
-  std::shared_ptr<WebSocketPlace> place_;  // null: there is no limit. Not changed after start()
-  std::mutex io_mu_;  // guards the four fields below, never held while a callback runs
-  IoThread* io_;      // null after finish_release()
+  std::shared_ptr<void> keepalive_;         // first: destroyed after every I/O object below
+  std::shared_ptr<ByteStream> stream_;      // null after release_io()
+  std::shared_ptr<WebSocketPlace> place_;   // null: there is no limit. Not changed after start()
+  std::mutex io_mu_;                        // guards the four fields below, never held while a callback runs
+  IoThread* io_;                            // null after finish_release()
   bool draining_ = false;                   // release_io() ran: calls go to late_, behind those the loop still has
   std::deque<std::function<void()>> late_;  // calls after release_io()
   std::thread::id late_runner_;             // the thread that runs them now, if any
@@ -250,7 +248,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   std::string rbuf_;
   size_t rpos_ = 0;
   std::unique_ptr<char[]> readchunk_;  // kReadChunk bytes, not zeroed: an idle connection doesn't touch them
-  bool reading_ = false;      // no whole frame is left in rbuf_, unless the inbox was full
+  bool reading_ = false;               // no whole frame is left in rbuf_, unless the inbox was full
   bool processing_ = false;
   bool started_ = false;
 
@@ -270,7 +268,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   bool interrupted_ = false;  // interrupt_receive() was called
   // end() was called: messages are dropped. Written with the lock, read also without.
   std::atomic<bool> ended_{false};
-  bool end_posted_ = false;   // its step is on the way to the I/O thread
+  bool end_posted_ = false;  // its step is on the way to the I/O thread
   bool full() const noexcept {
     return inbox_.size() >= opts_.max_queue || (opts_.max_queue_bytes && inbox_bytes_ >= opts_.max_queue_bytes);
   }

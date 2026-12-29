@@ -58,9 +58,9 @@ class ClientConn : public std::enable_shared_from_this<ClientConn> {
 
   virtual const char* version() const noexcept = 0;  // "1.1", "2", "3"
   virtual bool multiplexed() const noexcept = 0;
-  virtual size_t active() const noexcept = 0;       // requests in flight
-  virtual size_t capacity() const noexcept = 0;     // max concurrent requests
-  virtual bool usable() const noexcept = 0;         // accepts new requests
+  virtual size_t active() const noexcept = 0;    // requests in flight
+  virtual size_t capacity() const noexcept = 0;  // max concurrent requests
+  virtual bool usable() const noexcept = 0;      // accepts new requests
   // Out of memory: the request or the whole connection fails, or this throws with the connection as it was, and the
   // caller fails the request.
   virtual void submit(std::shared_ptr<PendingRequest> pr) = 0;

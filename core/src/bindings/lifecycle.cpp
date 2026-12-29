@@ -248,7 +248,8 @@ void install_exit_hook() {
   });
 #if WH_GUARD_REPAIR
   if (g_count_guards)
-    nb::module_::import_("os").attr("register_at_fork")(nb::arg("after_in_child") = nb::cpp_function(&recheck_stale_guards));
+    nb::module_::import_("os").attr("register_at_fork")(nb::arg("after_in_child") =
+                                                            nb::cpp_function(&recheck_stale_guards));
 #endif
   // atexit callbacks run before Py_FinalizeEx sets the finalizing flag and
   // after non-daemon threads were joined.

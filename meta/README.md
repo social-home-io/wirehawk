@@ -6,7 +6,7 @@ Build HTTP clients and servers in Python with **sync and async APIs**.
 Wirehawk supports **HTTP/1.1, HTTP/2, HTTP/3, WebSockets, and mutual TLS**.
 
 The client follows the style of Requests, and the server uses aiohttp-style
-routes and handlers. Both share a C++20 protocol engine and use typed Python
+routes and handlers. Both share a C++23 protocol engine and use typed Python
 dataclasses for configuration.
 
 [Documentation](https://wirehawk.net/) · [Installation](https://wirehawk.net/installation.html) · [Client](https://wirehawk.net/client.html) · [Server](https://wirehawk.net/server.html) · [WebSockets](https://wirehawk.net/websockets.html) · [Testing](https://wirehawk.net/testing.html)

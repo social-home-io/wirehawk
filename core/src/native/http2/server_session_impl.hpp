@@ -82,7 +82,7 @@ struct SStream {
   h2::DoneFn head_done, finish_done;
 
   Clock::time_point begin_at, last_in, last_out;
-  double write_timeout = 0;  // the exchange's, once the response starts; <= 0: none
+  double write_timeout = 0;    // the exchange's, once the response starts; <= 0: none
   bool write_expired = false;  // the application was told so: no more output
 
   // The application or its data waits for the client to take output.
@@ -92,8 +92,7 @@ struct SStream {
 // --------------------------------------------------------------- exchange
 class H2Exchange final : public Exchange {
  public:
-  H2Exchange(IoThread& io, std::weak_ptr<Engine> engine, std::shared_ptr<H2ServerSession> owner, Impl* impl,
-             int32_t id)
+  H2Exchange(IoThread& io, std::weak_ptr<Engine> engine, std::shared_ptr<H2ServerSession> owner, Impl* impl, int32_t id)
       : Exchange(io, std::move(engine)), owner_(std::move(owner)), impl_(impl), id_(id) {}
 
   const char* http_version() const noexcept override { return "2"; }
@@ -138,8 +137,13 @@ struct H2ServerSession::Impl {
 
   Impl(H2ServerSession* o, std::shared_ptr<ServerCore> c, std::shared_ptr<Transport> tr,
        std::shared_ptr<const TlsInfo> ti)
-      : owner(o), core(std::move(c)), t(std::move(tr)), tls(std::move(ti)), cfg(core->config),
-        alt_svc(!t->is_adopted()), timer(t->io()),
+      : owner(o),
+        core(std::move(c)),
+        t(std::move(tr)),
+        tls(std::move(ti)),
+        cfg(core->config),
+        alt_svc(!t->is_adopted()),
+        timer(t->io()),
         rbuf(std::make_unique_for_overwrite<uint8_t[]>(kReadBuf)) {}
   ~Impl() {
     if (ng) nghttp2_session_del(ng);
@@ -158,7 +162,7 @@ struct H2ServerSession::Impl {
   std::unique_ptr<uint8_t[]> rbuf;
   std::string peer_addr, local_addr;
   uint16_t peer_port = 0;
-  uint32_t peer_listener = 0;  // PeerInfo::listener
+  uint32_t peer_listener = 0;                     // PeerInfo::listener
   std::shared_ptr<const void> peer_listener_tag;  // PeerInfo::listener_tag
 
   std::unordered_map<int32_t, std::unique_ptr<SStream>> streams;
@@ -283,8 +287,8 @@ struct H2ServerSession::Impl {
   void stream_timeout(SStream* s, const char* why);
 
   // ---- response side (server_exchange.cpp; I/O thread, never inside nghttp2)
-  bool build_head(const std::string& method, int status, const Headers& headers, int64_t body_size,
-                  h2::NvList& nv, ResponseFraming& framing);
+  bool build_head(const std::string& method, int status, const Headers& headers, int64_t body_size, h2::NvList& nv,
+                  ResponseFraming& framing);
   void direct_response(SStream* s, int status, const char* msg);
   void respond(int32_t id, int status, Headers headers, Payload body, h2::DoneFn done, bool notify_head);
   void start_response(int32_t id, int status, Headers headers, h2::DoneFn done);
@@ -292,8 +296,7 @@ struct H2ServerSession::Impl {
   void finish(int32_t id, Headers trailers, h2::DoneFn done);
   void body_taken(int32_t id, size_t n);
   void body_rejected(int32_t id);
-  void accept_websocket(const std::shared_ptr<H2Exchange>& ex, Headers headers, WsOptions opts,
-                        Exchange::WsCb cb);
+  void accept_websocket(const std::shared_ptr<H2Exchange>& ex, Headers headers, WsOptions opts, Exchange::WsCb cb);
   void resume(SStream* s) {
     if (s->deferred) {
       s->deferred = false;

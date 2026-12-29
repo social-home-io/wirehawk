@@ -37,7 +37,7 @@ struct Seen {
   bool ended = false;
   size_t pause_at = 0;  // pause_output(true) from inside output() once this much arrived
   bool paused = false;
-  size_t max_piece = 0;  // the largest output() call
+  size_t max_piece = 0;          // the largest output() call
   std::function<void()> inside;  // runs inside every output(); set before the first
   MemoryTransport* t = nullptr;
   std::string take() {
@@ -430,12 +430,16 @@ struct BigCert : TempCert {
       names += (i ? ",DNS:" : "DNS:") + std::string(50, static_cast<char>('a' + i % 26)) + std::to_string(i) + ".test";
     const std::string conf = (dir / "san.cnf").string();
     if (FILE* f = std::fopen(conf.c_str(), "w")) {
-      std::fprintf(f, "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=localhost\n[ext]\n"
-                      "subjectAltName=%s\n", names.c_str());
+      std::fprintf(f,
+                   "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=localhost\n[ext]\n"
+                   "subjectAltName=%s\n",
+                   names.c_str());
       std::fclose(f);
     }
-    const std::string cmd = "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 "
-                            "-config " + conf + " -keyout " + key + " -out " + cert + " >/dev/null 2>&1";
+    const std::string cmd =
+        "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 "
+        "-config " +
+        conf + " -keyout " + key + " -out " + cert + " >/dev/null 2>&1";
     if (std::system(cmd.c_str()) != 0) std::fprintf(stderr, "openssl failed\n");
   }
 };
@@ -591,7 +595,8 @@ void test_input_is_bounded(bool manual, bool tls) {
   Held held;
   ServerConfig cfg;
   cfg.limits.max_body_size = 1 << 30;
-  Rig rig(manual, [&](std::shared_ptr<Exchange> ex) { held.take(std::move(ex)); }, tls ? server_tls(cert) : nullptr, cfg);
+  Rig rig(
+      manual, [&](std::shared_ptr<Exchange> ex) { held.take(std::move(ex)); }, tls ? server_tls(cert) : nullptr, cfg);
   Conn c(rig);
   if (tls) CHECK(c.start_tls());
   c.send("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: " + std::to_string(64 * kBig.size()) + "\r\n\r\n");
@@ -627,10 +632,13 @@ void test_churn_limits_and_stop(bool manual) {
   ServerConfig cfg;
   cfg.limits.max_connections = 8;
   Held held;
-  Rig rig(manual, [&](std::shared_ptr<Exchange> ex) {
-    if (ex->head.target == "/hold") return held.take(std::move(ex));
-    who(std::move(ex));
-  }, nullptr, cfg);
+  Rig rig(
+      manual,
+      [&](std::shared_ptr<Exchange> ex) {
+        if (ex->head.target == "/hold") return held.take(std::move(ex));
+        who(std::move(ex));
+      },
+      nullptr, cfg);
   for (int round = 0; round < 60; ++round) {
     std::vector<std::unique_ptr<Conn>> conns;
     for (int i = 0; i < 8; ++i) conns.push_back(std::make_unique<Conn>(rig));
@@ -680,10 +688,13 @@ void test_refusals_and_the_declared_port(bool manual) {
   cfg.limits.max_connections = 3;
   cfg.limits.max_connections_per_client = 2;
   Held held;
-  Rig rig(manual, [&](std::shared_ptr<Exchange> ex) {
-    if (ex->head.target == "/hold") return held.take(std::move(ex));
-    who(std::move(ex));
-  }, nullptr, cfg);
+  Rig rig(
+      manual,
+      [&](std::shared_ptr<Exchange> ex) {
+        if (ex->head.target == "/hold") return held.take(std::move(ex));
+        who(std::move(ex));
+      },
+      nullptr, cfg);
   const auto quiet = [](Conn& c) {
     std::lock_guard lk(c.seen->mu);
     return c.t == nullptr && c.seen->closed + c.seen->abandoned + c.seen->not_wanted == 0 && c.seen->out.empty();
@@ -710,8 +721,8 @@ void test_refusals_and_the_declared_port(bool manual) {
   CHECK(full.result == Adopted::connection_limit);
   CHECK(quiet(full));
   Conn unknown(rig);
-  unknown.result = rig.srv->server->adopt_memory(9999, kPeer, std::make_unique<TestPeer>(unknown.seen), rig.loop,
-                                                 unknown.t);
+  unknown.result =
+      rig.srv->server->adopt_memory(9999, kPeer, std::make_unique<TestPeer>(unknown.seen), rig.loop, unknown.t);
   CHECK(unknown.result == Adopted::no_listener);
   // The listener closes while a request is held: closing, then gone; then the server stops.
   a.send("GET /hold HTTP/1.1\r\nHost: x\r\n\r\n");
@@ -746,7 +757,7 @@ void test_a_loop_that_nobody_serves() {
   Rig rig(true, who);
   Conn served(rig);
   CHECK_EQ(served.get(), std::to_string(rig.id) + " 203.0.113.7 0");  // registered
-  Conn waiting(rig);  // adopted, and its loop never comes to it
+  Conn waiting(rig);                                                  // adopted, and its loop never comes to it
   CHECK(waiting.result == Adopted::taken);
   AdoptedListenSpec spec;
   uint32_t other = 0;  // one that stays open
@@ -872,10 +883,13 @@ void test_loop_retired() {
   Held held;
   ServerConfig cfg;
   cfg.limits.max_connections = 4;
-  Rig rig(true, [&](std::shared_ptr<Exchange> ex) {
-    if (ex->head.target == "/hold") return held.take(std::move(ex));
-    who(std::move(ex));
-  }, nullptr, cfg);
+  Rig rig(
+      true,
+      [&](std::shared_ptr<Exchange> ex) {
+        if (ex->head.target == "/hold") return held.take(std::move(ex));
+        who(std::move(ex));
+      },
+      nullptr, cfg);
   std::vector<std::unique_ptr<Conn>> conns;
   for (int i = 0; i < 4; ++i) conns.push_back(std::make_unique<Conn>(rig));
   CHECK_EQ(conns[0]->get(), std::to_string(rig.id) + " 203.0.113.7 0");
@@ -912,7 +926,7 @@ void test_loop_retired() {
     CHECK_EQ(c->seen->after_end, 0);
   }
   held.drop();  // an exchange that outlived its loop: its end is not kept
-  {  // The loop is gone, the listener is not: that is what a connection for it is told, and it took no slot.
+  {             // The loop is gone, the listener is not: that is what a connection for it is told, and it took no slot.
     std::shared_ptr<MemoryTransport> none;
     auto seen = std::make_shared<Seen>();
     CHECK(rig.srv->server->adopt_memory(rig.id, kPeer, std::make_unique<TestPeer>(seen), rig.loop, none) ==
@@ -937,10 +951,13 @@ void test_loop_retired() {
 // The server gives up a response whose end the peer could not tell from its framing: closed(reset).
 void test_reset(bool manual, bool tls) {
   TempCert cert;
-  Rig rig(manual, [](std::shared_ptr<Exchange> ex) {
-    ex->start_response(200, {}, nullptr);
-    ex->write(Payload::from_string("part of it"), [ex](Error) { ex->abort(); });
-  }, tls ? server_tls(cert) : nullptr);
+  Rig rig(
+      manual,
+      [](std::shared_ptr<Exchange> ex) {
+        ex->start_response(200, {}, nullptr);
+        ex->write(Payload::from_string("part of it"), [ex](Error) { ex->abort(); });
+      },
+      tls ? server_tls(cert) : nullptr);
   Conn c(rig);
   if (tls) CHECK(c.start_tls());
   c.send("GET / HTTP/1.0\r\n\r\n");  // no Content-Length, no chunks: the body ends where the connection does
@@ -1004,7 +1021,9 @@ void* counted_realloc(void* p, size_t n, const char*, int) {
   count_tls_asked(n);
   const size_t old = block_size(p);
   void* q = std::realloc(p, n);
-  if (q) g_live_bytes.fetch_add(static_cast<long long>(block_size(q)) - static_cast<long long>(old), std::memory_order_relaxed);
+  if (q)
+    g_live_bytes.fetch_add(static_cast<long long>(block_size(q)) - static_cast<long long>(old),
+                           std::memory_order_relaxed);
   return q;
 }
 
@@ -1035,10 +1054,12 @@ BodyRead read_all(Rig& rig, const std::shared_ptr<Exchange>& ex) {
     });
   };
   (*step)();
-  CHECK(rig.wait([&] {
-    std::lock_guard lk(st->mu);
-    return st->got.done;
-  }, 20000));
+  CHECK(rig.wait(
+      [&] {
+        std::lock_guard lk(st->mu);
+        return st->got.done;
+      },
+      20000));
   std::lock_guard lk(st->mu);
   return st->got;
 }
@@ -1051,7 +1072,8 @@ void test_peer_goes_with_input_unread(bool manual, bool tls, bool reset) {
   ServerConfig cfg;
   cfg.limits.max_body_size = 1 << 30;
   Held held;
-  Rig rig(manual, [&](std::shared_ptr<Exchange> ex) { held.take(std::move(ex)); }, tls ? server_tls(cert) : nullptr, cfg);
+  Rig rig(
+      manual, [&](std::shared_ptr<Exchange> ex) { held.take(std::move(ex)); }, tls ? server_tls(cert) : nullptr, cfg);
   const size_t read_ahead = cfg.limits.body_high_water + 256 * 1024;  // what the server may have taken, at most
   {
     Conn c(rig);
@@ -1123,7 +1145,8 @@ void test_a_backlog_is_not_copied(bool manual, bool tls) {
   ServerConfig cfg;
   cfg.limits.max_body_size = 1 << 30;
   Held held;
-  Rig rig(manual, [&](std::shared_ptr<Exchange> ex) { held.take(std::move(ex)); }, tls ? server_tls(cert) : nullptr, cfg);
+  Rig rig(
+      manual, [&](std::shared_ptr<Exchange> ex) { held.take(std::move(ex)); }, tls ? server_tls(cert) : nullptr, cfg);
   const size_t piece = 64 * 1024, total = 16 * kBig.size(), late = kBig.size();
   const size_t read_ahead = cfg.limits.body_high_water + 256 * 1024;
   {
@@ -1363,10 +1386,13 @@ void test_peer_reset_elsewhere(bool manual, bool tls) {
   ServerConfig cfg;
   cfg.limits.max_body_size = 1 << 30;
   Held held;
-  Rig rig(manual, [&](std::shared_ptr<Exchange> ex) {
-    if (ex->head.target == "/hold") return held.take(std::move(ex));
-    who(std::move(ex));
-  }, tls ? server_tls(cert) : nullptr, cfg);
+  Rig rig(
+      manual,
+      [&](std::shared_ptr<Exchange> ex) {
+        if (ex->head.target == "/hold") return held.take(std::move(ex));
+        who(std::move(ex));
+      },
+      tls ? server_tls(cert) : nullptr, cfg);
   // A reader that waits for more gets the error at once.
   {
     Conn c(rig);
@@ -1525,7 +1551,8 @@ void test_peer_reset_h2(bool manual) {
     // POST /hold on two streams, each with a part of its body.
     const std::string head = std::string("\x83\x87\x04\x05/hold\x01\x01x", 12);
     std::string out = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + h2_frame(4, 0, 0, {});
-    for (uint32_t stream : {1u, 3u}) out += h2_frame(1, 4, stream, head) + h2_frame(0, 0, stream, std::string(100, 'p'));
+    for (uint32_t stream : {1u, 3u})
+      out += h2_frame(1, 4, stream, head) + h2_frame(0, 0, stream, std::string(100, 'p'));
     c.send(out);
     CHECK(rig.wait([&] { return held.size() == 2; }));
     std::vector<std::shared_ptr<Exchange>> both;
@@ -1892,7 +1919,8 @@ void test_manual_loop_timers() {
     CHECK_EQ(wakes.load(), 1);  // the cancelled wait has a handler that is ready
     serve();
     CHECK_EQ(aborted, 1);
-    // Cancelled from another thread, as the last owner of a connection may be anywhere: the loop is woken for the handler.
+    // Cancelled from another thread, as the last owner of a connection may be anywhere: the loop is woken for the
+    // handler.
     const int before = wakes.load();
     std::thread([&] { a.cancel(); }).join();
     CHECK(loop.next_timer() == never);
@@ -2081,10 +2109,10 @@ void test_small_parts_are_joined() {
     serve();
   };
   for (Inside what : {Inside::nothing, Inside::pause, Inside::lose, Inside::reset, Inside::close}) {
-    run({100, 2}, {102}, what);                               // a head and its body
-    run({0, 100, 0, 0, 2, 0}, {102}, what);                   // empty parts
-    run({100, kJoined - 100}, {kJoined}, what);               // exactly full
-    run({100, kJoined - 99}, {100, kJoined - 99}, what);      // one byte too many: not split
+    run({100, 2}, {102}, what);                           // a head and its body
+    run({0, 100, 0, 0, 2, 0}, {102}, what);               // empty parts
+    run({100, kJoined - 100}, {kJoined}, what);           // exactly full
+    run({100, kJoined - 99}, {100, kJoined - 99}, what);  // one byte too many: not split
     run({100, 200000, 2}, {100, kChunk, kChunk, kChunk, 200000 - 3 * kChunk + 2}, what);
     run({70000, 10, 20}, {kChunk, 70000 - kChunk + 30}, what);  // the rest of a large part, and small ones
     run({9000, 9000, 9000}, {9000, 9000, 9000}, what);          // no two fit

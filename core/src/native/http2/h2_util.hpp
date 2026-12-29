@@ -161,15 +161,13 @@ struct OutQueue {
 // Header list with backing storage for nghttp2_nv.
 class NvList {
  public:
-  void add(std::string name, std::string value) {
-    store_.emplace_back(std::move(name), std::move(value));
-  }
+  void add(std::string name, std::string value) { store_.emplace_back(std::move(name), std::move(value)); }
   const nghttp2_nv* data() {
     nv_.clear();
     nv_.reserve(store_.size());
     for (auto& [k, v] : store_) {
-      nv_.push_back(nghttp2_nv{reinterpret_cast<uint8_t*>(k.data()), reinterpret_cast<uint8_t*>(v.data()),
-                               k.size(), v.size(), NGHTTP2_NV_FLAG_NONE});
+      nv_.push_back(nghttp2_nv{reinterpret_cast<uint8_t*>(k.data()), reinterpret_cast<uint8_t*>(v.data()), k.size(),
+                               v.size(), NGHTTP2_NV_FLAG_NONE});
     }
     return nv_.data();
   }

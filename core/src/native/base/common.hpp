@@ -38,17 +38,17 @@ inline Clock::duration timer_duration(double seconds) noexcept {
 // Error categories surfaced to Python (mapped to exception classes there).
 enum class ErrorKind : int {
   none = 0,
-  connect = 1,      // DNS / TCP connect failures
-  timeout = 2,      // any deadline expiry
-  tls = 3,          // handshake / verification failures
-  protocol = 4,     // malformed peer data, smuggling attempts, h2/h3 errors
-  closed = 5,       // peer closed the connection unexpectedly
-  too_large = 6,    // configured size limits exceeded
-  cancelled = 7,    // operation cancelled locally
-  invalid = 8,      // invalid argument supplied by the caller
-  proxy = 9,        // proxy negotiation failure
+  connect = 1,    // DNS / TCP connect failures
+  timeout = 2,    // any deadline expiry
+  tls = 3,        // handshake / verification failures
+  protocol = 4,   // malformed peer data, smuggling attempts, h2/h3 errors
+  closed = 5,     // peer closed the connection unexpectedly
+  too_large = 6,  // configured size limits exceeded
+  cancelled = 7,  // operation cancelled locally
+  invalid = 8,    // invalid argument supplied by the caller
+  proxy = 9,      // proxy negotiation failure
   internal = 10,
-  bind = 11,        // a listening socket could not be opened (os_errno is set)
+  bind = 11,  // a listening socket could not be opened (os_errno is set)
 };
 
 // Finer classification where Python maps one kind onto several exception
@@ -78,9 +78,7 @@ struct Error {
   int os_errno = 0;
   bool fatal = false;  // ErrorKind::bind only: whatever os_errno is, don't go on with another address or port
   explicit operator bool() const noexcept { return kind != ErrorKind::none; }
-  static Error make(ErrorKind k, std::string m, ErrorDetail d = ErrorDetail::none) {
-    return Error{k, std::move(m), d};
-  }
+  static Error make(ErrorKind k, std::string m, ErrorDetail d = ErrorDetail::none) { return Error{k, std::move(m), d}; }
   // For a text that is a literal: without memory for it, that is what the text says.
   static Error make(ErrorKind k, const char* m, ErrorDetail d = ErrorDetail::none) noexcept {
     try {
@@ -134,20 +132,33 @@ inline bool valid_authority(std::string_view v) noexcept {
     unsigned char c = static_cast<unsigned char>(ch);
     if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) continue;
     switch (c) {
-      case '-': case '.': case '_': case '~': case '%': case ':': case '[': case ']':
-      case '!': case '$': case '&': case '\'': case '(': case ')': case '*': case '+': case ',': case ';': case '=':
-        continue;
-      default:
-        return false;
+      case '-':
+      case '.':
+      case '_':
+      case '~':
+      case '%':
+      case ':':
+      case '[':
+      case ']':
+      case '!':
+      case '$':
+      case '&':
+      case '\'':
+      case '(':
+      case ')':
+      case '*':
+      case '+':
+      case ',':
+      case ';':
+      case '=': continue;
+      default: return false;
     }
   }
   return true;
 }
 
 // Case-insensitive ASCII comparison helpers (header names are ASCII).
-inline char ascii_lower(char c) noexcept {
-  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
-}
+inline char ascii_lower(char c) noexcept { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c; }
 inline bool iequals(std::string_view a, std::string_view b) noexcept {
   if (a.size() != b.size()) return false;
   for (size_t i = 0; i < a.size(); ++i)

@@ -39,8 +39,8 @@ STUB_EXPORT int stub_host_get(int which);
 STUB_EXPORT void stub_host_run(void);
 /* ---- the stub plugin: one object per attachment */
 enum {
-  STUB_PLUGIN_STARTED,     /* on_start() calls */
-  STUB_PLUGIN_ENDED,       /* on_end() calls */
+  STUB_PLUGIN_STARTED, /* on_start() calls */
+  STUB_PLUGIN_ENDED,   /* on_end() calls */
   STUB_PLUGIN_END_REASON,
   STUB_PLUGIN_AFTER_END,   /* calls it got after on_end(): always 0 */
   STUB_PLUGIN_HTTP_STATUS, /* of the last on_http_response(); 0: there was none */

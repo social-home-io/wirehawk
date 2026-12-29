@@ -11,9 +11,7 @@
 namespace wh {
 
 namespace {
-double since(Clock::time_point t, Clock::time_point now) {
-  return std::chrono::duration<double>(now - t).count();
-}
+double since(Clock::time_point t, Clock::time_point now) { return std::chrono::duration<double>(now - t).count(); }
 
 double no_limit_if_off(double timeout) { return timeout > 0 ? timeout : std::numeric_limits<double>::infinity(); }
 }  // namespace
@@ -23,13 +21,12 @@ namespace {
 Impl* I(void* ud) { return static_cast<Impl*>(ud); }
 
 int cb_begin_headers(nghttp2_session*, const nghttp2_frame* f, void* ud) {
-  if (f->hd.type == NGHTTP2_HEADERS && f->headers.cat == NGHTTP2_HCAT_REQUEST)
-    I(ud)->on_begin_request(f->hd.stream_id);
+  if (f->hd.type == NGHTTP2_HEADERS && f->headers.cat == NGHTTP2_HCAT_REQUEST) I(ud)->on_begin_request(f->hd.stream_id);
   return 0;
 }
 
-int cb_header(nghttp2_session*, const nghttp2_frame* f, const uint8_t* name, size_t namelen,
-              const uint8_t* value, size_t valuelen, uint8_t, void* ud) {
+int cb_header(nghttp2_session*, const nghttp2_frame* f, const uint8_t* name, size_t namelen, const uint8_t* value,
+              size_t valuelen, uint8_t, void* ud) {
   if (f->hd.type != NGHTTP2_HEADERS) return 0;
   auto* impl = I(ud);
   SStream* s = impl->find(f->hd.stream_id);
@@ -59,8 +56,7 @@ int cb_frame_recv(nghttp2_session*, const nghttp2_frame* f, void* ud) {
       if (SStream* s = impl->find(f->hd.stream_id); s && s->ex) s->ex->lost_to(Loss::client);
       impl->on_rst_received();
       break;
-    default:
-      break;
+    default: break;
   }
   return 0;
 }
@@ -131,8 +127,8 @@ int cb_frame_send(nghttp2_session*, const nghttp2_frame* f, void* ud) {
   return 0;
 }
 
-int cb_send_data(nghttp2_session*, nghttp2_frame* f, const uint8_t* framehd, size_t length,
-                 nghttp2_data_source*, void* ud) {
+int cb_send_data(nghttp2_session*, nghttp2_frame* f, const uint8_t* framehd, size_t length, nghttp2_data_source*,
+                 void* ud) {
   auto* impl = I(ud);
   SStream* s = impl->find(f->hd.stream_id);
   if (!s || s->out.bytes < length) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
@@ -227,17 +223,17 @@ void Impl::start(std::string initial) {
 
   std::vector<nghttp2_settings_entry> iv;
   iv.push_back({NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, h2c.max_concurrent_streams});
-  iv.push_back({NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE,
-                std::min<uint32_t>(h2c.initial_window_size, NGHTTP2_MAX_WINDOW_SIZE)});
-  iv.push_back({NGHTTP2_SETTINGS_MAX_FRAME_SIZE,
-                std::clamp<uint32_t>(h2c.max_frame_size, 16384u, 16777215u)});
+  iv.push_back(
+      {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, std::min<uint32_t>(h2c.initial_window_size, NGHTTP2_MAX_WINDOW_SIZE)});
+  iv.push_back({NGHTTP2_SETTINGS_MAX_FRAME_SIZE, std::clamp<uint32_t>(h2c.max_frame_size, 16384u, 16777215u)});
   iv.push_back({NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, h2c.max_header_list_size});
   iv.push_back({NGHTTP2_SETTINGS_ENABLE_PUSH, 0});
   if (h2c.enable_connect_protocol) iv.push_back({NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL, 1});
   nghttp2_submit_settings(ng, NGHTTP2_FLAG_NONE, iv.data(), iv.size());
   if (h2c.connection_window_size > NGHTTP2_INITIAL_CONNECTION_WINDOW_SIZE)
-    nghttp2_session_set_local_window_size(ng, NGHTTP2_FLAG_NONE, 0,
-                                          std::min<uint32_t>(h2c.connection_window_size, NGHTTP2_MAX_WINDOW_SIZE));
+    nghttp2_session_set_local_window_size(
+        ng, NGHTTP2_FLAG_NONE, 0,
+        static_cast<int32_t>(std::min<uint32_t>(h2c.connection_window_size, NGHTTP2_MAX_WINDOW_SIZE)));
 
   std::weak_ptr<H2ServerSession> weak = self();
   timer.on_expire([weak] {
@@ -349,9 +345,9 @@ void Impl::on_written(const asio::error_code& ec) {
   auto dones = batch.take_dones();
   batch.clear();
   // The write that close_now() cut off for its timeout reports that, not "operation aborted".
-  Error err = !ec               ? Error{}
+  Error err = !ec                        ? Error{}
               : closed_for_write_timeout ? Error::make(ErrorKind::closed, loss_text(Loss::write_timeout))
-                                : Error::make(ErrorKind::closed, "write failed: " + ec.message());
+                                         : Error::make(ErrorKind::closed, "write failed: " + ec.message());
   for (auto& d : dones) d(err.copy());
   if (closed) return;
   if (ec) {
@@ -500,8 +496,9 @@ bool Impl::stop_linger() {
 
 void Impl::linger_read() {
   auto keep = self();
-  t->socket().async_read_some(asio::buffer(rbuf.get(), std::min(kReadBuf, linger_left)),
-                              [this, keep](const asio::error_code& ec, size_t n) { step([&] { on_linger_read(ec, n); }); });
+  t->socket().async_read_some(
+      asio::buffer(rbuf.get(), std::min(kReadBuf, linger_left)),
+      [this, keep](const asio::error_code& ec, size_t n) { step([&] { on_linger_read(ec, n); }); });
 }
 
 void Impl::on_linger_read(const asio::error_code& ec, size_t n) {
@@ -537,8 +534,8 @@ void Impl::graceful_shutdown() {
     return;
   }
   shutting = true;
-  nghttp2_submit_goaway(ng, NGHTTP2_FLAG_NONE, nghttp2_session_get_last_proc_stream_id(ng),
-                        NGHTTP2_NO_ERROR, nullptr, 0);
+  nghttp2_submit_goaway(ng, NGHTTP2_FLAG_NONE, nghttp2_session_get_last_proc_stream_id(ng), NGHTTP2_NO_ERROR, nullptr,
+                        0);
   flush();
   maybe_finish();
 }
@@ -620,8 +617,8 @@ void Impl::on_timer() {
     tick_armed = false;
     if (!shutting) {
       shutting = true;
-      nghttp2_submit_goaway(ng, NGHTTP2_FLAG_NONE, nghttp2_session_get_last_proc_stream_id(ng),
-                            NGHTTP2_NO_ERROR, nullptr, 0);
+      nghttp2_submit_goaway(ng, NGHTTP2_FLAG_NONE, nghttp2_session_get_last_proc_stream_id(ng), NGHTTP2_NO_ERROR,
+                            nullptr, 0);
       flush();
       maybe_finish();
       if (!closed) timer.expire_after(1.0);  // bound the goodbye
@@ -896,8 +893,8 @@ void Impl::dispatch(int32_t id) {
   if (!s || s->dispatched || !s->ex || closed) return;  // e.g. reset before dispatch
   s->dispatched = true;
   auto ex = s->ex;
-  if (!ex->body_complete && s->in_eof && !ex->body_failed() &&
-      ex->body_queued() <= cfg.limits.inline_body_limit && !s->tunnel) {
+  if (!ex->body_complete && s->in_eof && !ex->body_failed() && ex->body_queued() <= cfg.limits.inline_body_limit &&
+      !s->tunnel) {
     // Whole body arrived together with the headers: deliver it inline.
     ex->body_to_inline();
     consume_connection(s, s->conn_owed);  // handed over with the request

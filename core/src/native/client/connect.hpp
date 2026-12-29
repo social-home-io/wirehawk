@@ -36,9 +36,9 @@ struct ConnectSpec {
   // reports kUnixPeerAddress as its peer.
   std::string unix_path;
   std::shared_ptr<const ProxyOptions> proxy;
-  bool force_tunnel = false;  // CONNECT even for plaintext origins (WebSocket)
+  bool force_tunnel = false;        // CONNECT even for plaintext origins (WebSocket)
   std::shared_ptr<TlsContext> tls;  // null: plaintext
-  DnsUse dns;  // no resolver: getaddrinfo (asio resolver)
+  DnsUse dns;                       // no resolver: getaddrinfo (asio resolver)
 };
 using ConnectCb = std::function<void(std::shared_ptr<Transport>, std::shared_ptr<const TlsInfo>, Error)>;
 // A connect that runs. On its I/O thread only.

@@ -24,13 +24,13 @@ namespace wh::h3test {
 inline std::atomic<int> g_failures{0};
 inline std::atomic<int> g_checks{0};
 
-#define H3CHECK(cond)                                                               \
-  do {                                                                              \
-    ++::wh::h3test::g_checks;                                                       \
-    if (!(cond)) {                                                                  \
-      ++::wh::h3test::g_failures;                                                   \
+#define H3CHECK(cond)                                                              \
+  do {                                                                             \
+    ++::wh::h3test::g_checks;                                                      \
+    if (!(cond)) {                                                                 \
+      ++::wh::h3test::g_failures;                                                  \
       std::fprintf(stderr, "CHECK FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-    }                                                                               \
+    }                                                                              \
   } while (0)
 
 inline int finish(const char* name) {
@@ -53,9 +53,11 @@ struct TempCert {
     std::filesystem::create_directories(dir);
     cert = (dir / "cert.pem").string();
     key = (dir / "key.pem").string();
-    std::string cmd = std::string("openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 "
-                                  "-subj /CN=") + cn + " -addext subjectAltName=DNS:" + cn +
-                      ",IP:127.0.0.1 -keyout " + key + " -out " + cert + " >/dev/null 2>&1";
+    std::string cmd = std::string(
+                          "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 "
+                          "-subj /CN=") +
+                      cn + " -addext subjectAltName=DNS:" + cn + ",IP:127.0.0.1 -keyout " + key + " -out " + cert +
+                      " >/dev/null 2>&1";
     if (std::system(cmd.c_str()) != 0) std::fprintf(stderr, "openssl failed\n");
   }
   ~TempCert() {
@@ -87,8 +89,7 @@ inline std::shared_ptr<TlsContext> server_quic_tls(const TempCert& c) {
 }
 
 // verify=true trusts exactly `ca_pem`.
-inline std::shared_ptr<TlsContext> client_quic_tls(const std::string& ca_pem = {},
-                                                   std::vector<std::string> pins = {}) {
+inline std::shared_ptr<TlsContext> client_quic_tls(const std::string& ca_pem = {}, std::vector<std::string> pins = {}) {
   TlsOptions o;
   o.quic = true;
   o.verify = !ca_pem.empty();
@@ -143,8 +144,9 @@ struct ConnResult {
   Error err;
 };
 
-inline ConnResult connect(IoThread& io, uint16_t port, std::shared_ptr<TlsContext> tls, std::shared_ptr<ConnOwner> owner,
-                          const char* host = "127.0.0.1", double timeout = 5.0, ClientConnLimits limits = {}) {
+inline ConnResult connect(IoThread& io, uint16_t port, std::shared_ptr<TlsContext> tls,
+                          std::shared_ptr<ConnOwner> owner, const char* host = "127.0.0.1", double timeout = 5.0,
+                          ClientConnLimits limits = {}) {
   std::promise<ConnResult> p;
   Origin o;
   o.scheme = "https";

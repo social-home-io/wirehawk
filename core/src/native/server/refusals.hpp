@@ -34,8 +34,8 @@ enum class RefusalReason : uint8_t {
 inline constexpr size_t kRefusals = 10;
 // The values of wirehawk.web.RefusalReason, by RefusalReason.
 inline constexpr std::array<std::string_view, kRefusals> kRefusalNames = {
-    "malformed",   "head_too_large", "slow_head",      "unknown_host",       "too_many_resets", "client_connections",
-    "connections", "ambiguous_path", "forwarding_headers", "websocket_origin"};
+    "malformed",          "head_too_large", "slow_head",      "unknown_host",       "too_many_resets",
+    "client_connections", "connections",    "ambiguous_path", "forwarding_headers", "websocket_origin"};
 
 constexpr std::optional<RefusalReason> refusal_of(std::string_view name) {
   for (size_t i = 0; i < kRefusals; ++i)

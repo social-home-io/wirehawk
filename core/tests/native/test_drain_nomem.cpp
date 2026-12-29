@@ -227,7 +227,7 @@ void test_the_deadline_comes_without_memory(bool server) {
     });
     p.get_future().wait();
   }
-  CHECK(soon([&] { return forced.load() == 2; }));  // with no memory yet
+  CHECK(soon([&] { return forced.load() == 2; }));              // with no memory yet
   std::this_thread::sleep_for(std::chrono::milliseconds(100));  // and kForcedWait after it
   static std::atomic<size_t> failed;
   failed = 0;
@@ -339,7 +339,7 @@ void test_a_connection_is_closed_after_a_deadline_without_memory(Lack lack) {
     p.get_future().wait();
   }
   if (stays) {
-    CHECK(failed >= 2);  // at the deadline, and after the wait
+    CHECK(failed >= 2);                                                // at the deadline, and after the wait
     CHECK(soon([&] { return srv.server->connection_count() == 0; }));  // answered, and not kept
   } else {
     CHECK_EQ(failed, size_t{1});
@@ -634,8 +634,8 @@ void test_a_server_is_destroyed() {
 template <class Round>
 void sweep(Round round) {
   CHECK(!round(1, Fail::all_from_nth, false));  // none could fail: the release asks for none
-  CHECK(!round(0, Fail::nth, true));  // waiters that throw, with all the memory there is
-  CHECK(round(1, Fail::all_from_nth, true));  // and with none for what they throw
+  CHECK(!round(0, Fail::nth, true));            // waiters that throw, with all the memory there is
+  CHECK(round(1, Fail::all_from_nth, true));    // and with none for what they throw
 }
 
 void test_the_last_hold_of_a_draining_listener() { sweep(listener_round); }

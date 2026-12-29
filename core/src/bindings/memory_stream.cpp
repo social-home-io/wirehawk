@@ -21,15 +21,14 @@ class StreamLoop;
 // PyObject_CallOneArg() is not among the symbols that nanobind lets a macOS extension import.
 static PyObject* call_one(PyObject* fn, PyObject* arg) noexcept {
   PyObject* args[] = {nullptr, arg};  // room for the `self` of a bound method
-  return call_python(
-      [&] { return PyObject_Vectorcall(fn, args + 1, 1 | PY_VECTORCALL_ARGUMENTS_OFFSET, nullptr); });
+  return call_python([&] { return PyObject_Vectorcall(fn, args + 1, 1 | PY_VECTORCALL_ARGUMENTS_OFFSET, nullptr); });
 }
 
 // The methods of the asyncio transport, called on the loop's thread.
 struct LoopPeer final : wh::MemoryTransport::Peer {
   PyRef write, pause_reading, resume_reading, close, abort;
   std::weak_ptr<StreamLoop> loop;
-  uint64_t id = 0;  // in StreamLoop::streams_
+  uint64_t id = 0;                   // in StreamLoop::streams_
   wh::MemoryTransport* t = nullptr;  // owns this
 
   // `fn` by value: the call may end in release(). False if it raised.
@@ -177,7 +176,7 @@ class StreamLoop : public std::enable_shared_from_this<StreamLoop> {
 
   bool enter() {
     if (retired_ || inherited()) return false;  // first: a retired loop has no io_ any more
-    if (io_->in_thread()) {  // inside a call that serves it already
+    if (io_->in_thread()) {                     // inside a call that serves it already
       ++depth_;
       return true;
     }
@@ -229,8 +228,10 @@ class StreamLoop : public std::enable_shared_from_this<StreamLoop> {
             LoopPeer::call(abort, nullptr);
           } else if (call_threadsafe_) {
             PyObject* r = call_one(call_threadsafe_->get().ptr(), abort->get().ptr());
-            if (r) Py_DECREF(r);
-            else PyErr_Clear();
+            if (r)
+              Py_DECREF(r);
+            else
+              PyErr_Clear();
           }
         }
         s.peer->release();
@@ -398,12 +399,12 @@ struct Pipe {
 
   std::mutex mu;
   std::condition_variable readable, writable;
-  std::string out;           // from the server, for read()
-  bool out_paused = false;   // the connection was told to stop writing
-  bool ended = false;        // the connection is gone, from whichever side: read() ends once `out` is empty
-  bool reset = false;        // the server gave up in the middle of a response
-  bool closed = false;       // close() was called
-  bool in_wanted = true;     // the connection takes input
+  std::string out;          // from the server, for read()
+  bool out_paused = false;  // the connection was told to stop writing
+  bool ended = false;       // the connection is gone, from whichever side: read() ends once `out` is empty
+  bool reset = false;       // the server gave up in the middle of a response
+  bool closed = false;      // close() was called
+  bool in_wanted = true;    // the connection takes input
   size_t in_queued = 0;
 
   void end(bool was_reset) {
@@ -528,9 +529,8 @@ struct BlockingStream {
       const size_t n = std::min(left, Pipe::kInChunk);
       {
         std::unique_lock lk(pipe->mu);
-        wait_for(pipe->writable, lk, [&] {
-          return pipe->ended || pipe->closed || (pipe->in_wanted && pipe->in_queued < Pipe::kInQueued);
-        });
+        wait_for(pipe->writable, lk,
+                 [&] { return pipe->ended || pipe->closed || (pipe->in_wanted && pipe->in_queued < Pipe::kInQueued); });
         if (pipe->ended || pipe->closed) {
           lk.unlock();
           PyErr_SetString(PyExc_BrokenPipeError, "the connection has ended");
@@ -594,7 +594,7 @@ nb::object adopt_loop_stream(wh::Server& server, uint32_t listener, const asio::
   raw->id = loop->add(t, raw);
   LoopStream st;
   st.t = std::move(t);
-  st.loop = loop;
+  st.loop = std::move(loop);
   st.peer = raw;
   return nb::cast(std::move(st));
 }
@@ -605,7 +605,8 @@ nb::object adopt_blocking_stream(wh::Server& server, uint32_t listener, const as
   wh::Adopted result;
   {
     GilRelease release;
-    result = server.adopt_memory(listener, wh::tcp::endpoint(peer, 0), std::make_unique<BlockingPeer>(pipe), nullptr, t);
+    result =
+        server.adopt_memory(listener, wh::tcp::endpoint(peer, 0), std::make_unique<BlockingPeer>(pipe), nullptr, t);
   }
   if (!wh::took_descriptor(result)) return nb::bool_(false);  // no listener for it
   if (!t) return nb::none();

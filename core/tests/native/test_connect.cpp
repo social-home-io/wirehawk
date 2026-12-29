@@ -104,7 +104,7 @@ struct NameServer {
         sockaddr_in from{};
         socklen_t flen = sizeof(from);
         const ssize_t n = ::recvfrom(fd, q, sizeof(q), 0, reinterpret_cast<sockaddr*>(&from), &flen);
-        if (n < 12) return;  // shut down
+        if (n < 12) return;                                       // shut down
         q[2] = static_cast<unsigned char>(0x80 | (q[2] & 0x01));  // a response, recursion as asked
         q[3] = 0x83;                                              // recursion available, NXDOMAIN
         ::sendto(fd, q, static_cast<size_t>(n), 0, reinterpret_cast<sockaddr*>(&from), flen);
@@ -166,13 +166,12 @@ struct Dial {
   // On the I/O thread.
   void start(IoThread& io, ConnectSpec spec) {
     auto returned = std::make_shared<bool>(false);
-    attempt = connect_transport(
-        io, std::move(spec),
-        [p = promise, n = calls, s = std::move(sentinel), returned, this](std::shared_ptr<Transport> t,
-                                                                         std::shared_ptr<const TlsInfo>, Error e) {
-          if (!*returned) inside = true;
-          if (n->fetch_add(1) == 0) p->set_value(Outcome{std::move(t), std::move(e)});
-        });
+    attempt = connect_transport(io, std::move(spec),
+                                [p = promise, n = calls, s = std::move(sentinel), returned, this](
+                                    std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo>, Error e) {
+                                  if (!*returned) inside = true;
+                                  if (n->fetch_add(1) == 0) p->set_value(Outcome{std::move(t), std::move(e)});
+                                });
     *returned = true;
   }
   void cancel() {
@@ -327,7 +326,7 @@ void test_cancel() {
     CHECK(!d.ready(100));
     on_io(io, [&] {
       d.cancel();
-      d.cancel();  // nothing more
+      d.cancel();                   // nothing more
       CHECK(d.calls->load() == 0);  // from a later task
     });
     const Error e = d.error();

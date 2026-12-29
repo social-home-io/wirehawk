@@ -55,20 +55,20 @@ using Ms = std::chrono::milliseconds;
 
 int failures = 0;
 
-#define CHECK(cond)                                                          \
-  do {                                                                       \
-    if (!(cond)) {                                                           \
-      ++failures;                                                            \
+#define CHECK(cond)                                                            \
+  do {                                                                         \
+    if (!(cond)) {                                                             \
+      ++failures;                                                              \
       std::fprintf(stderr, "  FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-    }                                                                        \
+    }                                                                          \
   } while (0)
-#define CHECK_EQ(a, b)                                                                                   \
-  do {                                                                                                   \
-    const long long va_ = static_cast<long long>(a), vb_ = static_cast<long long>(b);                    \
-    if (va_ != vb_) {                                                                                    \
-      ++failures;                                                                                        \
+#define CHECK_EQ(a, b)                                                                                       \
+  do {                                                                                                       \
+    const long long va_ = static_cast<long long>(a), vb_ = static_cast<long long>(b);                        \
+    if (va_ != vb_) {                                                                                        \
+      ++failures;                                                                                            \
       std::fprintf(stderr, "  FAILED %s:%d: %s == %s (%lld, %lld)\n", __FILE__, __LINE__, #a, #b, va_, vb_); \
-    }                                                                                                    \
+    }                                                                                                        \
   } while (0)
 
 constexpr int e_connect_timeout = static_cast<int>(snitun::errc::connect_timeout);
@@ -569,9 +569,8 @@ void pings() {
   // The client's own, when its time comes, on the host's timer.
   rig.world.advance(std::chrono::seconds(51));
   CHECK(rig.world.until([&] { return pings() == 1; }));
-  rig.world.run([&] {
-    rig.world.peer_send(Peer::header(rig.world.peer.frames.back().id, testhost::type_ping, 0, "pong"));
-  });
+  rig.world.run(
+      [&] { rig.world.peer_send(Peer::header(rig.world.peer.frames.back().id, testhost::type_ping, 0, "pong")); });
   rig.world.run([] {});
   rig.world.advance(std::chrono::seconds(51));
   CHECK(rig.world.until([&] { return pings() == 2; }));
@@ -590,8 +589,9 @@ void connect_failures() {
     int result;
     snitun::errc code;
   };
-  for (const Case& c : {Case{WH_E_RESOLVE, snitun::errc::resolve_failed}, Case{WH_E_CONNECT, snitun::errc::connect_failed},
-                        Case{WH_E_TIMEOUT, snitun::errc::connect_timeout}}) {
+  for (const Case& c :
+       {Case{WH_E_RESOLVE, snitun::errc::resolve_failed}, Case{WH_E_CONNECT, snitun::errc::connect_failed},
+        Case{WH_E_TIMEOUT, snitun::errc::connect_timeout}}) {
     Rig rig;
     rig.world.run([&] { rig.world.connect_result = c.result; });
     rig.connect(1);
@@ -745,7 +745,8 @@ void every_function_from_many_threads() {
         const State state = whsnitun::state(rig.handle);
         whsnitun::wait(rig.handle, state.serial, 1);
         (void)whsnitun::counters(rig.handle);
-        if (i % 3 == n % 3) whsnitun::set_access_list(rig.handle, i % 2 ? std::optional(snitun::AccessList{}) : std::nullopt);
+        if (i % 3 == n % 3)
+          whsnitun::set_access_list(rig.handle, i % 2 ? std::optional(snitun::AccessList{}) : std::nullopt);
         if (rc == WH_OK && i % 2 == 0) whsnitun::disconnect(rig.handle, attempt);
         if (i % 7 == 0) whsnitun::disconnect(rig.handle, whsnitun::state(rig.handle).attempt);
       }
@@ -765,7 +766,6 @@ void every_function_from_many_threads() {
   closer.join();
   CHECK(whsnitun::state(rig.handle).phase == Phase::closed);
 }
-
 
 void a_disconnect_ends_what_it_names_and_nothing_later() {
   Rig rig;
@@ -977,7 +977,7 @@ void a_finished_response_waits_for_the_tunnel_as_long_as_the_server_would() {
       handed_over = rig.world.conns.at(conn).delivered;
       rig.world.conn_closed(conn, 0);
     });
-    CHECK(handed_over > 256 * 1024);  // more than the write in flight took
+    CHECK(handed_over > 256 * 1024);              // more than the write in flight took
     rig.world.advance(std::chrono::seconds(60));  // more than the server's write timeout, less than a ping's
     rig.world.run([] {});
     rig.world.run([] {});
@@ -1031,9 +1031,8 @@ void a_caller_beyond_its_input_limit_is_reset() {
     });
     CHECK(whsnitun::state(rig.handle).phase == Phase::connected);
     // A caller that goes away by itself is no reset: the server reads what it sent.
-    rig.world.run([&] {
-      rig.world.peer_send(Peer::payload(other, "whole") + Peer::header(other, testhost::type_close, 0));
-    });
+    rig.world.run(
+        [&] { rig.world.peer_send(Peer::payload(other, "whole") + Peer::header(other, testhost::type_close, 0)); });
     CHECK(rig.world.until([&] { return rig.world.conns.empty(); }));
     rig.world.run([&] { CHECK_EQ(rig.world.conns_reset, 1); });
     // A tunnel that ends takes its callers with it as a lost connection does.
@@ -1084,9 +1083,9 @@ void a_caller_that_closes_leaves_no_more_than_its_allowance() {
     std::size_t before_stop, after_stop;
     bool reset;
   };
-  for (const Case& c : {Case{300 * 1024, allowance - 1, false}, Case{300 * 1024, allowance, false},
-                        Case{300 * 1024, allowance + 1, true}, Case{0, 3 * allowance, true},
-                        Case{4 * allowance, 0, false}}) {
+  for (const Case& c :
+       {Case{300 * 1024, allowance - 1, false}, Case{300 * 1024, allowance, false},
+        Case{300 * 1024, allowance + 1, true}, Case{0, 3 * allowance, true}, Case{4 * allowance, 0, false}}) {
     // The stop comes from the loop, between two reads of the tunnel.
     const std::string id = id_of(++next);
     const std::uint64_t conn = rig.open(id, 0);
@@ -1135,8 +1134,8 @@ void a_caller_that_closes_leaves_no_more_than_its_allowance() {
     const std::string id = id_of(++next);
     rig.world.run([&] { rig.world.stop_input_at = 100 * 1024; });
     const std::uint64_t conn = rig.open(id, 0);
-    feed(id, conn, 96 * 1024);   // below the mark
-    feed(id, conn, 32 * 1024);   // crosses it: on_conn_input_wanted(0) inside this feed
+    feed(id, conn, 96 * 1024);  // below the mark
+    feed(id, conn, 32 * 1024);  // crosses it: on_conn_input_wanted(0) inside this feed
     rig.world.run([&] { CHECK(rig.world.conns.at(conn).stopped); });
     feed(id, conn, allowance + (over ? 1 : 0));
     CHECK_EQ(closed_with_reset(id, conn), over);

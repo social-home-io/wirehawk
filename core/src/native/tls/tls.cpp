@@ -20,8 +20,8 @@
 #include <utility>
 
 #if defined(_WIN32)
-#include <windows.h>
 #include <wincrypt.h>
+#include <windows.h>
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -33,10 +33,18 @@ namespace wh {
 
 namespace {
 
-struct BioDel { void operator()(BIO* b) const { BIO_free(b); } };
-struct X509Del { void operator()(X509* x) const { X509_free(x); } };
-struct DerDel { void operator()(uint8_t* p) const { OPENSSL_free(p); } };
-struct PkeyDel { void operator()(EVP_PKEY* k) const { EVP_PKEY_free(k); } };
+struct BioDel {
+  void operator()(BIO* b) const { BIO_free(b); }
+};
+struct X509Del {
+  void operator()(X509* x) const { X509_free(x); }
+};
+struct DerDel {
+  void operator()(uint8_t* p) const { OPENSSL_free(p); }
+};
+struct PkeyDel {
+  void operator()(EVP_PKEY* k) const { EVP_PKEY_free(k); }
+};
 using BioPtr = std::unique_ptr<BIO, BioDel>;
 using X509Ptr = std::unique_ptr<X509, X509Del>;
 using PkeyPtr = std::unique_ptr<EVP_PKEY, PkeyDel>;
@@ -160,7 +168,7 @@ int open_keylog(const std::string& path, Error& err) {
     fd = ::open(path.c_str(), kFlags, S_IRUSR | S_IWUSR);
   } while (fd < 0 && errno == EINTR);
   if (fd < 0) return refuse("cannot open: " + std::generic_category().message(errno));
-  struct stat st {};
+  struct stat st{};
   const char* why = nullptr;
   if (::fstat(fd, &st) != 0) {
     why = "cannot check its permissions";
@@ -179,8 +187,11 @@ int open_keylog(const std::string& path, Error& err) {
 #endif
 }
 
-bool use_cert_and_key(SSL_CTX* ctx, X509* leaf, STACK_OF(X509)* chain, EVP_PKEY* key, Error& err) {
-  if (SSL_CTX_use_certificate(ctx, leaf) != 1) { err = tls_err("cannot use certificate"); return false; }
+bool use_cert_and_key(SSL_CTX* ctx, X509* leaf, STACK_OF(X509) * chain, EVP_PKEY* key, Error& err) {
+  if (SSL_CTX_use_certificate(ctx, leaf) != 1) {
+    err = tls_err("cannot use certificate");
+    return false;
+  }
   if (chain) {
     for (size_t i = 0; i < sk_X509_num(chain); ++i) {
       if (SSL_CTX_add1_chain_cert(ctx, sk_X509_value(chain, i)) != 1) {
@@ -189,7 +200,10 @@ bool use_cert_and_key(SSL_CTX* ctx, X509* leaf, STACK_OF(X509)* chain, EVP_PKEY*
       }
     }
   }
-  if (SSL_CTX_use_PrivateKey(ctx, key) != 1) { err = tls_err("cannot use private key"); return false; }
+  if (SSL_CTX_use_PrivateKey(ctx, key) != 1) {
+    err = tls_err("cannot use private key");
+    return false;
+  }
   if (SSL_CTX_check_private_key(ctx) != 1) {
     err = tls_err("private key does not match certificate");
     return false;
@@ -201,7 +215,10 @@ bool load_pem_identity(SSL_CTX* ctx, const std::string& cert_pem, const std::str
                        const std::string& password, Error& err) {
   BioPtr cb(BIO_new_mem_buf(cert_pem.data(), static_cast<int>(cert_pem.size())));
   X509Ptr leaf(PEM_read_bio_X509_AUX(cb.get(), nullptr, nullptr, nullptr));
-  if (!leaf) { err = tls_err("cannot parse certificate PEM"); return false; }
+  if (!leaf) {
+    err = tls_err("cannot parse certificate PEM");
+    return false;
+  }
   STACK_OF(X509)* chain = sk_X509_new_null();
   for (;;) {
     X509* x = PEM_read_bio_X509(cb.get(), nullptr, nullptr, nullptr);
@@ -211,8 +228,7 @@ bool load_pem_identity(SSL_CTX* ctx, const std::string& cert_pem, const std::str
   ERR_clear_error();
   const std::string& kp = key_pem.empty() ? cert_pem : key_pem;
   BioPtr kb(BIO_new_mem_buf(kp.data(), static_cast<int>(kp.size())));
-  PkeyPtr key(PEM_read_bio_PrivateKey(kb.get(), nullptr, password_cb,
-                                      const_cast<std::string*>(&password)));
+  PkeyPtr key(PEM_read_bio_PrivateKey(kb.get(), nullptr, password_cb, const_cast<std::string*>(&password)));
   bool ok = false;
   if (!key) {
     err = tls_err("cannot parse private key (wrong password?)");
@@ -226,7 +242,10 @@ bool load_pem_identity(SSL_CTX* ctx, const std::string& cert_pem, const std::str
 bool load_pkcs12(SSL_CTX* ctx, const std::string& data, const std::string& password, Error& err) {
   const uint8_t* p = reinterpret_cast<const uint8_t*>(data.data());
   PKCS12* p12 = d2i_PKCS12(nullptr, &p, static_cast<long>(data.size()));
-  if (!p12) { err = tls_err("cannot parse PKCS#12 data"); return false; }
+  if (!p12) {
+    err = tls_err("cannot parse PKCS#12 data");
+    return false;
+  }
   EVP_PKEY* key = nullptr;
   X509* cert = nullptr;
   STACK_OF(X509)* ca = nullptr;
@@ -258,7 +277,7 @@ std::string wire_alpn(const std::vector<std::string>& protos) {
 // the file named by the part before it, one the caller did not name.
 const char* path_with_nul(const TlsOptions& o) {
   const std::pair<const char*, const std::string&> paths[] = {
-      {"ca_file", o.ca_file},   {"ca_path", o.ca_dir},           {"cert_file", o.cert_file},
+      {"ca_file", o.ca_file},   {"ca_path", o.ca_dir},          {"cert_file", o.cert_file},
       {"key_file", o.key_file}, {"pkcs12_file", o.pkcs12_file}, {"keylog_file", o.keylog_file},
   };
   for (const auto& [name, path] : paths)
@@ -268,8 +287,8 @@ const char* path_with_nul(const TlsOptions& o) {
 
 }  // namespace
 
-int alpn_select_cb(SSL*, const unsigned char** out, unsigned char* outlen,
-                   const unsigned char* in, unsigned int inlen, void* arg) {
+int alpn_select_cb(SSL*, const unsigned char** out, unsigned char* outlen, const unsigned char* in, unsigned int inlen,
+                   void* arg) {
   auto* tc = static_cast<TlsContext*>(arg);
   // Server preference order: walk our list, pick the first the client offers.
   for (auto& mine : tc->opts_.alpn) {
@@ -359,7 +378,10 @@ std::shared_ptr<TlsContext> TlsContext::create(const TlsOptions& o, Error& err) 
   std::shared_ptr<TlsContext> tc(new TlsContext());
   tc->opts_ = o;
   SSL_CTX* ctx = SSL_CTX_new(TLS_method());
-  if (!ctx) { err = tls_err("SSL_CTX_new failed"); return nullptr; }
+  if (!ctx) {
+    err = tls_err("SSL_CTX_new failed");
+    return nullptr;
+  }
   tc->ctx_ = ctx;
   SSL_CTX_set_ex_data(ctx, ctx_index(), tc.get());
 
@@ -455,8 +477,7 @@ std::shared_ptr<TlsContext> TlsContext::create(const TlsOptions& o, Error& err) 
     if (s.rfind("sha256/", 0) == 0) s = s.substr(7);
     uint8_t out[64];
     size_t outlen = 0;
-    if (EVP_DecodeBase64(out, &outlen, sizeof(out), reinterpret_cast<const uint8_t*>(s.data()),
-                         s.size()) != 1 ||
+    if (EVP_DecodeBase64(out, &outlen, sizeof(out), reinterpret_cast<const uint8_t*>(s.data()), s.size()) != 1 ||
         outlen != SHA256_DIGEST_LENGTH) {
       err = Error::make(ErrorKind::invalid, "invalid certificate pin (expect base64 SHA-256): " + pin);
       return nullptr;

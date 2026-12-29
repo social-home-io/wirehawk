@@ -149,6 +149,7 @@ void H3ServerConn::ex_respond(H3Exchange* ex, int status, Headers headers, Paylo
   }
   if (checked(rv) != 0) {
     ex->outq.clear();
+    // NOLINTNEXTLINE(bugprone-use-after-move): with no_body it was not moved above
     auto d = no_body ? std::move(done) : std::move(ex->final_done);
     ex->final_done = nullptr;
     if (d) d(Error::make(ErrorKind::protocol, std::string("cannot submit response: ") + nghttp3_strerror(rv)));
@@ -327,8 +328,8 @@ void H3ServerConn::abort_connection() {
   close_application(NGHTTP3_H3_INTERNAL_ERROR, "aborted");
 }
 
-nghttp3_ssize H3ServerConn::h3_read_data(nghttp3_conn*, int64_t, nghttp3_vec* vec, size_t veccnt,
-                                         uint32_t* pflags, void* ud, void* sud) {
+nghttp3_ssize H3ServerConn::h3_read_data(nghttp3_conn*, int64_t, nghttp3_vec* vec, size_t veccnt, uint32_t* pflags,
+                                         void* ud, void* sud) {
   if (!sud) {
     *pflags |= NGHTTP3_DATA_FLAG_EOF;
     return 0;
@@ -364,8 +365,7 @@ void H3ServerConn::ex_websocket(const std::shared_ptr<H3Exchange>& ex, Headers h
     cb(nullptr, Error::make(ErrorKind::invalid, "cannot accept websocket: response started or stream closed"));
     return;
   }
-  if (ex->head.method != "CONNECT" || !iequals(ex->head.protocol, "websocket") ||
-      !cfg_.http3.enable_connect_protocol) {
+  if (ex->head.method != "CONNECT" || !iequals(ex->head.protocol, "websocket") || !cfg_.http3.enable_connect_protocol) {
     cb(nullptr, Error::make(ErrorKind::invalid, "not an RFC 9220 WebSocket request"));
     return;
   }

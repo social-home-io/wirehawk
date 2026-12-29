@@ -121,11 +121,15 @@ class HandlerRoom {
         std::allocator<T>().deallocate(p, n);
     }
     template <class U>
-    bool operator==(const Allocator<U>& o) const noexcept { return block == o.block; }
+    bool operator==(const Allocator<U>& o) const noexcept {
+      return block == o.block;
+    }
   };
 
   template <class H>
-  auto bind(H handler) const { return asio::bind_allocator(Allocator<char>(block_), std::move(handler)); }
+  auto bind(H handler) const {
+    return asio::bind_allocator(Allocator<char>(block_), std::move(handler));
+  }
 
  private:
   std::shared_ptr<Block> block_ = std::make_shared<Block>();
@@ -134,8 +138,8 @@ class HandlerRoom {
 // A non-blocking UDP socket used by exactly one I/O thread.
 class UdpSocket {
  public:
-  static constexpr size_t kSlot = 4096;    // max datagram we accept
-  static constexpr size_t kBatch = 64;     // datagrams per recvmmsg
+  static constexpr size_t kSlot = 4096;  // max datagram we accept
+  static constexpr size_t kBatch = 64;   // datagrams per recvmmsg
   static constexpr size_t kMaxGsoBytes = 60000;
 
   explicit UdpSocket(IoThread& io);
@@ -155,8 +159,8 @@ class UdpSocket {
   // Send `len` bytes; with gso > 0 the buffer holds packets of `gso` bytes
   // (last one may be shorter). On `blocked`, `sent` bytes (a multiple of gso)
   // went out and the rest must be retried after writability.
-  SendResult send(const SockAddr* local, const SockAddr& remote, unsigned ecn, const uint8_t* data,
-                  size_t len, size_t gso, size_t& sent);
+  SendResult send(const SockAddr* local, const SockAddr& remote, unsigned ecn, const uint8_t* data, size_t len,
+                  size_t gso, size_t& sent);
 
   // (Templates, not a std::function: that would need memory of its own, which no HandlerRoom has.)
   template <class H>
@@ -183,8 +187,8 @@ class UdpSocket {
 
  private:
   void setup_options();
-  int send_one(const SockAddr* local, const SockAddr& remote, unsigned ecn, const uint8_t* data,
-               size_t len, size_t gso);
+  int send_one(const SockAddr* local, const SockAddr& remote, unsigned ecn, const uint8_t* data, size_t len,
+               size_t gso);
 
   IoThread& io_;
   asio::ip::udp::socket sock_;

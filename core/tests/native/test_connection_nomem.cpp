@@ -21,8 +21,8 @@
 
 #include "server/file_send.hpp"
 #include "test_alloc_fail.hpp"
-#include "websocket/websocket.hpp"
 #include "test_h2_common.hpp"
+#include "websocket/websocket.hpp"
 
 using namespace wh;
 using namespace wh::test;
@@ -42,7 +42,8 @@ const std::string kHttp2 = std::string("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") +
 // The same request once more, as stream 3.
 const std::string kHttp2Next("\x00\x00\x06\x01\x05\x00\x00\x00\x03\x82\x86\x84\x41\x01\x78", 15);
 // GET /held over HTTP/2, as stream 1: the path as a literal.
-const std::string kHttp2Held = kHttp2.substr(0, 24 + 9) + std::string("\x00\x00\x0c\x01\x05\x00\x00\x00\x01\x82\x86\x44\x05/held\x41\x01\x78", 21);
+const std::string kHttp2Held =
+    kHttp2.substr(0, 24 + 9) + std::string("\x00\x00\x0c\x01\x05\x00\x00\x00\x01\x82\x86\x44\x05/held\x41\x01\x78", 21);
 // An answer of 1 MiB, which a socket with TLS takes in several sends, and an upload of 200 kB.
 const std::string kBig = "GET /big HTTP/1.1\r\nHost: x\r\n\r\n";
 const std::string kUp = "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 200000\r\n\r\n" + std::string(200000, 'u');
@@ -50,18 +51,21 @@ const std::string kUp = "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 200000\
 // INITIAL_WINDOW_SIZE 2^31-1, WINDOW_UPDATE of the connection, and GET / as stream 1.
 const std::string kHttp2Wide = std::string("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") +
                                std::string("\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x7f\xff\xff\xff", 15) +
-                               std::string("\x00\x00\x04\x08\x00\x00\x00\x00\x00\x7f\xff\x00\x00", 13) + kHttp2.substr(24 + 9);
+                               std::string("\x00\x00\x04\x08\x00\x00\x00\x00\x00\x7f\xff\x00\x00", 13) +
+                               kHttp2.substr(24 + 9);
 // GET /big as stream 3.
 const std::string kHttp2Big("\x00\x00\x0b\x01\x05\x00\x00\x00\x03\x82\x86\x44\x04/big\x41\x01\x78", 20);
 // A WebSocket: the handshake, and a text message "hi" (masked, with a key of zeros).
-const std::string kWs = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+const std::string kWs =
+    "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
 const std::string kWsMessage("\x81\x82\x00\x00\x00\x00hi", 8);
 const std::string kWsWatched = "GET /ws-watched" + kWs.substr(kWs.find(" HTTP/1.1"));
 // Requests that the application answers from a thread of its own. POST with its body still to come: kUpBody.
 const std::string kLater = "GET /later HTTP/1.1\r\nHost: x\r\n\r\n";
-const std::string kHttp2Later = kHttp2Wide.substr(0, kHttp2Wide.size() - 15) +
-                                std::string("\x00\x00\x0d\x01\x05\x00\x00\x00\x01\x82\x86\x44\x06/later\x41\x01\x78", 22);
+const std::string kHttp2Later =
+    kHttp2Wide.substr(0, kHttp2Wide.size() - 15) +
+    std::string("\x00\x00\x0d\x01\x05\x00\x00\x00\x01\x82\x86\x44\x06/later\x41\x01\x78", 22);
 const std::string kUpLater = "POST /later HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
 const std::string kUpBody = "5\r\nhello\r\n0\r\n\r\n";
 // A text message of 40 bytes: more than a string keeps without an allocation.
@@ -177,7 +181,7 @@ struct Rig {
   TempCert cert;
   std::unique_ptr<TestServer> srv;
   uint32_t id = 0;
-  std::shared_ptr<Exchange> held;  // the loop's
+  std::shared_ptr<Exchange> held;      // the loop's
   std::shared_ptr<WebSocket> kept_ws;  // the loop's: what a handler that waits for a message holds
   int ws_asked = 0, ws_told = 0;       // the loop's: accept_websocket() that returned, and its callbacks
   int told = 0;                        // closes that the receiver was told of
@@ -185,7 +189,8 @@ struct Rig {
     ServerConfig cfg;
     cfg.limits.max_connections_per_client = 1;
     srv = std::make_unique<TestServer>(engine, cfg, [this](std::shared_ptr<Exchange> ex) {
-      if (ex->head.target == "/ws-later" || ex->head.target == "/later") {  // the test accepts it, from a task of its own
+      if (ex->head.target == "/ws-later" ||
+          ex->head.target == "/later") {  // the test accepts it, from a task of its own
         held = ex;
         return;
       }
@@ -255,7 +260,8 @@ struct Client {
   // `alpn`: what a TLS client offers.
   Client(Rig& r, Kind k, const char* alpn = "http/1.1") : rig(r), kind(k) {
     if (memory) {
-      CHECK(rig.srv->server->adopt_memory(rig.id, kPeer, std::make_unique<MemoryPeer>(seen), &rig.io, t) == Adopted::taken);
+      CHECK(rig.srv->server->adopt_memory(rig.id, kPeer, std::make_unique<MemoryPeer>(seen), &rig.io, t) ==
+            Adopted::taken);
       return;
     }
     int pair[2];
@@ -425,9 +431,12 @@ void test_every_allocation(Kind kind, const std::string& request, const char* wh
     }
     if (!hit) break;  // the whole exchange made fewer allocations than n
   }
-  std::fprintf(stderr, "%s: %d allocations failed in turn, %d requests were answered all the same\n", what, failed, answered);
-  if (!kept.empty()) std::fprintf(stderr, "%s: a connection was still counted after allocation%s failed\n", what, kept.c_str());
-  if (!refused.empty()) std::fprintf(stderr, "%s: the client was refused after allocation%s failed\n", what, refused.c_str());
+  std::fprintf(stderr, "%s: %d allocations failed in turn, %d requests were answered all the same\n", what, failed,
+               answered);
+  if (!kept.empty())
+    std::fprintf(stderr, "%s: a connection was still counted after allocation%s failed\n", what, kept.c_str());
+  if (!refused.empty())
+    std::fprintf(stderr, "%s: the client was refused after allocation%s failed\n", what, refused.c_str());
   CHECK(kept.empty());
   CHECK(refused.empty());
   // A connection that the server gave up is told as broken, not as ended: what the client got is not whole.
@@ -483,7 +492,11 @@ void test_dropped_completion(bool resume, bool stays, Waits waits) {
         CHECK_EQ(rig.of_listener(), size_t{1});
       }
       on_io(rig.io, [&] { c.t->pause_output(true); });
-      c.send(waits == Waits::websocket ? kWsMessage : waits == Waits::held_h2 ? kHttp2Held : waits == Waits::held ? kHeld : kHttp1, 0);
+      c.send(waits == Waits::websocket ? kWsMessage
+             : waits == Waits::held_h2 ? kHttp2Held
+             : waits == Waits::held    ? kHeld
+                                       : kHttp1,
+             0);
       c.settle();  // answered: the write waits for the client to take output
       on_io(rig.io, [&] {
         const size_t before = t_failed;
@@ -526,13 +539,17 @@ void test_dropped_completion(bool resume, bool stays, Waits waits) {
     if (!hit) break;
   }
   const char* const with[] = {"", ", exchange held", ", exchange held, HTTP/2", ", WebSocket"};
-  const std::string name = std::string(resume ? "the client takes output" : "the client goes") + " and a completion has no memory" +
-                           (stays ? ", nor anything after it" : "") + with[static_cast<int>(waits)];
+  const std::string name = std::string(resume ? "the client takes output" : "the client goes") +
+                           " and a completion has no memory" + (stays ? ", nor anything after it" : "") +
+                           with[static_cast<int>(waits)];
   const char* what = name.c_str();
   std::fprintf(stderr, "%s: %d allocations failed in turn\n", what, failed);
-  if (!kept.empty()) std::fprintf(stderr, "%s: a connection was still counted after allocation%s failed\n", what, kept.c_str());
-  if (!refused.empty()) std::fprintf(stderr, "%s: the client was refused after allocation%s failed\n", what, refused.c_str());
-  if (!waited.empty()) std::fprintf(stderr, "%s: the connection did not end by itself after allocation%s failed\n", what, waited.c_str());
+  if (!kept.empty())
+    std::fprintf(stderr, "%s: a connection was still counted after allocation%s failed\n", what, kept.c_str());
+  if (!refused.empty())
+    std::fprintf(stderr, "%s: the client was refused after allocation%s failed\n", what, refused.c_str());
+  if (!waited.empty())
+    std::fprintf(stderr, "%s: the connection did not end by itself after allocation%s failed\n", what, waited.c_str());
   CHECK(kept.empty());
   CHECK(refused.empty());
   CHECK(waited.empty());
@@ -554,11 +571,13 @@ void test_upgrade_from_a_task(Kind kind, const char* what) {
       Client c(rig, kind);
       c.settle();
       c.send(later, 0);
-      CHECK(wait_for([&] {
-        bool there = false;
-        on_io(rig.io, [&] { there = rig.held != nullptr; });
-        return there;
-      }, 3000));
+      CHECK(wait_for(
+          [&] {
+            bool there = false;
+            on_io(rig.io, [&] { there = rig.held != nullptr; });
+            return there;
+          },
+          3000));
       on_io(rig.io, [&] {
         const auto ex = std::exchange(rig.held, nullptr);
         t_fail_in = n;
@@ -592,9 +611,12 @@ void test_upgrade_from_a_task(Kind kind, const char* what) {
     }
     if (!hit) break;
   }
-  std::fprintf(stderr, "%s: %d allocations failed in turn, %d requests were answered all the same\n", what, failed, answered);
-  if (!kept.empty()) std::fprintf(stderr, "%s: a connection was still counted after allocation%s failed\n", what, kept.c_str());
-  if (!refused.empty()) std::fprintf(stderr, "%s: the client was refused after allocation%s failed\n", what, refused.c_str());
+  std::fprintf(stderr, "%s: %d allocations failed in turn, %d requests were answered all the same\n", what, failed,
+               answered);
+  if (!kept.empty())
+    std::fprintf(stderr, "%s: a connection was still counted after allocation%s failed\n", what, kept.c_str());
+  if (!refused.empty())
+    std::fprintf(stderr, "%s: the client was refused after allocation%s failed\n", what, refused.c_str());
   CHECK(kept.empty());
   CHECK(refused.empty());
   CHECK(failed >= 5);
@@ -608,7 +630,9 @@ void test_upgrade_from_a_task(Kind kind, const char* what) {
 void test_lost_inside_output(const std::string& request, const char* what, bool resumed = false) {
   Rig rig(Kind::memory);
   CHECK(served(rig, Kind::memory, kHttp1, "http/1.1"));
-  const auto gone = [&](int ms) { return wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, ms); };
+  const auto gone = [&](int ms) {
+    return wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, ms);
+  };
   int failures = 0;
   bool went = false;
   {
@@ -639,7 +663,9 @@ void test_lost_inside_output(const std::string& request, const char* what, bool 
   });
   const bool later = gone(3000);
   const bool again = served(rig, Kind::memory, kHttp1, "http/1.1");
-  std::fprintf(stderr, "%s: allocations failed in lost(): %d; gone by itself: %d; gone after the client left: %d; served again: %d; counts %zu/%zu\n",
+  std::fprintf(stderr,
+               "%s: allocations failed in lost(): %d; gone by itself: %d; gone after the client left: %d; served "
+               "again: %d; counts %zu/%zu\n",
                what, failures, went, later, again, rig.of_listener(), rig.of_server());
   CHECK(failures >= 1);
   CHECK(later);
@@ -654,7 +680,9 @@ void test_lost_inside_output(const std::string& request, const char* what, bool 
 void test_lost_and_memory_stays_out(const std::string& request, const char* what, bool from_a_task, bool stays) {
   Rig rig(Kind::memory);
   CHECK(served(rig, Kind::memory, kHttp1, "http/1.1"));
-  const auto gone = [&](int ms) { return wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, ms); };
+  const auto gone = [&](int ms) {
+    return wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, ms);
+  };
   bool went = false, threw = false;
   int failures = 0;
   {
@@ -705,7 +733,9 @@ void test_lost_and_memory_stays_out(const std::string& request, const char* what
   });
   const bool later = gone(3000);
   const bool again = served(rig, Kind::memory, kHttp1, "http/1.1");
-  std::fprintf(stderr, "%s (stays: %d): allocations failed in lost(): %d; send threw: %d; gone by itself: %d; gone after the application let go: %d; served again: %d; counts %zu/%zu\n",
+  std::fprintf(stderr,
+               "%s (stays: %d): allocations failed in lost(): %d; send threw: %d; gone by itself: %d; gone after the "
+               "application let go: %d; served again: %d; counts %zu/%zu\n",
                what, stays, failures, threw, went, later, again, rig.of_listener(), rig.of_server());
   CHECK(failures >= 1);
   CHECK(!threw);
@@ -762,9 +792,11 @@ void test_a_watched_session_never_reads_on(Kind kind, const char* what) {
       (void)c.answered_or_closed();
       const int before = g_ws_messages.load();
       c.send(kWsLong, n);
-      const bool given_or_ended = wait_for([&] { return g_ws_messages.load() > before || (c.answered_or_closed() && c.ended); }, 1000);
+      const bool given_or_ended =
+          wait_for([&] { return g_ws_messages.load() > before || (c.answered_or_closed() && c.ended); }, 1000);
       on_io(rig.io, [&] { hit = std::exchange(t_fail_in, 0) == 0; });
-      if (hit && !given_or_ended) std::fprintf(stderr, "%s: after allocation %zu failed the session got no message and did not end\n", what, n);
+      if (hit && !given_or_ended)
+        std::fprintf(stderr, "%s: after allocation %zu failed the session got no message and did not end\n", what, n);
       CHECK(!hit || given_or_ended);
       ended += c.ended;
       c.leave();
@@ -784,7 +816,9 @@ void test_ws_peer_goes(Kind kind, const char* what) {
   Rig rig(kind);
   CHECK(served(rig, kind, kHttp1, "http/1.1"));
   const std::string keptreq = "GET /ws-kept" + kWs.substr(kWs.find(" HTTP/1.1"));
-  const auto gone = [&](int ms) { return wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, ms); };
+  const auto gone = [&](int ms) {
+    return wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, ms);
+  };
   int failed = 0;
   std::string counted, untold, refused;
   for (size_t n = 1; n < 60; ++n) {
@@ -822,8 +856,10 @@ void test_ws_peer_goes(Kind kind, const char* what) {
     if (!hit) break;
   }
   std::fprintf(stderr, "%s: %d allocations failed in turn\n", what, failed);
-  std::fprintf(stderr, "%s: counted while the application held the session, after allocation:%s\n", what, counted.empty() ? " (none)" : counted.c_str());
-  std::fprintf(stderr, "%s: receiver never told of the close, after allocation:%s\n", what, untold.empty() ? " (none)" : untold.c_str());
+  std::fprintf(stderr, "%s: counted while the application held the session, after allocation:%s\n", what,
+               counted.empty() ? " (none)" : counted.c_str());
+  std::fprintf(stderr, "%s: receiver never told of the close, after allocation:%s\n", what,
+               untold.empty() ? " (none)" : untold.c_str());
   CHECK(counted.empty());
   CHECK(refused.empty());
   rig.srv->stop(0.0);
@@ -901,10 +937,15 @@ void test_forced_without_memory(Kind kind, const std::string& request, const cha
     if (!hit) break;
   }
   std::fprintf(stderr, "%s: %d allocations of a forced close failed in turn\n", what, failed);
-  if (!kept.empty()) std::fprintf(stderr, "%s: a connection was still counted after allocation%s failed\n", what, kept.c_str());
-  if (!waited.empty()) std::fprintf(stderr, "%s: the listener's close was not told after allocation%s failed\n", what, waited.c_str());
-  if (!refused.empty()) std::fprintf(stderr, "%s: the client was refused after allocation%s failed\n", what, refused.c_str());
-  if (!open_still.empty()) std::fprintf(stderr, "%s: the client's connection was still open after allocation%s failed\n", what, open_still.c_str());
+  if (!kept.empty())
+    std::fprintf(stderr, "%s: a connection was still counted after allocation%s failed\n", what, kept.c_str());
+  if (!waited.empty())
+    std::fprintf(stderr, "%s: the listener's close was not told after allocation%s failed\n", what, waited.c_str());
+  if (!refused.empty())
+    std::fprintf(stderr, "%s: the client was refused after allocation%s failed\n", what, refused.c_str());
+  if (!open_still.empty())
+    std::fprintf(stderr, "%s: the client's connection was still open after allocation%s failed\n", what,
+                 open_still.c_str());
   CHECK(kept.empty());
   CHECK(waited.empty());
   CHECK(refused.empty());
@@ -1044,9 +1085,11 @@ void test_whoever_waits_is_told(Kind kind, bool http2, Answer how, Lacks who) {
   t_spared = true;
   Rig rig(kind);
   const char* alpn = http2 ? "h2" : "http/1.1";
-  const std::string what = std::string(kind == Kind::socket ? "socket" : kind == Kind::tls ? "TLS" : "memory") +
+  const std::string what = std::string(kind == Kind::socket ? "socket"
+                                       : kind == Kind::tls  ? "TLS"
+                                                            : "memory") +
                            (http2 ? ", HTTP/2, " : ", HTTP/1.1, ") + name(how) + " from another thread" +
-                           (stays                    ? ", memory stays out"
+                           (stays                   ? ", memory stays out"
                             : who == Lacks::handler ? ", which has no memory"
                             : who == Lacks::worker  ? ", the file worker has no memory"
                                                     : "");
@@ -1067,10 +1110,12 @@ void test_whoever_waits_is_told(Kind kind, bool http2, Answer how, Lacks who) {
       c.settle();
       c.send(request, 0);
       std::shared_ptr<Exchange> ex;
-      CHECK(wait_for([&] {
-        on_io(rig.io, [&] { ex = std::exchange(rig.held, nullptr); });
-        return ex != nullptr;
-      }, 3000));
+      CHECK(wait_for(
+          [&] {
+            on_io(rig.io, [&] { ex = std::exchange(rig.held, nullptr); });
+            return ex != nullptr;
+          },
+          3000));
       c.settle();
       size_t before = 0;
       const size_t before_of_all = g_failed;
@@ -1148,12 +1193,19 @@ void test_whoever_waits_is_told(Kind kind, bool http2, Answer how, Lacks who) {
     if (!hit) break;
   }
   std::fprintf(stderr, "%s: %d allocations failed in turn\n", what.c_str(), failed);
-  if (!untold.empty()) std::fprintf(stderr, "%s: the handler waits for good after allocation%s failed\n", what.c_str(), untold.c_str());
-  if (!silent.empty()) std::fprintf(stderr, "%s: the client waits for good after allocation%s failed\n", what.c_str(), silent.c_str());
-  if (!twice.empty()) std::fprintf(stderr, "%s: told more than once after allocation%s failed\n", what.c_str(), twice.c_str());
-  if (!kept.empty()) std::fprintf(stderr, "%s: a connection was still counted after allocation%s failed\n", what.c_str(), kept.c_str());
-  if (!refused.empty()) std::fprintf(stderr, "%s: the client was refused after allocation%s failed\n", what.c_str(), refused.c_str());
-  if (!thrown_and_told.empty()) std::fprintf(stderr, "%s: a call threw and told the callback as well after allocation%s failed\n", what.c_str(), thrown_and_told.c_str());
+  if (!untold.empty())
+    std::fprintf(stderr, "%s: the handler waits for good after allocation%s failed\n", what.c_str(), untold.c_str());
+  if (!silent.empty())
+    std::fprintf(stderr, "%s: the client waits for good after allocation%s failed\n", what.c_str(), silent.c_str());
+  if (!twice.empty())
+    std::fprintf(stderr, "%s: told more than once after allocation%s failed\n", what.c_str(), twice.c_str());
+  if (!kept.empty())
+    std::fprintf(stderr, "%s: a connection was still counted after allocation%s failed\n", what.c_str(), kept.c_str());
+  if (!refused.empty())
+    std::fprintf(stderr, "%s: the client was refused after allocation%s failed\n", what.c_str(), refused.c_str());
+  if (!thrown_and_told.empty())
+    std::fprintf(stderr, "%s: a call threw and told the callback as well after allocation%s failed\n", what.c_str(),
+                 thrown_and_told.c_str());
   CHECK(thrown_and_told.empty());
   CHECK(untold.empty());
   CHECK(silent.empty());
@@ -1172,7 +1224,8 @@ void test_whoever_waits_is_told(Kind kind, bool http2, Answer how, Lacks who) {
 int main(int argc, char** argv) {
   ::signal(SIGPIPE, SIG_IGN);
   const auto wanted = [&](std::string_view group) { return argc < 2 || group == argv[1]; };
-  const std::pair<Kind, const char*> kinds[] = {{Kind::socket, "socket"}, {Kind::tls, "socket with TLS"}, {Kind::memory, "memory"}};
+  const std::pair<Kind, const char*> kinds[] = {
+      {Kind::socket, "socket"}, {Kind::tls, "socket with TLS"}, {Kind::memory, "memory"}};
   for (const auto& [kind, name] : kinds) {
     if (!wanted("sweep")) break;
     const std::string of = name;
@@ -1190,14 +1243,16 @@ int main(int argc, char** argv) {
     test_every_allocation(kind, kHttp1, (of + ", HTTP/1.1, upload of 200 kB").c_str(), kUp);
     test_every_allocation(kind, kHttp2Wide, (of + ", HTTP/2, answer of 1 MiB").c_str(), kHttp2Big);
     test_every_allocation(kind, kHttp1, (of + ", HTTP/1.1, answer of 1 MiB, the client stays").c_str(), kBig, true);
-    test_every_allocation(kind, kHttp2Wide, (of + ", HTTP/2, answer of 1 MiB, the client stays").c_str(), kHttp2Big, true);
+    test_every_allocation(kind, kHttp2Wide, (of + ", HTTP/2, answer of 1 MiB, the client stays").c_str(), kHttp2Big,
+                          true);
   }
   for (const auto& [kind, name] : kinds) {
     if (!wanted("forced")) break;
     const std::string of = name;
     test_forced_without_memory(kind, kHeld, (of + ", HTTP/1.1, forced close").c_str());
     test_forced_without_memory(kind, kHttp2Held, (of + ", HTTP/2, forced close").c_str());
-    test_forced_without_memory(kind, "GET /ws-kept" + kWs.substr(kWs.find(" HTTP/1.1")), (of + ", WebSocket, forced close").c_str());
+    test_forced_without_memory(kind, "GET /ws-kept" + kWs.substr(kWs.find(" HTTP/1.1")),
+                               (of + ", WebSocket, forced close").c_str());
     test_forced_without_memory(kind, kHeld, (of + ", HTTP/1.1, forced close of a loop that is left").c_str(), true);
     test_forced_without_memory(kind, kHttp2Held, (of + ", HTTP/2, forced close of a loop that is left").c_str(), true);
   }
@@ -1239,7 +1294,8 @@ int main(int argc, char** argv) {
   }
   for (const auto& [kind, name] : kinds)
     for (const bool http2 : {false, true})
-      for (const Answer how : {Answer::whole, Answer::large, Answer::streamed, Answer::file, Answer::upload, Answer::websocket})
+      for (const Answer how :
+           {Answer::whole, Answer::large, Answer::streamed, Answer::file, Answer::upload, Answer::websocket})
         for (const bool stays : {false, true}) {
           if (http2 && (how == Answer::upload || how == Answer::websocket)) continue;
           if (wanted("told")) test_whoever_waits_is_told(kind, http2, how, stays ? Lacks::loop_stays : Lacks::loop);

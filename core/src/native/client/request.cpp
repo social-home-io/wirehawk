@@ -7,8 +7,8 @@ namespace wh {
 
 Error set_pin(Origin& o, const std::vector<std::string>& addresses) {
   if (addresses.size() > kMaxPinnedAddresses)
-    return Error::make(ErrorKind::invalid, "too many pinned addresses (at most " +
-                                               std::to_string(kMaxPinnedAddresses) + ")");
+    return Error::make(ErrorKind::invalid,
+                       "too many pinned addresses (at most " + std::to_string(kMaxPinnedAddresses) + ")");
   std::vector<std::string> pin;
   for (const auto& s : addresses) {
     // make_address accepts numeric forms only (inet_pton; a scope id after
@@ -38,14 +38,12 @@ bool Origin::allows_peer(const std::string& peer) const {
 
 std::string canonical_address(const asio::ip::address& a) { return unmapped(a).to_string(); }
 
-asio::ip::address pinned_address(const std::string& a, asio::error_code& ec) {
-  return asio::ip::make_address(a, ec);
-}
+asio::ip::address pinned_address(const std::string& a, asio::error_code& ec) { return asio::ip::make_address(a, ec); }
 
 std::string Origin::authority() const {
   std::string h = host.find(':') != std::string::npos ? "[" + host + "]" : host;
-  bool default_port = ((scheme == "http" || scheme == "ws") && port == 80) ||
-                      ((scheme == "https" || scheme == "wss") && port == 443);
+  bool default_port =
+      ((scheme == "http" || scheme == "ws") && port == 80) || ((scheme == "https" || scheme == "wss") && port == 443);
   if (!default_port) h += ":" + std::to_string(port);
   return h;
 }
@@ -201,9 +199,8 @@ PendingRequest::~PendingRequest() {
   }
 }
 
-bool PendingRequest::deliver_head(int status, Headers headers, const char* version,
-                                  std::shared_ptr<const TlsInfo> tls, const std::string& addr,
-                                  uint16_t port, std::string reason) {
+bool PendingRequest::deliver_head(int status, Headers headers, const char* version, std::shared_ptr<const TlsInfo> tls,
+                                  const std::string& addr, uint16_t port, std::string reason) {
   if (finished_) return false;
   resp_ = std::make_shared<ClientResponse>();
   resp_->status = status;

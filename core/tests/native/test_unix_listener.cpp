@@ -65,12 +65,12 @@ struct TempDir {
 };
 
 bool exists(const std::string& path) {
-  struct stat st {};
+  struct stat st{};
   return ::lstat(path.c_str(), &st) == 0;
 }
 
 unsigned mode_of(const std::string& path) {
-  struct stat st {};
+  struct stat st{};
   CHECK(::lstat(path.c_str(), &st) == 0);
   return st.st_mode & 0777;
 }
@@ -513,9 +513,12 @@ Forked fork_children(int forks, F child) {
     }
     ++r.forks;
     int status = 0;
-    if (pid < 0 || ::waitpid(pid, &status, 0) != pid) ++r.failed;
-    else if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM) ++r.hung;
-    else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) ++r.failed;
+    if (pid < 0 || ::waitpid(pid, &status, 0) != pid)
+      ++r.failed;
+    else if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM)
+      ++r.hung;
+    else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+      ++r.failed;
   }
   return r;
 }
@@ -555,33 +558,33 @@ void test_a_fork_child_and_the_parents_server_while_the_threads_are_busy() {
   CHECK(!engine->inherited() && !engine->at(0).inherited());
 
   check("let go", fork_children(200, [&] {
-    srv.server.reset();
-    return true;
-  }));
+          srv.server.reset();
+          return true;
+        }));
   // Told at once, with nothing closed: no thread here would run the tasks.
   check("stop", fork_children(200, [&] {
-    bool done = false;
-    srv.server->stop(5.0, [&done] { done = true; });
-    srv.server.reset();
-    return done && exists(path);
-  }));
+          bool done = false;
+          srv.server->stop(5.0, [&done] { done = true; });
+          srv.server.reset();
+          return done && exists(path);
+        }));
   check("close_unix", fork_children(200, [&] {
-    bool done = false;
-    const bool found = srv.server->close_unix(id, 5.0, [&done] { done = true; });
-    return done && !found && exists(path);
-  }));
+          bool done = false;
+          const bool found = srv.server->close_unix(id, 5.0, [&done] { done = true; });
+          return done && !found && exists(path);
+        }));
   check("close_adopted", fork_children(200, [&] {
-    bool done = false;
-    const bool found = srv.server->close_adopted(adopted, 5.0, [&done] { done = true; });
-    return done && !found;
-  }));
+          bool done = false;
+          const bool found = srv.server->close_adopted(adopted, 5.0, [&done] { done = true; });
+          return done && !found;
+        }));
   // A task for a thread of the parent is taken, never run and never refused.
   check("submit", fork_children(200, [&] {
-    bool ran = false;
-    engine->at(0).submit([&ran] { ran = true; });
-    const bool taken = engine->at(1).try_submit([&ran] { ran = true; });
-    return taken && !ran && engine->inherited() && engine->at(0).inherited();
-  }));
+          bool ran = false;
+          engine->at(0).submit([&ran] { ran = true; });
+          const bool taken = engine->at(1).try_submit([&ran] { ran = true; });
+          return taken && !ran && engine->inherited() && engine->at(0).inherited();
+        }));
   // The same for one that must not be lost, on a loop that somebody has to be woken for.
   IoThread& manual = engine->add_manual([] {});
   std::thread busy([&] {
@@ -593,14 +596,14 @@ void test_a_fork_child_and_the_parents_server_while_the_threads_are_busy() {
     }
   });
   check("submit_patiently", fork_children(200, [&] {
-    manual.submit_patiently([] {});
-    return manual.inherited();
-  }));
+          manual.submit_patiently([] {});
+          return manual.inherited();
+        }));
   // A request that the child was handed with the rest: answered and dropped there, it is the parent's still.
   check("exchange", fork_children(200, [&] {
-    held->answer();
-    return true;
-  }));
+          held->answer();
+          return true;
+        }));
 
   stop->store(true);
   busy.join();
@@ -622,10 +625,10 @@ void test_a_fork_child_closes_nothing_of_a_stopped_engine() {
   CHECK(!srv.server->listen_unix(spec_for(dir.file("a.sock")), id));
   engine->stop();
   check("stopped engine", fork_children(1, [&] {
-    const size_t before = open_descriptors();
-    srv.server.reset();
-    return open_descriptors() == before;
-  }));
+          const size_t before = open_descriptors();
+          srv.server.reset();
+          return open_descriptors() == before;
+        }));
   CHECK(exists(dir.file("a.sock")));
   srv.server.reset();  // the owner's: the file goes
   CHECK(!exists(dir.file("a.sock")));
@@ -638,31 +641,31 @@ void test_fork_generations() {
   auto engine = Engine::create(1);
   const unsigned before = fork_generation();
   check("generations", fork_children(1, [&] {
-    if (fork_generation() != before + 1 || !engine->inherited()) return false;
+          if (fork_generation() != before + 1 || !engine->inherited()) return false;
 #if !WH_TEST_TSAN  // TSan starts no thread in the child of a process with threads
-    TempDir dir;
-    auto own = Engine::create(1);
-    if (own->inherited() || own->at(0).inherited()) return false;
-    TestServer srv(own, {}, who);
-    uint32_t id = 0;
-    if (srv.server->listen_unix(spec_for(dir.file("own.sock")), id)) return false;
-    if (Client(dir.file("own.sock")).get() != std::to_string(id) + " :: 0") return false;
-    const Forked grandchild = fork_children(1, [&] {
-      bool done = false;
-      srv.server->stop(5.0, [&done] { done = true; });
-      srv.server.reset();
-      return done && own->inherited() && engine->inherited() && exists(dir.file("own.sock"));
-    });
-    if (grandchild.forks != 1 || grandchild.hung || grandchild.failed) return false;
-    if (Client(dir.file("own.sock")).get() != std::to_string(id) + " :: 0") return false;
-    srv.stop();
-    srv.server.reset();
-    if (exists(dir.file("own.sock"))) return false;
-    ::alarm(0);
-    own.reset();  // joins its thread
+          TempDir dir;
+          auto own = Engine::create(1);
+          if (own->inherited() || own->at(0).inherited()) return false;
+          TestServer srv(own, {}, who);
+          uint32_t id = 0;
+          if (srv.server->listen_unix(spec_for(dir.file("own.sock")), id)) return false;
+          if (Client(dir.file("own.sock")).get() != std::to_string(id) + " :: 0") return false;
+          const Forked grandchild = fork_children(1, [&] {
+            bool done = false;
+            srv.server->stop(5.0, [&done] { done = true; });
+            srv.server.reset();
+            return done && own->inherited() && engine->inherited() && exists(dir.file("own.sock"));
+          });
+          if (grandchild.forks != 1 || grandchild.hung || grandchild.failed) return false;
+          if (Client(dir.file("own.sock")).get() != std::to_string(id) + " :: 0") return false;
+          srv.stop();
+          srv.server.reset();
+          if (exists(dir.file("own.sock"))) return false;
+          ::alarm(0);
+          own.reset();  // joins its thread
 #endif
-    return true;
-  }));
+          return true;
+        }));
   CHECK(!engine->inherited());
   CHECK_EQ(fork_generation(), before);
 }

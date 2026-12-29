@@ -1,6 +1,6 @@
 #!/bin/sh
 # Checks connector.h without a host. With every compiler found (gcc, clang):
-# 1. the header alone as C11, C17, C++17 and C++20, with the warnings of a strict build as errors;
+# 1. the header alone as C11, C17, C++17, C++20 and C++23, with the warnings of a strict build as errors;
 # 2. the byte test connector (tests/testbyte/, which only a checkout of the repository
 #    has) against it, compile only; tests/test_connector_bytes.py runs it;
 # 3. the version and lifetime cases (negotiate.c): the stub host and the stub plugin are built on their
@@ -37,7 +37,7 @@ for pair in "gcc g++" "clang clang++"; do
   for std in c11 c17; do
     "$cc" -std=$std $warn -Wstrict-prototypes -I"$inc" -c "$here/header_only.c" -o "$d/h_$std.o"
   done
-  for std in c++17 c++20; do
+  for std in c++17 c++20 c++23; do
     "$cxx" -std=$std $warn -I"$inc" -c "$here/header_only.cpp" -o "$d/h_$std.o"
   done
   if [ -f "$testbyte" ]; then
@@ -46,7 +46,7 @@ for pair in "gcc g++" "clang clang++"; do
   fi
 
   for lang in c cxx; do
-    if [ $lang = c ]; then p="$cc -std=c11 $warn"; else p="$cxx -std=c++20 -x c++ -Wall -Wextra -Werror"; fi
+    if [ $lang = c ]; then p="$cc -std=c11 $warn"; else p="$cxx -std=c++23 -x c++ -Wall -Wextra -Werror"; fi
     "$cc" -std=c11 $warn $san $lib -DSTUB_MINOR=0 -I"$frozen" "$here/stub_host.c" -o "$d/host_1_0.so"
     "$cc" -std=c11 $warn $san $lib -DSTUB_MINOR=1 -I"$inc" "$here/stub_host.c" -o "$d/host_1_1.so"
     $p $san $lib -DSTUB_MINOR=0 -I"$frozen" "$here/stub_plugin.c" -o "$d/plugin_1_0_$lang.so"

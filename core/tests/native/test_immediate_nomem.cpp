@@ -126,8 +126,7 @@ void test_write_that_fits() {
   Pair pair(io);
   const std::string piece = "hello";
   const std::vector<asio::const_buffer> bufs{asio::buffer(piece)};
-  every_allocation(
-      io, "write", [] {}, [&](IoCallback cb) { pair.ours->write(bufs, std::move(cb)); });
+  every_allocation(io, "write", [] {}, [&](IoCallback cb) { pair.ours->write(bufs, std::move(cb)); });
   on_io(io, [&] {
     pair.ours->close();
     pair.ours.reset();

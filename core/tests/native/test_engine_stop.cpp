@@ -26,8 +26,8 @@
 
 #include "client/pool.hpp"
 #include "client/shards.hpp"
-#include "websocket/websocket.hpp"
 #include "test_h2_common.hpp"
+#include "websocket/websocket.hpp"
 
 using namespace wh;
 using namespace wh::test;
@@ -37,8 +37,9 @@ using Ms = std::chrono::milliseconds;
 namespace {
 
 const std::string kHttp1 = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
-const std::string kWs = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+const std::string kWs =
+    "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
 
 template <class F>
 bool eventually(F f, int ms = 5000) {
@@ -231,9 +232,7 @@ bool returns(F fn, const char* what) {
   std::_Exit(1);
 }
 
-bool stopped_engine(const Error& e) {
-  return e.kind == ErrorKind::cancelled && e.message == "the engine was stopped";
-}
+bool stopped_engine(const Error& e) { return e.kind == ErrorKind::cancelled && e.message == "the engine was stopped"; }
 
 void test_a_client_on_the_engine() {
   auto kept = std::make_shared<Kept>();
@@ -270,9 +269,8 @@ void test_a_client_on_the_engine() {
   CHECK_EQ(srv->server->connection_count(), size_t{0});
   // A request that comes now is refused at once.
   std::promise<Error> late;
-  auto h = pool->request(make_req(srv->port, "GET", "/"), [&late](std::shared_ptr<ClientResponse>, Error e) {
-    late.set_value(std::move(e));
-  });
+  auto h = pool->request(make_req(srv->port, "GET", "/"),
+                         [&late](std::shared_ptr<ClientResponse>, Error e) { late.set_value(std::move(e)); });
   auto told = late.get_future();
   CHECK(told.wait_for(Ms(2000)) == std::future_status::ready);
   if (told.wait_for(Ms(0)) == std::future_status::ready) CHECK(told.get());
@@ -406,9 +404,8 @@ void test_a_close_is_told() {
       if (++calls == 1) told.set_value();
     });
     std::promise<bool> behind;
-    io.submit([&] {
-      behind.set_value(told.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
-    });
+    io.submit(
+        [&] { behind.set_value(told.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready); });
     go.set_value();
     CHECK(behind.get_future().get());
     pool.reset();

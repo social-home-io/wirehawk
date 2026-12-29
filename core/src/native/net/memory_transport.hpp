@@ -42,8 +42,7 @@ class MemoryTransport final : public Transport {
   };
 
   // `tls`: null for plaintext.
-  MemoryTransport(IoThread& io, const tcp::endpoint& peer, std::shared_ptr<TlsContext> tls,
-                  std::unique_ptr<Peer> app);
+  MemoryTransport(IoThread& io, const tcp::endpoint& peer, std::shared_ptr<TlsContext> tls, std::unique_ptr<Peer> app);
   ~MemoryTransport() override;
   // Once, from any thread, before the first call below and before the
   // connection is served: from now on the loop tells the transport when it
@@ -113,8 +112,8 @@ class MemoryTransport final : public Transport {
   size_t unacked() override { return 0; }
   SSL* ssl() override { return ssl_; }
 
-  static constexpr size_t kInputHigh = 256 * 1024;  // input_wanted(false) above
-  static constexpr size_t kInputLow = 64 * 1024;    // input_wanted(true) at or below
+  static constexpr size_t kInputHigh = 256 * 1024;   // input_wanted(false) above
+  static constexpr size_t kInputLow = 64 * 1024;     // input_wanted(true) at or below
   static constexpr size_t kOutputChunk = 64 * 1024;  // one output() call, at most
   // TLS: what the engine's own buffer holds of the input that waits, at most: one feed of up to
   // this size, given to it when it has read everything before.
@@ -169,18 +168,18 @@ class MemoryTransport final : public Transport {
   size_t buffered() const;
   // Moves input to `buf`. 0 with `ec` unset: nothing yet.
   size_t take_input(asio::mutable_buffer buf, asio::error_code& ec);
-  void on_input();        // complete the handshake or the read that waits, inline
-  void input_taken();     // input_wanted(true) once enough was read
-  void drain_output();    // go on with the write in flight
-  void wrote(size_t n);   // it advances
-  void emit(std::string_view data);  // Peer::output()
-  bool put_off();         // inside output(): true, and a task goes on with input and output
+  void on_input();                       // complete the handshake or the read that waits, inline
+  void input_taken();                    // input_wanted(true) once enough was read
+  void drain_output();                   // go on with the write in flight
+  void wrote(size_t n);                  // it advances
+  void emit(std::string_view data);      // Peer::output()
+  bool put_off();                        // inside output(): true, and a task goes on with input and output
   void flush_tls(bool closing = false);  // records from the TLS engine to the peer
   // The engine has read all it was given: the next block of what waits goes to it. False: nothing
   // waits, or there is no memory for it (`ec`).
   bool tls_refill(asio::error_code& ec);
-  size_t tls_pending() const;            // of them, not handed over yet
-  void resume_output();   // pause_output(false)
+  size_t tls_pending() const;  // of them, not handed over yet
+  void resume_output();        // pause_output(false)
   void advance_handshake();
   void end(bool notify);  // close() / abort()
   // Completes what waits, at the end: posted, or in this call without memory for that.
@@ -199,21 +198,21 @@ class MemoryTransport final : public Transport {
   size_t wsent_ = 0;  // of what wbio_ holds: handed over already
 
   bool open_ = true;
-  bool eof_ = false;         // no more input will come
+  bool eof_ = false;  // no more input will come
   bool lost_ = false;
   bool reset_by_peer_ = false;  // peer_reset(): lost, and no input is handed out any more
-  bool told_ = false;        // Peer::closed() was called, or must not be
-  bool reset_ = false;       // reset_on_close()
-  bool abandoned_ = false;   // the loop stopped: callbacks are not kept any more
+  bool told_ = false;           // Peer::closed() was called, or must not be
+  bool reset_ = false;          // reset_on_close()
+  bool abandoned_ = false;      // the loop stopped: callbacks are not kept any more
   bool out_paused_ = false;
-  bool in_paused_ = false;   // input_wanted(false) was said
-  bool in_output_ = false;   // inside Peer::output()
-  bool unsettled_ = false;   // the end, or what is left of it, waits for output() to return
-  bool put_off_ = false;     // the task of put_off() waits
+  bool in_paused_ = false;  // input_wanted(false) was said
+  bool in_output_ = false;  // inside Peer::output()
+  bool unsettled_ = false;  // the end, or what is left of it, waits for output() to return
+  bool put_off_ = false;    // the task of put_off() waits
   bool handshaking_ = false;
   bool handshaken_ = false;
-  bool tls_eof_ = false;     // close_notify arrived
-  bool notified_ = false;    // ours was sent
+  bool tls_eof_ = false;   // close_notify arrived
+  bool notified_ = false;  // ours was sent
   bool write_wants_input_ = false;
 
   // Input not read yet. TLS: what was fed while the engine had not read all of its own (rbio_,
@@ -224,7 +223,7 @@ class MemoryTransport final : public Transport {
   std::vector<asio::const_buffer> wbufs_;
   size_t wi_ = 0, woff_ = 0, wtotal_ = 0;
   IoCallback wcb_;
-  IoCallback hcb_;  // the handshake's
+  IoCallback hcb_;       // the handshake's
   std::string scratch_;  // small parts of one write, as one TLS record or one output()
   IoThread::Ticket parked_;
 };

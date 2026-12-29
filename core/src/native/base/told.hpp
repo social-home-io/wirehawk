@@ -66,9 +66,8 @@ Told* tell_once(std::function<void(A...)>& fn, typename ToldCall<A...>::Untold u
 }
 
 inline Told* tell_once(std::function<void(Error)>& done) {
-  return tell_once<Error>(done, [](std::function<void(Error)>& fn) {
-    fn(Error::make(ErrorKind::closed, "connection closed"));
-  });
+  return tell_once<Error>(
+      done, [](std::function<void(Error)>& fn) { fn(Error::make(ErrorKind::closed, "connection closed")); });
 }
 
 }  // namespace wh

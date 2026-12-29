@@ -56,19 +56,18 @@ PyObject* native_attach(PyObject*, PyObject* args) {
   int wake_fd = 0;
   if (!PyArg_ParseTuple(args, "Op", &capsule, &wake_fd)) return nullptr;
   if (!PyCapsule_IsValid(capsule, WH_CONNECTOR_CAPSULE)) {
-    PyErr_SetString(PyExc_TypeError, "not a connector host of this wirehawk: expected the object that "
-                                     "Listener.connector_host() returns (capsule " WH_CONNECTOR_CAPSULE ")");
+    PyErr_SetString(PyExc_TypeError,
+                    "not a connector host of this wirehawk: expected the object that "
+                    "Listener.connector_host() returns (capsule " WH_CONNECTOR_CAPSULE ")");
     return nullptr;
   }
   const auto* ref = static_cast<const wh_connector_ref*>(PyCapsule_GetPointer(capsule, WH_CONNECTOR_CAPSULE));
   whsnitun::Handle* handle = nullptr;
   const int rc = without_gil([&] { return whsnitun::attach(ref, wake_fd != 0, &handle); });
   switch (rc) {
-    case WH_OK:
-      break;
+    case WH_OK: break;
     case whsnitun::no_memory:
-    case WH_E_NOMEM:
-      return PyErr_NoMemory();
+    case WH_E_NOMEM: return PyErr_NoMemory();
     case WH_E_VERSION: {
       unsigned major = 0, minor = 0;
       if (whsnitun::host_version(ref, &major, &minor)) {
@@ -90,9 +89,7 @@ PyObject* native_attach(PyObject*, PyObject* args) {
     case WH_E_STOPPED:
       PyErr_SetString(PyExc_RuntimeError, "the server's engine is stopped, or this process is the child of a fork()");
       return nullptr;
-    default:
-      PyErr_Format(PyExc_RuntimeError, "the server refused the connector (WH_E %d)", rc);
-      return nullptr;
+    default: PyErr_Format(PyExc_RuntimeError, "the server refused the connector (WH_E %d)", rc); return nullptr;
   }
   PyObject* result = PyCapsule_New(handle, handle_name, &free_handle);
   if (result == nullptr) whsnitun::destroy(handle);
@@ -290,4 +287,5 @@ PyModuleDef module_def = {
 
 }  // namespace
 
+// NOLINTNEXTLINE(bugprone-reserved-identifier): the name Python looks for
 PyMODINIT_FUNC PyInit__native(void) { return PyModuleDef_Init(&module_def); }

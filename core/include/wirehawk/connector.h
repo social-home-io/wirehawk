@@ -434,30 +434,29 @@ extern "C" {
 #define WH_CONNECTOR_CAPSULE "wirehawk.connector.v1"
 
 /* Whether the table or struct `*(p)` of type `type` holds `member` (section 1). */
-#define WH_HAS(type, p, member) \
-  ((p)->size >= offsetof(type, member) + sizeof(((const type*)0)->member))
+#define WH_HAS(type, p, member) ((p)->size >= offsetof(type, member) + sizeof(((const type*)0)->member))
 
 /* ------------------------------------------------------------------ values */
 
 /* Results of host functions and reasons in callbacks. 0 is success. A later minor version may add
  * values: take an unknown one for a failure. */
 #define WH_OK 0
-#define WH_E_INVALID 1          /* an argument is out of range, or a `size` is none of section 1 */
-#define WH_E_VERSION 2          /* attach(): the versions do not fit */
-#define WH_E_UNSUPPORTED 3      /* a value, a bit or a member that this attachment's version does not have */
-#define WH_E_THREAD 4           /* called on another thread than the attachment's I/O thread */
-#define WH_E_STALE 5            /* the handle has ended, or never was one */
-#define WH_E_STATE 6            /* not in this state: see section 8 */
-#define WH_E_STOPPED 7          /* the attachment has ended, or its engine is stopped */
-#define WH_E_NOMEM 8            /* out of memory; nothing was begun */
-#define WH_E_LISTENER_CLOSED 9  /* attach(), conn_open(): the listener takes no more */
-#define WH_E_LIMIT 10           /* conn_open(): a limit of the server */
-#define WH_E_ADDRESS 11         /* conn_open(): the declared address is refused (section 9) */
-#define WH_E_RESOLVE 12         /* on_tcp_connected(): the name did not resolve */
-#define WH_E_CONNECT 13         /* on_tcp_connected(): no address took the connection */
-#define WH_E_TIMEOUT 14         /* a time limit ran out */
-#define WH_E_IO 15              /* the socket failed */
-#define WH_E_EOF 16             /* on_tcp_closed(): the peer closed */
+#define WH_E_INVALID 1         /* an argument is out of range, or a `size` is none of section 1 */
+#define WH_E_VERSION 2         /* attach(): the versions do not fit */
+#define WH_E_UNSUPPORTED 3     /* a value, a bit or a member that this attachment's version does not have */
+#define WH_E_THREAD 4          /* called on another thread than the attachment's I/O thread */
+#define WH_E_STALE 5           /* the handle has ended, or never was one */
+#define WH_E_STATE 6           /* not in this state: see section 8 */
+#define WH_E_STOPPED 7         /* the attachment has ended, or its engine is stopped */
+#define WH_E_NOMEM 8           /* out of memory; nothing was begun */
+#define WH_E_LISTENER_CLOSED 9 /* attach(), conn_open(): the listener takes no more */
+#define WH_E_LIMIT 10          /* conn_open(): a limit of the server */
+#define WH_E_ADDRESS 11        /* conn_open(): the declared address is refused (section 9) */
+#define WH_E_RESOLVE 12        /* on_tcp_connected(): the name did not resolve */
+#define WH_E_CONNECT 13        /* on_tcp_connected(): no address took the connection */
+#define WH_E_TIMEOUT 14        /* a time limit ran out */
+#define WH_E_IO 15             /* the socket failed */
+#define WH_E_EOF 16            /* on_tcp_closed(): the peer closed */
 
 /* on_end(reason) */
 #define WH_END_DETACHED 1
@@ -534,7 +533,7 @@ typedef struct wh_tcp_connect {
   uint32_t timeout_ms; /* for resolving and connecting together; 0 is refused */
   wh_span host;        /* a name or an IP literal: 1 to 253 bytes, none of them 0 */
   uint64_t user;
-  uint16_t port;       /* not 0 */
+  uint16_t port;    /* not 0 */
   uint16_t zero[3]; /* 0 */
 } wh_tcp_connect;
 #define WH_TCP_CONNECT_SIZE_1_0 40u
@@ -608,7 +607,6 @@ struct wh_connector_plugin {
   /* The server closed the connection: no on_conn_output() follows. reset 0: as the FIN of a socket.
    * reset 1: as an RST, the client must not take what it got for the whole. Section 8. */
   void (*on_conn_closed)(void* ctx, wh_conn conn, uint64_t user, int reset) WH_NOEXCEPT;
-
 };
 #define WH_CONNECTOR_PLUGIN_SIZE_1_0 104u /* 16 + 11 functions */
 

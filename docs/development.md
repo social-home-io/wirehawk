@@ -63,6 +63,31 @@ exception in the test and cover both forms in `tests/typing/`.
 Keep behaviour tests for each form too, since matching signatures cannot
 guarantee the same results or errors.
 
+## C++ code
+
+The C++ code is C++23 and has to build with the compilers of the wheels: GCC 14 in the
+manylinux and musllinux images and Apple's Clang with libc++, for macOS 11.
+
+`clang-format` and `clang-tidy` check it in CI. Both are pinned in `requirements-dev.txt`.
+Format all of it with:
+
+```bash
+git ls-files '*.c' '*.cpp' '*.h' '*.hpp' | xargs clang-format -i
+```
+
+`clang-tidy` needs the headers of the libraries the core builds, and a compilation database:
+
+```bash
+cmake -S core -B core/build/tidy -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+    -DPython_EXECUTABLE="$(which python)"
+cmake --build core/build/tidy --target ep_awslc ep_nghttp2 ep_nghttp3 ep_ngtcp2 \
+    ep_zlibng ep_brotli ep_zstd ep_cares ep_uring
+git ls-files 'core/src/*.cpp' | xargs -P4 -n1 clang-tidy -p core/build/tidy --quiet
+```
+
+On macOS leave out `ep_uring`. CI runs it only when the C++ code, `.clang-tidy` or the
+version of clang-tidy changes.
+
 ## File streaming benchmarks
 
 Building the extension on Linux requires GNU Make for the pinned liburing

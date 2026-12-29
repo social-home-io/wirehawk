@@ -82,17 +82,17 @@ struct ClientRequest {
   Payload body;
   bool has_body = false;
   double connect_timeout = 10.0;
-  double read_timeout = 30.0;   // idle gap while waiting for response bytes
+  double read_timeout = 30.0;  // idle gap while waiting for response bytes
   double write_timeout = 30.0;
-  double pool_timeout = 30.0;   // waiting for a free connection
+  double pool_timeout = 30.0;  // waiting for a free connection
   // Deadline for the whole exchange, from submission until the last body
   // byte (streamed bodies included), across connect retries. 0 = none.
   double total_timeout = 0.0;
-  bool stream = false;          // false: buffer the whole body natively
+  bool stream = false;  // false: buffer the whole body natively
   bool decompress = true;
-  uint64_t max_body_size = 0;   // buffered mode limit (0 = unlimited)
+  uint64_t max_body_size = 0;                        // buffered mode limit (0 = unlimited)
   uint64_t max_decoded_size = 256ull * 1024 * 1024;  // decompressed output cap, both modes (0 = unlimited)
-  int version = 0;              // 0 = negotiate, 1 = HTTP/1.1 only, 2 = require h2, 3 = h3
+  int version = 0;                                   // 0 = negotiate, 1 = HTTP/1.1 only, 2 = require h2, 3 = h3
   // A connection opened for this request alone, closed once it ended: never
   // a pooled one, which the server may be closing (bodies that can be sent
   // only once).
@@ -109,7 +109,7 @@ struct ClientResponse {
   std::string reason;
   std::string version;  // "1.1", "2", "3"
   Headers headers;
-  std::string body;  // buffered mode
+  std::string body;                      // buffered mode
   std::shared_ptr<ResponseBody> stream;  // streaming mode
   std::shared_ptr<const TlsInfo> tls;
   std::string remote_address;
@@ -204,8 +204,8 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
 
   // ---- called by connections
   // Returns false when the request has been failed (e.g. bad encoding).
-  bool deliver_head(int status, Headers headers, const char* version,
-                    std::shared_ptr<const TlsInfo> tls, const std::string& addr, uint16_t port, std::string reason = {});
+  bool deliver_head(int status, Headers headers, const char* version, std::shared_ptr<const TlsInfo> tls,
+                    const std::string& addr, uint16_t port, std::string reason = {});
   // No more of the body will be sent: a streamed response may go to the caller.
   void upload_complete();
   // About to be sent again, body included.
@@ -271,7 +271,8 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   }
   // What an expired deadline of this request means.
   Error timeout_error() const {
-    if (sending_ && !head_delivered()) return Error::make(ErrorKind::timeout, "write timeout", ErrorDetail::write_timeout);
+    if (sending_ && !head_delivered())
+      return Error::make(ErrorKind::timeout, "write timeout", ErrorDetail::write_timeout);
     return Error::make(ErrorKind::timeout, "read timeout", ErrorDetail::read_timeout);
   }
   bool deliver_data(const char* data, size_t n);

@@ -112,7 +112,7 @@ class H3Exchange final : public Exchange {
   bool resp_finished = false;  // finish()/respond() queued the end
   // Streamed response with a Content-Length: bytes still owed (-1: none).
   int64_t out_remaining = -1;
-  bool fin_read = false;       // EOF handed to nghttp3
+  bool fin_read = false;  // EOF handed to nghttp3
   bool stop_reading_sent = false;
   Headers trailers;
   struct Out {
@@ -217,18 +217,16 @@ class H3ServerConn final : public QuicConnBase,
   static H3ServerConn* S(void* ud) { return static_cast<H3ServerConn*>(static_cast<QuicConnBase*>(ud)); }
   // ngtcp2 callbacks
   static int cb_handshake_completed(ngtcp2_conn*, void* ud);
-  static int cb_recv_stream_data(ngtcp2_conn*, uint32_t flags, int64_t sid, uint64_t, const uint8_t* data,
-                                 size_t len, void* ud, void*);
-  static int cb_acked_stream_data_offset(ngtcp2_conn*, int64_t sid, uint64_t, uint64_t datalen, void* ud,
-                                         void*);
-  static int cb_stream_close(ngtcp2_conn*, uint32_t flags, int64_t sid, uint64_t rx, uint64_t tx, void* ud,
-                             void*);
+  static int cb_recv_stream_data(ngtcp2_conn*, uint32_t flags, int64_t sid, uint64_t, const uint8_t* data, size_t len,
+                                 void* ud, void*);
+  static int cb_acked_stream_data_offset(ngtcp2_conn*, int64_t sid, uint64_t, uint64_t datalen, void* ud, void*);
+  static int cb_stream_close(ngtcp2_conn*, uint32_t flags, int64_t sid, uint64_t rx, uint64_t tx, void* ud, void*);
   static int cb_stream_reset(ngtcp2_conn*, int64_t sid, uint64_t, uint64_t, void* ud, void*);
   static int cb_stream_stop_sending(ngtcp2_conn*, int64_t sid, uint64_t, void* ud, void*);
   static int cb_extend_max_remote_streams_bidi(ngtcp2_conn*, uint64_t max_streams, void* ud);
   static int cb_extend_max_stream_data(ngtcp2_conn*, int64_t sid, uint64_t, void* ud, void*);
-  static int cb_get_new_connection_id(ngtcp2_conn*, ngtcp2_cid* cid, ngtcp2_stateless_reset_token* token,
-                                      size_t cidlen, void* ud);
+  static int cb_get_new_connection_id(ngtcp2_conn*, ngtcp2_cid* cid, ngtcp2_stateless_reset_token* token, size_t cidlen,
+                                      void* ud);
   static int cb_remove_connection_id(ngtcp2_conn*, const ngtcp2_cid* cid, void* ud);
   static int cb_recv_tx_key(ngtcp2_conn*, ngtcp2_encryption_level level, void* ud);
   // nghttp3 callbacks
@@ -236,14 +234,14 @@ class H3ServerConn final : public QuicConnBase,
   static int h3_recv_data(nghttp3_conn*, int64_t sid, const uint8_t* data, size_t len, void* ud, void* sud);
   static int h3_deferred_consume(nghttp3_conn*, int64_t sid, size_t n, void* ud, void*);
   static int h3_begin_headers(nghttp3_conn*, int64_t sid, void* ud, void*);
-  static int h3_recv_header(nghttp3_conn*, int64_t sid, int32_t token, nghttp3_rcbuf* name,
-                            nghttp3_rcbuf* value, uint8_t flags, void* ud, void* sud);
+  static int h3_recv_header(nghttp3_conn*, int64_t sid, int32_t token, nghttp3_rcbuf* name, nghttp3_rcbuf* value,
+                            uint8_t flags, void* ud, void* sud);
   static int h3_end_headers(nghttp3_conn*, int64_t sid, int fin, void* ud, void* sud);
   static int h3_end_stream(nghttp3_conn*, int64_t sid, void* ud, void* sud);
   static int h3_stop_sending(nghttp3_conn*, int64_t sid, uint64_t code, void* ud, void*);
   static int h3_reset_stream(nghttp3_conn*, int64_t sid, uint64_t code, void* ud, void*);
-  static nghttp3_ssize h3_read_data(nghttp3_conn*, int64_t sid, nghttp3_vec* vec, size_t veccnt,
-                                    uint32_t* pflags, void* ud, void* sud);
+  static nghttp3_ssize h3_read_data(nghttp3_conn*, int64_t sid, nghttp3_vec* vec, size_t veccnt, uint32_t* pflags,
+                                    void* ud, void* sud);
 
   bool setup_h3();
   // request side (server_conn.cpp)
@@ -274,8 +272,8 @@ class H3ServerConn final : public QuicConnBase,
   void on_acked(H3Exchange* ex, uint64_t n);
   nghttp3_ssize read_data(H3Exchange* ex, nghttp3_vec* vec, size_t veccnt, uint32_t* pflags);
   void send_error_response(const std::shared_ptr<H3Exchange>& ex, int status, const std::string& why);
-  bool build_response(const std::string& method, int status, const Headers& headers, int64_t body_size,
-                      FieldList& out, ResponseFraming& framing);
+  bool build_response(const std::string& method, int status, const Headers& headers, int64_t body_size, FieldList& out,
+                      ResponseFraming& framing);
   Error submit_head(H3Exchange* ex, int status, const Headers& headers);
 
   // The listener owns its connections (H3Listener::conns); connections only

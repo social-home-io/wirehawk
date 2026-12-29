@@ -1,0 +1,2 @@
+# A copy of connector.h as of version 1.0 that never changes again: check.sh compares it byte for byte.
+core/tests/native/connector_abi/frozen_1_0/*

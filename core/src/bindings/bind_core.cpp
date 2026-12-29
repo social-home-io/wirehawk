@@ -7,23 +7,25 @@
 namespace whpy {
 
 void init_core(nb::module_& m) {
-  m.def("set_error_factory", &set_error_factory, nb::arg("factory"),
-        nb::sig("def set_error_factory(factory: collections.abc.Callable[[int, str, int, int], BaseException]) -> None"),
-        "Register factory(kind: int, message: str, detail: int, os_errno: int) -> Exception used for native errors.");
+  m.def(
+      "set_error_factory", &set_error_factory, nb::arg("factory"),
+      nb::sig("def set_error_factory(factory: collections.abc.Callable[[int, str, int, int], BaseException]) -> None"),
+      "Register factory(kind: int, message: str, detail: int, os_errno: int) -> Exception used for native errors.");
 
-  nb::class_<wh::Engine>(m, "Engine")
-      .def_prop_ro("threads", &wh::Engine::size)
-      .def("stop", [](wh::Engine& e) {
-        GilRelease r;
-        e.stop();
-      });
+  nb::class_<wh::Engine>(m, "Engine").def_prop_ro("threads", &wh::Engine::size).def("stop", [](wh::Engine& e) {
+    GilRelease r;
+    e.stop();
+  });
   // Engines are shared between servers/pools via shared_ptr.
-  m.def("new_engine", [](unsigned threads) {
-    check_running();  // after the exit hook, new threads could outlive it
-    auto e = wh::Engine::create(threads);
-    register_engine(e);
-    return e;
-  }, nb::arg("threads"));
+  m.def(
+      "new_engine",
+      [](unsigned threads) {
+        check_running();  // after the exit hook, new threads could outlive it
+        auto e = wh::Engine::create(threads);
+        register_engine(e);
+        return e;
+      },
+      nb::arg("threads"));
 
   nb::class_<Bridge>(m, "Bridge")
       .def(nb::init<>())
@@ -32,13 +34,16 @@ void init_core(nb::module_& m) {
       .def("set_signal", &Bridge::set_signal, nb::arg("fn").none(),
            nb::sig("def set_signal(self, fn: collections.abc.Callable[[], object] | None) -> None"))
       .def("close", &Bridge::close)
-      .def("share", [](std::shared_ptr<Bridge> b) {
-        return nb::capsule(new std::shared_ptr<Bridge>(std::move(b)),
-                           [](void* p) noexcept { delete static_cast<std::shared_ptr<Bridge>*>(p); });
-      }, nb::sig("def share(self) -> object"),
-         "An object that owns a native reference to this bridge. While it lives, native calls that are\n"
-         "passed the bridge share that reference instead of taking (and giving back, on an I/O thread\n"
-         "and with the GIL) one of their own.");
+      .def(
+          "share",
+          [](std::shared_ptr<Bridge> b) {
+            return nb::capsule(new std::shared_ptr<Bridge>(std::move(b)),
+                               [](void* p) noexcept { delete static_cast<std::shared_ptr<Bridge>*>(p); });
+          },
+          nb::sig("def share(self) -> object"),
+          "An object that owns a native reference to this bridge. While it lives, native calls that are\n"
+          "passed the bridge share that reference instead of taking (and giving back, on an I/O thread\n"
+          "and with the GIL) one of their own.");
 
   // ---- TLS
   nb::class_<wh::TlsOptions>(m, "TlsOptions")
@@ -68,16 +73,19 @@ void init_core(nb::module_& m) {
       .def_rw("quic", &wh::TlsOptions::quic);
 
   nb::class_<wh::TlsContext>(m, "TlsContext")
-      .def_static("create", [](const wh::TlsOptions& o) {
-        wh::Error err;
-        std::shared_ptr<wh::TlsContext> ctx;
-        {
-          GilRelease r;
-          ctx = wh::TlsContext::create(o, err);
-        }
-        if (!ctx) raise_error(err);
-        return ctx;
-      }, nb::arg("options"))
+      .def_static(
+          "create",
+          [](const wh::TlsOptions& o) {
+            wh::Error err;
+            std::shared_ptr<wh::TlsContext> ctx;
+            {
+              GilRelease r;
+              ctx = wh::TlsContext::create(o, err);
+            }
+            if (!ctx) raise_error(err);
+            return ctx;
+          },
+          nb::arg("options"))
       // For the client's TLSContextCache only.
       .def("_stop_keylog", &wh::TlsContext::stop_keylog);
 
@@ -85,32 +93,43 @@ void init_core(nb::module_& m) {
       .def_ro("version", &wh::TlsInfo::version)
       .def_ro("cipher", &wh::TlsInfo::cipher)
       .def_ro("alpn", &wh::TlsInfo::alpn)
-      .def_prop_ro("sni", [](const wh::TlsInfo& i) {
-        return nb::steal<nb::str>(PyUnicode_DecodeLatin1(i.sni.data(), static_cast<Py_ssize_t>(i.sni.size()), nullptr));
-      })
+      .def_prop_ro("sni",
+                   [](const wh::TlsInfo& i) {
+                     return nb::steal<nb::str>(
+                         PyUnicode_DecodeLatin1(i.sni.data(), static_cast<Py_ssize_t>(i.sni.size()), nullptr));
+                   })
       .def_ro("session_reused", &wh::TlsInfo::session_reused)
-      .def_prop_ro("peer_cert_der", [](const wh::TlsInfo& i) -> nb::object {
-        if (i.peer_cert_der.empty()) return nb::none();
-        return to_bytes(i.peer_cert_der);
-      }, nb::for_getter(nb::sig("def peer_cert_der(self, /) -> bytes | None")))
-      .def_prop_ro("peer_chain_der", [](const wh::TlsInfo& i) {
-        nb::list l;
-        for (auto& c : i.peer_chain_der) l.append(to_bytes(c));
-        return l;
-      }, nb::for_getter(nb::sig("def peer_chain_der(self, /) -> list[bytes]")));
+      .def_prop_ro(
+          "peer_cert_der",
+          [](const wh::TlsInfo& i) -> nb::object {
+            if (i.peer_cert_der.empty()) return nb::none();
+            return to_bytes(i.peer_cert_der);
+          },
+          nb::for_getter(nb::sig("def peer_cert_der(self, /) -> bytes | None")))
+      .def_prop_ro(
+          "peer_chain_der",
+          [](const wh::TlsInfo& i) {
+            nb::list l;
+            for (auto& c : i.peer_chain_der) l.append(to_bytes(c));
+            return l;
+          },
+          nb::for_getter(nb::sig("def peer_chain_der(self, /) -> list[bytes]")));
 
   // ---- content codings
-  m.def("encode", [](const std::string& enc, nb::bytes data, int level) {
-    std::string out;
-    wh::Error e;
-    {
-      std::string_view in(data.c_str(), data.size());
-      GilRelease r;
-      e = wh::codec::encode(enc, in, out, level);
-    }
-    if (e) raise_error(e);
-    return to_bytes(out);
-  }, nb::arg("encoding"), nb::arg("data"), nb::arg("level") = -1);
+  m.def(
+      "encode",
+      [](const std::string& enc, nb::bytes data, int level) {
+        std::string out;
+        wh::Error e;
+        {
+          std::string_view in(data.c_str(), data.size());
+          GilRelease r;
+          e = wh::codec::encode(enc, in, out, level);
+        }
+        if (e) raise_error(e);
+        return to_bytes(out);
+      },
+      nb::arg("encoding"), nb::arg("data"), nb::arg("level") = -1);
 }
 
 }  // namespace whpy

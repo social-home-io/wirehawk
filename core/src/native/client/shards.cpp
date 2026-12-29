@@ -129,7 +129,8 @@ void WaitQueue::take_out(Submission& s, Waiters& to) noexcept {
       entry.value().first = group.front()->ticket;
       shard.starved.insert(std::move(entry));
     }
-  if (auto origin = origins_.find(s.key); origin->second[0].empty() && origin->second[1].empty()) origins_.erase(origin);
+  if (auto origin = origins_.find(s.key); origin->second[0].empty() && origin->second[1].empty())
+    origins_.erase(origin);
 }
 
 void WaitQueue::start(const Waiters& placed) noexcept {

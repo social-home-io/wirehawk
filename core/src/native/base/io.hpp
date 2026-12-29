@@ -218,9 +218,9 @@ class IoThread {
   bool wake();
   // Asks if tasks wait and nobody was asked. False: there is no memory for it.
   bool wake_again();
-  void drop_all();  // the end of stop(): queued tasks and the parked
+  void drop_all();             // the end of stop(): queued tasks and the parked
   void drop_tasks(bool last);  // the queued tasks; `last`: and every later one where it is submitted
-  bool entered();   // enter(), with serve_mu_ held
+  bool entered();              // enter(), with serve_mu_ held
   // wh::Timer of a manual loop.
   void timer_wait(Timer& timer, std::function<void(const asio::error_code&)> handler);
   size_t timer_cancel(Timer& timer);
@@ -244,18 +244,18 @@ class IoThread {
   std::vector<std::function<void()>> pending_;
   std::vector<std::function<void()>> running_;
   bool scheduled_ = false;
-  bool refusing_ = false;  // the loop was told to stop, see try_submit()
-  bool emptying_ = false;  // under mu_: by a stop() that drop_waiting() follows
+  bool refusing_ = false;                       // the loop was told to stop, see try_submit()
+  bool emptying_ = false;                       // under mu_: by a stop() that drop_waiting() follows
   std::vector<std::function<void()>> refused_;  // under mu_: what try_submit() refused since, for drop_waiting()
   const std::shared_ptr<Parked> parked_ = std::make_shared<Parked>();
-  bool dropped_ = false;           // under mu_: stop() dropped the queued tasks
-  bool emptied_ = false;           // under mu_: a task that comes now is destroyed, see submit()
-  bool drop_at_leave_ = false;     // stop() came from the thread that serves the loop
+  bool dropped_ = false;        // under mu_: stop() dropped the queued tasks
+  bool emptied_ = false;        // under mu_: a task that comes now is destroyed, see submit()
+  bool drop_at_leave_ = false;  // stop() came from the thread that serves the loop
   std::atomic<bool> stopped_{false};
   // A manual loop.
   const bool manual_ = false;
   const Wake wake_;
-  std::mutex serve_mu_;  // held from enter() to leave()
+  std::mutex serve_mu_;   // held from enter() to leave()
   bool pumping_ = false;  // the serving thread's
   // Its timers that wait, with their handlers: see Timer.
   std::mutex timers_mu_;
@@ -309,9 +309,8 @@ class Timer {
     if constexpr (std::is_copy_constructible_v<std::decay_t<H>>) {
       io_.timer_wait(*this, Handler(std::forward<H>(h)));
     } else {
-      io_.timer_wait(*this, [p = std::make_shared<std::decay_t<H>>(std::forward<H>(h))](const asio::error_code& ec) {
-        (*p)(ec);
-      });
+      io_.timer_wait(
+          *this, [p = std::make_shared<std::decay_t<H>>(std::forward<H>(h))](const asio::error_code& ec) { (*p)(ec); });
     }
   }
 
@@ -465,7 +464,7 @@ class CompletionQueue {
   std::vector<Fn> q_;
   bool signaled_ = false;
   std::atomic<bool> closed_{false};  // written with mu_ held
-  bool fd_written_ = false;  // the descriptor holds a wakeup that take() has to read
+  bool fd_written_ = false;          // the descriptor holds a wakeup that take() has to read
   bool eventfd_ = false;
   int read_fd_ = -1;
   int write_fd_ = -1;

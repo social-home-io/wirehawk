@@ -27,8 +27,8 @@ inline thread_local void (*t_on_allocation)() = nullptr;  // called before each 
 inline thread_local size_t t_failed = 0;                  // how many failed
 
 // Of the threads that are not spared, counted together: for a thread that the test doesn't start, as a file worker.
-inline std::atomic<long> g_fail_in{0};         // as t_fail_in
-inline std::atomic<size_t> g_failed{0};        // how many failed
+inline std::atomic<long> g_fail_in{0};   // as t_fail_in
+inline std::atomic<size_t> g_failed{0};  // how many failed
 inline thread_local bool t_spared = false;
 
 // Of all threads: the bytes that operator new gave out and that are not freed

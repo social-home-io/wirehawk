@@ -3,9 +3,9 @@
 #include "pyutil.hpp"
 
 #ifdef WH_HAVE_LIBURING
-#include <array>
 #include <liburing.h>
 #include <unistd.h>
+#include <array>
 #endif
 
 namespace whpy {
@@ -65,7 +65,9 @@ class FileRing {
     ++count_;
     return static_cast<int>(slot);
 #else
-    (void)file; (void)offset; (void)size;
+    (void)file;
+    (void)offset;
+    (void)size;
     return -1;
 #endif
   }

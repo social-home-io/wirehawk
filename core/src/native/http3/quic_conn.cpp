@@ -14,11 +14,11 @@ Mem telling_mem(bool* failed) {
     if (!p && n) *static_cast<bool*>(told) = true;
     return p;
   };
-  return {failed,
-          [](size_t n, void* told) { return seen(default_mem()->malloc(n, nullptr), n, told); },
-          [](void* p, void*) { default_mem()->free(p, nullptr); },
-          [](size_t n, size_t size, void* told) { return seen(default_mem()->calloc(n, size, nullptr), n * size, told); },
-          [](void* p, size_t n, void* told) { return seen(default_mem()->realloc(p, n, nullptr), n, told); }};
+  return {
+      failed, [](size_t n, void* told) { return seen(default_mem()->malloc(n, nullptr), n, told); },
+      [](void* p, void*) { default_mem()->free(p, nullptr); },
+      [](size_t n, size_t size, void* told) { return seen(default_mem()->calloc(n, size, nullptr), n * size, told); },
+      [](void* p, size_t n, void* told) { return seen(default_mem()->realloc(p, n, nullptr), n, told); }};
 }
 }  // namespace
 
@@ -43,15 +43,13 @@ QuicConnBase::~QuicConnBase() {
 void QuicConnBase::on_datagram(const RxPacket& p) {
   switch (state_) {
     case State::closed:
-    case State::draining:
-      return;
+    case State::draining: return;
     case State::closing:
       // Answer with our CONNECTION_CLOSE at an exponentially decreasing rate.
       ++close_rx_count_;
       if ((close_rx_count_ & (close_rx_count_ - 1)) == 0) send_close_packet();
       return;
-    default:
-      break;
+    default: break;
   }
   ngtcp2_path path{p.local.ng(), p.remote.ng(), nullptr};
   ngtcp2_pkt_info pi{};
@@ -63,11 +61,8 @@ void QuicConnBase::on_datagram(const RxPacket& p) {
 void QuicConnBase::handle_error(int rv) {
   if (state_ == State::closed || state_ == State::draining) return;
   switch (checked(rv)) {
-    case NGTCP2_ERR_DRAINING:
-      start_draining();
-      return;
-    case NGTCP2_ERR_CLOSING:
-      return;
+    case NGTCP2_ERR_DRAINING: start_draining(); return;
+    case NGTCP2_ERR_CLOSING: return;
     case NGTCP2_ERR_DROP_CONN:
     case NGTCP2_ERR_RETRY:
       terminate(terminal_error_ ? terminal_error_ : Error::make(ErrorKind::closed, "connection dropped"));
@@ -104,8 +99,8 @@ void QuicConnBase::handle_error(int rv) {
 }
 
 int QuicConnBase::h3_failed(nghttp3_ssize rv) {
-  ngtcp2_ccerr_set_application_error(
-      &last_error_, nghttp3_err_infer_quic_app_error_code(static_cast<int>(checked(rv))), nullptr, 0);
+  ngtcp2_ccerr_set_application_error(&last_error_, nghttp3_err_infer_quic_app_error_code(static_cast<int>(checked(rv))),
+                                     nullptr, 0);
   return NGTCP2_ERR_CALLBACK_FAILURE;
 }
 
@@ -132,8 +127,8 @@ void QuicConnBase::close_connection(const ngtcp2_ccerr* err) {
   ngtcp2_path_storage ps;
   ngtcp2_path_storage_zero(&ps);
   ngtcp2_pkt_info pi{};
-  auto n = ngtcp2_conn_write_connection_close(conn_, &ps.path, &pi, closebuf_.data(), closebuf_.size(),
-                                              &last_error_, now_ts());
+  auto n = ngtcp2_conn_write_connection_close(conn_, &ps.path, &pi, closebuf_.data(), closebuf_.size(), &last_error_,
+                                              now_ts());
   if (n <= 0) {
     // Nothing to send (e.g. no keys yet): just go away.
     terminate(closing_error());
@@ -266,8 +261,8 @@ void QuicConnBase::flush() {
 void QuicConnBase::on_writable() {
   if (!blocked_) return;
   size_t sent = 0;
-  auto r = sock().send(&pending_local_, pending_remote_, pending_ecn_, pending_.data(), pending_.size(),
-                       pending_gso_, sent);
+  auto r =
+      sock().send(&pending_local_, pending_remote_, pending_ecn_, pending_.data(), pending_.size(), pending_gso_, sent);
   if (r == UdpSocket::SendResult::blocked) {
     pending_.erase(pending_.begin(), pending_.begin() + static_cast<ptrdiff_t>(sent));
     request_writable();
@@ -289,8 +284,8 @@ bool QuicConnBase::write_loop() {
     ngtcp2_pkt_info pi{};
     size_t gso = 0;
     const auto n = in_lib([&] {
-      return ngtcp2_conn_write_aggregate_pkt(conn_, &ps.path, &pi, buf.data(), buflen, &gso,
-                                             FromC<write_pkt_cb>::call, now_ts());
+      return ngtcp2_conn_write_aggregate_pkt(conn_, &ps.path, &pi, buf.data(), buflen, &gso, FromC<write_pkt_cb>::call,
+                                             now_ts());
     });
     if (n < 0) {
       handle_error(static_cast<int>(n));
@@ -339,18 +334,14 @@ ngtcp2_ssize QuicConnBase::write_pkt(ngtcp2_path* path, ngtcp2_pkt_info* pi, uin
     ngtcp2_ssize ndatalen = -1;
     uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE | NGTCP2_WRITE_STREAM_FLAG_PADDING;
     if (fin) flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
-    auto nwrite = ngtcp2_conn_writev_stream(conn_, path, pi, dest, destlen, &ndatalen, flags, sid,
-                                            reinterpret_cast<const ngtcp2_vec*>(vec.data()),
-                                            static_cast<size_t>(sveccnt), ts);
+    auto nwrite =
+        ngtcp2_conn_writev_stream(conn_, path, pi, dest, destlen, &ndatalen, flags, sid,
+                                  reinterpret_cast<const ngtcp2_vec*>(vec.data()), static_cast<size_t>(sveccnt), ts);
     if (nwrite < 0) {
       switch (checked(nwrite)) {
-        case NGTCP2_ERR_STREAM_DATA_BLOCKED:
-          nghttp3_conn_block_stream(h3_, sid);
-          continue;
+        case NGTCP2_ERR_STREAM_DATA_BLOCKED: nghttp3_conn_block_stream(h3_, sid); continue;
         case NGTCP2_ERR_STREAM_SHUT_WR:
-        case NGTCP2_ERR_STREAM_NOT_FOUND:
-          nghttp3_conn_shutdown_stream_write(h3_, sid);
-          continue;
+        case NGTCP2_ERR_STREAM_NOT_FOUND: nghttp3_conn_shutdown_stream_write(h3_, sid); continue;
         case NGTCP2_ERR_WRITE_MORE:
           if (int rv = nghttp3_conn_add_write_offset(h3_, sid, static_cast<uint64_t>(ndatalen)); rv != 0)
             return h3_failed(rv);

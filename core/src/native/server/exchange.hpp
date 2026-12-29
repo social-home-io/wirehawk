@@ -405,7 +405,7 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
       run_step([&f] { f(true); });
       return;
     }
-    auto step = [self = shared_from_this(), f = std::move(f)](bool live) mutable {
+    auto step = [self = shared_from_this(), f = std::forward<F>(f)](bool live) mutable {
       if (!live) return f(false);
       self->run_step([&f] { f(true); });
     };
@@ -493,23 +493,23 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   void watch_gone(GoneCb gone);
   // The application is done with the response: its client can't be lost any more.
   void response_over() noexcept { response_over_.store(true, std::memory_order_relaxed); }
-  std::atomic_flag gone_asked_{};          // somebody started the watch
+  std::atomic_flag gone_asked_{};  // somebody started the watch
   std::atomic<bool> gone_{false};
   std::atomic<Loss> gone_why_{Loss::none};  // written before gone_
   Loss loss_ = Loss::none;                  // I/O thread: lost_to()
   void set_gone() noexcept;                 // I/O thread (or the last thread, once the engine is gone)
   std::atomic<bool> response_over_{false};  // written on the I/O thread
-  bool gone_watched_ = false;              // I/O thread
+  bool gone_watched_ = false;               // I/O thread
   // I/O thread: accept_websocket() is under way or has succeeded (`ended`: end() came in between).
   enum class Upgrade : uint8_t { none, accepting, ended };
   Upgrade websocket_ = Upgrade::none;
-  GoneCb on_gone_;                         // I/O thread
+  GoneCb on_gone_;  // I/O thread
   std::atomic<double> body_timeout_{0};
   std::atomic<double> body_total_{0};
   // I/O thread: for body_total_
   size_t body_full_ = SIZE_MAX;
-  double body_took_ = 0;          // without the time since body_from_
-  Clock::time_point body_from_;   // if body_clock_runs_
+  double body_took_ = 0;         // without the time since body_from_
+  Clock::time_point body_from_;  // if body_clock_runs_
   bool body_clock_runs_ = false;
   bool body_total_next_ = false;  // the armed deadline is the total's
   std::atomic<double> write_timeout_{0};

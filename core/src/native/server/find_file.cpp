@@ -48,8 +48,7 @@ bool found_nothing() {
     case EINVAL:  // not a name on this file system
     case EILSEQ:  // the same (macOS)
       return false;
-    default:
-      throw std::system_error(errno, std::generic_category(), "static file");
+    default: throw std::system_error(errno, std::generic_category(), "static file");
   }
 }
 
@@ -109,14 +108,12 @@ bool descend(Fd& dir, std::string_view path, size_t depth, std::string& buf) {
     switch (errno) {
       case ENOENT:
       case ENOTDIR:
-      case ELOOP:
-        return false;
+      case ELOOP: return false;
       case ENOSYS:  // an old kernel, or a seccomp filter
       case EPERM:   // a seccomp filter
         openat2_state.store(kOpenat2Unavailable, std::memory_order_relaxed);
         break;
-      default:
-        break;
+      default: break;
     }
     // Anything else may be about the call, not the path: the loop below finds out.
   }
@@ -145,6 +142,7 @@ bool walk(Fd& dir, std::string_view path, std::string& name, struct stat& st) {
     last = part;
   }
   if (parts > 1) {
+    // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage): both views are of `path`
     std::string_view parents(first.data(), static_cast<size_t>(last.data() - first.data()));
     if (!descend(dir, parents, parts - 1, name)) return found_nothing();
   }
@@ -213,7 +211,7 @@ std::optional<FoundFile> find_file(const std::string& root, const std::string& p
   Fd file = open_at(dir.get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
   if (!file) {
     if (errno == ELOOP) return std::nullopt;  // a symlink did
-    return f;  // sending it finds out again, and reports it
+    return f;                                 // sending it finds out again, and reports it
   }
   if (::fstat(file.get(), &st) != 0 || !S_ISREG(st.st_mode)) return std::nullopt;
   describe(f, st);  // of what is read

@@ -42,10 +42,10 @@
 #include <mutex>
 #include <new>
 #include <optional>
-#include <utility>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "base/io.hpp"
@@ -78,8 +78,8 @@ uint64_t to_ns(Clock::time_point t) noexcept {
 // range, so that a difference to now never overflows.
 Clock::time_point from_ns(uint64_t ns) noexcept {
   constexpr auto kFurthest = std::chrono::nanoseconds::max() / 2;
-  const auto d = ns > static_cast<uint64_t>(kFurthest.count()) ? kFurthest
-                                                                  : std::chrono::nanoseconds(static_cast<int64_t>(ns));
+  const auto d =
+      ns > static_cast<uint64_t>(kFurthest.count()) ? kFurthest : std::chrono::nanoseconds(static_cast<int64_t>(ns));
   return Clock::time_point(std::chrono::duration_cast<Clock::duration>(d));
 }
 
@@ -106,9 +106,8 @@ int check_args(const void* theirs, uint32_t known) noexcept {
 
 bool valid_name(const wh_span& name) noexcept {
   if (!name.data || name.size < 1 || name.size > 64) return false;
-  return std::all_of(name.data, name.data + name.size, [](char c) {
-    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
-  });
+  return std::all_of(name.data, name.data + name.size,
+                     [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'; });
 }
 
 // What tcp_connect() takes for a name or an IP literal: of the length a name can have, and without
@@ -156,7 +155,8 @@ struct SlotAllocator {
     return *this;
   }
   template <class U>
-  SlotAllocator(const SlotAllocator<U>& other) noexcept : slot(other.slot) {}  // NOLINT: a converting copy, as an allocator has
+  // NOLINTNEXTLINE(google-explicit-constructor): a converting copy, as an allocator has
+  SlotAllocator(const SlotAllocator<U>& other) noexcept : slot(other.slot) {}
   T* allocate(size_t n) {
     if (n * sizeof(T) <= slot->size && alignof(T) <= alignof(std::max_align_t) &&
         !slot->taken.exchange(true, std::memory_order_acq_rel))
@@ -223,9 +223,9 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
   // ---- any thread
   // The I/O thread's id, once known: who is on it may touch `io` without the lock.
   std::atomic<std::thread::id> thread{};
-  std::atomic<int> reason{0};         // WH_END_*: the first that asked for the end
-  std::atomic<bool> stopped{false};   // the handles have ended (the first step)
-  std::atomic<bool> ended{false};     // the second step has begun
+  std::atomic<int> reason{0};        // WH_END_*: the first that asked for the end
+  std::atomic<bool> stopped{false};  // the handles have ended (the first step)
+  std::atomic<bool> ended{false};    // the second step has begun
   std::mutex mu;
   // Under mu.
   Life life = Life::arming;
@@ -243,7 +243,7 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
   // ---- the I/O thread (the stopping thread once that is joined)
   bool started = false;
   bool draining = false;
-  int depth = 0;  // plugin functions on the stack
+  int depth = 0;            // plugin functions on the stack
   std::vector<Task> batch;  // the tasks serve() is running
   size_t batch_next = 0;
   // Timers: every one that is set, by deadline and by id, and one wait for the earliest.
@@ -254,7 +254,7 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
   bool waiting = false;
   Clock::time_point waiting_for{};
   uint64_t wait_generation = 0;
-  bool rearm = false;  // a wait could not be set up for want of memory: tried again at the next step
+  bool rearm = false;   // a wait could not be set up for want of memory: tried again at the next step
   bool firing = false;  // inside timers_due()
   Clock::time_point firing_at{};
 
@@ -263,16 +263,16 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
   struct Sock {
     std::weak_ptr<wh_att> att;
     uint64_t id = 0, user = 0;
-    bool open = false;        // on_tcp_connected(WH_OK) was called, or is being
+    bool open = false;  // on_tcp_connected(WH_OK) was called, or is being
     bool ended = false;
     bool reading = false;     // a read is in flight
     bool delivering = false;  // inside on_tcp_read(): the buffer is the plugin's
     bool paused = false;
-    bool writing = false;     // on_tcp_written() is owed
-    bool failed = false;      // the transport is closed; on_tcp_closed() follows
-    bool listed = false;      // in `work`
-    int pending_error = 0;    // seen while paused (WH_E_EOF), or no memory to read on (WH_E_IO)
-    size_t held = 0;          // bytes in `buf` that were read while paused
+    bool writing = false;   // on_tcp_written() is owed
+    bool failed = false;    // the transport is closed; on_tcp_closed() follows
+    bool listed = false;    // in `work`
+    int pending_error = 0;  // seen while paused (WH_E_EOF), or no memory to read on (WH_E_IO)
+    size_t held = 0;        // bytes in `buf` that were read while paused
     std::weak_ptr<wh::ConnectAttempt> attempt;
     std::shared_ptr<wh::Transport> t;
     std::unique_ptr<uint8_t[]> buf;
@@ -390,7 +390,9 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
   }
 
   void start() {
-    { std::lock_guard lk(mu); }  // attach() has written `*out` and is done with this object
+    {
+      std::lock_guard lk(mu);
+    }  // attach() has written `*out` and is done with this object
     thread.store(std::this_thread::get_id(), std::memory_order_relaxed);
     started = true;
     if (!reason.load(std::memory_order_acquire)) call([this] { plugin.on_start(ctx, this); });
@@ -436,7 +438,7 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
       batch.swap(queue);
     }
     for (batch_next = 0; batch_next < batch.size();) {
-      if (io->stopped()) return;  // this one and the rest are dropped at the end
+      if (io->stopped()) return;              // this one and the rest are dropped at the end
       const Task task = batch[batch_next++];  // counted as called before it is: never run and dropped
       run([&] { task.fn(task.arg, WH_POST_RUN); });
       if (ended.load(std::memory_order_relaxed)) return;  // finish() dropped the rest
@@ -750,13 +752,13 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
       spec.timeout = args->timeout_ms / 1000.0;
       socks.emplace(s->id, s);
       // The callback comes from a later task, never from inside this call.
-      s->attempt = wh::connect_transport(*io, std::move(spec),
-                                         [s](std::shared_ptr<wh::Transport> t, std::shared_ptr<const wh::TlsInfo>, wh::Error e) {
-                                           if (auto a = s->att.lock())
-                                             a->sock_connected(s, std::move(t), e);
-                                           else if (t)
-                                             t->close();
-                                         });
+      s->attempt = wh::connect_transport(
+          *io, std::move(spec), [s](std::shared_ptr<wh::Transport> t, std::shared_ptr<const wh::TlsInfo>, wh::Error e) {
+            if (auto a = s->att.lock())
+              a->sock_connected(s, std::move(t), e);
+            else if (t)
+              t->close();
+          });
     } catch (const std::bad_alloc&) {
       if (s) {
         s->ended = true;
@@ -978,13 +980,10 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
     if (adopted != wh::Adopted::taken) {
       conns.erase(id);
       switch (adopted) {
-        case wh::Adopted::address:
-          return WH_E_ADDRESS;
+        case wh::Adopted::address: return WH_E_ADDRESS;
         case wh::Adopted::client_limit:
-        case wh::Adopted::connection_limit:
-          return WH_E_LIMIT;
-        case wh::Adopted::loop_stopped:
-          return WH_E_STOPPED;
+        case wh::Adopted::connection_limit: return WH_E_LIMIT;
+        case wh::Adopted::loop_stopped: return WH_E_STOPPED;
         default:  // the listener is gone or closing, or the server stopped
           return WH_E_LISTENER_CLOSED;
       }
@@ -1005,7 +1004,9 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
   }
   void conn_output(Conn& c, std::string_view data) noexcept {
     if (c.server_closed) return;
-    conn_call(c, [&] { plugin.on_conn_output(ctx, c.id, c.user, reinterpret_cast<const uint8_t*>(data.data()), data.size()); });
+    conn_call(c, [&] {
+      plugin.on_conn_output(ctx, c.id, c.user, reinterpret_cast<const uint8_t*>(data.data()), data.size());
+    });
   }
   void conn_input_wanted(Conn& c, bool wanted) noexcept {
     if (c.server_closed) return;
@@ -1225,7 +1226,8 @@ int host_attach(void* listener, const wh_attach* args, wh_att** out) noexcept {
     const std::optional<bool> tls = hold ? core->ends_tls(l->id) : std::nullopt;
     auto ticket = tls ? a->io->park([weak] {
       if (auto self = weak.lock()) self->engine_stopped();
-    }) : IoThread::Ticket();
+    })
+                      : IoThread::Ticket();
     std::lock_guard lk(a->mu);
     a->hold = std::move(hold);
     a->parked = std::move(ticket);
@@ -1308,7 +1310,8 @@ int host_post(wh_att* att, void (*fn)(void* arg, int run) noexcept, void* arg) n
   if (att->scheduled) return WH_OK;
   try {
     // Refused: the engine is stopping, and the task is dropped with the others when it has.
-    if (att->io->try_submit([self = att->shared_from_this()]() mutable { std::exchange(self, {})->serve(); })) att->scheduled = true;
+    if (att->io->try_submit([self = att->shared_from_this()]() mutable { std::exchange(self, {})->serve(); }))
+      att->scheduled = true;
   } catch (const std::bad_alloc&) {
     att->queue.pop_back();
     return WH_E_NOMEM;

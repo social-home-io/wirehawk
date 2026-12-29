@@ -107,7 +107,7 @@ void test_reading_goes_on_at_half() {
   CHECK_EQ(s.next(), "0");
   s.turn();
   CHECK_EQ(s.stream->reads, 4);
-  CHECK_EQ(s.next(), "1");  // half of it is free
+  CHECK_EQ(s.next(), "1");       // half of it is free
   CHECK_EQ(s.stream->reads, 4);  // by the I/O thread, not here
   s.turn();
   CHECK_EQ(s.stream->reads, 6);  // and never more than four wait

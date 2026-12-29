@@ -45,7 +45,7 @@ class Deadline {
  private:
   void arm() {
     if (armed_ && armed_at_ <= at_) return;  // fires earlier; will re-check
-    armed_ = false;  // unless there is memory for it
+    armed_ = false;                          // unless there is memory for it
     uint64_t gen = ++gen_;
     timer_.expires_at(at_);
     std::weak_ptr<char> alive = alive_;

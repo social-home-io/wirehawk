@@ -149,11 +149,12 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   template <class Stream>
   void write_on(Stream& s, const std::vector<asio::const_buffer>& bufs, IoCallback cb) {
     if (progress_)
-      asio::async_write(s, bufs, ProgressCondition{progress_},
-                        [p = progress_, before = progress_->bytes, cb = std::move(cb)](const asio::error_code& ec, size_t n) {
-                          p->bytes = before + n;  // the condition isn't asked after the last part
-                          cb(ec, n);
-                        });
+      asio::async_write(
+          s, bufs, ProgressCondition{progress_},
+          [p = progress_, before = progress_->bytes, cb = std::move(cb)](const asio::error_code& ec, size_t n) {
+            p->bytes = before + n;  // the condition isn't asked after the last part
+            cb(ec, n);
+          });
     else
       asio::async_write(s, bufs, std::move(cb));
   }
@@ -211,9 +212,7 @@ class TcpTransport final : public Transport {
  public:
   TcpTransport(IoThread& io, tcp::socket s, std::optional<tcp::endpoint> peer = {})
       : Transport(io, std::move(peer)), sock_(std::move(s)) {}
-  void read_some(asio::mutable_buffer buf, IoCallback cb) override {
-    sock_.async_read_some(buf, std::move(cb));
-  }
+  void read_some(asio::mutable_buffer buf, IoCallback cb) override { sock_.async_read_some(buf, std::move(cb)); }
   void write(const std::vector<asio::const_buffer>& bufs, IoCallback cb) override {
     write_on(sock_, bufs, std::move(cb));
   }
@@ -242,8 +241,7 @@ class TlsTransport final : public Transport {
  public:
   TlsTransport(IoThread& io, tcp::socket s, std::shared_ptr<TlsContext> ctx, std::optional<tcp::endpoint> peer = {});
   ~TlsTransport() override;
-  void handshake(asio::ssl::stream_base::handshake_type type,
-                 std::function<void(const asio::error_code&)> cb);
+  void handshake(asio::ssl::stream_base::handshake_type type, std::function<void(const asio::error_code&)> cb);
   void read_some(asio::mutable_buffer buf, IoCallback cb) override;
   void write(const std::vector<asio::const_buffer>& bufs, IoCallback cb) override;
   void close() override {
@@ -310,8 +308,8 @@ class TlsTransport final : public Transport {
   // close_notify, so it makes no alerts. The one record that it still can
   // make, the answer to a KeyUpdate, is dropped and ends the connection.
   bool kernel_ = false, kernel_tried_ = false;
-  bool notify_ = false;    // close_notify is to be sent
-  bool notified_ = false;  // or was
+  bool notify_ = false;      // close_notify is to be sent
+  bool notified_ = false;    // or was
   asio::error_code broken_;  // a write to the socket failed, maybe inside a record: nothing may follow
 };
 

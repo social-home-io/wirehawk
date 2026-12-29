@@ -201,7 +201,8 @@ int stub_plugin_info(void* handle) {
   p->seen[STUB_PLUGIN_INFO_IOV] = (int)i->iov_max;
   p->seen[STUB_PLUGIN_INFO_EXTRA] = -2;
 #if STUB_MINOR >= 1
-  p->seen[STUB_PLUGIN_INFO_EXTRA] = WH_HAS(stub_info_1_1, i, http_body_window) ? (int)(info.http_body_window / 1024) : -1;
+  p->seen[STUB_PLUGIN_INFO_EXTRA] =
+      WH_HAS(stub_info_1_1, i, http_body_window) ? (int)(info.http_body_window / 1024) : -1;
 #endif
   return WH_OK;
 }

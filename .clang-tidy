@@ -1,0 +1,33 @@
+# Checks that find real mistakes; no style checks. The version of clang-tidy is
+# pinned in requirements-dev.txt, as another one may have other findings.
+#
+# Off, as the code does these on purpose: empty handlers for a failed allocation,
+# noexcept functions that call asio's throwing overloads (cancel() of a timer),
+# and by-value parameters of the bindings, which nanobind converts into.
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-assignment-in-if-condition,
+  -bugprone-branch-clone,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-empty-catch,
+  -bugprone-exception-escape,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-inc-dec-in-conditions,
+  -bugprone-not-null-terminated-result,
+  -bugprone-signed-bitwise,
+  -bugprone-switch-missing-default-case,
+  -bugprone-throwing-static-initialization,
+  -bugprone-unchecked-optional-access,
+  -bugprone-unhandled-exception-at-new,
+  -bugprone-unhandled-self-assignment,
+  clang-analyzer-*,
+  -clang-analyzer-optin.performance.Padding,
+  misc-unused-parameters,
+  performance-*,
+  -performance-enum-size,
+  -performance-unnecessary-value-param
+CheckOptions:
+  bugprone-unused-return-value.AllowCastToVoid: true
+WarningsAsErrors: '*'
+HeaderFilterRegex: '/(core/(src|include)|connectors/snitun/src)/'

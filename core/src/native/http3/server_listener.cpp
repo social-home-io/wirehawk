@@ -225,9 +225,8 @@ void H3Listener::accept(const RxPacket& p) {
   size_t tokenlen = 0;
   ngtcp2_token_type tt = NGTCP2_TOKEN_TYPE_UNKNOWN;
   if (hd.tokenlen && hd.token[0] == NGTCP2_CRYPTO_TOKEN_MAGIC_RETRY2) {
-    if (ngtcp2_crypto_verify_retry_token2(&odcid, hd.token, hd.tokenlen, token_secret, sizeof(token_secret),
-                                          hd.version, p.remote.sa(), p.remote.len, &hd.dcid,
-                                          10 * NGTCP2_SECONDS, now_ts()) != 0) {
+    if (ngtcp2_crypto_verify_retry_token2(&odcid, hd.token, hd.tokenlen, token_secret, sizeof(token_secret), hd.version,
+                                          p.remote.sa(), p.remote.len, &hd.dcid, 10 * NGTCP2_SECONDS, now_ts()) != 0) {
       send_close(hd, p, NGTCP2_INVALID_TOKEN);
       return;
     }
@@ -274,8 +273,7 @@ void H3Listener::send_version_negotiation(const ngtcp2_version_cid& vc, const Rx
   uint8_t r;
   random_bytes(&r, 1);
   uint32_t sv[] = {NGTCP2_PROTO_VER_V1};
-  auto n = ngtcp2_pkt_write_version_negotiation(buf, sizeof(buf), r, vc.scid, vc.scidlen, vc.dcid, vc.dcidlen,
-                                                sv, 1);
+  auto n = ngtcp2_pkt_write_version_negotiation(buf, sizeof(buf), r, vc.scid, vc.scidlen, vc.dcid, vc.dcidlen, sv, 1);
   if (n > 0) send_raw(p, buf, static_cast<size_t>(n));
 }
 
@@ -284,8 +282,8 @@ void H3Listener::send_retry(const ngtcp2_pkt_hd& hd, const RxPacket& p) {
   scid.datalen = kScidLen;
   random_bytes(scid.data, scid.datalen);
   uint8_t token[NGTCP2_CRYPTO_MAX_RETRY_TOKENLEN2];
-  auto tl = ngtcp2_crypto_generate_retry_token2(token, token_secret, sizeof(token_secret), hd.version,
-                                                p.remote.sa(), p.remote.len, &scid, &hd.dcid, now_ts());
+  auto tl = ngtcp2_crypto_generate_retry_token2(token, token_secret, sizeof(token_secret), hd.version, p.remote.sa(),
+                                                p.remote.len, &scid, &hd.dcid, now_ts());
   if (tl < 0) return;
   uint8_t buf[1500];
   auto n = ngtcp2_crypto_write_retry(buf, sizeof(buf), hd.version, &hd.scid, &scid, &hd.dcid, token,
@@ -295,8 +293,7 @@ void H3Listener::send_retry(const ngtcp2_pkt_hd& hd, const RxPacket& p) {
 
 void H3Listener::send_close(const ngtcp2_pkt_hd& hd, const RxPacket& p, uint64_t code) {
   uint8_t buf[1500];
-  auto n = ngtcp2_crypto_write_connection_close(buf, sizeof(buf), hd.version, &hd.scid, &hd.dcid, code,
-                                                nullptr, 0);
+  auto n = ngtcp2_crypto_write_connection_close(buf, sizeof(buf), hd.version, &hd.scid, &hd.dcid, code, nullptr, 0);
   if (n > 0) send_raw(p, buf, static_cast<size_t>(n));
 }
 
@@ -312,8 +309,7 @@ void H3Listener::send_stateless_reset(const ngtcp2_version_cid& vc, const RxPack
   ngtcp2_cid cid;
   ngtcp2_cid_init(&cid, vc.dcid, vc.dcidlen);
   ngtcp2_stateless_reset_token tok;
-  if (ngtcp2_crypto_generate_stateless_reset_token(tok.data, reset_secret, sizeof(reset_secret), &cid) != 0)
-    return;
+  if (ngtcp2_crypto_generate_stateless_reset_token(tok.data, reset_secret, sizeof(reset_secret), &cid) != 0) return;
   size_t randlen = std::min<size_t>(p.len - 1 - NGTCP2_STATELESS_RESET_TOKENLEN - 1, 1200);
   uint8_t rnd[1200];
   random_bytes(rnd, randlen);
@@ -336,7 +332,8 @@ Error Http3Listener::create(std::shared_ptr<ServerCore> core, IoThread& io, cons
                             std::shared_ptr<TlsContext> tls, bool reuse_port, bool v6_only,
                             std::shared_ptr<Http3Listener>& out) {
   if (!core) return Error::make(ErrorKind::invalid, "HTTP/3 listener without server core");
-  if (!core->config.http3.enabled) return Error::make(ErrorKind::invalid, "HTTP/3 is disabled (http3.enabled is false)");
+  if (!core->config.http3.enabled)
+    return Error::make(ErrorKind::invalid, "HTTP/3 is disabled (http3.enabled is false)");
   if (Error e = prepare_tls(tls)) return e;
   auto l = std::make_shared<h3::srv::H3Listener>(std::move(core), io, std::move(tls));
   if (Error e = l->bind(addr, port, reuse_port, v6_only)) return e;

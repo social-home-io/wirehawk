@@ -32,9 +32,7 @@ constexpr size_t kZlibSlice = size_t(1) << 30;
 class ZlibDec final : public Single {
  public:
   // mode: 0 = gzip, 1 = deflate (zlib wrapper, raw fallback)
-  explicit ZlibDec(int mode) : mode_(mode) {
-    ok_ = zng_inflateInit2(&s_, mode == 0 ? 16 + 15 : 15) == Z_OK;
-  }
+  explicit ZlibDec(int mode) : mode_(mode) { ok_ = zng_inflateInit2(&s_, mode == 0 ? 16 + 15 : 15) == Z_OK; }
   ~ZlibDec() override {
     if (ok_) zng_inflateEnd(&s_);
   }
@@ -136,7 +134,8 @@ class ZstdDec final : public Single {
     while (ib.pos < ib.size) {
       ZSTD_outBuffer ob{buf, sizeof(buf), 0};
       size_t rc = ZSTD_decompressStream(st_, &ob, &ib);
-      if (ZSTD_isError(rc)) return Error::make(ErrorKind::protocol, "invalid zstd response body", ErrorDetail::decoding);
+      if (ZSTD_isError(rc))
+        return Error::make(ErrorKind::protocol, "invalid zstd response body", ErrorDetail::decoding);
       frame_done_ = rc == 0;
       if (limit && out.size() + ob.pos > limit) return too_large();
       out.append(buf, ob.pos);
@@ -146,7 +145,8 @@ class ZstdDec final : public Single {
       ZSTD_outBuffer ob{buf, sizeof(buf), 0};
       ZSTD_inBuffer empty{nullptr, 0, 0};
       size_t rc = ZSTD_decompressStream(st_, &ob, &empty);
-      if (ZSTD_isError(rc)) return Error::make(ErrorKind::protocol, "invalid zstd response body", ErrorDetail::decoding);
+      if (ZSTD_isError(rc))
+        return Error::make(ErrorKind::protocol, "invalid zstd response body", ErrorDetail::decoding);
       // Without input at a frame boundary rc is the next header's size hint.
       if (ob.pos > 0 || rc == 0) frame_done_ = rc == 0;
       if (limit && out.size() + ob.pos > limit) return too_large();
@@ -304,8 +304,7 @@ Error encode(std::string_view enc, std::string_view in, std::string& out, int le
     size_t n = cap;
     int q = level < 0 ? 4 : std::min(level, 11);
     if (!BrotliEncoderCompress(q, BROTLI_DEFAULT_WINDOW, BROTLI_MODE_GENERIC, in.size(),
-                               reinterpret_cast<const uint8_t*>(in.data()), &n,
-                               reinterpret_cast<uint8_t*>(out.data())))
+                               reinterpret_cast<const uint8_t*>(in.data()), &n, reinterpret_cast<uint8_t*>(out.data())))
       return Error::make(ErrorKind::internal, "brotli compression failed");
     out.resize(n);
     return {};

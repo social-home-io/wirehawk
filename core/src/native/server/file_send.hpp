@@ -54,8 +54,8 @@ struct FileBody {
   int sock = -1;  // a duplicate: the connection may close (and the process reuse) its own meanwhile
   int64_t offset;
   uint64_t remaining;
-  const size_t chunk;  // bytes per system call
-  bool copy = false;   // sendfile() does not support this file: pread() and send()
+  const size_t chunk;                    // bytes per system call
+  bool copy = false;                     // sendfile() does not support this file: pread() and send()
   std::shared_ptr<FileWorkers> workers;  // closes `fd` (close() may block, too)
 };
 

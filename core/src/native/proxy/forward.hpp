@@ -53,7 +53,7 @@ class ForwardBody final : public Upload, public std::enable_shared_from_this<For
   std::function<void(Payload)> consumer_;
   IoThread* io_ = nullptr;
   bool attached_ = false;
-  bool whole_ = false;     // `inline_` is the body, not (only) the upload
+  bool whole_ = false;  // `inline_` is the body, not (only) the upload
   bool reading_ = false;
   bool supplied_ = false;  // a connection took part of the body: no retry
   bool buffered_ = false;  // `pending_` waits for a connection to ask

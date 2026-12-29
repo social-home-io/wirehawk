@@ -112,9 +112,8 @@ void test_one_after_the_other(size_t shards) {
     req.headers = std::move(headers);
     calls.push_back(std::make_unique<Call>());
     Call& c = *calls.back();
-    c.handle = pools[pool]->websocket(std::move(req), {}, [&c](WsConnectResult, Error e) {
-      c.result.set_value(std::move(e));
-    });
+    c.handle = pools[pool]->websocket(std::move(req), {},
+                                      [&c](WsConnectResult, Error e) { c.result.set_value(std::move(e)); });
     return c;
   };
   const auto fails = [](Call& c, ErrorKind kind) {
@@ -345,7 +344,8 @@ void test_the_place_of_an_open_one() {
   const std::string field = "Sec-WebSocket-Key: ";
   const std::string key = head.substr(head.find(field) + field.size(), 24);
   asio::write(peer, asio::buffer("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                                 "Sec-WebSocket-Accept: " + ws::accept_key(key) + "\r\n\r\n"));
+                                 "Sec-WebSocket-Accept: " +
+                                 ws::accept_key(key) + "\r\n\r\n"));
   const bool ready = opened.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
   CHECK(ready);
   if (!ready) return pool->close();
@@ -358,7 +358,7 @@ void test_the_place_of_an_open_one() {
   auto next = limit.take();
   CHECK(next != nullptr);
   handle->discard();
-  CHECK(is_closed(peer));  // the session has ended, although somebody still holds it
+  CHECK(is_closed(peer));             // the session has ended, although somebody still holds it
   CHECK_EQ(limit.open(), size_t{1});  // the end of the first one doesn't free the place of the next
 }
 

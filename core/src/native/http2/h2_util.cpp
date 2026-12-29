@@ -3,8 +3,8 @@
 namespace wh::h2 {
 
 bool is_connection_specific(std::string_view n) noexcept {
-  return n == "connection" || n == "keep-alive" || n == "proxy-connection" ||
-         n == "transfer-encoding" || n == "upgrade" || n == "te";
+  return n == "connection" || n == "keep-alive" || n == "proxy-connection" || n == "transfer-encoding" ||
+         n == "upgrade" || n == "te";
 }
 
 bool normalize_field(std::string& name, std::string_view value) noexcept {

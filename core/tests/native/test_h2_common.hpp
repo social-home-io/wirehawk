@@ -24,24 +24,24 @@ namespace wh::test {
 inline std::atomic<int> g_failures{0};
 inline std::atomic<int> g_checks{0};
 
-#define CHECK(cond)                                                                 \
-  do {                                                                              \
-    ++::wh::test::g_checks;                                                         \
-    if (!(cond)) {                                                                  \
-      ++::wh::test::g_failures;                                                     \
+#define CHECK(cond)                                                                \
+  do {                                                                             \
+    ++::wh::test::g_checks;                                                        \
+    if (!(cond)) {                                                                 \
+      ++::wh::test::g_failures;                                                    \
       std::fprintf(stderr, "CHECK FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-    }                                                                               \
+    }                                                                              \
   } while (0)
 
-#define CHECK_EQ(a, b)                                                                     \
-  do {                                                                                     \
-    ++::wh::test::g_checks;                                                                \
-    auto _va = (a);                                                                        \
-    auto _vb = (b);                                                                        \
-    if (!(_va == _vb)) {                                                                   \
-      ++::wh::test::g_failures;                                                            \
+#define CHECK_EQ(a, b)                                                                       \
+  do {                                                                                       \
+    ++::wh::test::g_checks;                                                                  \
+    auto _va = (a);                                                                          \
+    auto _vb = (b);                                                                          \
+    if (!(_va == _vb)) {                                                                     \
+      ++::wh::test::g_failures;                                                              \
       std::fprintf(stderr, "CHECK_EQ FAILED %s:%d: %s == %s\n", __FILE__, __LINE__, #a, #b); \
-    }                                                                                      \
+    }                                                                                        \
   } while (0)
 
 inline int finish_tests(const char* name) {
@@ -65,9 +65,11 @@ struct TempCert {
     std::filesystem::create_directories(dir);
     cert = (dir / "cert.pem").string();
     key = (dir / "key.pem").string();
-    std::string cmd = "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 "
-                      "-subj /CN=localhost -addext subjectAltName=DNS:localhost,IP:127.0.0.1 "
-                      "-keyout " + key + " -out " + cert + " >/dev/null 2>&1";
+    std::string cmd =
+        "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 "
+        "-subj /CN=localhost -addext subjectAltName=DNS:localhost,IP:127.0.0.1 "
+        "-keyout " +
+        key + " -out " + cert + " >/dev/null 2>&1";
     if (std::system(cmd.c_str()) != 0) std::fprintf(stderr, "openssl failed\n");
   }
   ~TempCert() {
@@ -135,8 +137,7 @@ struct Owner : ConnOwner {
 
 // Connect (TCP, optional TLS) and create an HTTP/2 client connection.
 inline std::shared_ptr<ClientConn> connect_h2(IoThread& io, uint16_t port, std::shared_ptr<ConnOwner> owner,
-                                              std::shared_ptr<TlsContext> tls = nullptr,
-                                              ClientConnLimits limits = {}) {
+                                              std::shared_ptr<TlsContext> tls = nullptr, ClientConnLimits limits = {}) {
   std::promise<std::shared_ptr<ClientConn>> p;
   io.submit([&] {
     tcp::socket sock(io.context());

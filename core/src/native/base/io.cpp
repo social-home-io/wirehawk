@@ -95,8 +95,7 @@ bool IoThread::wake_again() {
 
 bool IoThread::timers_due() const noexcept {
   const Clock::rep next = next_timer_.load(std::memory_order_relaxed);
-  return next != Clock::time_point::max().time_since_epoch().count() &&
-         next <= Clock::now().time_since_epoch().count();
+  return next != Clock::time_point::max().time_since_epoch().count() && next <= Clock::now().time_since_epoch().count();
 }
 
 void IoThread::pump() {
@@ -375,7 +374,7 @@ bool IoThread::enqueue(std::function<void()>& fn) {
   bool wake_manual = false;
   if (!scheduled_) {
     if (manual_)
-      wake_manual = wake_ && !in_thread();  // the thread that serves it looks again before it leaves
+      wake_manual = wake_ && !in_thread();    // the thread that serves it looks again before it leaves
     else if (!dropped_)                       // nothing runs it any more, and drop_waiting() may be at the queue
       asio::post(ctx_, [this] { drain(); });  // drain() waits for the lock
     scheduled_ = true;                        // only now: a wakeup is on its way
@@ -589,9 +588,7 @@ void Engine::join() {
   for (auto* t : manual_loops()) t->halt();
 }
 
-IoThread& Engine::next() noexcept {
-  return *threads_[rr_.fetch_add(1, std::memory_order_relaxed) % threads_.size()];
-}
+IoThread& Engine::next() noexcept { return *threads_[rr_.fetch_add(1, std::memory_order_relaxed) % threads_.size()]; }
 
 // --------------------------------------------------------- CompletionQueue
 CompletionQueue::CompletionQueue(WakeFd kind) {
@@ -690,6 +687,7 @@ void CompletionQueue::read_fd() noexcept {
   // while a read fills the buffer.
   char buf[64];
   for (;;) {
+    // NOLINTNEXTLINE(clang-analyzer-unix.BlockInCriticalSection): the descriptor does not block
     ssize_t n = ::read(read_fd_, buf, sizeof(buf));
     if (n < 0 && errno == EINTR) continue;
     if (eventfd_ || n < static_cast<ssize_t>(sizeof(buf))) return;

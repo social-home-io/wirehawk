@@ -55,7 +55,7 @@ static std::shared_ptr<TlsContext> context(const std::string& keylog) {
 
 // How many descriptors of this process are open on `path`.
 static int descriptors(const std::string& path) {
-  struct stat want {}, st {};
+  struct stat want{}, st{};
   if (::stat(path.c_str(), &want) != 0) return -1;
   int n = 0;
   for (int fd = 0; fd < 1024; ++fd)
@@ -84,7 +84,10 @@ static bool only_whole_lines(const std::string& text) {
 static void test_stop(const std::string& dir) {
   const std::string path = dir + "/stop.log";
   auto tc = context(path);
-  if (!tc) { CHECK(tc); return; }
+  if (!tc) {
+    CHECK(tc);
+    return;
+  }
   tc->write_keylog(kLine.c_str());
   CHECK(descriptors(path) == 1);
   tc->stop_keylog();
@@ -105,13 +108,19 @@ static void test_stop(const std::string& dir) {
 static void test_without_stop(const std::string& dir) {
   const std::string path = dir + "/plain.log";
   auto tc = context(path);
-  if (!tc) { CHECK(tc); return; }
+  if (!tc) {
+    CHECK(tc);
+    return;
+  }
   tc->write_keylog(kLine.c_str());
   tc.reset();
   CHECK(descriptors(path) == 0);
   CHECK(read_all(path) == kLine + "\n");
   auto none = context("");  // no key log at all
-  if (!none) { CHECK(none); return; }
+  if (!none) {
+    CHECK(none);
+    return;
+  }
   none->write_keylog(kLine.c_str());
   none->stop_keylog();
   none->stop_keylog();
@@ -133,9 +142,9 @@ static void test_reported_access_for_others(const std::string& dir) {
       g_reported_bits = 0;
       CHECK(!tc && err.message.find("group or others have access") != std::string::npos);
       CHECK(descriptors(path) == 0);
-      struct stat st {};
+      struct stat st{};
       CHECK(::stat(path.c_str(), &st) == 0 && (st.st_mode & 07777) == 0600);  // it stays as it is ...
-      CHECK(read_all(path) == (path == fresh ? "" : "# earlier\n"));  // ... and a new one stays empty
+      CHECK(read_all(path) == (path == fresh ? "" : "# earlier\n"));          // ... and a new one stays empty
     }
 }
 
@@ -157,7 +166,7 @@ struct HeldLine {
     if (page == MAP_FAILED) ::abort();
     std::memcpy(page, kLine.c_str(), kLine.size() + 1);
     reached = released = false;
-    struct sigaction sa {};
+    struct sigaction sa{};
     sa.sa_handler = on_fault;
     ::sigaction(SIGSEGV, &sa, &old_segv);
     ::sigaction(SIGBUS, &sa, &old_bus);  // macOS
@@ -169,13 +178,16 @@ struct HeldLine {
     ::munmap(page, size);
   }
   const char* c_str() const { return static_cast<const char*>(page); }
-  struct sigaction old_segv {}, old_bus {};
+  struct sigaction old_segv{}, old_bus{};
 };
 
 static void test_stop_during_a_write(const std::string& dir) {
   const std::string path = dir + "/held.log", canary = dir + "/held.canary";
   auto tc = context(path);
-  if (!tc) { CHECK(tc); return; }
+  if (!tc) {
+    CHECK(tc);
+    return;
+  }
   HeldLine line;
   std::thread writer([&] { tc->write_keylog(line.c_str()); });
   while (!line.reached) std::this_thread::yield();
@@ -212,7 +224,10 @@ static void test_concurrent(const std::string& dir, int rounds) {
   for (int round = 0; round < rounds && g_failures == 0; ++round) {
     const std::string path = dir + "/race.log";
     auto tc = context(path);
-    if (!tc) { CHECK(tc); return; }
+    if (!tc) {
+      CHECK(tc);
+      return;
+    }
     std::atomic<int> writing{0};
     std::atomic<bool> stop{false}, done{false};
     std::vector<std::thread> writers, stoppers;
@@ -224,7 +239,8 @@ static void test_concurrent(const std::string& dir, int rounds) {
       });
     for (int i = 0; i < kStoppers; ++i)
       stoppers.emplace_back([&] {
-        while (!stop) {}
+        while (!stop) {
+        }
         tc->stop_keylog();
       });
     while (writing < kWriters) std::this_thread::yield();
