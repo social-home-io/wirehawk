@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
+from collections import Counter
 
 import pytest
+from wirehawk import _core
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion
 from wirehawk.web import Application, ExecutionMode, Response, SyncRequest
 
@@ -37,8 +40,6 @@ async def test_blocking_handlers_overlap(serve, mode):
 
 
 def test_worker_pool_submit():
-    from wirehawk import _core
-
     pool = _core.WorkerPool(2)
     done = threading.Event()
     got = []
@@ -46,3 +47,55 @@ def test_worker_pool_submit():
     assert done.wait(5)
     pool.stop()
     assert got == [3]
+
+
+def test_short_jobs_stay_on_few_threads():
+    """A burst of short jobs doesn't wake threads that would only fight for the GIL."""
+    pool = _core.WorkerPool(16)
+    shares = []
+    try:
+        for _ in range(5):
+            ran: list[int] = []
+            done = threading.Event()
+
+            def job(last: bool, ran: list[int] = ran, done: threading.Event = done) -> None:
+                os.stat("/")  # gives up the GIL for a moment, as many handlers do: whoever waits for it gets it
+                ran.append(threading.get_ident())
+                if last:
+                    done.set()
+
+            for i in range(400):
+                pool.submit(job, i == 399)
+            assert done.wait(10)
+            shares.append(max(Counter(ran).values()) / len(ran))
+    finally:
+        pool.stop()
+    # The best of a few rounds: on a busy machine a pause can look like a job that blocks.
+    assert max(shares) > 0.8, shares
+
+
+@pytest.mark.parametrize("workers", [1, 16])
+def test_blocking_jobs_get_their_threads(workers):
+    """Each round needs every worker at once, also right after the round before."""
+    pool = _core.WorkerPool(workers)
+    try:
+        for _ in range(50):
+            barrier = threading.Barrier(workers + 1)
+            for _ in range(workers):
+                pool.submit(barrier.wait, 10)
+            barrier.wait(10)
+    finally:
+        pool.stop()
+
+
+@pytest.mark.parametrize("workers", [1, 2, 8])
+def test_no_job_is_left_behind(workers):
+    """Jobs that come just as the workers go to sleep: each one runs, without another one to wake them."""
+    pool = _core.WorkerPool(workers)
+    try:
+        for _ in range(3000):
+            done = threading.Event()
+            pool.submit(done.set)
+            assert done.wait(5)
+    finally:
+        pool.stop()

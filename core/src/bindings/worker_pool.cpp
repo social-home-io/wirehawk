@@ -2,6 +2,9 @@
 
 #include <unistd.h>
 
+#include <algorithm>
+#include <utility>
+
 #include "worker_pool.hpp"
 
 namespace nb = nanobind;
@@ -11,6 +14,7 @@ namespace whpy {
 WorkerPool::WorkerPool(unsigned n) : pid_(static_cast<long>(::getpid())) {
   if (n == 0) n = 1;
   threads_.resize(n);
+  asleep_.reserve(n);  // so that going to sleep needs no memory
   for (auto& t : threads_) spawn(&WorkerPool::run, t);
   if (n > 1) spawn(&WorkerPool::supervise, supervisor_);
 }
@@ -49,17 +53,37 @@ void WorkerPool::spawn(void (WorkerPool::*fn)(), std::thread& slot) {
 
 bool WorkerPool::push(Job job) {
   if (inherited()) return false;  // fork() child: no worker would run it
-  bool wake, was_empty;
+  bool watch;
   {
     std::lock_guard lk(mu_);
     if (stopped_) return false;
-    was_empty = q_.empty();
-    q_.push_back(Entry{std::move(job), Clock::now()});
-    wake = q_.size() > draining_ && idle_ > 0;
+    const auto now = Clock::now();
+    q_.push_back(Entry{std::move(job), now});
+#ifdef Py_GIL_DISABLED
+    const bool needed = q_.size() > draining_ + waking_;
+#else
+    const bool needed = draining_ == 0 || now - taken_ >= kStall;
+#endif
+    if (needed) wake(1);
+    watch = std::exchange(watcher_asleep_, false);
   }
-  if (wake) cv_.notify_one();
-  if (was_empty) sup_cv_.notify_one();
+  if (watch) sup_cv_.notify_one();
   return true;
+}
+
+size_t WorkerPool::wake(size_t n) {
+#ifndef Py_GIL_DISABLED
+  if (waking_ + entering_ > 0) return 0;  // another one would only wait for the GIL as well
+#endif
+  n = std::min(n, asleep_.size());
+  for (size_t i = 0; i < n; ++i) {
+    Sleeper* s = asleep_.back();  // the last one that worked: its caches are warm
+    asleep_.pop_back();
+    s->woken = true;
+    ++waking_;
+    s->cv.notify_one();
+  }
+  return n;
 }
 
 void WorkerPool::stop() {
@@ -68,8 +92,8 @@ void WorkerPool::stop() {
     std::lock_guard lk(mu_);
     if (stopped_) return;
     stopped_ = true;
+    for (auto* s : asleep_) s->cv.notify_one();
   }
-  cv_.notify_all();
   sup_cv_.notify_all();
   std::lock_guard jl(join_mu_);
   auto self = std::this_thread::get_id();
@@ -87,8 +111,8 @@ std::vector<WorkerPool::Job> WorkerPool::cancel() {
     jobs.reserve(q_.size());
     for (auto& e : q_) jobs.push_back(std::move(e.job));
     q_.clear();
+    for (auto* s : asleep_) s->cv.notify_one();
   }
-  cv_.notify_all();
   sup_cv_.notify_all();
   return jobs;
 }
@@ -115,17 +139,33 @@ bool WorkerPool::join_for(std::chrono::milliseconds timeout) {
 }
 
 void WorkerPool::run() {
+  Sleeper me;
   std::unique_lock lk(mu_);
   for (;;) {
-    ++idle_;
-    cv_.wait(lk, [this] { return stopped_ || !q_.empty(); });
-    --idle_;
-    if (q_.empty()) return;  // stopped and drained
+    // The last one that is awake goes on if a job came after its look at the queue: push() counted on it.
+    if (!stopped_ && (q_.empty() || draining_ > 0)) {
+      asleep_.push_back(&me);
+      me.cv.wait(lk, [&] { return stopped_ || me.woken; });
+      if (std::exchange(me.woken, false)) {
+        --waking_;
+      } else {
+        std::erase(asleep_, &me);
+      }
+    }
+    if (q_.empty()) {
+      if (stopped_) return;  // stopped and drained
+      continue;              // another worker was faster
+    }
     ++draining_;
+    ++entering_;
     lk.unlock();
     // with_gil, not nb::gil_scoped_acquire: its noexcept constructor would
     // turn a forced unwind out of PyGILState_Ensure into std::terminate.
     bool ran = with_gil([this] {
+      {
+        std::lock_guard l2(mu_);
+        --entering_;
+      }
       for (;;) {
         Job job;
         {
@@ -133,6 +173,7 @@ void WorkerPool::run() {
           if (q_.empty()) break;
           job = std::move(q_.front().job);
           q_.pop_front();
+          taken_ = Clock::now();
         }
         try {
           job();  // destroyed under the GIL at the end of this scope
@@ -156,18 +197,28 @@ void WorkerPool::run() {
 
 void WorkerPool::supervise() {
   std::unique_lock lk(mu_);
+  size_t more = 1;
+  Clock::time_point helped;
   while (!stopped_) {
     if (q_.empty()) {
-      sup_cv_.wait(lk, [this] { return stopped_ || !q_.empty(); });
+      more = 1;
+      watcher_asleep_ = true;
+      sup_cv_.wait(lk, [this] { return stopped_ || !watcher_asleep_; });
+      // What was just queued gets its time first: most jobs are gone by then.
+      sup_cv_.wait_for(lk, kStall, [this] { return stopped_; });
       continue;
     }
-    auto age = Clock::now() - q_.front().queued;
-    if (age >= kStall) {
-      if (idle_ > 0) cv_.notify_one();
-      sup_cv_.wait_for(lk, kStall);
+    const auto now = Clock::now();
+    size_t n = 0;
+    if (now - taken_ >= kStall) {
+      n = wake(std::min(more, q_.size()));
+      if (n) more *= 2;
     } else {
-      sup_cv_.wait_for(lk, kStall - age);
+      more = 1;
+      if (now - q_.front().queued >= kLate && now - helped >= kLate) n = wake(1);
     }
+    if (n) helped = now;
+    sup_cv_.wait_for(lk, kStall, [this] { return stopped_; });
   }
 }
 
