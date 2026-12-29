@@ -203,6 +203,7 @@ def test_protection_is_as_approved():
 | `RouteProtection` | |
 | --- | --- |
 | `path`, `method` | As registered. `"*"` is every method for which the path has no route of its own. A view has an entry for each method it implements, unless the path has a route of its own for it. |
+| `file_tree` | Whether these are the files of `add_static()`, which also answer `HEAD` |
 | `auth_policy` | An [`AuthPolicy`](authentication.md). `PUBLIC` for all routes if the application has no `AuthConfig` |
 | `permissions` | What the caller must have |
 | `networks` | [Those](route-networks) of the route or else of the application. `None`: every client. For a `NetworkList`, what it holds now |
@@ -224,9 +225,9 @@ answers, so the others are left out.
 
 - **It can't see checks that your middlewares and handlers make**, a `WebSocketConfig` passed to
   `request.websocket()`, or what `verify` and `authorize` decide. A route listed as public may be protected there.
-- It doesn't tell which route answers a path that several match, such as `/users/me` and `/users/{id}`. A route
-  for exactly that path goes first. Patterns are then tried in the order of their registration, which the
-  report doesn't show.
+- It doesn't tell which route answers a path that several match, such as `/users/me` and `/users/{id}`, or a file
+  tree and a pattern beside it. A route for exactly that path goes first. Patterns and file trees are then
+  tried in the order of their registration, which the report doesn't show.
 - An application whose routes need an `AuthConfig` that is missing is reported as public, but its server doesn't start.
 - `GET` routes also answer `HEAD`. `app.websocket()` makes two, `GET` and `CONNECT`.
 - It lists the routes registered so far. If the server gets a config of its own, pass that:

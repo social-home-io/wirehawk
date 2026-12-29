@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -13,12 +14,12 @@ from ._dispatch import _view_methods
 from .auth import AuthPolicy, CheckedNetworks, NetworkList
 from .cors import CORSConfig
 from .cross_site import CrossSite
+from .routing import Route
 from .signed_links import SignedLinks
 
 if TYPE_CHECKING:
     from .app import Application
     from .config import ServerConfig
-    from .routing import Route
 
 __all__ = ["ProtectionReport", "RouteProtection", "SignatureKind"]
 
@@ -38,8 +39,12 @@ class RouteProtection:
 
     #: The path as registered; a file tree ends with ``/{tail}``.
     path: str
-    #: ``"*"``: every method. A view has an entry for each method it implements.
+    #: ``"*"``: every method for which the path has no route of its own. A view has an entry for each
+    #: method it implements.
     method: str
+    #: Whether these are the files of ``add_static()``. They also answer ``HEAD``, and don't share
+    #: their path with other routes: the one registered first answers.
+    file_tree: bool
     #: ``PUBLIC`` also where the application has no ``auth`` config, as nobody then checks a login.
     auth_policy: AuthPolicy
     #: Sorted.
@@ -94,10 +99,15 @@ class ProtectionReport:
 def make_report(app: Application, config: ServerConfig) -> ProtectionReport:
     origins = config.websocket.allowed_origins
     table = app.router._table  # one state, also if the routes change meanwhile
-    answering: dict[tuple[str, str, bool], Route] = {}
+    routes: list[RouteProtection] = []
+    seen: set[tuple[str, str, bool, re.Pattern[str] | None]] = set()
     for route in table:  # in the order in which they are tried: of the same pattern and method, the first answers
-        answering.setdefault((route._label, route.method, route.prefix), route)
-    routes = [entry for route in answering.values() for entry in _entries(app, config, route, table.siblings)]
+        if type(route).match is Route.match:  # otherwise nobody knows what it answers
+            key = (route._label, route.method, route.prefix, route.regex)
+            if key in seen:
+                continue
+            seen.add(key)
+        routes += _entries(app, config, route, table.siblings)
     routes.sort(key=lambda entry: (entry.path, entry.method))
     return ProtectionReport(
         routes=tuple(routes),
@@ -121,6 +131,7 @@ def _entries(
         yield RouteProtection(
             path=route._label,
             method=method,
+            file_tree=route.prefix,
             auth_policy=AuthPolicy.PUBLIC if app.auth is None else route.auth_policy,
             permissions=tuple(sorted(route.permissions)),
             networks=None if networks is None else _networks(cast("CheckedNetworks", networks)),
@@ -148,6 +159,7 @@ def _route_data(route: RouteProtection) -> dict[str, Any]:
     return {
         "path": route.path,
         "method": route.method,
+        "file_tree": route.file_tree,
         "auth_policy": route.auth_policy,
         "permissions": route.permissions,
         "networks": None if route.networks is None else [str(network) for network in route.networks],

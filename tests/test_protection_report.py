@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from ipaddress import ip_network
 from pathlib import Path
@@ -24,6 +25,7 @@ from wirehawk.web import (
     ProtectionReport,
     RequestKey,
     Response,
+    Route,
     RouteProtection,
     ServerConfig,
     ServerLimits,
@@ -78,6 +80,7 @@ def test_an_open_route(handler):
     assert only(app) == RouteProtection(
         path="/a",
         method="GET",
+        file_tree=False,
         auth_policy=AuthPolicy.PUBLIC,  # nobody checks a login
         permissions=(),
         networks=None,
@@ -257,6 +260,46 @@ def test_a_second_view_on_the_same_pattern_never_answers(view):
     ]
 
 
+class OwnMatch(Route):
+    def match(self, path: str) -> dict[str, str] | None:
+        return {} if path.startswith("/own/") else None
+
+
+def test_routes_with_a_pattern_of_their_own_are_not_left_out(serve, handler):
+    """Their path is only a name: it doesn't tell what they answer."""
+    app = Application(auth=AUTH)
+    app.get("/a")(handler)
+    app.router.add(Route("GET", "/a", handler, regex=re.compile("/b/.*")))
+    app.router.add(Route("GET", "/a", handler, regex=re.compile("/c/.*"), auth_policy=AuthPolicy.PUBLIC))
+    app.get("/a/{x}")(handler)
+    app.router.add(OwnMatch("GET", "/a/{x}", handler, auth_policy=AuthPolicy.PUBLIC))
+    assert [(r.path, r.auth_policy) for r in app.protection_report()] == [
+        ("/a", AuthPolicy.REQUIRED),
+        ("/a", AuthPolicy.REQUIRED),
+        ("/a", AuthPolicy.PUBLIC),
+        ("/a/{x}", AuthPolicy.REQUIRED),
+        ("/a/{x}", AuthPolicy.PUBLIC),
+    ]
+    with serve(app) as srv, SyncClient(trust_env=False, base_url=srv.url()) as c:
+        statuses = [c.get(path).status_code for path in ("/a", "/b/1", "/c/1", "/a/1", "/own/1")]
+    assert statuses == [401, 401, 200, 401, 200]
+
+
+def test_a_file_tree_is_told_apart_from_a_pattern(handler, tmp_path: Path):
+    """The router tries them one after the other, so neither takes a method away from the other."""
+    app = Application()
+    app.add_static("/files", tmp_path)
+    app.head("/files/{tail}")(handler)
+    app.route("*", "/files/{tail}")(handler)
+    report = app.protection_report()
+    assert [(r.path, r.method, r.file_tree) for r in report] == [
+        ("/files/{tail}", "*", False),
+        ("/files/{tail}", "GET", True),
+        ("/files/{tail}", "HEAD", False),
+    ]
+    assert [r["file_tree"] for r in json.loads(report.to_json())["routes"]] == [False, True, False]
+
+
 def test_the_defaults_and_options_are_those_that_the_server_applies(serve, handler):
     """For the two that the report works out itself."""
     here, elsewhere = ["127.0.0.0/8"], ["10.0.0.0/8"]
@@ -332,6 +375,7 @@ def test_json(handler):
             {
                 "path": "/a",
                 "method": "GET",
+                "file_tree": False,
                 "auth_policy": "required",
                 "permissions": ["read"],
                 "networks": ["10.0.0.0/8", "::1/128"],
@@ -349,6 +393,7 @@ def test_json(handler):
             {
                 "path": "/ü",
                 "method": "GET",
+                "file_tree": False,
                 "auth_policy": "public",
                 "permissions": [],
                 "networks": None,
