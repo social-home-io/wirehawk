@@ -594,7 +594,9 @@ def resolve_config(config: ClientConfig | None, overrides: Mapping[str, Any]) ->
     if not overrides:
         return cfg
     direct: dict[str, Any] = {}
+    # What the short forms change is applied last: they win over the section, whichever was given first.
     tls_changes: dict[str, Any] = {}
+    redirect_changes: dict[str, Any] = {}
     for key, value in overrides.items():
         if key == "verify":
             if isinstance(value, bool):
@@ -624,13 +626,15 @@ def resolve_config(config: ClientConfig | None, overrides: Mapping[str, Any]) ->
         elif key == "proxy":
             direct["proxy"] = ProxyConfig(value) if isinstance(value, str) else value
         elif key == "follow_redirects":
-            direct["redirects"] = _changed("redirects", direct, cfg.redirects, follow=bool(value))
+            redirect_changes["follow"] = bool(value)
         elif key == "max_redirects":
-            direct["redirects"] = _changed("redirects", direct, cfg.redirects, max_redirects=int(value))
+            redirect_changes["max_redirects"] = int(value)
         elif key in _CONFIG_FIELDS:
             direct[key] = value
         else:
             raise TypeError(f"unexpected client option: {key!r}")
     if tls_changes:
         direct["tls"] = _changed("tls", direct, cfg.tls, **tls_changes)
+    if redirect_changes:
+        direct["redirects"] = _changed("redirects", direct, cfg.redirects, **redirect_changes)
     return replace(cfg, **direct)

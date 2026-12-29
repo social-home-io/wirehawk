@@ -161,6 +161,12 @@ Anything else raises `TypeError` when the config is made. Short forms are for
 arguments only: `timeout=10` for a client, `proxy="http://proxy.example:3128"`
 for a client or a pool.
 
+`follow_redirects=False` and `max_redirects=5` change those fields of `redirects`, and
+`verify` and `cert` those of `tls`. Together with the section, they win over
+it, in whatever order you pass them:
+`SyncClient(redirects=RedirectConfig(max_redirects=5), follow_redirects=False)`
+follows no redirects.
+
 (shared-connection-pool)=
 ## Share a pool across clients
 

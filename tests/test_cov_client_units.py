@@ -26,6 +26,8 @@ from wirehawk.client import (
     DigestAuth,
     FunctionAuth,
     ProxyConfig,
+    RedirectConfig,
+    RedirectZones,
     Request,
     RequestKwargs,
     SyncClient,
@@ -38,6 +40,7 @@ from wirehawk.client.encoding import FileField, RequestBodyEncoder
 from wirehawk.exceptions import InvalidRequestError
 from wirehawk.http import URL, Address, Headers, http_version_label
 from wirehawk.json import default_codec
+from wirehawk.tls import TLSConfig
 
 # ================================================================== cookies
 
@@ -770,6 +773,30 @@ def test_resolve_config_shortcuts(tmp_path):
 
     with pytest.raises(TypeError, match="unexpected client option: 'bogus'"):
         resolve_config(None, {"bogus": 1})
+
+
+@pytest.mark.parametrize("client", [SyncClient, AsyncClient])
+def test_a_short_form_wins_wherever_it_is_given(client, tmp_path):
+    """Not only after the section it belongs to; the other fields of that section stay."""
+    options = {
+        "follow_redirects": False,
+        "max_redirects": 4,
+        "redirects": RedirectConfig(zones=RedirectZones.NO_MORE_PRIVATE, max_redirects=9),
+        "verify": str(tmp_path / "ca.pem"),
+        "cert": "both.pem",
+        "tls": TLSConfig(verify=False, check_hostname=False),
+    }
+    config = ClientConfig(trust_env=False, redirects=RedirectConfig(max_redirects=2))
+    for given in (options, dict(reversed(options.items()))):
+        cfg = resolve_config(config, given)
+        assert cfg.redirects == RedirectConfig(follow=False, max_redirects=4, zones=RedirectZones.NO_MORE_PRIVATE)
+        assert (cfg.tls.verify, cfg.tls.cert_file, cfg.tls.check_hostname) == (True, "both.pem", False)
+    for name in ("follow_redirects", "max_redirects"):  # each on its own
+        rest = {key: options[key] for key in ("redirects", name)}
+        for given in (rest, dict(reversed(rest.items()))):
+            redirects = client(config=config, **given).config.redirects
+            assert redirects.zones is RedirectZones.NO_MORE_PRIVATE
+            assert (redirects.follow, redirects.max_redirects) == ((False, 9) if name[0] == "f" else (True, 4))
 
 
 def test_client_auth_coercion():
