@@ -431,7 +431,7 @@ class Engine : public std::enable_shared_from_this<Engine> {
 // written when the queue becomes signalled, not later. So the descriptor is
 // readable only while callbacks wait, a push into a queue that is signalled
 // already costs no system call, and neither does a take() that has no
-// wakeup to read (the second take() of every drain).
+// wakeup to read (the last take() of most drains).
 class CompletionQueue {
  public:
   using Fn = std::function<void()>;

@@ -175,12 +175,12 @@ class Bridge : public std::enable_shared_from_this<Bridge> {
   int fd() const noexcept { return q_->fd(); }
   void set_signal(nb::object fn);
   // Runs what is queued, and what is queued meanwhile for about 100 µs:
-  // then the event loop has its turn, and is woken again for the rest.
-  void drain();
+  // then the event loop has its turn, and is woken again for the rest. True: some may be left.
+  bool drain();
   // drain() from inside a callback that drain() itself may be running (a
   // completion handler that feeds a connection served on this thread):
   // `batch` is the caller's, and not in use.
-  void drain_into(std::vector<wh::CompletionQueue::Fn>& batch);
+  bool drain_into(std::vector<wh::CompletionQueue::Fn>& batch);
   // Completions that drain() has not run are dropped: with the GIL held.
   void close() { q_->close(); }
   bool closed() const noexcept { return q_->closed(); }
