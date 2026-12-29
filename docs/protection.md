@@ -1093,12 +1093,13 @@ It is off until you pass a `KnownDevices`. `attempt.remember(response)` sets a c
 | `KnownDevices` | |
 | --- | --- |
 | `key` | A secret of at least 32 random bytes. Use the same in every worker process and after a restart. With a new one, all devices are unknown again. |
-| `max_age` | Seconds that a device stays known after a login: 90 days, at most 400 |
+| `max_age` | Seconds that a device stays known after a login: 90 days, at most 400. A cookie keeps the time it was made with. |
 | `cookie` | What the names of the cookies begin with: `"known_device"`. Choose another one for a second `KnownDevices` on the same host. |
 | `secure` | `True`: the cookies are `Secure` and have the `__Host-` prefix, so a browser takes them over HTTPS only. Most make an exception for `http://localhost`, Safari doesn't. `False` is for a server without TLS; another host of the same domain can then replace the cookie. |
 
 - With [`identify`](limiting-guesses), the attempts around `verify` look for the cookie too. It takes a
   login handler of your own to set it.
+- An attempt from a known device takes two of the `max_keys` of the `accounts` limiter, one from another device takes one.
 - To answer with a redirect, make it a response: `HTTPSeeOther("/").to_response()`.
 - With a [second factor](second-factor), pass the same `KnownDevices` to both protections and call `remember()`
   on the attempt for the code only.

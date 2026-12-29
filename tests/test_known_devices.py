@@ -259,6 +259,48 @@ def test_all_devices_of_an_account_together_are_limited() -> None:
     assert failures(protection, "ada", many[-1]) == 0
 
 
+def test_the_wait_is_that_of_what_is_used_up() -> None:
+    """Of the device alone, or of all devices together, also for one that has made no attempt yet."""
+    now = [0.0]
+    protection = LoginProtection(
+        networks=RateLimiter(1000, 900),
+        accounts=RateLimiter(1, 900, clock=lambda: now[0]),
+        known_devices=KnownDevices(KEY),
+    )
+    devices = [device_of(protection, "ada") for _ in range(6)]
+
+    def wait(cookies: dict[str, str]) -> str:
+        with pytest.raises(HTTPTooManyRequests) as refused, new(protection, "ada", cookies):
+            pass
+        return refused.value.headers["Retry-After"]
+
+    for cookies in devices[:4]:
+        assert failures(protection, "ada", cookies) == 1
+        now[0] += 100
+    assert wait(devices[3]) == "800"  # its own attempt was 100 seconds ago
+    assert failures(protection, "ada", devices[4]) == 1
+    assert wait(devices[5]) == "500"  # the first of the five was 400 seconds ago
+    now[0] = 900
+    assert failures(protection, "ada", devices[5]) == 1
+
+
+def test_a_device_known_to_one_account_of_an_attempt_helps_only_there() -> None:
+    """Credential sources of an ``AuthConfig`` can name several accounts."""
+    protection = protect(KnownDevices(KEY), accounts=2)
+    cookies = device_of(protection, "mallory")
+    for _ in range(2):
+        opened = new(protection, None, cookies)
+        opened._accounts = ("mallory", "victim")
+        with opened:
+            opened.failed()
+    opened = new(protection, None, cookies)
+    opened._accounts = ("mallory", "victim")
+    with pytest.raises(HTTPTooManyRequests), opened:
+        pass
+    assert failures(protection, "victim", {}) == 0
+    assert failures(protection, "mallory", {}) == 2
+
+
 def test_accounts_of_every_kind(clock) -> None:
     """Each account's cookies are its own, however similar they look."""
     accounts: list[Hashable] = ["1", b"1", 1, ("1",), (("1",),), ("1", "2"), ("12",), ("1", 2), "", (), "ä", "\ud800"]
