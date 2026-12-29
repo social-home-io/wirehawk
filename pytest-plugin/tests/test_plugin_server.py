@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import socket
 import stat
@@ -88,7 +89,13 @@ def port_closed(port: int) -> bool:
         try:
             if not stat.S_ISSOCK(os.fstat(int(fd)).st_mode):
                 continue
-            with socket.socket(fileno=os.dup(int(fd))) as s:
+            copy = os.dup(int(fd))
+            try:
+                s = socket.socket(fileno=copy)
+            except OSError:  # one of macOS's own, which Python can't take
+                os.close(copy)
+                continue
+            with s:
                 if s.family not in (socket.AF_INET, socket.AF_INET6) or s.getsockname()[1] != port:
                     continue
                 try:
@@ -106,6 +113,20 @@ def test_port_closed(mode: ExecutionMode) -> None:
         port = server.port
         assert not port_closed(port)
     assert port_closed(port)
+
+
+def test_port_closed_keeps_nothing_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Python can't take every socket: macOS opens some of its own that make ``socket.socket()`` raise."""
+
+    def refuse(**kwargs: object) -> None:
+        raise OSError(errno.EINVAL, "refused")
+
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        before = len(os.listdir("/dev/fd"))
+        with monkeypatch.context() as patch:
+            patch.setattr(socket, "socket", refuse)
+            assert port_closed(server.getsockname()[1])
+        assert len(os.listdir("/dev/fd")) == before
 
 
 def test_port_closed_ignores_other_processes() -> None:
