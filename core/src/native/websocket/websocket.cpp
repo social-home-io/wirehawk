@@ -631,7 +631,12 @@ bool WebSocket::handle_frame(int opcode, bool fin, bool rsv1, std::string_view p
 }
 
 void WebSocket::deliver(WsMessage m) {
-  if (m.type == WsMessage::close) leave_place();
+  if (m.type == WsMessage::close) {
+    leave_place();
+  } else {
+    std::lock_guard lk(inbox_mu_);
+    if (ended_) return;
+  }
   if (waiter_) {
     auto cb = std::move(waiter_);
     waiter_ = nullptr;
@@ -852,6 +857,7 @@ void WebSocket::put_back(WsMessage m) {
   {
     std::lock_guard lk(inbox_mu_);
     --putting_back_;
+    if (ended_) return;
     if (!waiter_) {
       const size_t n = m.data.size();
       inbox_.push_front(std::move(m));
@@ -1064,30 +1070,59 @@ void WebSocket::close(uint16_t code, std::string reason, DoneCb done) {
       return;
     }
     self->step([&] {
-      std::string pl;
-      if (!bare) {
-        pl.push_back(static_cast<char>(code >> 8));
-        pl.push_back(static_cast<char>(code & 0xff));
-        pl += reason;
-      }
-      self->close_sent_ = true;
-      self->state_ = State::closing;
-      self->close_code_ = code;
-      self->note_close(reason, false);
-      self->queue_frame(WsMessage::close, pl, {}, false, nullptr);
-      // Wait for the peer's close frame, bounded by close_timeout.
-      self->close_timer_->expires_after(timer_duration(self->opts_.close_timeout));
-      self->close_timer_->async_wait([self](const asio::error_code& ec) {
-        if (ec) return;
-        self->step([&] {
-          self->lose("close handshake timeout");  // the peer never answered our close frame
-          self->finish_close();
-        });
-      });
+      self->begin_close(code, reason);
       if (done) done({});
       self->do_read();
     });
   }, /*here=*/true, told);
+}
+
+void WebSocket::begin_close(uint16_t code, std::string_view reason) {
+  std::string pl;
+  if (code != 1005) {
+    pl.push_back(static_cast<char>(code >> 8));
+    pl.push_back(static_cast<char>(code & 0xff));
+    pl += reason;
+  }
+  close_sent_ = true;
+  state_ = State::closing;
+  close_code_ = code;
+  note_close(reason, false);
+  queue_frame(WsMessage::close, pl, {}, false, nullptr);
+  // Wait for the peer's close frame, bounded by close_timeout.
+  close_timer_->expires_after(timer_duration(opts_.close_timeout));
+  close_timer_->async_wait([self = shared_from_this()](const asio::error_code& ec) {
+    if (ec) return;
+    self->step([&] {
+      self->lose("close handshake timeout");  // the peer never answered our close frame
+      self->finish_close();
+    });
+  });
+}
+
+void WebSocket::end(uint16_t code, std::string reason) {
+  if (!valid_close_code(code) || reason.size() > 123 || !ws::valid_utf8(reason)) {
+    code = 1008;
+    reason.clear();
+  }
+  on_io([self = shared_from_this(), code, reason = std::move(reason)] {
+    {
+      std::lock_guard lk(self->inbox_mu_);
+      if (self->interrupted_ || self->ended_) return;
+      self->ended_ = true;
+      self->inbox_.clear();
+      self->inbox_bytes_ = 0;
+    }
+    self->step([&] {
+      if (!self->close_sent_ && self->state_ != State::closed) self->begin_close(code, reason);
+      WsMessage m;
+      m.type = WsMessage::close;
+      m.close_code = self->close_code_;
+      m.reason = self->reason_now();
+      self->deliver(std::move(m));
+      if (self->state_ != State::closed) self->resume();  // read on for the peer's close frame
+    });
+  });
 }
 
 void WebSocket::fail(uint16_t code, std::string reason) {

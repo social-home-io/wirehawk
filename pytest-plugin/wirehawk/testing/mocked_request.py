@@ -59,6 +59,7 @@ class _MockExchange:
         "body_total_timeout",
         "content_length",
         "disconnected",
+        "ended",
         "headers",
         "keep_alive",
         "listener",
@@ -104,6 +105,7 @@ class _MockExchange:
         self.remote = remote
         self.listener: Listener | None = None  # Request.listener: None is the one for TCP and QUIC
         self.disconnected = False  # Request.disconnected
+        self.ended = False
         self.tls = None
         self.response_claimed = False
         self.body_complete = True  # the whole body is inline: read() / iter_chunks() take it
@@ -140,10 +142,13 @@ class _MockExchange:
     def abort(self, connection: bool = False) -> None:
         pass
 
+    def end(self) -> None:  # ActiveRequests.close()
+        self.ended = self.disconnected = True
+
 
 def _check_open(channel: AsyncChannel | SyncChannel) -> None:
-    """Like a served exchange: once aborted, response writes fail as closed."""
-    if channel.aborted:
+    """Like a served exchange: once aborted or ended, response writes fail as closed."""
+    if channel.aborted or cast("_MockExchange", channel._ex).ended:
         raise ConnectionClosedError("connection closed")
 
 
@@ -164,6 +169,7 @@ class _MockAsyncChannel(AsyncChannel):
         self.log_bridge = None
         self.head_result = None
         self.leave = None
+        self.active = None
         self.reports = None
         self.scope = None
         self._loop = cast("asyncio.AbstractEventLoop", None)

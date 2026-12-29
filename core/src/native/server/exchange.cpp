@@ -162,6 +162,15 @@ void Exchange::abort(bool connection) {
   });
 }
 
+void Exchange::end() {
+  ahead_closed_.store(true, std::memory_order_relaxed);
+  on_io([self = shared_from_this()](bool live) {
+    if (!live) return;
+    self->lost_to(Loss::ended);
+    self->abort_now(self->abort_ == Abort::connection);  // one may wait for its chunks
+  });
+}
+
 void Exchange::abort_after_chunks(bool connection) {
   if (connection && abort_ != Abort::connection) {
     abort_ = Abort::connection;

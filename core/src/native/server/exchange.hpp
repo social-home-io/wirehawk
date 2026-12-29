@@ -66,6 +66,7 @@ enum class Loss : uint8_t {
   client,         // the client closed, reset or stopped sending (HTTP/1.x half-close)
   write_timeout,  // the client took none of the response for its write timeout
   stopped,        // the server closed the connection: its listener, or all of it, stops
+  ended,          // the application: Exchange::end()
 };
 constexpr const char* loss_text(Loss why) noexcept {
   switch (why) {
@@ -74,6 +75,7 @@ constexpr const char* loss_text(Loss why) noexcept {
     case Loss::client: return "client disconnected";
     case Loss::write_timeout: return "response write timeout";
     case Loss::stopped: return "listener stopped";
+    case Loss::ended: return "ended by the application";
   }
   return "";
 }
@@ -235,6 +237,11 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // kAbortGrace seconds, unless the sender still waits in write(). finish()
   // drops a response that is too short in the same way.
   void abort(bool connection = false);
+  // Drop the exchange as abort() does, but from outside of it: whoever still owes the response is
+  // told as if the client had left (Loss::ended), so disconnected() turns true. Only the stream ends on
+  // HTTP/2 and HTTP/3, and chunks that write_ahead() took are not waited for. Nothing if the exchange has left
+  // its connection or stream.
+  void end();
   void accept_websocket(Headers headers, WsOptions opts, WsCb cb);
   // Call `lost` once (on the I/O thread) when the peer goes away: the
   // connection or stream ends, or on HTTP/1.x the peer closes its side, which

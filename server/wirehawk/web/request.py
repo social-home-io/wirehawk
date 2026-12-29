@@ -119,6 +119,11 @@ class Request:
         self._query_string = qs if sep else ""
         self._path = _decode_path(raw_path)
 
+    def _accepted(self, ws: AsyncWebSocket | SyncWebSocket) -> None:
+        self._websocket = ws
+        if (active := self._channel.active) is not None:  # after the line above: see ActiveRequests.add()
+            active.accepted(ws._native)
+
     def _routing_path(self) -> str:
         """:attr:`path` for the router, which tells an encoded slash from a separator."""
         if "%2" not in self._raw_path:
@@ -781,7 +786,7 @@ class AsyncRequest(Request):
             extensions=hs.extensions,
             codec=self.app.config.json,
         )
-        self._websocket = ws
+        self._accepted(ws)
         return ws
 
 
@@ -877,5 +882,5 @@ class SyncRequest(Request):
         hs = WebSocketHandshake.negotiate(self, subprotocols, config, headers)
         native = self._channel.accept_websocket(hs.response_headers, hs.options)
         ws = SyncWebSocket(native, subprotocol=hs.subprotocol, extensions=hs.extensions, codec=self.app.config.json)
-        self._websocket = ws
+        self._accepted(ws)
         return ws

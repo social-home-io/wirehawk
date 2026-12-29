@@ -7,6 +7,7 @@ from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocket, WebSock
 
 from ._prepare import ResponsePrepareHook
 from .access_log import AccessLogFormatter, format_access_log, log_safe
+from .active import ActiveRequests
 from .app import Application
 from .auth import AuthConfig, AuthPolicy, CredentialSource, CredentialStatus, Identity, LoginCredentials, NetworkList
 from .config import (
@@ -79,6 +80,7 @@ from .throttle import AsyncBanMiddleware, BanList, BanMiddleware, RateLimiter, S
 from .view import AsyncView, SyncView, View
 
 __all__ = [
+    "ActiveRequests",
     "CORSConfig",
     "CrossSite",
     "CrossSiteConfig",

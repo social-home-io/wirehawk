@@ -97,6 +97,11 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   // why not, or when it is written.
   bool try_send(int opcode, Payload& data);
   void close(uint16_t code, std::string reason, DoneCb done);
+  // Close the session from outside of its reader. Messages that no receive() has taken are dropped, and so is
+  // all that the peer still sends: a receive() gets `close` at once, with this code and reason (with the
+  // peer's if it closed first). Nothing if a local close() runs, whose reader gets no messages either.
+  // An invalid code or reason (see close()) counts as 1008 without one.
+  void end(uint16_t code, std::string reason);
   void abort();
 
   // "In the session's order" is inside its callbacks and on_io(): on the I/O
@@ -119,6 +124,8 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   void set_place(std::shared_ptr<WebSocketPlace> p) { place_ = std::move(p); }
   bool closed() const noexcept { return state_ == State::closed; }
   uint16_t close_code() const noexcept { return close_code_; }
+  // In the session's order: end() was called.
+  bool ended() const noexcept { return ended_; }
   // In the session's order: the peer has sent its close frame.
   bool peer_closed() const noexcept { return close_received_; }
   // Why the session ends (any thread): the peer's close reason, the local
@@ -155,6 +162,8 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
     if (place_) place_->leave();
   }
   void put_back(WsMessage m);  // the end of unreceive()
+  // Send our close frame, and give the peer the close timeout for its own.
+  void begin_close(uint16_t code, std::string_view reason);
   void fail(uint16_t code, std::string reason);
   void queue_frame(int opcode, std::string_view payload, Payload keep, bool rsv1, DoneCb done,
                    bool keepalive = false);
@@ -249,7 +258,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   bool frag_compressed_ = false;
   std::string frag_;
 
-  std::mutex inbox_mu_;  // guards the fields below up to interrupted_, never held while a callback runs
+  std::mutex inbox_mu_;  // guards the fields below up to ended_, never held while a callback runs
   std::deque<WsMessage> inbox_;
   uint64_t inbox_bytes_ = 0;
   // The inbox was full: rbuf_ may hold whole frames, and nothing is read before resume() has parsed
@@ -258,6 +267,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   bool resuming_ = false;     // take() has asked for resume()
   int putting_back_ = 0;      // messages that may come back to the front of inbox_: only receive() knows the order
   bool interrupted_ = false;  // interrupt_receive() was called
+  bool ended_ = false;        // end() was called: messages are dropped
   bool full() const noexcept {
     return inbox_.size() >= opts_.max_queue || (opts_.max_queue_bytes && inbox_bytes_ >= opts_.max_queue_bytes);
   }

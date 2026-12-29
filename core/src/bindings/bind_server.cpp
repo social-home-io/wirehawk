@@ -783,7 +783,7 @@ void init_server(nb::module_& m) {
       .def_prop_ro("loss", [](const wh::Exchange& e) { return wh::loss_text(e.loss()); },
                    "Why, once `disconnected` is true: 'client disconnected', 'response write timeout' (the client "
                    "took none of the response for its write timeout), 'listener stopped' (the server closed the "
-                   "connection) or 'connection closed' (nothing says who ended it). Empty until then.")
+                   "connection), 'ended by the application' (end()) or 'connection closed' (nothing says who ended it). Empty until then.")
       .def_prop_ro("response_claimed", &wh::Exchange::response_claimed,
                    "A response (or WebSocket) was accepted for sending. One with an invalid head never is.")
       .def("respond", [](ExPtr ex, int status, nb::handle headers, nb::handle body,
@@ -991,7 +991,9 @@ void init_server(nb::module_& m) {
         return r.ws;
       }, nb::arg("headers"), nb::arg("options"),
          nb::sig("def accept_websocket_sync(self, headers: " WH_HEADERS ", options: WsOptions) -> WebSocket"))
-      .def("abort", [](ExPtr ex, bool connection) { ex->abort(connection); }, nb::arg("connection") = false);
+      .def("abort", [](ExPtr ex, bool connection) { ex->abort(connection); }, nb::arg("connection") = false)
+      .def("end", [](ExPtr ex) { ex->end(); },
+           "Drop the exchange from outside of its handler, for which the client is gone then. Never blocks.");
 }
 
 }  // namespace whpy
