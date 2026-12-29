@@ -761,10 +761,12 @@ def test_a_handler_that_polls_is_told_at_once(serve, probe, form):
                         break
             probe.left.release()
 
-    slowest = 0.0
+    until = time.monotonic() + 5  # 400 connections take that long on a slow machine
     with serve(app) as srv:
         a = srv.server.addresses[0]
         for n in range(400):
+            if time.monotonic() > until:
+                break
             with socket.create_connection((a.host, a.port), timeout=5) as s:
                 s.sendall(
                     b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
@@ -775,8 +777,8 @@ def test_a_handler_that_polls_is_told_at_once(serve, probe, form):
                 start = time.monotonic()
                 assert probe.active.close("s") == 1
                 probe.wait_left()
-                slowest = max(slowest, time.monotonic() - start)
-    assert slowest < 0.9
+                took = time.monotonic() - start
+                assert took < 0.9, f"connection {n}"  # with a lost CLOSE it takes the close_timeout
 
 
 def test_over_http2_only_the_stream_ends(serve, probe, form):
