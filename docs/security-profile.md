@@ -59,6 +59,8 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Links that end with a session](signed-link-subject) | A link works until it expires, also after a logout | `sign(..., subject=...)` and `SignedLinks(check_subject=...)` |
 | [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |
 | [Running requests per client](requests-per-client) | **One client can keep all handler threads busy** | `limits.max_requests_per_client` |
+| [More security headers](security-headers) | No `Content-Security-Policy` or `Permissions-Policy`: they depend on what your pages load and use | `security_headers=SecurityHeadersConfig(content_security_policy=..., permissions_policy=...)` |
+| [HTTPS only](hsts) | Browsers may open the site over plain HTTP. They remember the header for months, so the profile doesn't send it for you. | `security_headers=SecurityHeadersConfig(hsts=HSTSConfig(...))` if the server ends TLS itself |
 | [Requests from other sites](cross-site-requests) | **A page on any site can make a browser send requests, with cookies as their `SameSite` allows** | `Application(cross_site=...)`, `cross_site=...` on the route |
 | [Unix domain sockets](unix-listeners) | None is opened; one you start is owner-only (`0o600`) | `start_unix_listener()`, `request.listener` |
 | [Adopted connections](adopted-listeners) and [streams](adopted-streams) | None is taken; the address you declare for one is believed | `start_adopted_listener()`, `adopt_connection(..., remote_address=...)`, `adopt_stream(..., remote_address=...)` |

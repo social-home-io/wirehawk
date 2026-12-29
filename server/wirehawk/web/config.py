@@ -45,12 +45,14 @@ __all__ = [
     "ExecutionConfig",
     "ExecutionMode",
     "FrameOptions",
+    "HSTSConfig",
     "HTTP1Config",
     "HTTP2Config",
     "HTTP3Config",
     "HardenedServerConfig",
     "ListenConfig",
     "ListenerTLS",
+    "ReferrerPolicy",
     "SecurityHeadersConfig",
     "SecurityPolicy",
     "ServerConfig",
@@ -85,27 +87,28 @@ _ERROR_HEADERS_MAX_NAME = 256
 _ERROR_HEADERS_MAX = 8 * 1024
 
 
-def _error_headers(value: Mapping[str, str] | Sequence[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
+def _static_headers(option: str, value: Mapping[str, str] | Sequence[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
+    """The headers of a setting, checked: they go out on native errors as they are."""
     items = tuple(value.items()) if isinstance(value, Mapping) else tuple(value)
     if len(items) > _ERROR_HEADERS_MAX_FIELDS:
-        raise ValueError(f"error_headers: {len(items)} fields, at most {_ERROR_HEADERS_MAX_FIELDS}")
+        raise ValueError(f"{option}: {len(items)} fields, at most {_ERROR_HEADERS_MAX_FIELDS}")
     size = 0
     for item in items:
         if not isinstance(item, tuple) or len(item) != 2:
-            raise TypeError(f"error_headers: expected (name, value) pairs, got {item!r}")
+            raise TypeError(f"{option}: expected (name, value) pairs, got {item!r}")
         name, val = item
         if not is_token(name) or len(name) > _ERROR_HEADERS_MAX_NAME:
-            raise ValueError(f"error_headers: invalid header name {name!r} (a token, at most 256 characters)")
+            raise ValueError(f"{option}: invalid header name {name!r} (a token, at most 256 characters)")
         if name.lower() in _ERROR_HEADERS_RESERVED:
-            raise ValueError(f"error_headers: {name!r} is set by the server itself")
+            raise ValueError(f"{option}: {name!r} is set by the server itself")
         if not valid_field_value(val, ascii_only=True):
             raise ValueError(
-                f"error_headers: invalid value for {name!r} "
+                f"{option}: invalid value for {name!r} "
                 "(visible ASCII, spaces only between characters, no control characters)"
             )
         size += len(name) + len(val) + 4
     if size > _ERROR_HEADERS_MAX:
-        raise ValueError(f"error_headers: {size} bytes, at most {_ERROR_HEADERS_MAX}")
+        raise ValueError(f"{option}: {size} bytes, at most {_ERROR_HEADERS_MAX}")
     return items
 
 
@@ -606,20 +609,110 @@ class FrameOptions(StrEnum):
     SAMEORIGIN = "SAMEORIGIN"
 
 
+class ReferrerPolicy(StrEnum):
+    """What browsers tell other pages about where a request came from: the values of ``Referrer-Policy``."""
+
+    #: Nothing. Browsers then also send ``Origin: null`` with the forms of the page itself.
+    NO_REFERRER = "no-referrer"
+    #: The whole address, but nothing from HTTPS to HTTP.
+    NO_REFERRER_WHEN_DOWNGRADE = "no-referrer-when-downgrade"
+    #: Only the origin.
+    ORIGIN = "origin"
+    #: The whole address to the same origin, only the origin to others.
+    ORIGIN_WHEN_CROSS_ORIGIN = "origin-when-cross-origin"
+    #: The whole address to the same origin, nothing to others.
+    SAME_ORIGIN = "same-origin"
+    #: Only the origin, but nothing from HTTPS to HTTP.
+    STRICT_ORIGIN = "strict-origin"
+    #: The whole address to the same origin, only the origin to others, and nothing from HTTPS to HTTP.
+    #: What browsers do without the header.
+    STRICT_ORIGIN_WHEN_CROSS_ORIGIN = "strict-origin-when-cross-origin"
+    #: The whole address to everyone, with paths and queries, also from HTTPS to HTTP.
+    UNSAFE_URL = "unsafe-url"
+
+
+_YEAR = 365 * 24 * 60 * 60
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HSTSConfig:
+    """``Strict-Transport-Security``: browsers use only HTTPS for this host from now on.
+
+    They remember it for ``max_age`` seconds, whatever the server sends or
+    runs later. Start with a short time. ``max_age=0`` makes them forget.
+    """
+
+    max_age: int = _YEAR
+    #: Also for every subdomain, whoever runs it.
+    include_subdomains: bool = False
+    #: Ask to be built into browsers (https://hstspreload.org). Needs
+    #: ``include_subdomains`` and at least a year, and takes months to undo.
+    preload: bool = False
+
+    def __post_init__(self) -> None:
+        check_type("max_age", self.max_age, int)
+        check_type("include_subdomains", self.include_subdomains, bool)
+        check_type("preload", self.preload, bool)
+        if isinstance(self.max_age, bool):
+            raise TypeError("max_age must be an int (seconds), not bool")
+        _positive("max_age", self.max_age, allow_zero=True)
+        if self.preload and (not self.include_subdomains or self.max_age < _YEAR):
+            raise ValueError(f"preload needs include_subdomains=True and a max_age of at least {_YEAR} (a year)")
+
+    def _value(self) -> str:
+        return (
+            f"max-age={self.max_age}"
+            f"{'; includeSubDomains' if self.include_subdomains else ''}"
+            f"{'; preload' if self.preload else ''}"
+        )
+
+
+#: Headers of :class:`SecurityHeadersConfig` and the fields that set them: not for ``extra``.
+_PRESET_FIELDS = {
+    "x-content-type-options": None,  # always sent
+    "referrer-policy": "referrer_policy",
+    "x-frame-options": "frame_options",
+    "permissions-policy": "permissions_policy",
+    "content-security-policy": "content_security_policy",
+    "strict-transport-security": "hsts",
+}
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SecurityHeadersConfig:
     """Security headers for every response: the application's and the errors the server sends itself.
 
-    ``X-Content-Type-Options: nosniff``, ``Referrer-Policy: no-referrer`` and
-    ``X-Frame-Options``. A header the response already has (or, for the
-    server's own errors, one in ``ServerConfig.error_headers``) is kept
-    instead. Successful WebSocket handshakes (101) do not get them.
+    ``X-Content-Type-Options: nosniff`` and those below. A header the
+    response already has (or, for the server's own errors, one in
+    ``ServerConfig.error_headers``) is kept instead. Successful WebSocket
+    handshakes (101) do not get them.
+
+    >>> SecurityHeadersConfig(
+    ...     referrer_policy=ReferrerPolicy.SAME_ORIGIN,
+    ...     content_security_policy="default-src 'self'",
+    ...     extra={"X-XSS-Protection": "0"},
+    ... )
     """
 
     #: Who may show the pages in a frame: nobody, pages of the same origin, or
     #: ``None`` to send no ``X-Frame-Options``. To allow other origins, set
-    #: that and send ``Content-Security-Policy: frame-ancestors ...``.
+    #: that and ``content_security_policy="frame-ancestors ..."``.
     frame_options: FrameOptions | None = FrameOptions.DENY
+    #: ``Referrer-Policy``; ``None``: not sent, browsers use their default. With
+    #: ``NO_REFERRER`` they send ``Origin: null`` with a page's own forms.
+    referrer_policy: ReferrerPolicy | None = ReferrerPolicy.NO_REFERRER
+    #: ``Permissions-Policy``, such as ``"camera=(self), microphone=()"``. ``None``: not sent.
+    permissions_policy: str | None = None
+    #: ``Content-Security-Policy`` of the responses that set none. ``None``: not sent.
+    content_security_policy: str | None = None
+    #: ``Strict-Transport-Security``, on the application's responses over a
+    #: connection with TLS only. ``None``: not sent.
+    hsts: HSTSConfig | None = None
+    #: More headers. Names and values follow the rules of ``error_headers``, each name once.
+    extra: Mapping[str, str] | Sequence[tuple[str, str]] = ()
+    #: What is sent: (lower-case name, field). The second set is for TLS connections.
+    _plain: tuple[tuple[str, tuple[str, str]], ...] = field(init=False, repr=False, compare=False)
+    _tls: tuple[tuple[str, tuple[str, str]], ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.frame_options is not None and not isinstance(self.frame_options, FrameOptions):
@@ -627,14 +720,57 @@ class SecurityHeadersConfig:
                 "frame_options must be a FrameOptions (FrameOptions.DENY or FrameOptions.SAMEORIGIN) or None, "
                 f"not {type(self.frame_options).__name__}"
             )
-
-    def _missing(self, headers: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
-        """The preset's fields that ``headers`` has under no spelling."""
-        present = {name.lower() for name, _ in headers}
-        fields = [("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer")]
+        if self.referrer_policy is not None and not isinstance(self.referrer_policy, ReferrerPolicy):
+            raise TypeError(
+                "referrer_policy must be a ReferrerPolicy (such as ReferrerPolicy.SAME_ORIGIN) or None, "
+                f"not {type(self.referrer_policy).__name__}"
+            )
+        if self.hsts is not None:
+            check_type("hsts", self.hsts, HSTSConfig)
+        fields = [("X-Content-Type-Options", "nosniff")]
+        if self.referrer_policy is not None:
+            fields.append(("Referrer-Policy", self.referrer_policy.value))
         if self.frame_options is not None:
-            fields.append(("X-Frame-Options", self.frame_options))
-        return [item for item in fields if item[0].lower() not in present]
+            fields.append(("X-Frame-Options", self.frame_options.value))
+        for option, name, value in (
+            ("permissions_policy", "Permissions-Policy", self.permissions_policy),
+            ("content_security_policy", "Content-Security-Policy", self.content_security_policy),
+        ):
+            if value is None:
+                continue
+            check_type(option, value, str)
+            if not value or not valid_field_value(value, ascii_only=True):
+                raise ValueError(
+                    f"{option} must be one line of visible ASCII, without spaces at its ends; None sends no {name}"
+                )
+            fields.append((name, value))
+        extra = _static_headers("extra", self.extra)
+        object.__setattr__(self, "extra", extra)
+        names = set()
+        for name, _ in extra:
+            key = name.lower()
+            if key in _PRESET_FIELDS:
+                setting = _PRESET_FIELDS[key]
+                raise ValueError(
+                    f"extra: {name!r} is always 'nosniff' here"
+                    if setting is None
+                    else f"extra: set {name!r} with {setting} instead"
+                )
+            if key in names:
+                raise ValueError(f"extra: {name!r} is there twice")
+            names.add(key)
+        fields += extra
+        _static_headers("security_headers", fields)  # all of them together: the size
+        plain = tuple((name.lower(), (name, value)) for name, value in fields)
+        object.__setattr__(self, "_plain", plain)
+        if self.hsts is not None:
+            plain += (("strict-transport-security", ("Strict-Transport-Security", self.hsts._value())),)
+        object.__setattr__(self, "_tls", plain)
+
+    def _missing(self, headers: Sequence[tuple[str, str]], *, tls: bool = False) -> list[tuple[str, str]]:
+        """The preset's fields that ``headers`` has under no spelling. ``tls``: for a connection with TLS."""
+        present = {name.lower() for name, _ in headers}
+        return [item for key, item in (self._tls if tls else self._plain) if key not in present]
 
 
 #: The sections of a :class:`ServerConfig`: anything else would only fail in use, or be ignored.
@@ -768,7 +904,7 @@ class ServerConfig:
                 raise TypeError(f"kernel_tls must be a KernelTLSConfig or None, not {type(self.kernel_tls).__name__}")
             if not self.http1.enabled:
                 raise ValueError("kernel_tls is for HTTP/1.x only, which http1 disables: remove one of them")
-        object.__setattr__(self, "error_headers", _error_headers(self.error_headers))
+        object.__setattr__(self, "error_headers", _static_headers("error_headers", self.error_headers))
         if self.security_headers is not None and not isinstance(self.security_headers, SecurityHeadersConfig):
             raise TypeError(f"security_headers must be a SecurityHeadersConfig or None, got {self.security_headers!r}")
         trusted = networks("trusted_proxies", self.trusted_proxies)
@@ -873,7 +1009,7 @@ class ServerConfig:
         n.file_threads = self.execution.file_threads
         if self.kernel_tls is not None:
             n.kernel_tls_min_file = self.kernel_tls.min_file_size
-        errors = list(_error_headers(self.error_headers))
+        errors = list(_static_headers("error_headers", self.error_headers))
         if self.security_headers is not None:
             errors += self.security_headers._missing(errors)
         n.error_headers = errors

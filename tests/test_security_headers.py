@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import socket
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from typing import Any
 
@@ -19,8 +19,10 @@ from wirehawk.web import (
     ExecutionMode,
     FileResponse,
     FrameOptions,
+    HSTSConfig,
     HTTPConflict,
     ProxyResponse,
+    ReferrerPolicy,
     Request,
     Response,
     SecurityHeadersConfig,
@@ -273,6 +275,127 @@ def test_frame_options(serve, mode, frame_options):
             assert r.status_code == status and preset_of(r.headers) == expected
 
 
+FULL = SecurityHeadersConfig(
+    frame_options=FrameOptions.SAMEORIGIN,
+    referrer_policy=ReferrerPolicy.SAME_ORIGIN,
+    permissions_policy="camera=(self), microphone=(self)",
+    content_security_policy="default-src 'self'; object-src 'none'",
+    hsts=HSTSConfig(max_age=600),
+    extra={"X-XSS-Protection": "0", "Cross-Origin-Opener-Policy": "same-origin"},
+)
+FULL_HEADERS = {
+    "x-content-type-options": ["nosniff"],
+    "x-frame-options": ["SAMEORIGIN"],
+    "referrer-policy": ["same-origin"],
+    "permissions-policy": ["camera=(self), microphone=(self)"],
+    "content-security-policy": ["default-src 'self'; object-src 'none'"],
+    "x-xss-protection": ["0"],
+    "cross-origin-opener-policy": ["same-origin"],
+}
+HSTS = {"strict-transport-security": ["max-age=600"]}
+
+
+def full_of(headers: Any) -> dict[str, list[str]]:
+    return {name: headers.get_all(name) for name in FULL_HEADERS | HSTS if headers.get_all(name)}
+
+
+def add_pages(app: Application, form: str) -> None:
+    own = {"content-security-policy": "default-src 'none'", "X-XSS-PROTECTION": "1", "referrer-policy": "origin"}
+
+    def page(request: SyncRequest) -> Response:
+        return Response(text="x")
+
+    def own_page(request: SyncRequest) -> Response:
+        return Response(text="x", headers=own)
+
+    async def async_page(request: AsyncRequest) -> Response:
+        return Response(text="x")
+
+    async def async_own_page(request: AsyncRequest) -> Response:
+        return Response(text="x", headers=own)
+
+    app.get("/")(async_page if form == "async" else page)
+    app.get("/own")(async_own_page if form == "async" else own_page)
+
+
+FORMS = [(ExecutionMode.AUTO, "async"), (ExecutionMode.AUTO, "sync"), (ExecutionMode.THREADED, "sync")]
+
+
+@pytest.mark.parametrize(("mode", "form"), FORMS)
+@pytest.mark.parametrize("version", ["cleartext", "1.1", "2", "3"])
+async def test_every_field(serve, pki, mode, form, version):
+    """On the application's responses and the server's own errors; HSTS only on the former, and only over TLS."""
+    versions = {"2": HTTPVersion.HTTP_2, "3": HTTPVersion.HTTP_3}
+    cfg = ClientConfig(
+        trust_env=False,
+        tls=pki.client_tls(),
+        http3=version == "3",
+        http_version=versions.get(version, HTTPVersion.HTTP_1_1),
+    )
+    app = Application(config=ServerConfig(security_headers=FULL))
+    add_pages(app, form)
+    options: dict[str, Any] = {} if version == "cleartext" else {"tls": pki.server_tls(), "http3": version == "3"}
+    hsts = {} if version == "cleartext" else HSTS
+    with serve(app, mode=mode, limits=ServerLimits(max_headers=20), **options) as srv:
+        async with AsyncClient(config=cfg) as c:
+            url = srv.url(host="localhost")
+            for path, status in (("/", 200), ("/missing", 404)):
+                r = await c.get(url + path)
+                assert r.status_code == status and full_of(r.headers) == FULL_HEADERS | hsts
+            r = await c.get(url + "/own")
+            assert full_of(r.headers) == FULL_HEADERS | hsts | {
+                "content-security-policy": ["default-src 'none'"],
+                "x-xss-protection": ["1"],
+                "referrer-policy": ["origin"],
+            }
+            r = await c.get(url, headers=TOO_MANY)
+            assert r.status_code == 431 and full_of(r.headers) == FULL_HEADERS
+
+
+def test_hsts_goes_by_the_connection(serve):
+    """What a client or proxy says about the scheme doesn't matter; a value of the response wins."""
+    app = Application(config=ServerConfig(security_headers=FULL, trusted_proxies=["127.0.0.1"]))
+    add_pages(app, "sync")
+    with serve(app) as srv, SyncClient(config=CFG) as c:
+        r = c.get(srv.url(), headers={"X-Forwarded-For": "192.0.2.1", "X-Forwarded-Proto": "https"})
+    assert r.status_code == 200 and full_of(r.headers) == FULL_HEADERS
+
+
+def test_own_hsts_wins(serve, pki):
+    app = Application(config=ServerConfig(security_headers=FULL))
+
+    @app.get("/")
+    def index(request: SyncRequest) -> Response:
+        return Response(text="x", headers={"strict-transport-security": "max-age=0"})
+
+    cfg = ClientConfig(trust_env=False, tls=pki.client_tls())
+    with serve(app, tls=pki.server_tls()) as srv, SyncClient(config=cfg) as c:
+        r = c.get(srv.url(host="localhost"))
+    assert r.headers.get_all("strict-transport-security") == ["max-age=0"]
+
+
+def test_error_headers_win_over_every_field(serve):
+    config = ServerConfig(
+        security_headers=FULL, error_headers={"content-security-policy": "default-src 'none'", "x-xss-protection": "1"}
+    )
+    limits = ServerLimits(max_headers=20)
+    with serve(Application(config=config), limits=limits) as srv, SyncClient(config=CFG) as c:
+        native = c.get(srv.url(), headers=TOO_MANY)
+        assert full_of(c.get(srv.url()).headers) == FULL_HEADERS
+    assert native.status_code == 431
+    assert full_of(native.headers) == FULL_HEADERS | {
+        "content-security-policy": ["default-src 'none'"],
+        "x-xss-protection": ["1"],
+    }
+
+
+@pytest.mark.parametrize("policy", [*ReferrerPolicy, None])
+def test_referrer_policy(policy):
+    fields = dict(SecurityHeadersConfig(referrer_policy=policy)._missing([]))
+    assert fields.get("Referrer-Policy") == (None if policy is None else policy.value)
+    assert fields["X-Content-Type-Options"] == "nosniff" and fields["X-Frame-Options"] == "DENY"
+
+
 # ------------------------------------------------------------------ the server's own errors
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("version", ["1.1", "2", "3"])
@@ -422,3 +545,122 @@ def test_invalid_frame_options(bad):
 def test_preset_must_be_a_config(bad):
     with pytest.raises(TypeError, match="security_headers"):
         ServerConfig(security_headers=bad)
+
+
+def test_config_of_every_field():
+    preset = SecurityHeadersConfig()
+    assert preset.referrer_policy is ReferrerPolicy.NO_REFERRER
+    assert preset.permissions_policy is preset.content_security_policy is preset.hsts is None and preset.extra == ()
+    assert preset._missing([], tls=True) == [(k, v) for k, v in preset._missing([])]
+    assert len(preset._missing([])) == 3
+    assert FULL.extra == (("X-XSS-Protection", "0"), ("Cross-Origin-Opener-Policy", "same-origin"))
+    pairs = replace(FULL, extra=list(FULL.extra))
+    assert pairs == FULL and hash(pairs) == hash(FULL)
+    changed = replace(FULL, content_security_policy=None, hsts=None)
+    assert "Content-Security-Policy" not in dict(changed._missing([], tls=True))
+    assert "Strict-Transport-Security" not in dict(changed._missing([], tls=True))
+    assert "_plain" not in repr(FULL)
+
+
+@pytest.mark.parametrize("bad", ["same-origin", "", True, ["no-referrer"], FrameOptions.DENY])
+def test_invalid_referrer_policy(bad):
+    with pytest.raises(TypeError, match="referrer_policy"):
+        SecurityHeadersConfig(referrer_policy=bad)
+
+
+@pytest.mark.parametrize("option", ["permissions_policy", "content_security_policy"])
+def test_invalid_policies(option):
+    for bad in ("", " x", "x ", "a\r\nX: 1", "default-src 'self';\n img-src *", "caf\xe9", "a\0b"):
+        with pytest.raises(ValueError, match=option):
+            SecurityHeadersConfig(**{option: bad})
+    for wrong in (b"x", 1, ["x"], {"camera": "self"}):
+        with pytest.raises(TypeError, match=option):
+            SecurityHeadersConfig(**{option: wrong})
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ({"X Y": "1"}, "invalid header name"),
+        ({"X-Y": "1\r\nX-Z: 2"}, "invalid value"),
+        ({"X-Y": 1}, "invalid value"),
+        ({"Content-Length": "0"}, "set by the server"),
+        ({"content-security-policy": "x"}, "with content_security_policy"),
+        ({"PERMISSIONS-POLICY": "x"}, "with permissions_policy"),
+        ({"Referrer-Policy": "origin"}, "with referrer_policy"),
+        ({"X-Frame-Options": "DENY"}, "with frame_options"),
+        ({"Strict-Transport-Security": "max-age=1"}, "with hsts"),
+        ({"X-Content-Type-Options": "nosniff"}, "always 'nosniff'"),
+        ([("X-Y", "1"), ("x-y", "2")], "twice"),
+        ({f"X-{i}": "1" for i in range(65)}, "at most 64"),
+        ({"X-Y": "v" * 8192}, "at most 8192"),
+    ],
+)
+def test_invalid_extra(extra, message):
+    with pytest.raises(ValueError, match=message):
+        SecurityHeadersConfig(extra=extra)
+
+
+@pytest.mark.parametrize("extra", ["X-Y: 1", [("X-Y",)], [["X-Y", "1"]]])
+def test_extra_must_be_pairs(extra):
+    with pytest.raises(TypeError, match="extra"):
+        SecurityHeadersConfig(extra=extra)
+
+
+def test_the_whole_preset_has_a_limit():
+    half = "v" * 5000
+    SecurityHeadersConfig(content_security_policy=half)
+    with pytest.raises(ValueError, match=r"security_headers: .* at most 8192"):
+        SecurityHeadersConfig(content_security_policy=half, permissions_policy=half)
+
+
+@pytest.mark.parametrize("version", ["1.1", "2", "3"])
+async def test_the_largest_preset_and_error_headers(serve, pki, version):
+    http_version = {"1.1": HTTPVersion.HTTP_1_1, "2": HTTPVersion.HTTP_2, "3": HTTPVersion.HTTP_3}[version]
+    cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=version == "3", http_version=http_version)
+    csp = "v" * 8000
+    config = ServerConfig(
+        security_headers=SecurityHeadersConfig(content_security_policy=csp), error_headers={"X-Large": "v" * 8000}
+    )
+    with serve(
+        Application(config=config), tls=pki.server_tls(), http3=version == "3", limits=ServerLimits(max_headers=20)
+    ) as srv:
+        async with AsyncClient(config=cfg) as c:
+            r = await c.get(srv.url(host="localhost"), headers=TOO_MANY)
+            assert r.status_code == 431 and len(r.headers["x-large"]) == 8000
+            assert r.headers["content-security-policy"] == csp
+            r = await c.get(srv.url(host="localhost"))
+            assert r.status_code == 404 and r.headers["content-security-policy"] == csp
+
+
+# ------------------------------------------------------------------ HSTS
+@pytest.mark.parametrize(
+    ("config", "value"),
+    [
+        (HSTSConfig(), "max-age=31536000"),
+        (HSTSConfig(max_age=0), "max-age=0"),
+        (HSTSConfig(max_age=300, include_subdomains=True), "max-age=300; includeSubDomains"),
+        (HSTSConfig(include_subdomains=True, preload=True), "max-age=31536000; includeSubDomains; preload"),
+    ],
+)
+def test_hsts_values(config, value):
+    preset = SecurityHeadersConfig(hsts=config)
+    assert dict(preset._missing([], tls=True))["Strict-Transport-Security"] == value
+    assert "Strict-Transport-Security" not in dict(preset._missing([]))
+
+
+def test_invalid_hsts():
+    with pytest.raises(ValueError, match="max_age"):
+        HSTSConfig(max_age=-1)
+    for bad in (True, 1.5, "300", None):
+        with pytest.raises(TypeError, match="max_age"):
+            HSTSConfig(max_age=bad)  # type: ignore[arg-type]
+    for name in ("include_subdomains", "preload"):
+        with pytest.raises(TypeError, match=name):
+            HSTSConfig(**{name: 1})
+    for options in ({}, {"include_subdomains": True, "max_age": 300}, {"max_age": 31536000}):
+        with pytest.raises(ValueError, match="preload needs"):
+            HSTSConfig(preload=True, **options)
+    for wrong in (True, 300, "max-age=300", HSTSConfig):
+        with pytest.raises(TypeError, match="hsts"):
+            SecurityHeadersConfig(hsts=wrong)  # type: ignore[arg-type]
