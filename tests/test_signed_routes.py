@@ -414,11 +414,11 @@ def test_a_route_for_every_method_is_refused(links):
 def test_only_signed_links_are_accepted(value):
     app = Application()
     for register in (app.get, RouteTableDef().get):
-        with pytest.raises(TypeError, match="signed must be a SignedLinks"):
+        with pytest.raises(TypeError, match="signed must be a SignedLinks or SignedRequests"):
             register("/", signed=value)
-    with pytest.raises(TypeError, match="signed must be a SignedLinks"):
+    with pytest.raises(TypeError, match="signed must be a SignedLinks or SignedRequests"):
         app.add_static("/s", ".", signed=value)
-    with pytest.raises(TypeError, match="signed must be a SignedLinks"):
+    with pytest.raises(TypeError, match="signed must be a SignedLinks or SignedRequests"):
         app.add_view("/v", SyncPage, signed=value)
 
 

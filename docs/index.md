@@ -122,6 +122,7 @@ snitun
 views
 authentication
 signed-links
+signed-requests
 cors
 protection
 security-events

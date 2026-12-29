@@ -88,7 +88,7 @@ same for `async def` and `def` handlers.
 
 | `SecurityEvent` | |
 | --- | --- |
-| `kind` | A `SecurityEventKind`: `AUTHENTICATION`, `AUTHORIZATION`, `THROTTLING`, `BAN`, `NETWORK`, `SIGNED_LINK` or `CROSS_SITE` |
+| `kind` | A `SecurityEventKind`: `AUTHENTICATION`, `AUTHORIZATION`, `THROTTLING`, `BAN`, `NETWORK`, `SIGNED_LINK`, `CROSS_SITE` or `SIGNED_REQUEST` |
 | `outcome` | A `SecurityEventOutcome`: `ALLOWED`; `DENIED`; `ERROR`: the check gave no verdict, and the request was refused; `IMPOSED`: a ban began |
 | `reason` | A `SecurityEventReason`, see below |
 | `method` | The request method. `"_OTHER"` stands for one that is neither a standard method nor the one the route is registered for. |
@@ -138,6 +138,10 @@ the moment of the decision, an `async def` a little later.
 | `NETWORK` | `DENIED` | `OUTSIDE_NETWORKS` | The client is in none of the [`networks`](route-networks) of the route or the application |
 | `SIGNED_LINK` | `DENIED` | `INVALID_LINK` | A route with [`signed=links`](signed-routes) or a call of `links.check(request)` refused the request: it has no link, or one that is changed or expired |
 | `CROSS_SITE` | `DENIED` | `FOREIGN_ORIGIN` | The application's [`cross_site`](cross-site-requests) config refused a request that comes from another site |
+| `SIGNED_REQUEST` | `DENIED` | `INVALID_SIGNATURE` | A route with [`SignedRequests`](signed-requests.md) refused the request: its signature is missing or wrong, or it is too old |
+| | `DENIED` | `REPEATED` | Its `claim` returned `False`: the same request came before |
+| | `DENIED` | `REFUSED` | `claim` raised an HTTP exception below 500 |
+| | `ERROR` | `CHECK_FAILED` | `claim` raised anything else, or returned something wrong |
 
 - One request can cause several events: `VERIFIED` comes before `PERMITTED` or
   `FORBIDDEN`. With `LoginProtection` inside `verify`, both report what they
@@ -159,10 +163,12 @@ the moment of the decision, an `async def` a little later.
 - `INVALID_LINK` is the only event of its request, too. The event doesn't say what was wrong with
   the link; the `wirehawk.web` logger does at debug level. A valid link isn't reported, and
   neither is `links.is_valid(request)`, which refuses nothing.
+- A valid signed request isn't reported, and neither is `webhook.is_valid(request, body)`. If the route
+  also needs a login, `VERIFIED` can come before `INVALID_SIGNATURE`.
 - `FOREIGN_ORIGIN` is the only event of its request as well, and `route` is `None` if no route matched.
   The event doesn't name the other site. `client` is the visitor whose browser was made to send
   the request, not an attacker: don't ban it for that.
-- What decides nothing is not reported: public routes without a refusal by `networks`, `cross_site` or a signed link, a 404 or 405, CORS
+- What decides nothing is not reported: public routes without a refusal by `networks`, `cross_site`, a signed link or a signed request, a 404 or 405, CORS
   preflights, a refused WebSocket `Origin`, a login attempt that ends without an outcome, a cancelled async check.
   A blocking verifier can finish on its worker thread and report a decision even
   after the request is cancelled.

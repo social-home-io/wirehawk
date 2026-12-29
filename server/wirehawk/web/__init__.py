@@ -73,6 +73,7 @@ from .routing import BodyDelivery, MatchInfo, Route, Router, RouteTableDef, Rout
 from .security import SecurityEvent, SecurityEventKind, SecurityEventOutcome, SecurityEventReason
 from .server import AsyncServer, BoundAddress, Server, SyncServer, run_app
 from .signed_links import SignedLinks
+from .signed_requests import SignatureEncoding, SignedRequests
 from .static import StaticFiles
 from .streams import AsyncBodyReader, BodyReader, SyncBodyReader
 from .throttle import AsyncBanMiddleware, BanList, BanMiddleware, RateLimiter, SyncBanMiddleware, WhenFull, WiderBan
@@ -163,7 +164,9 @@ __all__ = [
     "ServerLimits",
     "ServerSentEvent",
     "ServerTimeouts",
+    "SignatureEncoding",
     "SignedLinks",
+    "SignedRequests",
     "StaticFiles",
     "StreamResponse",
     "SyncAdoptedStream",

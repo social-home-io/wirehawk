@@ -41,6 +41,7 @@ class SecurityEventKind(StrEnum):
     NETWORK = "network"
     SIGNED_LINK = "signed_link"
     CROSS_SITE = "cross_site"
+    SIGNED_REQUEST = "signed_request"
 
 
 class SecurityEventOutcome(StrEnum):
@@ -64,6 +65,7 @@ class SecurityEventReason(StrEnum):
     FORBIDDEN = "forbidden"
     FOREIGN_ORIGIN = "foreign_origin"
     INVALID_LINK = "invalid_link"
+    INVALID_SIGNATURE = "invalid_signature"
     LOGIN_FAILED = "login_failed"
     LOGIN_SUCCEEDED = "login_succeeded"
     MANY_BANS = "many_bans"
@@ -71,6 +73,7 @@ class SecurityEventReason(StrEnum):
     OUTSIDE_NETWORKS = "outside_networks"
     PERMITTED = "permitted"
     REFUSED = "refused"
+    REPEATED = "repeated"
     REQUEST_LIMIT = "request_limit"
     TOO_MANY_FAILURES = "too_many_failures"
     UNAUTHENTICATED = "unauthenticated"
