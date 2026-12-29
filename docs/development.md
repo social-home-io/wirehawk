@@ -221,6 +221,7 @@ The `wirehawk-plugin-snitun` wheels are built after them, one per platform,
 against the core and server wheels of the same run, and tested with every
 CPython version. The CI jobs build the core as a wheel first for the same
 reason: the plugin's build requires it.
+For a release, one job then uploads all packages to PyPI together.
 `native-deps.yml` checks the C/C++ libraries pinned in
 `core/cmake/WirehawkDeps.cmake` and in `connectors/*/cmake/` weekly
 (`python scripts/check_native_deps.py`)

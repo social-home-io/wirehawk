@@ -294,8 +294,12 @@ def test_every_plugin_has_its_files():
 
 def test_release_workflow_counts_every_distribution():
     workflow = (ROOT / ".github/workflows/wheels.yml").read_text(encoding="utf-8")
-    checks, split = workflow.split("      - name: Split uploads\n")
-    assert f"""[ "$(find dist -name '*.tar.gz' | wc -l)" -eq {len(_versioning.ALL_PYPROJECTS)} ]""" in checks
-    for dist in _versioning.INTERNAL_DISTS:
-        built = "wirehawk-" if dist == "wirehawk" else dist.replace("-", "_") + "-"  # file names use underscores
-        assert f" dist/{built}* " in split, dist
+    assert f"""[ "$(find dist -name '*.tar.gz' | wc -l)" -eq {len(_versioning.ALL_PYPROJECTS)} ]""" in workflow
+    built = sorted(dist.replace("-", "_") for dist in _versioning.INTERNAL_DISTS)  # file names use underscores
+    assert f'expected="{" ".join(built)}"\n' in workflow
+
+
+def test_release_workflow_publishes_everything_in_one_upload():
+    workflow = (ROOT / ".github/workflows/wheels.yml").read_text(encoding="utf-8")
+    assert workflow.count("uses: pypa/gh-action-pypi-publish@") == 1
+    assert workflow.count("id-token: write") == 1
