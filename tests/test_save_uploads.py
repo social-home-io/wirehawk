@@ -451,9 +451,13 @@ def test_a_file_system_that_refuses_chmod(tmp_path, monkeypatch, mode):
         raise PermissionError(errno.EPERM, "refused")
 
     request = make_mocked_sync_request("POST", "/", body=b"new")
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "fchmod", refused)
-        request.save_body(target, replace=True)
+    umask = os.umask(0o022)  # takes bits of 0o666 away, which fchmod would give back
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fchmod", refused)
+            request.save_body(target, replace=True)
+    finally:
+        os.umask(umask)
     assert target.read_bytes() == b"new"
     assert stat.S_IMODE(target.stat().st_mode) & ~mode == 0
 
