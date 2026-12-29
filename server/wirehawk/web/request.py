@@ -19,7 +19,7 @@ from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
 
 from ._channel import AsyncChannel, SyncChannel
 from ._fields import check_timeout
-from ._forwarded import client_ip, forwarded_host, forwarded_scheme, origin_of, peer_ip
+from ._forwarded import client_ip, client_network, forwarded_host, forwarded_scheme, origin_of, peer_ip
 from ._save import Digest, StrPath, save_async, save_sync
 from .exceptions import HTTPBadRequest, HTTPUnsupportedMediaType
 from .forms import FormData, _parse_pairs
@@ -480,13 +480,7 @@ class Request:
         it. ``ServerLimits.client_ipv6_prefix`` sets the size, as for
         ``max_connections_per_client``.
         """
-        ip = self.client_ip
-        if isinstance(ip, IPv4Address):
-            return IPv4Network(int(ip))
-        # From numbers: ipaddress would write addresses out as text and parse them again.
-        prefix = self._config.limits.client_ipv6_prefix
-        host_bits = 128 - prefix
-        return IPv6Network((int(ip) >> host_bits << host_bits, prefix))
+        return client_network(self.client_ip, self._config.limits.client_ipv6_prefix)
 
     @property
     def listener(self) -> Listener:
