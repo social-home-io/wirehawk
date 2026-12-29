@@ -9,7 +9,7 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
-from enum import IntEnum
+from enum import IntEnum, StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
@@ -35,6 +35,7 @@ __all__ = [
     "Limits",
     "ProxyConfig",
     "RedirectConfig",
+    "RedirectZones",
     "RetryConfig",
     "TLSContextCache",
     "Timeout",
@@ -174,10 +175,32 @@ class Limits:
             raise ValueError(f"max_websockets must be >= 0 (0: no limit), got {self.max_websockets}")
 
 
+class RedirectZones(StrEnum):
+    """To which addresses a redirect may lead (:attr:`RedirectConfig.zones`).
+
+    The zones are, from the most public to the least: public addresses,
+    private ones (with link-local and all others that aren't public), and
+    loopback.
+    """
+
+    #: To every address.
+    ANY = "any"
+    #: To the zone of the server that sent it, or to a more public one.
+    NO_MORE_PRIVATE = "no-more-private"
+
+
 @dataclass(frozen=True, slots=True)
 class RedirectConfig:
     follow: bool = True
     max_redirects: int = 20
+    #: ``NO_MORE_PRIVATE``: a public server can't redirect the client into the
+    #: local network, nor a server there to this machine:
+    #: :class:`~wirehawk.AddressBlockedError`. Applies to the redirects that the client
+    #: follows. See the address filtering guide.
+    zones: RedirectZones = RedirectZones.ANY
+
+    def __post_init__(self) -> None:
+        check_type("zones", self.zones, RedirectZones)
 
 
 @dataclass(frozen=True, slots=True)

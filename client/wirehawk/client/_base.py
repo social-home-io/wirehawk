@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 from wirehawk import _core
 from wirehawk._runtime import abandon_after_fork, on_fork_child
 from wirehawk.exceptions import (
+    AddressBlockedError,
     ConnectError,
     ConnectionClosedError,
     ConnectTimeout,
@@ -38,7 +39,9 @@ from ._dns import DNSCache
 from ._pool import ConnectionPool, ConnectionPoolOptions, PoolGroup
 from ._upload import Content, UploadBody
 from .addresses import (
+    AddressZone,
     IPAddress,
+    address_zone,
     check_resolver_result,
     literal_address,
     normalize_address,
@@ -51,6 +54,7 @@ from .config import (
     HTTPVersion,
     ProxyConfig,
     RedirectConfig,
+    RedirectZones,
     RetryConfig,
     Timeout,
     resolve_config,
@@ -192,6 +196,59 @@ NativeCall: TypeAlias = tuple[
 ]
 
 
+class ZoneGuard:
+    """``RedirectZones.NO_MORE_PRIVATE`` for one ``send()``: where a redirect may lead.
+
+    A request that no redirect led to is only pinned to its addresses if it goes through a proxy:
+    otherwise the connection tells where the response came from.
+    """
+
+    __slots__ = ("_client", "_limit", "_source")
+
+    def __init__(self, client: Client) -> None:
+        self._client = client
+        #: The address the last response came from.
+        self._source: str | None = None
+        #: After a redirect: where that came from.
+        self._limit: AddressZone | None = None
+
+    def pins(self, url: URL) -> bool:
+        return self._limit is not None or self._client._proxy_for(url) is not None
+
+    def narrow(self, url: URL, pin: list[str]) -> list[str]:
+        """The addresses in ``pin`` to connect to: after a redirect, those that it may lead to."""
+        if self._client._proxy_for(url) is not None:
+            # One only: a pooled tunnel to another of them would do as well, and nothing tells which it was.
+            return self._allowed(url, pin)[:1]
+        return self._allowed(url, pin)
+
+    def _allowed(self, url: URL, pin: list[str]) -> list[str]:
+        limit = self._limit
+        if limit is None:
+            return pin
+        addresses = [normalize_address(a) for a in pin]
+        allowed = [str(a) for a in addresses if address_zone(a) >= limit]
+        if not allowed:
+            raise AddressBlockedError(url.host, url.effective_port, tuple(addresses), redirect_from=limit.name.lower())
+        return allowed
+
+    def answered(self, url: URL, remote: tuple[str, int], pin: list[str] | None) -> None:
+        """A response came from ``remote``, which is the proxy if ``url`` has one."""
+        self._source = pin[0] if pin is not None and self._client._proxy_for(url) is not None else remote[0]
+
+    def mocked(self) -> None:
+        """An interceptor answered. It has no address, so its redirect may lead anywhere."""
+        self._source = None
+
+    def redirected(self) -> None:
+        if self._source is None:
+            self._limit = None
+        elif not self._source:  # the connection is gone, and its address with it: the strictest
+            self._limit = AddressZone.PUBLIC
+        else:
+            self._limit = address_zone(normalize_address(self._source))
+
+
 class SendFlow:
     """Drives :meth:`Client._flow` for one ``send()``: the client only performs the I/O.
 
@@ -203,7 +260,7 @@ class SendFlow:
     generator, which starts only with the first redirect then.
     """
 
-    __slots__ = ("_auth", "_client", "_flow", "_redirects", "outgoing")
+    __slots__ = ("_auth", "_client", "_flow", "_redirects", "outgoing", "zones")
 
     def __init__(self, client: Client, request: Request, auth: Auth, redirects: RedirectConfig) -> None:
         self._client = client
@@ -212,11 +269,17 @@ class SendFlow:
         self._flow: Generator[Request, Response, Response] | None = None
         #: The request to send next.
         self.outgoing = request
+        # With a Unix domain socket no redirect leaves the origin, and no request has an address.
+        self.zones = (
+            None
+            if redirects.zones is RedirectZones.ANY or not redirects.follow or client.config.unix_path is not None
+            else ZoneGuard(client)
+        )
         if type(auth) is not NoAuth:
             self._start()
 
     def _start(self) -> Generator[Request, Response, Response]:
-        flow = self._flow = self._client._flow(self.outgoing, self._auth, self._redirects)
+        flow = self._flow = self._client._flow(self.outgoing, self._auth, self._redirects, self.zones)
         self.outgoing = next(flow)
         return flow
 
@@ -617,7 +680,8 @@ class Client:
             # The proxy would resolve the name itself: nothing local could vet
             # (or pin) the address it connects to. (An IP literal is fine.)
             raise InvalidRequestError(
-                "a socks5h:// proxy resolves host names remotely, so address_filter / resolver cannot vet them; "
+                "a socks5h:// proxy resolves host names remotely, so address_filter, resolver and RedirectZones "
+                "cannot check them; "
                 "use socks5:// (resolved and pinned locally)"
             )
         return None
@@ -729,7 +793,9 @@ class Client:
                 headers.pop(h, None)
         return replace(request, method=method, url=url.without_fragment(), headers=headers, content=content)
 
-    def _flow(self, request: Request, auth: Auth, redirects: RedirectConfig) -> Generator[Request, Response, Response]:
+    def _flow(
+        self, request: Request, auth: Auth, redirects: RedirectConfig, zones: ZoneGuard | None = None
+    ) -> Generator[Request, Response, Response]:
         """Sans-I/O driver: yields requests to send, receives responses (all of the client's form)."""
         history: list[Response] = []
         no_auth = type(auth) is NoAuth
@@ -758,6 +824,8 @@ class Client:
             history.append(response)
             origin = request.url.origin
             request = self._redirect_request(request, response)
+            if zones is not None:
+                zones.redirected()
             if self.config.unix_path is not None and request.url.origin != origin:
                 # Every connection of this client goes to the socket, so the
                 # other origin can't be asked. Sending the request to the socket
