@@ -249,7 +249,7 @@ server's own. The first rule that fits decides:
 The check comes [before](policy-order) the middlewares, the login and the handler, also
 where no route matches. So a page can't make a visitor's browser send wrong passwords that
 [count against the visitor](login-protection). A refusal is a
-[security event](security-events.md), and the `wirehawk.web` logger names the origin at debug level.
+[security event](security-events.md), and the `wirehawk.web` logger names the origin at debug level. To see first what the check would refuse, let it [only report](report-only).
 
 :::{warning}
 Set `public_origin`, above all for a server on a private network or on `localhost`. Without it, the

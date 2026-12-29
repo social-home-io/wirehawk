@@ -645,7 +645,8 @@ doesn't wait for its turn: the waiting requests of one client could fill the mem
   that have got a thread count.
 - With several worker processes, each one counts for itself.
 
-A refusal is a [security event](security-events.md) (`THROTTLING`, `REQUEST_LIMIT`). The limit works the same for `async def`
+A refusal is a [security event](security-events.md) (`THROTTLING`, `REQUEST_LIMIT`). To find the right limit, let the server
+[only report](report-only) what it would refuse. The limit works the same for `async def`
 and `def` handlers.
 
 (http-versions)=

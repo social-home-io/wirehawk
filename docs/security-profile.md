@@ -68,6 +68,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Bans of larger networks](wider-bans) | A client with many IPv6 networks goes on from the next after a ban | `BanList(widen=True)` |
 | [Decoys](decoys) for scanners | A client can ask for any number of paths that don't exist | `app.add_decoys([...], bans=...)`; the profile can't know which paths your application doesn't have |
 | [Cancelling on disconnect](client-disconnects) | A handler runs to its end after its client left | `client_disconnect=ClientDisconnect.CANCEL`, once the handlers shield the steps they must finish |
+| [Trying out a policy](report-only) | Each policy you set is enforced at once | `report_only`, for allowed hosts, requests from other sites and running requests per client |
 | [WebSockets passed on](client-websocket-limit) by a [`ProxyResponse`](proxying.md) | **Visitors can open any number to the upstream** that the server's connection limits allow | `Limits(max_websockets=...)` of the client that sends to the upstream |
 | [Logins and cookies passed on](proxy-credentials) by a [`ProxyResponse`](proxying.md) | **The upstream gets those of your application, and can replace its cookies** | `ProxyResponse(..., credentials=ProxyCredentials(...))` for each upstream you don't trust with them |
 | [Logins by WebSocket message](websocket-login) | A stranger may send messages up to `websocket.max_message_size`, for as long as it likes | A deadline and a small `max_message_size` in the handler, `ws.set_max_message_size()` after the login |
@@ -212,7 +213,7 @@ def test_protection_is_as_approved():
 | `permissions` | What the caller must have |
 | `networks` | [Those](route-networks) of the route or else of the application. `None`: every client. For a `NetworkList`, what it holds now |
 | `signed` | `SignatureKind.LINK` for [signed links](signed-routes), `SignatureKind.REQUEST` for [signed requests](signed-requests.md), or `None` |
-| `cross_site` | `CrossSite.ALLOW` for all routes if the application has no [`CrossSiteConfig`](cross-site-requests) |
+| `cross_site` | `CrossSite.ALLOW` for all routes if the application has no [`CrossSiteConfig`](cross-site-requests), or if it is only [reported](report-only) |
 | `cors` | The [`CORSConfig`](cors.md) of the route or else of the application, or `None` |
 | `max_body_size` | [The limit](request-body-limits) of the route or else of the server, in bytes. `None`: no limit |
 
@@ -220,7 +221,7 @@ Besides `routes`, the report has what applies to the whole server:
 
 | `ProtectionReport` | |
 | --- | --- |
-| `cross_site_trusted_origins` | Whose pages may [send any request](cross-site-requests) to routes with `CrossSite.CHECK`. `None`: the application has no `CrossSiteConfig` |
+| `cross_site_trusted_origins` | Whose pages may [send any request](cross-site-requests) to routes with `CrossSite.CHECK`. `None`: those of every site, as the application has no `CrossSiteConfig` or it is only [reported](report-only) |
 | `websocket_origins` | Whose pages [may open WebSockets](websocket-origins). `None`: those of every site |
 | `websocket_require_origin` | Whether a handshake needs an `Origin` header |
 
@@ -513,6 +514,8 @@ yet, and the CORS headers. So a script of an allowed origin can read the status 
 401, 413 or 429, too. The errors of steps 2 and 3 get the security headers and
 `error_headers`, but no CORS headers.
 
+- A policy in [`report_only`](report-only) refuses nothing. It is checked after step 9, for the requests that
+  the others let pass.
 - A ban doesn't stop preflights or refused paths: they are answered before the
   bans and the middlewares, and reach no code of yours but the hooks.
 - A login attempt in a handler is part of step 14. Like one in `verify`, it refuses a client whose ban

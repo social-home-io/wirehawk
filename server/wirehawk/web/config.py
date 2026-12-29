@@ -52,6 +52,7 @@ __all__ = [
     "ListenConfig",
     "ListenerTLS",
     "SecurityHeadersConfig",
+    "SecurityPolicy",
     "ServerConfig",
     "ServerLimits",
     "ServerTimeouts",
@@ -652,6 +653,17 @@ _SECTIONS: dict[str, type] = {
 }
 
 
+class SecurityPolicy(StrEnum):
+    """A policy that :attr:`ServerConfig.report_only` can have. Each is called like the option that sets it."""
+
+    #: ``ServerConfig.allowed_hosts``
+    ALLOWED_HOSTS = "allowed_hosts"
+    #: ``Application(cross_site=...)``
+    CROSS_SITE = "cross_site"
+    #: ``ServerLimits.max_requests_per_client``
+    MAX_REQUESTS_PER_CLIENT = "max_requests_per_client"
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ServerConfig:
     """Complete server configuration."""
@@ -723,6 +735,10 @@ class ServerConfig:
     #: (DNS rebinding). Normalized (lower case, IDNA). ``None``: every host.
     allowed_hosts: Collection[str] | None = None
 
+    #: Policies to try out: what they would refuse is served, and ``Application(on_security_event=...)``
+    #: gets an event with the outcome ``REPORTED``. They protect nothing meanwhile. Empty: all are enforced.
+    report_only: Collection[SecurityPolicy] = frozenset()
+
     #: Default bytes per file response chunk, including static files.
     file_chunk_size: int = DEFAULT_FILE_CHUNK_SIZE
 
@@ -771,6 +787,7 @@ class ServerConfig:
         self._check_origin()
         if self.allowed_hosts is not None:
             object.__setattr__(self, "allowed_hosts", _allowed_hosts(self.allowed_hosts))
+        self._check_report_only()
         if not self.listen:
             raise ValueError("at least one ListenConfig is required")
         if not (self.http1.enabled or self.http2.enabled or self.uses_http3):
@@ -786,6 +803,27 @@ class ServerConfig:
             for spec in self.listen:
                 if spec.port == 0:
                     raise ValueError("multi-process workers need fixed ports (port=0 given)")
+
+    def _check_report_only(self) -> None:
+        policies = self.report_only
+        if isinstance(policies, str) or not isinstance(policies, Collection):
+            raise TypeError(f"report_only must be a collection of SecurityPolicy, not {type(policies).__name__}")
+        for policy in policies:
+            if not isinstance(policy, SecurityPolicy):
+                raise TypeError(f"report_only: expected a SecurityPolicy, got {policy!r}")
+        object.__setattr__(self, "report_only", frozenset(policies))
+        for policy, option, is_set in (
+            (SecurityPolicy.ALLOWED_HOSTS, "allowed_hosts", self.allowed_hosts is not None),
+            (
+                SecurityPolicy.MAX_REQUESTS_PER_CLIENT,
+                "limits.max_requests_per_client",
+                bool(self.limits.max_requests_per_client),
+            ),
+        ):
+            if policy in self.report_only and not is_set:
+                raise ValueError(
+                    f"report_only lists {policy.name}, but {option} is not set: set it, or remove the policy"
+                )
 
     def _check_origin(self) -> None:
         if not isinstance(self.forwarded_origin, bool):
@@ -839,7 +877,8 @@ class ServerConfig:
         if self.security_headers is not None:
             errors += self.security_headers._missing(errors)
         n.error_headers = errors
-        n.allowed_hosts = list(self.allowed_hosts or ())
+        if SecurityPolicy.ALLOWED_HOSTS not in self.report_only:  # otherwise the dispatcher looks at the host
+            n.allowed_hosts = list(self.allowed_hosts or ())
         return n
 
     def alpn(self) -> list[str]:

@@ -27,7 +27,7 @@ def callback(event: SecurityEvent) -> None:
     match event.outcome:  # closed: mypy knows when every member is handled
         case SecurityEventOutcome.ALLOWED | SecurityEventOutcome.DENIED:
             pass
-        case SecurityEventOutcome.ERROR | SecurityEventOutcome.IMPOSED:
+        case SecurityEventOutcome.ERROR | SecurityEventOutcome.IMPOSED | SecurityEventOutcome.REPORTED:
             pass
         case _:
             assert_never(event.outcome)

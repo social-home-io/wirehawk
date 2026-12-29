@@ -43,6 +43,7 @@ class SecurityEventKind(StrEnum):
     CROSS_SITE = "cross_site"
     SIGNED_REQUEST = "signed_request"
     DECOY = "decoy"
+    HOST = "host"
 
 
 class SecurityEventOutcome(StrEnum):
@@ -54,6 +55,8 @@ class SecurityEventOutcome(StrEnum):
     ERROR = "error"
     #: A ban began.
     IMPOSED = "imposed"
+    #: Would have been denied, but ``ServerConfig.report_only`` has the policy: the request went on.
+    REPORTED = "reported"
 
 
 class SecurityEventReason(StrEnum):
@@ -80,6 +83,7 @@ class SecurityEventReason(StrEnum):
     REQUEST_LIMIT = "request_limit"
     TOO_MANY_FAILURES = "too_many_failures"
     UNAUTHENTICATED = "unauthenticated"
+    UNKNOWN_HOST = "unknown_host"
     VERIFIED = "verified"
 
 
@@ -95,6 +99,7 @@ class SecurityEvent:
     #: What was decided about.
     kind: SecurityEventKind
     #: ``ERROR``: the check gave no verdict, and the request was refused. ``IMPOSED``: a ban began.
+    #: ``REPORTED``: a policy that is only reported would have refused the request.
     outcome: SecurityEventOutcome
     #: Why. The documentation lists the reasons of each kind.
     reason: SecurityEventReason

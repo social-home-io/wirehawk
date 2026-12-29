@@ -24,10 +24,11 @@ from ._channel import AsyncChannel, Cancellable, SyncChannel
 from ._error_log import ERROR_INTERVAL, _ErrorRateLimit
 from ._forwarded import forwarding_error, has_forwarding_headers, peer_ip, scan_client
 from ._prepare import HookCancelled, ResponsePrepare
+from ._report_only import ReportOnly
 from ._running import RunningRequests
 from .access_log import access_log_args
 from .auth import AuthConfig, AuthPolicy, CheckedNetworks, NetworkList
-from .config import ClientDisconnect
+from .config import ClientDisconnect, SecurityPolicy
 from .context import call_with_request, enter_request, request_scope
 from .cors import cors_policy, requested_method
 from .cross_site import CrossSite
@@ -52,6 +53,7 @@ from .view import AsyncView, SyncView, View, _serving_method
 if TYPE_CHECKING:
     from ._reports import Reports
     from .app import Application
+    from .config import ServerConfig
     from .signed_links import SignedLinks
 
 __all__ = ["AsyncDispatcher", "ThreadedDispatcher"]
@@ -77,11 +79,14 @@ def _consists_of(exc: BaseException, matches: Callable[[BaseException], bool]) -
 class _DispatchBase:
     """Shared error handling, compression and access logging."""
 
-    def __init__(self, app: Application, loop: asyncio.AbstractEventLoop | None) -> None:
+    def __init__(
+        self, app: Application, loop: asyncio.AbstractEventLoop | None, config: ServerConfig | None = None
+    ) -> None:
         #: Handler tasks (async mode) and async on_response_prepare hooks run for worker threads.
         self.tasks: set[asyncio.Task[None]] = set()
         self.app = app
-        self.config = app.config
+        #: That of the server. The application has the config of the last server made for it.
+        self.config = app.config if config is None else config
         self.router = app.router
         self.strict_paths = self.config.strict_paths
         self.strict_forwarded = self.config.strict_forwarded
@@ -109,9 +114,18 @@ class _DispatchBase:
         self.cross_site = app.cross_site
         #: ServerLimits.max_requests_per_client; None: no limit, nothing to count per request.
         self.running = RunningRequests(self.config) if self.config.limits.max_requests_per_client else None
-        #: Whether bans, networks, the cross-site check or the limit of running requests can refuse
-        #: any request. Without, only the networks of a route can (``_RouteTable.networks``).
-        self.bars = any(x is not None for x in (self.bans, self.networks, self.cross_site, self.running))
+        #: The policies of ServerConfig.report_only, which the two above then don't have; None: all are enforced.
+        self.report_only: ReportOnly | None = None
+        if policies := self.config.report_only:
+            self.report_only = ReportOnly(self.config, self.cross_site, self.running)
+            if SecurityPolicy.CROSS_SITE in policies:
+                self.cross_site = None
+            if SecurityPolicy.MAX_REQUESTS_PER_CLIENT in policies:
+                self.running = None
+        #: Whether bans, networks, the cross-site check or the limit of running requests can refuse or
+        #: report any request. Without, only the networks of a route can (``_RouteTable.networks``).
+        checks = (self.bans, self.networks, self.cross_site, self.running, self.report_only)
+        self.bars = any(x is not None for x in checks)
         #: Paths that count towards a ban where no route matches; None: nothing to look up.
         self.decoys = app._decoys
         self.request_context = app.request_context
@@ -249,6 +263,8 @@ class _DispatchBase:
         elif self.running is not None and not self.running.enter(request):
             kind, reason = SecurityEventKind.THROTTLING, SecurityEventReason.REQUEST_LIMIT
         else:  # with a limit, the request counts now, until _release()
+            if self.report_only is not None:
+                self.report_only.check(request, match)
             return None
         request.match_info = MatchInfo(route, match.params, match.allowed)  # the event names the route
         emit(request, kind, SecurityEventOutcome.DENIED, reason)
@@ -426,14 +442,21 @@ class _DispatchBase:
 class AsyncDispatcher(_DispatchBase):
     """Runs on the event loop. ``async`` handlers run as eager tasks; plain handlers in a thread pool."""
 
-    def __init__(self, app: Application, bridge: LoopBridge, executor: Executor, workers: _core.WorkerPool) -> None:
-        super().__init__(app, bridge.loop)
+    def __init__(
+        self,
+        app: Application,
+        bridge: LoopBridge,
+        executor: Executor,
+        workers: _core.WorkerPool,
+        config: ServerConfig | None = None,
+    ) -> None:
+        super().__init__(app, bridge.loop, config)
         self.bridge = bridge
         self.loop = bridge.loop
         self.executor = executor  # sync handlers behind async middlewares (need a result future)
         self.workers = workers  # native pool: sync handlers that send their own response
         #: Finds static files. These threads never take the GIL, so they don't compete with the event loop.
-        self.files = _core.FileWorkers(app.config.execution.resolved_handler_threads)
+        self.files = _core.FileWorkers(self.config.execution.resolved_handler_threads)
         self.chain = self._build_chain()
         #: The tasks to cancel when their client goes away. Empty unless
         #: ``ServerConfig.client_disconnect`` is ``CANCEL``.
@@ -766,8 +789,10 @@ class AsyncDispatcher(_DispatchBase):
 class ThreadedDispatcher(_DispatchBase):
     """Runs on native worker threads; plain handlers and blocking middlewares only."""
 
-    def __init__(self, app: Application, loop: asyncio.AbstractEventLoop | None = None) -> None:
-        super().__init__(app, loop)
+    def __init__(
+        self, app: Application, loop: asyncio.AbstractEventLoop | None = None, config: ServerConfig | None = None
+    ) -> None:
+        super().__init__(app, loop, config)
         self.log_bridge: _core.Bridge | None = None
         self.workers: _core.WorkerPool | None = None  # the threads that call this (set by the server)
         handler: Callable[[SyncRequest], Any] = self._call_route

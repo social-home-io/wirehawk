@@ -88,8 +88,8 @@ same for `async def` and `def` handlers.
 
 | `SecurityEvent` | |
 | --- | --- |
-| `kind` | A `SecurityEventKind`: `AUTHENTICATION`, `AUTHORIZATION`, `THROTTLING`, `BAN`, `NETWORK`, `SIGNED_LINK`, `CROSS_SITE`, `SIGNED_REQUEST` or `DECOY` |
-| `outcome` | A `SecurityEventOutcome`: `ALLOWED`; `DENIED`; `ERROR`: the check gave no verdict, and the request was refused; `IMPOSED`: a ban began |
+| `kind` | A `SecurityEventKind`: `AUTHENTICATION`, `AUTHORIZATION`, `THROTTLING`, `BAN`, `NETWORK`, `SIGNED_LINK`, `CROSS_SITE`, `SIGNED_REQUEST`, `DECOY` or `HOST` |
+| `outcome` | A `SecurityEventOutcome`: `ALLOWED`; `DENIED`; `ERROR`: the check gave no verdict, and the request was refused; `IMPOSED`: a ban began; `REPORTED`: a policy in [`report_only`](report-only) would have refused the request, which went on |
 | `reason` | A `SecurityEventReason`, see below |
 | `method` | The request method. `"_OTHER"` stands for one that is neither a standard method nor the one the route is registered for. |
 | `route` | The pattern of the route as you registered it, such as `"/join/{token}"`, or `"/files/{tail}"` for a static directory. For `DECOY`, the decoy as you named it. `None` if no route matched. |
@@ -144,6 +144,9 @@ the moment of the decision, an `async def` a little later.
 | | `ERROR` | `CHECK_FAILED` | `claim` raised anything else, `message` raised something other than a `LookupError` or `ValueError`, or one of them returned something wrong |
 | `DECOY` | `DENIED` | `PROBED` | A client asked for one of the application's [decoys](decoys), and nothing says that a browser did. It counts towards a ban, unless the client is in the list's `exempt` or a trusted proxy stands for an unknown client |
 | | `DENIED` | `FROM_BROWSER` | The same, but a web page may have made a browser send it: it doesn't count towards a ban |
+| `HOST` | `REPORTED` | `UNKNOWN_HOST` | The host is not in [`allowed_hosts`](allowed-hosts), which is in `report_only`. If the policy is enforced, it is an [early refusal](early-refusals) and no event. |
+
+With [`report_only`](report-only), `FOREIGN_ORIGIN` and `REQUEST_LIMIT` come with the outcome `REPORTED` instead of `DENIED`.
 
 - One request can cause several events: `VERIFIED` comes before `PERMITTED` or
   `FORBIDDEN`. With `LoginProtection` inside `verify`, both report what they
@@ -162,12 +165,12 @@ the moment of the decision, an `async def` a little later.
 - `OUTSIDE_NETWORKS` is the only event of its request: the 403 comes before
   the middlewares and authentication. `route` is `None` if no route matched. A client that
   passes the network check isn't reported for that.
-- `INVALID_LINK` is the only event of its request, too. The event doesn't say what was wrong with
+- `INVALID_LINK` is the only event of its request, too, apart from those with `REPORTED`. The event doesn't say what was wrong with
   the link; the `wirehawk.web` logger does at debug level. A valid link isn't reported, and
   neither is `links.is_valid(request)`, which refuses nothing.
 - A valid signed request isn't reported, and neither is `webhook.is_valid(request, body)`. If the route
   also needs a login, `VERIFIED` can come before `INVALID_SIGNATURE`.
-- `FOREIGN_ORIGIN` is the only event of its request as well, and `route` is `None` if no route matched.
+- `FOREIGN_ORIGIN` with `DENIED` is the only event of its request as well, and `route` is `None` if no route matched.
   The event doesn't name the other site. `client` is the visitor whose browser was made to send
   the request, not an attacker: don't ban it for that.
 - `FROM_BROWSER` doesn't make `client` an attacker either: anyone can put a link to a decoy, or an
