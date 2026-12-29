@@ -24,10 +24,11 @@ from ._channel import AsyncChannel, Cancellable, SyncChannel
 from ._error_log import ERROR_INTERVAL, _ErrorRateLimit
 from ._forwarded import forwarding_error, has_forwarding_headers, peer_ip, scan_client
 from ._prepare import HookCancelled, ResponsePrepare
+from ._report_only import ReportOnly
 from ._running import RunningRequests
 from .access_log import access_log_args
 from .auth import AuthConfig, AuthPolicy, CheckedNetworks, NetworkList
-from .config import ClientDisconnect
+from .config import ClientDisconnect, SecurityPolicy
 from .context import call_with_request, enter_request, request_scope
 from .cors import cors_policy, requested_method
 from .cross_site import CrossSite
@@ -109,9 +110,18 @@ class _DispatchBase:
         self.cross_site = app.cross_site
         #: ServerLimits.max_requests_per_client; None: no limit, nothing to count per request.
         self.running = RunningRequests(self.config) if self.config.limits.max_requests_per_client else None
-        #: Whether bans, networks, the cross-site check or the limit of running requests can refuse
-        #: any request. Without, only the networks of a route can (``_RouteTable.networks``).
-        self.bars = any(x is not None for x in (self.bans, self.networks, self.cross_site, self.running))
+        #: The policies of ServerConfig.report_only, which the two above then don't have; None: all are enforced.
+        self.report_only: ReportOnly | None = None
+        if policies := self.config.report_only:
+            self.report_only = ReportOnly(self.config, self.cross_site, self.running)
+            if SecurityPolicy.CROSS_SITE in policies:
+                self.cross_site = None
+            if SecurityPolicy.MAX_REQUESTS_PER_CLIENT in policies:
+                self.running = None
+        #: Whether bans, networks, the cross-site check or the limit of running requests can refuse or
+        #: report any request. Without, only the networks of a route can (``_RouteTable.networks``).
+        checks = (self.bans, self.networks, self.cross_site, self.running, self.report_only)
+        self.bars = any(x is not None for x in checks)
         #: Paths that count towards a ban where no route matches; None: nothing to look up.
         self.decoys = app._decoys
         self.request_context = app.request_context
@@ -249,6 +259,8 @@ class _DispatchBase:
         elif self.running is not None and not self.running.enter(request):
             kind, reason = SecurityEventKind.THROTTLING, SecurityEventReason.REQUEST_LIMIT
         else:  # with a limit, the request counts now, until _release()
+            if self.report_only is not None:
+                self.report_only.check(request, match)
             return None
         request.match_info = MatchInfo(route, match.params, match.allowed)  # the event names the route
         emit(request, kind, SecurityEventOutcome.DENIED, reason)

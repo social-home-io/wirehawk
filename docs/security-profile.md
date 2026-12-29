@@ -68,6 +68,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Bans of larger networks](wider-bans) | A client with many IPv6 networks goes on from the next after a ban | `BanList(widen=True)` |
 | [Decoys](decoys) for scanners | A client can ask for any number of paths that don't exist | `app.add_decoys([...], bans=...)`; the profile can't know which paths your application doesn't have |
 | [Cancelling on disconnect](client-disconnects) | A handler runs to its end after its client left | `client_disconnect=ClientDisconnect.CANCEL`, once the handlers shield the steps they must finish |
+| [Trying out a policy](report-only) | Each policy you set is enforced at once | `report_only`, for allowed hosts, requests from other sites and running requests per client |
 | [WebSockets passed on](client-websocket-limit) by a [`ProxyResponse`](proxying.md) | **Visitors can open any number to the upstream** that the server's connection limits allow | `Limits(max_websockets=...)` of the client that sends to the upstream |
 | [Logins and cookies passed on](proxy-credentials) by a [`ProxyResponse`](proxying.md) | **The upstream gets those of your application, and can replace its cookies** | `ProxyResponse(..., credentials=ProxyCredentials(...))` for each upstream you don't trust with them |
 | [Logins by WebSocket message](websocket-login) | A stranger may send messages up to `websocket.max_message_size`, for as long as it likes | A deadline and a small `max_message_size` in the handler, `ws.set_max_message_size()` after the login |
@@ -513,6 +514,8 @@ yet, and the CORS headers. So a script of an allowed origin can read the status 
 401, 413 or 429, too. The errors of steps 2 and 3 get the security headers and
 `error_headers`, but no CORS headers.
 
+- A policy in [`report_only`](report-only) refuses nothing. It is checked after step 9, for the requests that
+  the others let pass.
 - A ban doesn't stop preflights or refused paths: they are answered before the
   bans and the middlewares, and reach no code of yours but the hooks.
 - A login attempt in a handler is part of step 14. Like one in `verify`, it refuses a client whose ban

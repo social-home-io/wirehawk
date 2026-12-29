@@ -658,6 +658,16 @@ class Http3Settings:
     @enable_connect_protocol.setter
     def enable_connect_protocol(self, arg: bool, /) -> None: ...
 
+class HostList:
+    """The hosts of ServerConfig.allowed_hosts, normalized as in there."""
+
+    def __init__(self, hosts: Sequence[str]) -> None: ...
+
+    def allows(self, authority: str) -> bool:
+        """
+        Whether a request with this authority (Host, :authority) names one of them.
+        """
+
 class RefusalCounter:
     """
     Counts per reason and client what the server refuses before a handler runs. The reasons are the values of wirehawk.web.RefusalReason.

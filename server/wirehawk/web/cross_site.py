@@ -64,13 +64,15 @@ class CrossSiteConfig:
         origins = dict.fromkeys(_origin(name, origin) for origin in _strings(name, self.trusted_origins))
         object.__setattr__(self, name, tuple(origins))  # an own copy: the caller's list may change later
 
-    def _allows(self, request: Request) -> bool:
+    def _allows(self, request: Request, *, report_only: bool = False) -> bool:
         if self._is_allowed(request):
             return True
         if log.isEnabledFor(logging.DEBUG):
             log.debug(
-                "Refused cross-site %r: Sec-Fetch-Site %r, Origin %r",
+                "%s cross-site %r%s: Sec-Fetch-Site %r, Origin %r",
+                "Served" if report_only else "Refused",
                 request.method,
+                " (report_only)" if report_only else "",
                 request.headers.get_all("sec-fetch-site"),
                 request.headers.get_all("origin"),
             )

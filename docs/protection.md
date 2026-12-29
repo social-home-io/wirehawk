@@ -15,6 +15,8 @@ To record refused requests, failed logins and bans, see
 
 To answer only for your own host names, see [Allowed hosts](allowed-hosts).
 
+To see what a new policy would refuse before it does, see [Trying out a policy](report-only).
+
 To let pages of other sites read responses, see [CORS](cors.md). It is no
 protection against [forged requests](cors-and-csrf). To refuse those, see
 [requests from other sites](cross-site-requests).
@@ -332,6 +334,66 @@ that you build from `request.url`.
 - **It is no login.** Clients other than browsers send any `Host` they like.
 - The answer is one of the server's [native errors](native-errors): no hook runs for it, and it is
   neither in the access log nor a [security event](security-events.md).
+- To find the entries you forgot, [try the list out](report-only) first.
+
+(report-only)=
+## Trying out a policy
+
+A new policy can refuse requests that you didn't think of: a monitor that names an IP address, a form
+on another of your sites, a page that loads many files at once. List the policy in
+`report_only`, and the server serves what it would refuse and reports it as a
+[security event](security-events.md):
+
+```python
+import logging
+
+from wirehawk.web import (
+    Application,
+    CrossSiteConfig,
+    SecurityEvent,
+    SecurityEventOutcome,
+    SecurityPolicy,
+    ServerConfig,
+)
+
+log = logging.getLogger("policies")
+
+
+def on_security_event(event: SecurityEvent) -> None:
+    if event.outcome is SecurityEventOutcome.REPORTED:
+        log.info("would refuse %s %s from %s: %s", event.method, event.route, event.client, event.reason)
+
+
+app = Application(
+    config=ServerConfig(
+        public_origin="https://app.example",
+        allowed_hosts=["app.example"],
+        report_only=[SecurityPolicy.ALLOWED_HOSTS],
+    ),
+    cross_site=CrossSiteConfig(),  # not listed above, so it is enforced
+    on_security_event=on_security_event,
+)
+```
+
+It works the same for `async def` and `def` handlers. When only requests are left that you want to
+refuse, remove the policy from the list.
+
+| `SecurityPolicy` | The policy | Reported as |
+| --- | --- | --- |
+| `ALLOWED_HOSTS` | [`allowed_hosts`](allowed-hosts) | `HOST`, `UNKNOWN_HOST` |
+| `CROSS_SITE` | [`cross_site`](cross-site-requests) of the application | `CROSS_SITE`, `FOREIGN_ORIGIN` |
+| `MAX_REQUESTS_PER_CLIENT` | [`max_requests_per_client`](requests-per-client) | `THROTTLING`, `REQUEST_LIMIT` |
+
+- **A policy in the list protects nothing.** The server logs a warning at its start that names them.
+  Logins, permissions, bans, `networks` and signed links can't be listed: they are always enforced.
+- **Only served requests are reported.** What another policy refuses, or the server answers as a CORS
+  preflight, causes no report. A request that several listed policies would refuse causes one for each.
+- **The value isn't in the event**, since the client chose it. The `wirehawk.web` logger names the
+  host, or the other site, at debug level.
+- **Running requests** above the limit are reported and don't count, as if they had been refused. So
+  there are as many reports as there would be answers with a 429.
+- **Refused at the start:** a policy in the list that isn't set, and a list without `on_security_event`, where
+  nobody would hear of the reports.
 
 (rate-limits)=
 ## Limiting attempts

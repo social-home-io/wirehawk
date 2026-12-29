@@ -159,9 +159,10 @@ VERIFIED = (Kind.AUTHENTICATION, Outcome.ALLOWED, Reason.VERIFIED)
                 "cross_site",
                 "signed_request",
                 "decoy",
+                "host",
             ],
         ),
-        (Outcome, ["allowed", "denied", "error", "imposed"]),
+        (Outcome, ["allowed", "denied", "error", "imposed", "reported"]),
         (
             Reason,
             [
@@ -186,6 +187,7 @@ VERIFIED = (Kind.AUTHENTICATION, Outcome.ALLOWED, Reason.VERIFIED)
                 "request_limit",
                 "too_many_failures",
                 "unauthenticated",
+                "unknown_host",
                 "verified",
             ],
         ),

@@ -31,7 +31,7 @@ from wirehawk.http import Address
 from ._dispatch import AsyncDispatcher, ThreadedDispatcher, _handler_thread
 from ._reports import Reports
 from .auth import AuthPolicy
-from .config import ExecutionMode, ServerConfig, ip_version
+from .config import ExecutionMode, SecurityPolicy, ServerConfig, ip_version
 from .listener import (
     AdoptedListenConfig,
     AsyncAdoptedStream,
@@ -411,6 +411,7 @@ class Server:
                 "time: the application refuses banned clients itself (BanScope.APPLICATION). Remove the "
                 "middleware, or pass LoginProtection(ban_scope=BanScope.LOGIN) to enforce the bans with it"
             )
+        self._check_report_only()
         if self.mode is ExecutionMode.THREADED:
             if any(_is_async_middleware(mw) for mw in self.app.middlewares):
                 raise TypeError(
@@ -426,6 +427,19 @@ class Server:
                 "async mode needs async middlewares (AsyncMiddleware or async def mw(request, handler)); "
                 "SyncMiddleware needs ExecutionMode.THREADED"
             )
+
+    def _check_report_only(self) -> None:
+        policies = self.config.report_only
+        if not policies:
+            return
+        if SecurityPolicy.CROSS_SITE in policies and self.app.cross_site is None:
+            raise ValueError(
+                "report_only lists CROSS_SITE, but the application has no such policy: "
+                "set Application(cross_site=...), or remove it"
+            )
+        if self.app._security_events is None:
+            raise ValueError("report_only needs Application(on_security_event=...): nobody would hear of the reports")
+        log.warning("not enforced, only reported (ServerConfig.report_only): %s", ", ".join(sorted(policies)))
 
     def _check_routes(self, routes: Iterable[Route]) -> None:
         """Refuse routes this server cannot serve: at the start, and for each update while it runs."""
