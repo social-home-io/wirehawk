@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import statistics
 import threading
 import time
 from collections import Counter
@@ -137,3 +138,38 @@ def test_a_burst_of_blocking_jobs_has_its_workers_soon():
         pool.stop()
     # About half a millisecond. One worker per millisecond would take 15.
     assert min(took) < 0.01, took
+
+
+def test_short_jobs_in_a_burst_do_not_delay_its_blocking_ones():
+    pool = _core.WorkerPool(20)
+
+    def burst(short: int) -> float:
+        """When the last of 20 blocking jobs starts, with ``short`` jobs before each one."""
+        started: list[float] = []
+        ended = threading.Semaphore(0)
+
+        def blocking() -> None:
+            started.append(time.perf_counter())
+            time.sleep(0.02)
+            ended.release()
+
+        start = time.perf_counter()
+        for _ in range(20):
+            for _ in range(short):
+                pool.submit(lambda: None)
+            pool.submit(blocking)
+        for _ in range(20):
+            assert ended.acquire(timeout=10)
+        time.sleep(0.003)  # all asleep again
+        return max(started) - start
+
+    ratios = []
+    try:
+        for _ in range(4):  # on a busy machine one of them may be off
+            pairs = [(burst(1), burst(0)) for _ in range(30)]
+            ratios.append(statistics.median(a for a, _ in pairs) / statistics.median(b for _, b in pairs))
+            if ratios[-1] < 1.5:
+                return
+    finally:
+        pool.stop()
+    pytest.fail(f"short jobs broke the chain that wakes the workers: {ratios}")

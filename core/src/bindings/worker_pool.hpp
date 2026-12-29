@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -20,8 +21,9 @@ namespace whpy {
 //  * by a supervisor thread, when jobs are queued and none was taken for
 //    `kStall`, or the oldest one has waited for `kLate`. It only ticks while
 //    jobs are queued;
-//  * by a worker that was woken for a stall, if no job has ended by the time it
-//    has the GIL: so a burst of blocking handlers has its threads soon.
+//  * by a worker that was woken for a stall, if by the time it has the GIL no job
+//    has ended, or not the one that was in the way: so a burst with blocking
+//    handlers has its threads soon.
 // Never while a woken worker still waits for the GIL: another one would only
 // wait as well.
 // It is always the worker that slept for the shortest time: taking turns, each
@@ -65,37 +67,48 @@ class WorkerPool {
     Clock::time_point queued;
   };
 
-  // On the stack of a worker.
-  struct Sleeper {
+  struct Worker;
+  // A job that a worker is at, until that takes another one or goes to sleep. The first one is 1; 0: none.
+  struct Turn {
+    const Worker* worker = nullptr;
+    uint64_t job = 0;
+    bool lasts() const noexcept { return job && worker->job == job; }
+  };
+  struct Worker {
     std::condition_variable cv;
     bool woken = false;    // taken from `asleep_` by wake()
     bool stalled = false;  // why: see wake()
+    Turn behind;           // which job was in the way
+    uint64_t job = 0;      // what it is at
   };
 
   // fork() child of the creating process: the workers do not exist here.
   bool inherited() const noexcept;
   // mu_ held: one more worker, the one that slept for the shortest time. `stalled`: it wakes the next one
-  // itself if that goes on. False: none sleeps, or one is on its way.
-  bool wake(bool stalled);
+  // itself if that goes on, with `behind`. False: none sleeps, or one is on its way.
+  bool wake(bool stalled, Turn behind);
   void run();
   void supervise();
   void spawn(void (WorkerPool::*fn)(), std::thread& slot);
 
+  const std::unique_ptr<Worker[]> workers_;  // of threads_, in the order in which they began
+  size_t begun_ = 0;                         // of them
   std::vector<std::thread> threads_;
   std::thread supervisor_;
   std::mutex mu_;
   std::condition_variable sup_cv_;
   std::deque<Entry> q_;
   std::condition_variable exit_cv_;
-  std::mutex join_mu_;            // serializes joining/detaching the threads
-  std::vector<Sleeper*> asleep_;  // the last one that went to sleep is at the back
+  std::mutex join_mu_;           // serializes joining/detaching the threads
+  std::vector<Worker*> asleep_;  // the last one that went to sleep is at the back
   size_t draining_ = 0;
-  size_t waking_ = 0;              // notified, not yet awake
-  size_t entering_ = 0;            // awake, waiting for the GIL
-  uint64_t done_ = 0;              // jobs that ended, of workers that looked for another one
-  const Sleeper* last_ = nullptr;  // who took it
-  Clock::time_point taken_{};      // when a worker last took a job
-  size_t live_ = 0;                // started threads that have not returned yet
+  size_t waking_ = 0;          // notified, not yet awake
+  size_t entering_ = 0;        // awake, waiting for the GIL
+  uint64_t done_ = 0;          // jobs that ended, of workers that looked for another one
+  uint64_t jobs_ = 0;          // jobs that were taken
+  Turn last_;                  // the last one of them
+  Clock::time_point taken_{};  // and when that was
+  size_t live_ = 0;            // started threads that have not returned yet
   bool stopped_ = false;
   bool watcher_asleep_ = false;  // the supervisor waits for the next push()
   const long pid_;

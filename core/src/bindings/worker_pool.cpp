@@ -11,7 +11,8 @@ namespace nb = nanobind;
 
 namespace whpy {
 
-WorkerPool::WorkerPool(unsigned n) : pid_(static_cast<long>(::getpid())) {
+WorkerPool::WorkerPool(unsigned n)
+    : workers_(std::make_unique<Worker[]>(std::max(n, 1U))), pid_(static_cast<long>(::getpid())) {
   if (n == 0) n = 1;
   threads_.resize(n);
   asleep_.reserve(n);  // so that going to sleep needs no memory
@@ -64,22 +65,23 @@ bool WorkerPool::push(Job job) {
 #else
     const bool needed = draining_ == 0 || now - taken_ >= kStall;
 #endif
-    if (needed) wake(/*stalled=*/draining_ > 0);
+    if (needed) wake(/*stalled=*/draining_ > 0, last_);
     watch = std::exchange(watcher_asleep_, false);
   }
   if (watch) sup_cv_.notify_one();
   return true;
 }
 
-bool WorkerPool::wake(bool stalled) {
+bool WorkerPool::wake(bool stalled, Turn behind) {
 #ifndef Py_GIL_DISABLED
   if (waking_ + entering_ > 0) return false;  // another one would only wait for the GIL as well
 #endif
   if (asleep_.empty()) return false;
-  Sleeper* s = asleep_.back();  // the last one that worked: its caches are warm
+  Worker* s = asleep_.back();  // the last one that worked: its caches are warm
   asleep_.pop_back();
   s->woken = true;
   s->stalled = stalled;
+  s->behind = behind;
   ++waking_;
   s->cv.notify_one();
   return true;
@@ -138,13 +140,14 @@ bool WorkerPool::join_for(std::chrono::milliseconds timeout) {
 }
 
 void WorkerPool::run() {
-  Sleeper me;
   std::unique_lock lk(mu_);
+  Worker& me = workers_[begun_++];
   for (;;) {
     // With a job that came after the last look at the queue it goes on: push() counted on this worker.
     if (!stopped_ && q_.empty()) {
       // The others that are awake took their jobs earlier, and may be held by them for long.
-      if (last_ == &me) taken_ = {};
+      if (last_.worker == &me) taken_ = {};
+      me.job = 0;
       asleep_.push_back(&me);
       me.stalled = false;
       me.cv.wait(lk, [&] { return stopped_ || me.woken; });
@@ -168,8 +171,10 @@ void WorkerPool::run() {
       {
         std::lock_guard l2(mu_);
         --entering_;
-        // Still nobody has finished a job, and this worker may be blocked next: the others are needed, too.
-        if (std::exchange(me.stalled, false) && done_ == done && q_.size() > 1) wake(/*stalled=*/true);
+        // Still nobody has finished a job, or what was in the way still is: it blocks. This worker may be
+        // blocked next, so the others are needed, too. Short jobs that end in between say nothing about that.
+        if (std::exchange(me.stalled, false) && (done_ == done || me.behind.lasts()) && q_.size() > 1)
+          wake(/*stalled=*/true, me.behind);
       }
       for (bool first = true;; first = false) {
         Job job;
@@ -180,7 +185,8 @@ void WorkerPool::run() {
           job = std::move(q_.front().job);
           q_.pop_front();
           taken_ = Clock::now();
-          last_ = &me;
+          me.job = ++jobs_;
+          last_ = {&me, me.job};
         }
         try {
           job();  // destroyed under the GIL at the end of this scope
@@ -219,7 +225,7 @@ void WorkerPool::supervise() {
     const auto now = Clock::now();
     const bool stalled = now - taken_ >= kStall;
     const bool late = now - q_.front().queued >= kLate && now - helped >= kLate;
-    if ((stalled || late) && wake(stalled)) helped = now;
+    if ((stalled || late) && wake(stalled, last_)) helped = now;
     // With every worker awake there is nothing to do but to look again.
     sup_cv_.wait_for(lk, asleep_.empty() ? kLate : kStall, [this] { return stopped_; });
   }
