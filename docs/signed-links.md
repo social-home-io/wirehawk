@@ -88,7 +88,7 @@ To decide in your own code, for example because a link is only one way in, use t
 
 | | |
 | --- | --- |
-| `sign(target, expires_in, subject=None)` | Returns `target` with `link_expires` and `link_signature` added to its query. The link expires in `expires_in` seconds. With a [`subject`](signed-link-subject), `link_subject` is added as well. |
+| `sign(target, expires_in, *, subject=None)` | Returns `target` with `link_expires` and `link_signature` added to its query. The link expires in `expires_in` seconds. With a [`subject`](signed-link-subject), `link_subject` is added as well. |
 | `check(request)` | Raises `HTTPForbidden` unless the request has a valid link. The response doesn't tell why. |
 | `is_valid(request)` | The same as a `bool` |
 | `subject(request)` | The [subject](signed-link-subject) of a valid link, `None` if there is no valid link or it has none |
@@ -145,9 +145,11 @@ expired one. [`ActiveRequests`](ending-sessions) ends what a link has running al
   link invalid. Use an id that logs nobody in, never the value of a session cookie or a token.
 - It can be any text that isn't empty: a session, a user, a share that its owner can withdraw.
 - Without `check_subject`, a link with a subject is always refused, so forgetting the check lets nobody
-  in. A link without a subject is valid as before: `check_subject` isn't called.
+  in. A link without a subject is valid as before: `check_subject` isn't called. If a route
+  must have links with one only, compare `links.subject(request)` with `None` in the handler.
 - `check_subject` is a plain `def`, and must return a `bool`. Before an `async def` handler it runs on
-  the event loop, so it must not wait: look into memory, not into a database.
+  the event loop, so it must not wait: look into memory, not into a database. Before a `def`
+  handler it may run on several worker threads at once, so what it uses has to be thread-safe.
 - To wait for the answer, leave `signed` out and use `subject()` in the handler or in `verify`. It doesn't call
   `check_subject`, so the decision is yours:
 
@@ -182,6 +184,8 @@ def file(request: SyncRequest) -> FileResponse:
 :::
 ::::
 
+An `HTTPForbidden` of your own isn't reported as a [security event](security-events.md). One from `check()` is.
+
 ## What a link allows
 
 A link is valid for the exact path and query that were signed. An added, removed or
@@ -190,6 +194,7 @@ That includes parameters that mail and analytics services add to links.
 
 - `target` is a path with an optional query, not a whole URL. Add the
   [public origin](public-origin) in front of the result.
+- `target` can't have parameters named `link_subject`, `link_expires` or `link_signature` of its own.
 - Encode what you insert, with `quote(name, safe="")` in the path and `urlencode()` in the
   query. `sign()` raises a `ValueError` for a target that a browser would change, such as
   one with spaces, non-ASCII characters, a fragment or `..`.

@@ -8,7 +8,7 @@ import math
 import re
 import time
 from base64 import urlsafe_b64encode
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qsl, quote, unquote
 
@@ -32,6 +32,8 @@ log = logging.getLogger("wirehawk.web")
 _MIN_KEY = 32
 #: Keeps these signatures apart from others the application makes with the same key.
 _CONTEXT = b"wirehawk signed link 1\n"
+#: The same for a link with a subject. A link that has the parameter by chance never passes for one.
+_SUBJECT_CONTEXT = b"wirehawk signed link with subject 1\n"
 _SUBJECT, _EXPIRES, _SIGNATURE = "link_subject", "link_expires", "link_signature"
 #: The end of a signed target. What is before the signature is signed, including the expiry.
 _SIGNED = re.compile(
@@ -100,10 +102,12 @@ class SignedLinks:
         expires = math.ceil(self._clock() + expires_in)
         if expires > _MAX_EXPIRES:
             raise ValueError(f"expires_in is too long: {expires_in!r}")
+        context = _CONTEXT
         if subject is not None:
+            context = _SUBJECT_CONTEXT
             target += f"{'&' if '?' in target else '?'}{_SUBJECT}={_quoted(subject)}"
         signed = f"{target}{'&' if '?' in target else '?'}{_EXPIRES}={expires}"
-        return f"{signed}&{_SIGNATURE}={self._signature(signed)}"
+        return f"{signed}&{_SIGNATURE}={self._signature(context, signed)}"
 
     def is_valid(self, request: Request) -> bool:
         """Whether ``request`` is a ``GET`` or ``HEAD`` with a link that was signed for it and has not expired.
@@ -117,6 +121,8 @@ class SignedLinks:
             return _refused(request, "it has a subject, and there is no check_subject")
         accepted = self._check_subject(request, subject)
         if not isinstance(accepted, bool):  # a coroutine is true
+            if isinstance(accepted, Coroutine):
+                accepted.close()  # the error says enough, without a warning that it was never awaited
             raise TypeError(f"check_subject must return a bool, not {type(accepted).__name__}")
         return accepted or _refused(request, "check_subject refused its subject")
 
@@ -141,17 +147,19 @@ class SignedLinks:
         target = request._channel.exchange.target
         if f"{_SIGNATURE}=" not in target:
             return False, None
-        reason = self._refusal(request, target)
+        subject = None
+        if f"{_SUBJECT}=" in target:
+            # The parameter before the expiry. A value or the path may contain the name, too:
+            # "/a?next=/b?link_subject=x".
+            name, _, value = target.partition("?")[2].split("&")[-3:][0].partition("=")
+            if name == _SUBJECT:
+                subject = unquote(value)
+        reason = self._refusal(request, target, _CONTEXT if subject is None else _SUBJECT_CONTEXT)
         if reason is not None:
             return _refused(request, reason), None
-        if f"{_SUBJECT}=" not in target:
-            return True, None
-        # The parameter before the expiry. sign() lets no target have one of this name, but a value or the path
-        # may contain it: "/a?next=/b?link_subject=x".
-        name, _, value = target.partition("?")[2].split("&")[-3:][0].partition("=")
-        return True, unquote(value) if name == _SUBJECT else None
+        return True, subject
 
-    def _refusal(self, request: Request, target: str) -> str | None:
+    def _refusal(self, request: Request, target: str, context: bytes) -> str | None:
         if request.method not in ("GET", "HEAD"):
             return "only GET and HEAD are allowed"
         if request.is_websocket:  # a GET on HTTP/1.1, but it can send
@@ -159,12 +167,12 @@ class SignedLinks:
         match = _SIGNED.fullmatch(target)
         if match is None:
             return "malformed"
-        if not hmac.compare_digest(self._signature(match["signed"]), match["signature"]):
+        if not hmac.compare_digest(self._signature(context, match["signed"]), match["signature"]):
             return "wrong signature"
         return None if self._clock() < int(match["expires"]) else "expired"
 
-    def _signature(self, signed: str) -> str:
-        digest = hmac.digest(self._key, _CONTEXT + signed.encode(), "sha256")
+    def _signature(self, context: bytes, signed: str) -> str:
+        digest = hmac.digest(self._key, context + signed.encode(), "sha256")
         return urlsafe_b64encode(digest).rstrip(b"=").decode()
 
 

@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import gc
+import hmac
 import logging
 import math
 import time
+from base64 import urlsafe_b64encode
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -368,12 +372,38 @@ def test_what_only_looks_like_a_subject(clock: Clock, make: Callable[..., Reques
     assert links.subject(make("GET", links.sign(target, 60, subject="bob"))) == "bob"
 
 
+@pytest.mark.parametrize("target", ["/a?link_subject=ann", "/a?x=1&link_subject=ann", "/a?link_subject="])
+def test_a_link_from_before_there_were_subjects_has_none(
+    clock: Clock, make: Callable[..., Request], target: str
+) -> None:
+    """``sign()`` once took a target with this parameter, whose value may be a client's: it must not count now."""
+    signed = f"{target}&link_expires=1060"
+    digest = hmac.digest(KEY, b"wirehawk signed link 1\n" + signed.encode(), "sha256")
+    signature = urlsafe_b64encode(digest).rstrip(b"=").decode()
+    links = with_subjects(clock, "ann", "")
+    request = make("GET", f"{signed}&link_signature={signature}")
+    assert links.subject(request) is None
+    assert not links.is_valid(request)
+
+
+def test_known_signature_with_a_subject(links: SignedLinks) -> None:
+    """Stable as well. Computed with ``openssl dgst``."""
+    assert links.sign("/files/a?v=1", 60, subject="s 1") == (
+        "/files/a?v=1&link_subject=s%201&link_expires=1060&link_signature=2jcuP7nRr-1W2cLA74gTQ7wjp1IAwqKb6vo4VAazJhA"
+    )
+
+
 def test_check_subject_is_a_plain_function() -> None:
     async def later(request: Request, subject: str) -> bool:
         return False
 
-    with pytest.raises(TypeError, match="check_subject must be a plain def"):
-        SignedLinks(KEY, check_subject=later)  # type: ignore[arg-type]
+    class Later:
+        async def __call__(self, request: Request, subject: str) -> bool:
+            return False
+
+    for wrong in (later, functools.partial(later), Later(), Later().__call__):
+        with pytest.raises(TypeError, match="check_subject must be a plain def"):
+            SignedLinks(KEY, check_subject=wrong)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="check_subject must be callable"):
         SignedLinks(KEY, check_subject="ann")  # type: ignore[arg-type]
 
@@ -384,6 +414,19 @@ def test_only_a_bool_is_an_answer(clock: Clock, make: Callable[..., Request], an
     links = SignedLinks(KEY, clock=clock, check_subject=lambda request, subject: answer)
     with pytest.raises(TypeError, match="check_subject must return a bool"):
         links.is_valid(make("GET", links.sign("/a", 60, subject="ann")))
+
+
+@pytest.mark.filterwarnings("error")
+def test_a_coroutine_is_no_answer(clock: Clock, make: Callable[..., Request]) -> None:
+    """Only the call shows it here. There is no warning that it was never awaited: the error says it all."""
+
+    async def later() -> bool:
+        return False
+
+    links = SignedLinks(KEY, clock=clock, check_subject=lambda request, subject: later())  # type: ignore[arg-type, return-value]
+    with pytest.raises(TypeError, match="check_subject must return a bool, not coroutine"):
+        links.is_valid(make("GET", links.sign("/a", 60, subject="ann")))
+    gc.collect()
 
 
 # ---------------------------------------------------------------- logging
@@ -545,6 +588,34 @@ def test_a_route_ends_its_links_and_downloads_with_the_session(
             next(chunks)
         assert client.get(links.sign("/feed", 60, subject="s1")).status_code == 403
         assert active.count("s2") == 1
+
+
+@modes
+def test_a_check_that_fails_lets_nobody_in(serve, mode: ExecutionMode, clock: Clock) -> None:
+    ran: list[str] = []
+
+    def check(request: Request, subject: str) -> bool:
+        raise RuntimeError("the session store is broken")
+
+    links = SignedLinks(KEY, clock=clock, check_subject=check)
+    app = Application()
+
+    @app.get("/sync", signed=links)
+    def sync_handler(request: SyncRequest) -> Response:
+        ran.append("sync")
+        return Response()
+
+    if mode is ExecutionMode.AUTO:
+
+        @app.get("/async", signed=links)
+        async def async_handler(request: AsyncRequest) -> Response:
+            ran.append("async")
+            return Response()
+
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as client:
+        for path in ("/sync", "/async") if mode is ExecutionMode.AUTO else ("/sync",):
+            assert client.get(links.sign(path, 60, subject="ann")).status_code == 500
+    assert not ran
 
 
 @modes
