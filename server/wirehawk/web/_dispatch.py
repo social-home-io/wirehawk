@@ -580,7 +580,7 @@ class AsyncDispatcher(_DispatchBase):
         # Whether something comes between the login and a ``def`` handler: otherwise both run in one call.
         separate = route.is_async or route._static is not None or waits or signature is not None
         if (separate or (limits is not None and limits.awaits)) and (login := auth) is not None:
-            refused = await self._in_thread(request, lambda sreq: self.enter(sreq, route, login, after), keep=True)
+            refused = await self._in_thread(request, lambda sreq: self.enter(sreq, route, login, after))
             if refused is not None:
                 return await self._refuse(request, route, *refused)
             auth = None
@@ -593,7 +593,7 @@ class AsyncDispatcher(_DispatchBase):
                 if signature._claim_async:
                     await signature._claim_with_await(request, delivery)
                 else:
-                    await self._in_thread(request, lambda sreq: signature._claim_blocking(sreq, delivery), keep=True)
+                    await self._in_thread(request, lambda sreq: signature._claim_blocking(sreq, delivery))
             if route._static is not None:
                 return await route._static._serve(request, self.files, self.bridge)
             if route.is_async:
@@ -607,7 +607,7 @@ class AsyncDispatcher(_DispatchBase):
                 return refused[0]._refuse(sreq, refused[1])
             return sync_handler(sreq)
 
-        return _route_response(await self._in_thread(request, guarded, keep=True))
+        return _route_response(await self._in_thread(request, guarded))
 
     async def _refuse(self, request: AsyncRequest, route: Route, limit: RateLimit, wait: float) -> StreamResponse:
         """The answer to a request above ``limit``. A plain ``refusal`` runs where the handler would."""
@@ -615,25 +615,27 @@ class AsyncDispatcher(_DispatchBase):
             return await limit._refuse_async(request, wait)
         return await self._in_thread(request, lambda sreq: limit._refuse(sreq, wait))
 
-    async def _in_thread[R](
-        self, request: AsyncRequest, function: Callable[[SyncRequest], R], *, keep: bool = False
-    ) -> R:
-        """Run blocking code for ``request`` in the executor, in a copy of this task's context.
+    async def _in_thread[R](self, request: AsyncRequest, function: Callable[[SyncRequest], R]) -> R:
+        """Run blocking code for ``request`` in the executor.
 
-        ``keep``: for the checks that come before the handler. What they set, also if they refuse the request,
-        is set in this task as well, for all that comes after them.
+        It sees the context variables of this task, and what it sets is set in the task as well: for what
+        comes after a login, and the middlewares. Also if it raises, such as to refuse the request. Not if the
+        task is cancelled: the code may still run. And never when this coroutine is only closed, as its event
+        loop was: that happens in the context of whatever code runs at that moment.
         """
         sreq = _sync_view(request)
-        # copy_context(): the code sees the request's context variables (JSON codec, user vars).
         ctx = contextvars.copy_context()
         if self.request_context:
             function = functools.partial(call_with_request, function)
-        call = self.loop.run_in_executor(self.executor, ctx.run, function, sreq)
         try:
-            return await call
+            result = await self.loop.run_in_executor(self.executor, ctx.run, function, sreq)
+        except Exception:
+            take_over(ctx)
+            raise
+        else:
+            take_over(ctx)
+            return result
         finally:
-            if keep and not call.cancelled():  # then it may still run
-                take_over(ctx)
             if sreq._websocket is not None:
                 request._websocket = sreq._websocket
 

@@ -19,6 +19,7 @@ from wirehawk.web import (
     AsyncRequest,
     AuthConfig,
     BodyDelivery,
+    ClientDisconnect,
     ExecutionMode,
     HTTPConflict,
     HTTPException,
@@ -281,6 +282,83 @@ def test_a_middleware_sees_what_a_login_set(serve, client, login, handler, refus
         response = client.get(srv.url() + "/")
     assert response.status_code == (401 if refused else 200)
     assert response.headers["X-Trail"] == "middleware verify"
+
+
+@modes
+@pytest.mark.parametrize("handler", CALLBACKS)
+@pytest.mark.parametrize("login", ["none", *CALLBACKS])
+@pytest.mark.parametrize("body", [BodyDelivery.STREAM, BodyDelivery.COMPLETE])
+def test_a_middleware_sees_what_a_handler_set(serve, client, mode, login, handler, body) -> None:
+    """Also what one has set that then fails, and whether its body came with the head or later."""
+    if mode is THREADED and "async def" in (login, handler):
+        pytest.skip("plain functions only")
+
+    def hello(request: Request) -> Response:
+        left("handler")
+        if request.query.get("fail"):
+            raise HTTPConflict
+        return Response(text="ok")
+
+    async def outer(request: AsyncRequest, handler: Any) -> StreamResponse:
+        try:
+            response = await handler(request)
+        except HTTPConflict as exc:
+            response = Response(status=exc.status)
+        response.headers["X-Trail"] = " ".join(TRAIL.get())
+        return response
+
+    def plain_outer(request: SyncRequest, handler: Any) -> StreamResponse:
+        try:
+            response = handler(request)
+        except HTTPConflict as exc:
+            response = Response(status=exc.status)
+        response.headers["X-Trail"] = " ".join(TRAIL.get())
+        return response
+
+    auth = None if login == "none" else AuthConfig(principal=USER, verify=written(verify, login), challenges=["Test"])
+    app = Application(middlewares=[outer if mode is AUTO else plain_outer], auth=auth)
+    app.add_route("POST", "/", written(hello, handler), body=body)
+    expected = "handler" if login == "none" else "verify handler"
+    with serve(app, mode=mode) as srv:
+        for query, status in (("", 200), ("?fail=1", 409)):
+            for size in (10, 300_000):
+                response = client.post(srv.url() + "/" + query, content=bytes(size))
+                assert (response.status_code, response.headers["X-Trail"]) == (status, expected)
+
+
+def test_a_cancelled_request_takes_nothing_over(serve) -> None:
+    """Its login goes on in its thread, and may be setting variables at that moment."""
+    entered, go_on, over = threading.Event(), threading.Event(), threading.Event()
+    seen: list[str] = []
+
+    def slow(request: SyncRequest) -> str:
+        TENANT.set("ann's")
+        entered.set()
+        assert go_on.wait(20)
+        return "ann"
+
+    async def outer(request: AsyncRequest, handler: Any) -> StreamResponse:
+        try:
+            return await handler(request)
+        except asyncio.CancelledError:
+            seen.append(TENANT.get())
+            over.set()
+            raise
+
+    async def hello(request: AsyncRequest) -> Response:
+        return Response(text="ok")
+
+    app = Application(middlewares=[outer], auth=AuthConfig(principal=USER, verify=slow, challenges=["Test"]))
+    app.add_route("GET", "/", hello)
+    with serve(app, client_disconnect=ClientDisconnect.CANCEL) as srv:
+        try:
+            with socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=20) as sock:
+                sock.sendall(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+                assert entered.wait(20)
+            assert over.wait(20)
+        finally:
+            go_on.set()
+    assert seen == ["none"]
 
 
 def test_the_current_request_stays_that_of_each_step(serve, client) -> None:

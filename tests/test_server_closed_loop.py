@@ -12,6 +12,7 @@ import threading
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Iterator
+from contextvars import ContextVar
 from dataclasses import replace
 from types import MethodType
 
@@ -21,16 +22,19 @@ from wirehawk.web import (
     Application,
     AsyncRequest,
     AsyncServer,
+    AuthConfig,
     ClientDisconnect,
     ExecutionConfig,
     ExecutionMode,
     ListenConfig,
     RefusalConfig,
     Refusals,
+    RequestKey,
     Response,
     SecurityEvent,
     ServerConfig,
     ServerTimeouts,
+    SyncRequest,
 )
 
 GET = b"GET /%s HTTP/1.1\r\nHost: a\r\n\r\n"
@@ -675,3 +679,51 @@ def test_security_events_that_wait() -> None:
 
     asyncio.run(second())
     assert called == [1, 1] and hooks == ["cleanup"]
+
+
+def test_a_login_that_the_closed_loop_left_sets_nothing_elsewhere() -> None:
+    """Its request is collected some time later, in whatever code runs then: maybe that of another user."""
+    tenant: ContextVar[str] = ContextVar("tenant", default="none")
+    entered, go_on = threading.Event(), threading.Event()
+
+    def verify(request: SyncRequest) -> str:
+        tenant.set("ann's")
+        entered.set()
+        assert go_on.wait(20)
+        return "ann"
+
+    app = Application(auth=AuthConfig(principal=RequestKey("user", str), verify=verify, challenges=["Test"]))
+
+    @app.get("/")
+    async def index(request: AsyncRequest) -> Response:
+        raise AssertionError
+
+    server = AsyncServer(app, ServerConfig(listen=[ListenConfig(host="127.0.0.1", port=0)]))
+    loop = asyncio.new_event_loop()
+    loop.set_exception_handler(lambda *_: None)
+    loop.run_until_complete(server.start())
+    seen: list[str] = []
+
+    async def others() -> None:
+        tasks = weakref.WeakSet(server._dispatcher.tasks)  # type: ignore[union-attr]
+        assert len(tasks) == 1
+        LoopBridge.current()  # finds the closed loop, and lets go of its requests
+        go_on.set()  # until it is over, the login holds its request
+        for _ in range(500):
+            gc.collect()
+            if not tasks:
+                break
+            await asyncio.sleep(0.01)
+        assert not tasks
+        seen.append(tenant.get())
+
+    try:
+        with socket.create_connection(("127.0.0.1", server.addresses[0].port), 5) as peer:
+            peer.sendall(GET % b"")
+            loop.run_until_complete(asyncio.to_thread(entered.wait, 5))
+            loop.close()
+            del loop
+            asyncio.run(others())
+    finally:
+        go_on.set()
+    assert seen == ["none"]
