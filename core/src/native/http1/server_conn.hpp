@@ -55,6 +55,7 @@ class H1ServerConn final : public ServerConnection, public std::enable_shared_fr
            t_->start_kernel_tls();
   }
   const std::shared_ptr<FileWorkers>& file_workers() const noexcept { return core_->file_workers; }
+  const std::shared_ptr<WebSocketLimit>& websocket_limit() const noexcept { return core_->websockets; }
   // Close the connection unless the file was sent completely.
   void abort_file(const std::weak_ptr<FileBody>& file);
   void send_end(H1Exchange* ex, Headers trailers, Exchange::DoneCb done);
@@ -236,6 +237,7 @@ class H1Exchange final : public Exchange {
     });
   }
   std::shared_ptr<FileWorkers> file_workers() const override { return conn_->file_workers(); }
+  const std::shared_ptr<WebSocketLimit>& websocket_limit() const override { return conn_->websocket_limit(); }
   void do_abort_detached() override {
     if (auto c = file_conn_.lock()) c->step([&] { c->abort_file(file_); });
   }

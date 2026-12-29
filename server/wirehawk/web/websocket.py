@@ -35,6 +35,11 @@ class WebSocketHandshake:
         return ex.upgrade and request.headers.get("upgrade", "").lower() == "websocket"
 
     @classmethod
+    def is_opening(cls, request: Request) -> bool:
+        """Whether a handler could accept a WebSocket for ``request``."""
+        return request._channel.exchange.method in ("GET", "CONNECT") and cls.is_request(request)
+
+    @classmethod
     def negotiate(
         cls,
         request: Request,

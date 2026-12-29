@@ -284,7 +284,8 @@ void init_client(nb::module_& m) {
 
   nb::class_<wh::WebSocketLimit>(m, "WebSocketLimit")
       .def(nb::new_([](size_t max) { return std::make_shared<wh::WebSocketLimit>(max); }), nb::arg("max"))
-      .def_prop_ro("open", &wh::WebSocketLimit::open);
+      .def_prop_ro("open", &wh::WebSocketLimit::open)
+      .def_prop_ro("sessions", &wh::WebSocketLimit::sessions, "Of a server: those in their handshake left out.");
 
   nb::class_<wh::PoolOptions>(m, "PoolOptions")
       .def(nb::init<>())

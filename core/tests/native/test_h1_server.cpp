@@ -933,6 +933,101 @@ void test_check_request_host() {
   CHECK(HostList().allows("anything"));
 }
 
+// The places of a server's WebSockets: a handshake has one, the session keeps it, and it is given back once.
+void test_websocket_places() {
+  auto limit = std::make_shared<WebSocketLimit>(2);
+  auto count = [&](size_t open, size_t sessions) { return limit->open() == open && limit->sessions() == sessions; };
+  auto a = limit->take(), b = limit->take();
+  CHECK(a && b && !limit->take() && count(2, 0));
+  a->abandon();
+  a->abandon();
+  CHECK(count(1, 0) && !a->opened());
+  CHECK(b->opened());
+  b->abandon();  // the session has it
+  CHECK(count(1, 0));
+  b->started();
+  b->abandon();
+  CHECK(count(1, 1));
+  b->leave();
+  b->leave();
+  CHECK(count(0, 0));
+  a = limit->take();
+  CHECK(a->opened());
+  a.reset();  // accepting it failed, and nobody said so
+  CHECK(count(0, 0));
+
+  // Winners never exceed the limit, whoever takes and leaves at the same time.
+  std::atomic<int> held{0}, wrong{0};
+  std::vector<std::thread> threads;
+  for (int i = 0; i < 4; ++i)
+    threads.emplace_back([&] {
+      for (int n = 0; n < 20000; ++n) {
+        auto place = limit->take();
+        if (!place) continue;
+        if (++held > 2) ++wrong;
+        if (place->opened() && n % 2) place->started();
+        --held;
+        place->leave();
+      }
+    });
+  for (auto& t : threads) t.join();
+  CHECK_EQ(wrong.load(), 0);
+  CHECK(count(0, 0));
+}
+
+// A reserved place through a server: given back by abort(), a failed accept and the end of the session.
+void test_websocket_places_of_a_server() {
+  auto engine = Engine::create(1);
+  ServerConfig cfg;
+  cfg.limits.max_websockets = 1;
+  std::shared_ptr<WebSocketLimit> limit;
+  std::atomic<int> refused{0}, failed{0};
+  TestServer srv(engine, cfg, [&](std::shared_ptr<Exchange> ex) {
+    if (ex->head.target != "/unreserved" && !ex->reserve_websocket(limit)) {
+      ++refused;
+      return ex->abort();
+    }
+    if (ex->head.target == "/abort") return ex->abort();
+    ex->accept_websocket({{"Bad", ex->head.target == "/bad" ? "a\nb" : "ok"}}, WsOptions{},
+                         [&, ex](std::shared_ptr<WebSocket>, Error e) {
+                           if (e) {
+                             ++failed;
+                             ex->abort();
+                           }
+                         });
+  });
+  limit = srv.server->core()->websockets;
+  auto count = [&](size_t open, size_t sessions) {
+    return wait_for([&] { return limit->open() == open && limit->sessions() == sessions; }, 3000);
+  };
+  auto connect = [&](const std::string& target) {
+    int fd = connect_to(srv.port);
+    send_all(fd, "GET " + target +
+                     " HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    return fd;
+  };
+  auto closed = [&](int fd) {
+    const std::string out = recv_until(fd, [](const std::string&) { return false; }, 3000);
+    ::close(fd);
+    return out.find("101") == std::string::npos;
+  };
+  CHECK(closed(connect("/abort")) && count(0, 0));
+  CHECK(closed(connect("/bad")) && count(0, 0));
+  CHECK_EQ(failed.load(), 1);
+  for (const char* target : {"/ok", "/unreserved"}) {
+    const int fd = connect(target);
+    CHECK(count(1, 1));
+    CHECK(closed(connect("/ok")));
+    CHECK(closed(connect("/unreserved")));
+    CHECK(count(1, 1));
+    ::close(fd);
+    CHECK(count(0, 0));
+  }
+  CHECK_EQ(refused.load(), 2);
+  CHECK_EQ(failed.load(), 3);
+}
+
 // Over HTTP/1: an http(s) absolute-form target is still served (rewritten to
 // origin-form first); any other absolute-form or a bare name is a 400.
 void test_h1_request_target_forms() {
@@ -1056,6 +1151,9 @@ int main() {
   test_check_request_target();
   test_check_request_host();
   test_h1_request_target_forms();
+  std::fprintf(stderr, "[places of WebSockets]\n");
+  test_websocket_places();
+  test_websocket_places_of_a_server();
   std::fprintf(stderr, "[stop waits for the listener]\n");
   test_stop_waits_for_the_listener();
   test_stop_after_the_engine(false);

@@ -25,6 +25,7 @@ struct ServerLimits {
   size_t max_connections = 0;                    // 0 = unlimited
   size_t max_connections_per_client = 0;         // 0 = unlimited; see ClientLimiter
   unsigned client_ipv6_prefix = 64;              // IPv6 addresses that share it are one client
+  size_t max_websockets = 0;                     // 0 = unlimited; open ones, with those in their handshake
   std::vector<std::string> exempt_clients;       // networks ("10.0.0.0/8") without a per-client limit
 };
 

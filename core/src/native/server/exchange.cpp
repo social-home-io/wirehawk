@@ -7,6 +7,7 @@
 #include "net/deadline.hpp"
 #include "server/file_pump.hpp"
 #include "server/file_send.hpp"
+#include "websocket/websocket.hpp"
 
 namespace wh {
 
@@ -163,6 +164,7 @@ void Exchange::run_on_io(std::function<void()>& f) {
 }
 
 void Exchange::abort(bool connection) {
+  release_websocket();
   ahead_closed_.store(true, std::memory_order_relaxed);  // the sender's next chunk fails, not a later one
   on_io([self = shared_from_this(), connection](bool live) {
     if (!live) return;
@@ -211,24 +213,48 @@ void Exchange::abort_now(bool connection) {
 }
 
 void Exchange::accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
-  cb = [weak = weak_from_this(), cb = std::move(cb)](std::shared_ptr<WebSocket> ws, Error e) {
+  // The place is the session's from here on: how this ends decides about it, not the exchange.
+  auto place = std::make_shared<std::shared_ptr<WebSocketPlace>>();
+  if (ws_place_ && ws_place_->opened()) *place = ws_place_;
+  cb = [weak = weak_from_this(), place, cb = std::move(cb)](std::shared_ptr<WebSocket> ws, Error e) {
+    if (ws) {  // before it starts, and before the application has it
+      (*place)->started();
+      ws->set_place(std::move(*place));
+    } else if (*place) {
+      (*place)->leave();
+    }
     if (auto self = ws ? nullptr : weak.lock()) {  // refused: whatever still can be answered is a request again
       if (std::exchange(self->websocket_, Upgrade::none) == Upgrade::ended) self->end();
     }
     cb(std::move(ws), std::move(e));
   };
   Told* const told = tell_once(cb);
-  on_io(
-      [self = shared_from_this(), headers = std::move(headers), opts, cb = std::move(cb)](bool live) mutable {
-        if (!live || !self->attached()) {
-          cb(nullptr, closed_error());
-          return;
-        }
-        self->response_over();
-        self->websocket_ = Upgrade::accepting;
-        self->do_accept_websocket(std::move(headers), opts, std::move(cb));
-      },
-      told);
+  auto step = [self = shared_from_this(), headers = std::move(headers), opts, place,
+               cb = std::move(cb)](bool live) mutable {
+    if (!live || !self->attached()) {
+      cb(nullptr, closed_error());
+      return;
+    }
+    if (!*place) {
+      const auto& limit = self->websocket_limit();
+      if (!(*place = limit->take())) {
+        cb(nullptr, Error::make(ErrorKind::internal,
+                                "too many open WebSockets (max_websockets=" + std::to_string(limit->max()) + ")",
+                                ErrorDetail::websocket_limit));
+        return;
+      }
+      (*place)->opened();
+    }
+    self->response_over();
+    self->websocket_ = Upgrade::accepting;
+    self->do_accept_websocket(std::move(headers), opts, std::move(cb));
+  };
+  try {
+    on_io(std::move(step), told);
+  } catch (...) {  // no memory: `cb` is not called
+    if (*place) (*place)->leave();
+    throw;
+  }
 }
 
 void Exchange::watch_peer(std::function<void()> lost) {

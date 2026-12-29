@@ -58,6 +58,8 @@ bool H2Exchange::finish_resets() const noexcept {
 
 std::shared_ptr<FileWorkers> H2Exchange::file_workers() const { return impl_->core->file_workers; }
 
+const std::shared_ptr<WebSocketLimit>& H2Exchange::websocket_limit() const { return impl_->core->websockets; }
+
 void H2Exchange::do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
   auto keep = owner_;
   auto* impl = impl_;

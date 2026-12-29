@@ -15,6 +15,7 @@
 #include "base/io.hpp"
 #include "base/told.hpp"
 #include "tls/tls.hpp"
+#include "websocket/limit.hpp"
 #include "websocket/options.hpp"
 
 namespace wh {
@@ -242,6 +243,18 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // HTTP/2 and HTTP/3, and chunks that write_ahead() took are not waited for. Nothing if the exchange has left
   // its connection or stream, or became a WebSocket (one that is being accepted, if that succeeds): end that.
   void end();
+  // Before anything of the application runs, on the thread that dispatches the exchange: take a place for
+  // the WebSocket that it asks for. False: none is free. The place is given back when another response is
+  // claimed, the exchange is aborted, accepting fails or the session ends.
+  bool reserve_websocket(const std::shared_ptr<WebSocketLimit>& limit) {
+    if (!ws_place_) ws_place_ = limit->take();
+    return ws_place_ != nullptr;
+  }
+  // It gets another answer, or none. Nothing once accept_websocket() has the place.
+  void release_websocket() noexcept {
+    if (ws_place_) ws_place_->abandon();
+  }
+  // Without a reserved place it takes one now, or fails before anything is sent.
   void accept_websocket(Headers headers, WsOptions opts, WsCb cb);
   // Call `lost` once (on the I/O thread) when the peer goes away: the
   // connection or stream ends, or on HTTP/1.x the peer closes its side, which
@@ -369,6 +382,7 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   virtual bool finish_resets() const noexcept { return false; }
   virtual std::shared_ptr<FileWorkers> file_workers() const = 0;
   virtual void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) = 0;
+  virtual const std::shared_ptr<WebSocketLimit>& websocket_limit() const = 0;
   // A reader registered (after queued data was offered): e.g. send
   // 100-continue, resume reading the socket.
   virtual void on_body_read() {}
@@ -463,6 +477,8 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   void abort_now(bool connection);
 
   std::atomic_flag response_claimed_{};
+  // Set before the exchange leaves the thread that dispatches it, and never changed after.
+  std::shared_ptr<WebSocketPlace> ws_place_;
   // write_ahead(): what is under way, and whether it refuses more.
   std::atomic<size_t> ahead_bytes_{0};
   std::atomic<uint32_t> ahead_chunks_{0};

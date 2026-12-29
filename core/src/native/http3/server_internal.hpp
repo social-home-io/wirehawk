@@ -143,6 +143,7 @@ class H3Exchange final : public Exchange {
   std::function<void()> connection_abort() override;
   bool finish_resets() const noexcept override { return out_remaining > 0; }
   std::shared_ptr<FileWorkers> file_workers() const override;
+  const std::shared_ptr<WebSocketLimit>& websocket_limit() const override;
   void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) override;
   void on_body_consumed(size_t n) override;
   void on_body_rejected() override;
@@ -164,6 +165,7 @@ class H3ServerConn final : public QuicConnBase,
   void force_close() override;
   std::weak_ptr<Engine> core_engine() const { return core_->engine; }
   const std::shared_ptr<FileWorkers>& file_workers() const noexcept { return core_->file_workers; }
+  const std::shared_ptr<WebSocketLimit>& websocket_limit() const noexcept { return core_->websockets; }
 
   // ---- exchange operations (I/O thread; server_exchange.cpp)
   void ex_respond(H3Exchange* ex, int status, Headers headers, Payload body, Exchange::DoneCb done);

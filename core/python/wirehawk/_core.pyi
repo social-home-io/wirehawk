@@ -479,6 +479,12 @@ class ServerLimits:
     def max_connections_per_client(self, arg: int, /) -> None: ...
 
     @property
+    def max_websockets(self) -> int: ...
+
+    @max_websockets.setter
+    def max_websockets(self, arg: int, /) -> None: ...
+
+    @property
     def client_ipv6_prefix(self) -> int: ...
 
     @client_ipv6_prefix.setter
@@ -872,6 +878,10 @@ class Server:
     def connection_count(self) -> int: ...
 
     @property
+    def websockets(self) -> WebSocketLimit:
+        """Counts the open WebSockets, also without a limit."""
+
+    @property
     def workers(self) -> WorkerPool | None:
         """The threads that run the handler; ``None`` with a bridge."""
 
@@ -1065,6 +1075,11 @@ class Exchange:
         """
 
     def read_sync(self) -> bytes: ...
+
+    def reserve_websocket(self, limit: WebSocketLimit) -> bool:
+        """
+        Take a place for the WebSocket that the request asks for, before anything else of it runs. False: none is free. Any other response, abort() and the end of the session give it back.
+        """
 
     def accept_websocket(self, headers: Iterable[tuple[str | bytes, str | bytes]], options: WsOptions, bridge: Bridge, future: asyncio.Future[WebSocket]) -> None: ...
 
@@ -1302,6 +1317,10 @@ class WebSocketLimit:
 
     @property
     def open(self) -> int: ...
+
+    @property
+    def sessions(self) -> int:
+        """Of a server: those in their handshake left out."""
 
 class PoolOptions:
     def __init__(self) -> None: ...
