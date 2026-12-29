@@ -221,7 +221,9 @@ Besides `routes`, the report has what applies to the whole server:
 | `websocket_require_origin` | Whether a handshake needs an `Origin` header |
 
 Routes are sorted by path and method. If several have the same pattern and method, only the first one ever
-answers, so the others are left out.
+answers, so the others are left out. The report lists too much rather than too little: a class-based view beside a
+`Route` subclass with its own `match()`, or beside a file tree on the same path, is shown with all its methods, even
+one that the other route answers.
 
 - **It can't see checks that your middlewares and handlers make**, a `WebSocketConfig` passed to
   `request.websocket()`, or what `verify` and `authorize` decide. A route listed as public may be protected there.
