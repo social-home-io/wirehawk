@@ -10,13 +10,14 @@ from collections.abc import Callable, Hashable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any
 
 import pytest
 from wirehawk import WirehawkError
 from wirehawk.client import ClientConfig, SyncClient
+from wirehawk.testing import make_mocked_sync_request
 from wirehawk.web import (
     Application,
     AsyncRequest,
@@ -48,6 +49,7 @@ from wirehawk.web import (
     SyncRequest,
     SyncView,
 )
+from wirehawk.web.rate_limit import count
 from wirehawk.web.routing import RouteDef
 
 AUTO, THREADED = ExecutionMode.AUTO, ExecutionMode.THREADED
@@ -923,3 +925,119 @@ def test_routes_that_come_while_the_server_runs(serve, client, form) -> None:
         if form.mode is THREADED:
             with pytest.raises(TypeError, match="refusal"):
                 service.add("/async", rate_limit=RateLimit(1, 60, refusal=refuse))
+
+
+class Name(str):
+    """Equal to the plain text, as a principal of an application may be."""
+
+
+class Long(str):
+    def __len__(self) -> int:
+        return 1000
+
+
+class Short(str):
+    def __len__(self) -> int:
+        return 3
+
+
+class AnyCase(str):
+    """With an idea of its own of what is equal."""
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, str) and self.lower() == other.lower()
+
+    def __hash__(self) -> int:
+        return hash(self.lower())
+
+
+class Kind(StrEnum):
+    ANN = "ann"
+
+
+@forms
+@pytest.mark.parametrize(
+    ("principal", "kept"),
+    [
+        ("ann", "ann"),
+        ("a" * 64, "a" * 64),
+        (7, 7),
+        ("a" * 65, bytes),
+        (Name("ann"), "ann"),
+        (b"ann", bytes),
+        ("", ""),
+        (Long("ann"), "ann"),
+        (Short("a" * 65), bytes),
+    ],
+    ids=["text", "64", "number", "65", "subclass", "bytes", "empty", "wrong-short", "wrong-long"],
+)
+def test_what_is_kept_of_a_principal(serve, client, form, principal, kept) -> None:
+    """Short names of who has logged in as they are, for speed. Of everything else that has text, a digest."""
+    limit = RateLimit(1, 60)
+    service = Service(form)
+    service.principal = lambda name: principal
+    service.add("/", rate_limit=[limit, RateLimit(1, 60, key=everybody)])
+    with serve(service.app, mode=form.mode) as srv:
+        ask = asker(client, srv.url())
+        assert [ask(user="ann"), ask(user="ann")] == [200, 429]
+    ((of, *_, key),) = limit._limiter._used_up
+    assert of is USER and type(key) in (int, str, bytes)
+    assert len(key) == 16 and type(key) is bytes if kept is bytes else key == kept
+
+
+@forms
+def test_text_of_a_key_function_is_never_kept(serve, client, form) -> None:
+    limit = RateLimit(1, 60, key=lambda request: request.query["name"])
+    service = Service(form)
+    service.add("/", rate_limit=limit)
+    with serve(service.app, mode=form.mode) as srv:
+        ask = asker(client, srv.url())
+        assert [ask("/?name=secret", "ann"), ask("/?name=secret", "ann")] == [200, 429]
+    (key,) = limit._limiter._used_up
+    assert type(key) is bytes and len(key) == 16
+
+
+@forms
+@pytest.mark.parametrize("length", [3, 100])
+def test_equal_principals_share_a_count(serve, client, form, length) -> None:
+    kinds = iter([Name, str, Name])
+    service = Service(form)
+    service.principal = lambda name: next(kinds)("a" * length)
+    service.add("/", rate_limit=RateLimit(2, 60))
+    with serve(service.app, mode=form.mode) as srv:
+        ask = asker(client, srv.url())
+        assert [ask(user="ann") for _ in range(3)] == [200, 200, 429]
+
+
+@pytest.mark.parametrize("length", [3, 64, 65])
+def test_principals_share_a_count_as_with_a_rate_limiter(length) -> None:
+    """The names kept as they are change nothing in what is equal."""
+    text = "a" * length
+    kinds: list[Any] = [text, "b" * length, text.encode(), 1, True, ("a", text), Kind.ANN, "ann", "", "\ud800"]
+    kinds += [kind(text) for kind in (Name, Long, Short, AnyCase)] + [AnyCase(text.upper())]
+    auth = AuthConfig(principal=USER, verify=lambda request: None, challenges=["Test"])
+    for first in kinds:
+        for second in kinds:
+            limit, plain = RateLimit(1, 60), RateLimiter(1, 60)
+            refused = []
+            for principal in (first, second):
+                request = make_mocked_sync_request("GET", "/")
+                request[USER] = principal
+                refused.append((count((limit,), request, auth) is not None, plain.hit((USER, principal)) > 0))
+            assert refused[0] == (False, False)
+            assert refused[1][0] is refused[1][1], (first, second)
+
+
+@forms
+def test_a_long_principal_takes_its_hit_back(serve, client, form) -> None:
+    """Whatever is kept of the key: a limit that refuses leaves nothing in the others."""
+    clock = Clock()
+    for name in ("ann", "a" * 100):
+        first, second = timed(RateLimit(2, 60), clock), timed(RateLimit(1, 60, key=everybody), clock)
+        service = Service(form)
+        service.add("/", rate_limit=[first, second])
+        service.add("/first", rate_limit=first)
+        with serve(service.app, mode=form.mode) as srv:
+            ask = asker(client, srv.url())
+            assert [ask(user=name) for _ in range(4)] == [200, 429, 429, 429]
+            assert [ask("/first", name), ask("/first", name)] == [200, 429]
