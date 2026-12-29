@@ -133,7 +133,8 @@ def test_requests_through_the_tunnel(
     conn.close()
     stats = connector.stats
     assert (stats.channels_opened, stats.refused_access, stats.refused_limit, stats.refused_address) == (1, 0, 0, 0)
-    assert stats.bytes_sent > len(BIG) + MIB and stats.bytes_received > MIB
+    # What is sent counts when its write is over: the caller can have it before that.
+    assert stats.bytes_received > MIB and wait_until(lambda: connector.stats.bytes_sent > len(BIG) + MIB)
     assert wait_until(lambda: connector.stats.channels_open == 0)
 
     server.call(connector, "disconnect")
@@ -239,8 +240,8 @@ def test_large_bodies_both_ways(rig: Callable[..., Rig], shared_reference: Refer
     assert response.status == 200 and len(received) == len(body)
     assert hashlib.sha256(received).digest() == hashlib.sha256(body).digest()
     conn.close()
-    stats = connector.stats
-    assert stats.bytes_received > len(body) and stats.bytes_sent > len(body)
+    assert connector.stats.bytes_received > len(body)
+    assert wait_until(lambda: connector.stats.bytes_sent > len(body))  # counts when the write is over
     assert connector.connected
 
 
