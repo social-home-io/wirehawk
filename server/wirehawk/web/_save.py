@@ -25,7 +25,8 @@ _write = os.write
 class Digest(Protocol):
     """What ``digest=`` takes: an object of :mod:`hashlib` or :mod:`hmac`, or any other with their ``update()``."""
 
-    def update(self, data: bytes, /) -> None: ...
+    # Some return themselves, as blake3 does. No `object`: a coroutine would be one, too.
+    def update(self, data: bytes, /) -> Digest | None: ...
 
 
 def _check_digest(digest: Digest | None) -> None:

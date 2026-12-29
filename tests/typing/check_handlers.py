@@ -300,6 +300,13 @@ assert_type(app.on_response_prepare, list[ResponsePrepareHook])
 
 
 # ------------------------------------------------------------------ body streams and multipart
+class ChainingDigest:
+    """As that of blake3, whose ``update()`` returns the object."""
+
+    def update(self, data: bytes, /) -> ChainingDigest:
+        return self
+
+
 class AsyncDigest:
     async def update(self, data: bytes, /) -> None: ...
 
@@ -332,6 +339,7 @@ async def body_streams(request: AsyncRequest) -> None:
     assert_type(await request.save_body(Path("backup"), max_size=None, replace=True), int)
     await request.save_body(b"backup")  # type: ignore[arg-type]
     await request.save_body("backup", digest=hashlib.sha256())
+    await request.save_body("backup", digest=ChainingDigest())
     await request.save_body("backup", digest="sha256")  # type: ignore[arg-type]
     await request.save_body("backup", digest=AsyncDigest())  # type: ignore[arg-type]
 
@@ -350,6 +358,8 @@ def sync_body_streams(request: SyncRequest) -> None:
         part.save("photo", digest=hashlib.sha256())
     assert_type(request.save_body(Path("backup"), max_size=None, replace=True), int)
     request.save_body("backup", digest=hmac.new(b"key", digestmod="sha256"))
+    request.save_body("backup", digest=ChainingDigest())
+    request.save_body("backup", digest=AsyncDigest())  # type: ignore[arg-type]
     request.save_body("backup", digest=hashlib.sha256)  # type: ignore[arg-type]
 
 
