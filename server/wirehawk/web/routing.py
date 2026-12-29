@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from .request import AsyncRequest, SyncRequest
     from .response import StreamResponse
     from .signed_links import SignedLinks
+    from .signed_requests import SignedRequests
     from .static import StaticFiles
 
 __all__ = [
@@ -91,7 +92,7 @@ class RouteOptions(TypedDict, total=False):
     cors: CORSConfig | None
     permissions: Collection[str]
     networks: NetworksOption
-    signed: SignedLinks | None
+    signed: SignedLinks | SignedRequests | None
     auth_policy: AuthPolicy
     cross_site: CrossSite
 
@@ -182,8 +183,9 @@ class Route:
     #: Which clients may call it, by ``Request.client_ip``: a :class:`NetworkList`, or fixed networks (a tuple
     #: once the route is made). ``None``: the application's ``networks``.
     networks: NetworksOption = None
-    #: Requires a valid link of these, besides what ``auth_policy`` and ``permissions`` ask for.
-    signed: SignedLinks | None = None
+    #: Requires a valid link of these, or a signature that these find valid, besides what ``auth_policy``
+    #: and ``permissions`` ask for. :class:`SignedRequests` make ``body`` ``BodyDelivery.COMPLETE``.
+    signed: SignedLinks | SignedRequests | None = None
     #: Whether the application's ``auth`` config must find a principal.
     auth_policy: AuthPolicy = AuthPolicy.REQUIRED
     #: Whether the application's ``cross_site`` config refuses requests of other sites.
@@ -193,12 +195,16 @@ class Route:
     _begins: str = field(default="", init=False, repr=False, compare=False)
     #: The handler, if it is a ``StaticFiles`` that an event loop can serve without a worker thread.
     _static: StaticFiles | None = field(default=None, init=False, repr=False, compare=False)
+    #: ``signed``, if it needs the body.
+    _signature: SignedRequests | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.method = _route_method(self.method)
         self.permissions = check_access(self.permissions, self.auth_policy)
         self.networks = check_networks(self.networks)
-        _check_signed(self.signed, self.method, self.handler)
+        self._signature = _check_signed(self.signed, self.method, self.max_body_size, self.handler)
+        if self._signature is not None:
+            self.body = BodyDelivery.COMPLETE
         _check_options(
             self.max_body_size, self.body_read_timeout, self.body_total_timeout, self.write_timeout, self.cors
         )
@@ -338,18 +344,28 @@ def _check_body_delivery(body: object, method: str, max_body_size: int | None) -
         raise ValueError("BodyDelivery.COMPLETE keeps the body in memory: it needs a max_body_size above 0")
 
 
-def _check_signed(signed: object, method: str, handler: Handler | None = None) -> None:
-    """Validate the ``signed`` option (``None``: not set): links are for ``GET`` and ``HEAD`` only.
+def _check_signed(
+    signed: object, method: str, max_body_size: int | None, handler: Handler | None = None
+) -> SignedRequests | None:
+    """Validate the ``signed`` option (``None``: not set); returns it if it needs the body.
 
-    A ``*`` route needs a view that has no other methods. Decorators don't know the handler yet (``None``).
+    Links are for ``GET`` and ``HEAD`` only: a ``*`` route needs a view that has no other methods.
+    Decorators don't know the handler yet (``None``).
     """
     if signed is None:
-        return
+        return None
     from .signed_links import SignedLinks  # import cycle
+    from .signed_requests import SignedRequests
 
-    if not isinstance(signed, SignedLinks):
-        raise TypeError(f"signed must be a SignedLinks, got {type(signed).__name__}")
     method = _route_method(method)
+    if isinstance(signed, SignedRequests):
+        if method == "CONNECT":
+            raise ValueError("a tunnel (CONNECT) has no complete body to sign: signed requests are for other methods")
+        if max_body_size == 0:
+            raise ValueError("signed requests keep the body in memory: they need a max_body_size above 0")
+        return signed
+    if not isinstance(signed, SignedLinks):
+        raise TypeError(f"signed must be a SignedLinks or SignedRequests, got {type(signed).__name__}")
     if method != "*":
         if method not in _SIGNED_METHODS:
             raise ValueError(f"signed links allow GET and HEAD only, not {method}")
@@ -362,6 +378,7 @@ def _check_signed(signed: object, method: str, handler: Handler | None = None) -
                 f"signed links allow GET and HEAD only, but {getattr(handler, '__qualname__', handler)} "
                 f"also has {', '.join(sorted(other))}"
             )
+    return None
 
 
 def _static_files(handler: Handler) -> StaticFiles | None:
@@ -695,7 +712,7 @@ class RouteDef:
     cors: CORSConfig | None = None
     permissions: Collection[str] = ()
     networks: NetworksOption = None
-    signed: SignedLinks | None = None
+    signed: SignedLinks | SignedRequests | None = None
     auth_policy: AuthPolicy = AuthPolicy.REQUIRED
     cross_site: CrossSite = CrossSite.CHECK
 
@@ -747,7 +764,7 @@ class RouteDecorators(ABC):
         cors: CORSConfig | None = None,
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
-        signed: SignedLinks | None = None,
+        signed: SignedLinks | SignedRequests | None = None,
         auth_policy: AuthPolicy = AuthPolicy.REQUIRED,
         cross_site: CrossSite = CrossSite.CHECK,
     ) -> Callable[[H], H]:
@@ -769,14 +786,16 @@ class RouteDecorators(ABC):
         of them, whatever the ``auth_policy``. A :class:`~wirehawk.web.NetworkList` can
         change at runtime. ``None``: the application's ``networks``.
         ``signed`` requires a valid link of these
-        :class:`~wirehawk.web.SignedLinks` as well (``GET`` and ``HEAD`` only).
+        :class:`~wirehawk.web.SignedLinks` as well (``GET`` and ``HEAD`` only), or
+        a body signed as :class:`~wirehawk.web.SignedRequests` say: the handler then
+        starts once it is there.
         With a :class:`~wirehawk.web.CrossSiteConfig`, ``cross_site=CrossSite.ALLOW``
         accepts the requests of other sites.
         """
         _check_path(path)
         _check_options(max_body_size, body_read_timeout, body_total_timeout, write_timeout, cors)
         check_access(permissions, auth_policy)
-        _check_signed(signed, method)
+        _check_signed(signed, method, max_body_size)
         check_route_cross_site(cross_site)
         _check_body_delivery(body, method, max_body_size)
         options: RouteOptions = {
@@ -939,7 +958,9 @@ class RouteMethods(RouteDecorators):
         ``signed`` also requires a valid link of these
         :class:`~wirehawk.web.SignedLinks`, on public routes too: without
         one, the answer is 403 and the handler doesn't run. It is for ``GET``,
-        ``HEAD`` and views without other methods.
+        ``HEAD`` and views without other methods. With
+        :class:`~wirehawk.web.SignedRequests`, it requires that the sender signed the
+        body. The handler starts once the whole body is there.
 
         If the application has a ``cross_site`` config, a route with
         ``cross_site=CrossSite.ALLOW`` accepts the requests of other sites.
@@ -987,7 +1008,7 @@ class RouteMethods(RouteDecorators):
         cors: CORSConfig | None = None,
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
-        signed: SignedLinks | None = None,
+        signed: SignedLinks | SignedRequests | None = None,
         auth_policy: AuthPolicy = AuthPolicy.REQUIRED,
     ) -> Route:
         """Serve files below ``directory`` at ``prefix/...`` (options: see :class:`StaticFiles`).

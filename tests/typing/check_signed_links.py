@@ -14,6 +14,7 @@ from wirehawk.web import (
     Response,
     RouteTableDef,
     SignedLinks,
+    SignedRequests,
     SyncRequest,
     SyncView,
 )
@@ -73,7 +74,7 @@ app.add_route("GET", "/lan", signed_async, networks=["10.0.0.0/8"], signed=links
 app.add_view("/lan-view", SView, networks=("fd00::/8",), signed=links)
 app.add_route("GET", "/list", signed_async, networks=NetworkList(), signed=links)
 app.add_view("/list-view", SView, networks=NetworkList(["10.0.0.0/8"]), signed=links)
-assert_type(app.add_route("GET", "/route", signed_sync, signed=links).signed, SignedLinks | None)
+assert_type(app.add_route("GET", "/route", signed_sync, signed=links).signed, SignedLinks | SignedRequests | None)
 
 app.get("/", signed=True)  # type: ignore[arg-type]
 app.add_static("/s", ".", signed=bytes(32))  # type: ignore[arg-type]

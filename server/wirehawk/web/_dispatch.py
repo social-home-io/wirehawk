@@ -52,6 +52,7 @@ from .view import AsyncView, SyncView, View, _serving_method
 if TYPE_CHECKING:
     from ._reports import Reports
     from .app import Application
+    from .signed_links import SignedLinks
 
 __all__ = ["AsyncDispatcher", "ThreadedDispatcher"]
 
@@ -260,7 +261,9 @@ class _DispatchBase:
         return self.auth is not None and route.auth_policy is not AuthPolicy.PUBLIC
 
     def guard(self, request: Request, route: Route) -> AuthConfig[Any] | None:
-        """Check the route's signed link; returns the login that must follow (``None``: none).
+        """Check the route's signed link, or what the head tells of a signed request.
+
+        Returns the login that must follow (``None``: none).
 
         A method that a view does not implement is a 405 before that, as one
         without a route. The cheap check comes first: a client that it
@@ -271,8 +274,10 @@ class _DispatchBase:
             return None
         if _view_methods(route) is not None:
             cast("type[View]", route.handler)._handler_name(request)
-        if route.signed is not None:
-            route.signed.check(request)
+        if route._signature is not None:  # the body comes last: strangers don't fill the memory
+            route._signature._check_head(request)
+        elif route.signed is not None:
+            cast("SignedLinks", route.signed).check(request)
         return self.auth if guards else None
 
     def in_networks(self, request: Request, networks: CheckedNetworks) -> bool:
@@ -465,7 +470,8 @@ class AsyncDispatcher(_DispatchBase):
             auth = None
         ctx: contextvars.Context | None = None
         waits = _waits_for_body(request, route)
-        if route.is_async or route._static is not None or waits:
+        signature = route._signature
+        if route.is_async or route._static is not None or waits or signature is not None:
             if (login := auth) is not None:
                 ctx = contextvars.copy_context()
                 await self._in_thread(request, lambda sreq: login._check_sync(sreq, permissions, optional), ctx)
@@ -474,6 +480,11 @@ class AsyncDispatcher(_DispatchBase):
                 await request._channel.collect()
                 if not request._channel.exchange.body_complete:
                     await request.read()  # raises why: too large, timed out, gone
+            if signature is not None and (delivery := signature._check_body(request, await request.read())) is not None:
+                if signature._claim_async:
+                    await signature._claim_with_await(request, delivery)
+                else:
+                    await self._in_thread(request, lambda sreq: signature._claim_blocking(sreq, delivery))
             if route._static is not None:
                 return await route._static._serve(request, self.files, self.bridge)
             if route.is_async:
@@ -533,7 +544,7 @@ class AsyncDispatcher(_DispatchBase):
             if (
                 route._static is not None
                 or self.guards(route)
-                or (route.body is _COMPLETE and _waits_for_body(request, route))
+                or (route.body is _COMPLETE and (route._signature is not None or _waits_for_body(request, route)))
             ):
                 handler = self._call_route
             elif not route.is_async:
@@ -768,6 +779,7 @@ class ThreadedDispatcher(_DispatchBase):
         if _waits_for_body(request, route):  # middlewares are around this: their thread has to wait
             request._channel.collect()
             _check_collected(request)
+        _check_signature(request, route)
         return _route_response(cast("SyncRouteHandler", route.call)(request))
 
     def _admit(self, request: SyncRequest, route: Route) -> None:
@@ -800,6 +812,7 @@ class ThreadedDispatcher(_DispatchBase):
             table = self.router._table
             if admitted is not None:
                 _check_collected(request)
+                _check_signature(request, admitted[1])
                 result = _route_response(cast("SyncRouteHandler", admitted[1].call)(request))
             elif self.strict and (refusal := self.refusal(request)) is not None:
                 result = refusal
@@ -857,6 +870,13 @@ def _waits_for_body(request: Request, route: Route) -> bool:
 def _check_collected(request: SyncRequest) -> None:
     if not request._channel.exchange.body_complete:
         request.read()  # raises why: too large, timed out, gone
+
+
+def _check_signature(request: SyncRequest, route: Route) -> None:
+    """The rest of the check of a signed request, once its body is there."""
+    signature = route._signature
+    if signature is not None and (delivery := signature._check_body(request, request.read())) is not None:
+        signature._claim_blocking(request, delivery)
 
 
 def _apply_options(ex: _core.Exchange, route: Route) -> None:

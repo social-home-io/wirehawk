@@ -158,6 +158,9 @@ that other sites can't reach themselves, set `Application(cross_site=CrossSiteCo
 **and `public_origin`**. Without `public_origin`, a site whose name resolves to your server
 [passes over plain HTTP](cross-site-requests).
 
+The profile doesn't check the [signatures of webhooks](signed-requests.md): only you know which
+routes other services call, with which key and in which format. Set `signed=SignedRequests(...)` on each of them.
+
 The profile doesn't require [signed links](signed-links.md) anywhere: only your
 application knows which routes need one, which key signs them and how long they last.
 Set `signed=links` on [each of these routes](signed-routes). The server then answers 403

@@ -147,7 +147,19 @@ VERIFIED = (Kind.AUTHENTICATION, Outcome.ALLOWED, Reason.VERIFIED)
 @pytest.mark.parametrize(
     ("choices", "values"),
     [
-        (Kind, ["authentication", "authorization", "throttling", "ban", "network", "signed_link", "cross_site"]),
+        (
+            Kind,
+            [
+                "authentication",
+                "authorization",
+                "throttling",
+                "ban",
+                "network",
+                "signed_link",
+                "cross_site",
+                "signed_request",
+            ],
+        ),
         (Outcome, ["allowed", "denied", "error", "imposed"]),
         (
             Reason,
@@ -159,6 +171,7 @@ VERIFIED = (Kind.AUTHENTICATION, Outcome.ALLOWED, Reason.VERIFIED)
                 "forbidden",
                 "foreign_origin",
                 "invalid_link",
+                "invalid_signature",
                 "login_failed",
                 "login_succeeded",
                 "many_bans",
@@ -166,6 +179,7 @@ VERIFIED = (Kind.AUTHENTICATION, Outcome.ALLOWED, Reason.VERIFIED)
                 "outside_networks",
                 "permitted",
                 "refused",
+                "repeated",
                 "request_limit",
                 "too_many_failures",
                 "unauthenticated",
