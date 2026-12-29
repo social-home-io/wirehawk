@@ -55,6 +55,7 @@ from wirehawk.web import (
     LoginProtection,
     Middleware,
     MultipartReader,
+    ProxyCredentials,
     ProxyResponse,
     RateLimiter,
     Request,
@@ -138,6 +139,9 @@ def proxied(client: Client, sync_client: SyncClient, async_client: AsyncClient) 
     ProxyResponse(async_client, URL.parse("http://up"), set_headers=[("X-User", "1")], timeout=Timeout(read=None))
     ProxyResponse(client, "http://up", timeout=None, websocket=WebSocketConfig(max_message_size=0))
     ProxyResponse("http://up", client)  # type: ignore[arg-type]
+    credentials = ProxyCredentials(authorization=True, request_cookies={"a"}, response_cookies=["a"])
+    ProxyResponse(async_client, "http://up", credentials=credentials)
+    ProxyResponse(sync_client, "http://up", credentials={"a"})  # type: ignore[arg-type]
     return ProxyResponse(client, "http://up", timeout=5)
 
 

@@ -152,6 +152,7 @@ carries the browser's.
 | `path` | The path to ask for, decoded, as in `request.match_info`. Default: the path of the request |
 | `set_headers` | Headers to send upstream, in place of the client's. Text outside ASCII is sent as UTF-8 |
 | `remove_headers` | Names of headers not to send upstream |
+| `credentials` | A [`ProxyCredentials`](proxy-credentials): the logins and cookies to pass on. Default `None`: all |
 | `timeout` | As in the client's methods. Default: the client's |
 | `websocket` | A `WebSocketConfig` for both sides of a [WebSocket](#websockets). Default: the application's for the client's side, the client's for the upstream's |
 
@@ -185,10 +186,9 @@ such a header, list it in `remove_headers`. Also make sure that the upstream
 can't be reached around your server.
 
 The upstream gets the browser's cookies and `Authorization` header, including
-those of your own application. Remove them if it shouldn't see them. In the
-other direction, the upstream's `Set-Cookie` headers set cookies for your address:
-an upstream you don't trust can replace your own cookies, the login included. Use
-an [`on_response_prepare` hook](response-hooks) to remove them from the response.
+those of your own application. In the other direction, the upstream's `Set-Cookie`
+headers set cookies for your address: an upstream you don't trust can replace your
+own cookies, the login included. [`credentials`](proxy-credentials) keeps them apart.
 
 Headers and cookies you set on the `ProxyResponse` are added to the upstream's.
 A header replaces the upstream's header of that name. The upstream is asked
@@ -198,6 +198,53 @@ status nor its headers. Use an [`on_response_prepare` hook](response-hooks) for 
 `Location` headers and links in the body are not rewritten. Tell the upstream
 which path it is served under, for example with `X-Forwarded-Prefix` in
 `set_headers` if it supports that.
+
+(proxy-credentials)=
+## Keeping logins apart
+
+By default the upstream is trusted with everything the browser sends, your
+application's login included. For one that isn't, say with `credentials` what it may
+see and set. The code is the same in `async def` and `def` handlers:
+
+```python
+from wirehawk.web import ProxyCredentials, ProxyResponse
+
+ADDON = ProxyCredentials(
+    request_cookies={"addon_session"},
+    response_cookies={"addon_session"},
+)
+
+ProxyResponse(client, url, credentials=ADDON, set_headers={"X-Remote-User": "ada"})
+```
+
+| | |
+| --- | --- |
+| `authorization` | Pass the browser's `Authorization` header to the upstream, and the upstream's `WWW-Authenticate` and `Authentication-Info` headers back. Default: `False` |
+| `request_cookies` | Names of the browser's cookies to send to the upstream. Default: none |
+| `response_cookies` | Names of the cookies the upstream may set in the browser. Default: none |
+
+So `ProxyCredentials()` passes no login and no cookie on. It applies to WebSocket
+handshakes as well, whether the upstream accepts or refuses them.
+
+- Cookie names are compared exactly, case included. An upstream doesn't work if it needs a cookie
+  that isn't listed, so look up which ones it uses. Don't list a name that your application uses, too.
+- `Clear-Site-Data` of the upstream is dropped, whatever it names: it would apply to your application, too.
+- A cookie in `response_cookies` may have any `Path`, `Domain` and lifetime. Browsers keep a limited
+  number of cookies per site, so an upstream that sets a listed name for very many paths can push
+  your application's cookies out. List none for an upstream you don't trust that far.
+- `set_headers` and `remove_headers` come on top. With `set_headers={"Authorization": ...}` your
+  server logs in to the upstream itself. Cookies and headers you set on the `ProxyResponse` are
+  sent to the browser as always.
+- Only `Authorization` and cookies are looked at. If your application also accepts logins in
+  [another header](alternative-credentials), such as `X-Api-Key` or `Sec-WebSocket-Protocol`, list
+  that in `remove_headers`. A token in the query is passed on with the query.
+
+```{warning}
+This keeps cookies apart, not pages. A page of the upstream comes from the same origin
+as your application, whatever its path. Its scripts can send requests to your application
+with the user's login, read the answers, and use cookies that aren't `HttpOnly`.
+Serve upstreams whose pages you don't trust under a host name of their own.
+```
 
 ## Timeouts
 

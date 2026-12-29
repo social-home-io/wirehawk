@@ -64,6 +64,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Bans of larger networks](wider-bans) | A client with many IPv6 networks goes on from the next after a ban | `BanList(widen=True)` |
 | [Cancelling on disconnect](client-disconnects) | A handler runs to its end after its client left | `client_disconnect=ClientDisconnect.CANCEL`, once the handlers shield the steps they must finish |
 | [WebSockets passed on](client-websocket-limit) by a [`ProxyResponse`](proxying.md) | **Visitors can open any number to the upstream** that the server's connection limits allow | `Limits(max_websockets=...)` of the client that sends to the upstream |
+| [Logins and cookies passed on](proxy-credentials) by a [`ProxyResponse`](proxying.md) | **The upstream gets those of your application, and can replace its cookies** | `ProxyResponse(..., credentials=ProxyCredentials(...))` for each upstream you don't trust with them |
 | [Logins by WebSocket message](websocket-login) | A stranger may send messages up to `websocket.max_message_size`, for as long as it likes | A deadline and a small `max_message_size` in the handler, `ws.set_max_message_size()` after the login |
 
 The profile also leaves every route at the default `AuthPolicy.REQUIRED` and adds no

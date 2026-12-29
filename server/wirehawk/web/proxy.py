@@ -7,7 +7,8 @@ import functools
 import inspect
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
+from dataclasses import dataclass
 from types import EllipsisType
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote
@@ -49,7 +50,7 @@ if TYPE_CHECKING:
 
     from ._channel import HeaderList
 
-__all__ = ["ProxyResponse"]
+__all__ = ["ProxyCredentials", "ProxyResponse"]
 
 log = logging.getLogger("wirehawk.web")
 
@@ -79,6 +80,8 @@ _REQUEST_DROPPED = _HOP_BY_HOP | {
     "x-forwarded-proto",
 }
 _RESPONSE_DROPPED = _HOP_BY_HOP | {"alt-svc", "proxy-authenticate"}
+#: About an ``Authorization`` header that the upstream never gets.
+_CHALLENGES = frozenset({"authentication-info", "www-authenticate"})
 #: What frames the message: never the application's to set.
 _FRAMING = _HOP_BY_HOP | {"content-length"}
 
@@ -143,6 +146,76 @@ def _header_name(name: object, what: str) -> str:
     return cast(str, name)
 
 
+def _cookie_names(what: str, names: object) -> frozenset[str]:
+    if isinstance(names, (str, bytes)) or not isinstance(names, Collection):
+        raise TypeError(f"{what} must be a collection of cookie names, not {type(names).__name__}")
+    for name in names:
+        if not isinstance(name, str):
+            raise TypeError(f"{what}: expected a string, got {type(name).__name__}")
+        # Not only tokens: browsers and many applications take more.
+        if not name or name != name.strip() or not name.isascii() or not name.isprintable() or {*"=;"} & {*name}:
+            raise ValueError(f"{what} has an invalid cookie name: {name!r}")
+    return frozenset(names)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ProxyCredentials:
+    """The logins and cookies that a :class:`ProxyResponse` passes on; by default none.
+
+    * ``authorization``: pass the client's ``Authorization`` header to the upstream, and its
+      ``WWW-Authenticate`` and ``Authentication-Info`` headers to the client.
+    * ``request_cookies``: names of the client's cookies to send to the upstream.
+    * ``response_cookies``: names of the cookies the upstream may set at the client.
+
+    Names are compared exactly, case included. ``Clear-Site-Data`` of the upstream is never passed
+    on: it would delete the cookies of the whole host.
+    """
+
+    authorization: bool = False
+    request_cookies: Collection[str] = ()
+    response_cookies: Collection[str] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.authorization, bool):
+            raise TypeError(f"authorization must be a bool, not {type(self.authorization).__name__}")
+        object.__setattr__(self, "request_cookies", _cookie_names("request_cookies", self.request_cookies))
+        object.__setattr__(self, "response_cookies", _cookie_names("response_cookies", self.response_cookies))
+
+    def _to_upstream(self, items: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        """The client's headers without what the upstream must not see."""
+        out: list[tuple[str, str]] = []
+        for name, value in items:
+            key = _key(name)
+            if key == "cookie":
+                # Cut at every ";", quoted or not, so that no reading finds another cookie in what is left.
+                pairs = [pair.strip(" \t") for pair in value.split(";")]
+                kept = "; ".join([pair for pair in pairs if _cookie_name(pair) in self.request_cookies])
+                if kept:
+                    out.append((name, kept))
+            elif key != "authorization" or self.authorization:
+                out.append((name, value))
+        return out
+
+    def _to_client(self, items: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        """The upstream's headers without what would change other logins of the client."""
+        out: list[tuple[str, str]] = []
+        for name, value in items:
+            key = _key(name)
+            if key == "set-cookie":
+                if _cookie_name(value.partition(";")[0]) not in self.response_cookies:
+                    continue
+            elif key == "clear-site-data" or (key in _CHALLENGES and not self.authorization):
+                continue
+            out.append((name, value))
+        return out
+
+
+def _cookie_name(pair: str) -> str:
+    """The name of a cookie as browsers read it; "" without a "=": then the text is all value."""
+    name, equals, _ = pair.partition("=")
+    return name.strip(" \t") if equals else ""
+
+
 class ProxyResponse(StreamResponse):
     """The answer of another server: the request is passed on, and so is what comes back.
 
@@ -169,6 +242,8 @@ class ProxyResponse(StreamResponse):
     * ``set_headers``: headers to send upstream, in place of the client's.
       Text outside ASCII is sent as UTF-8.
     * ``remove_headers``: names of headers not to send upstream.
+    * ``credentials``: a :class:`ProxyCredentials` that says which logins and cookies pass in each
+      direction. ``None``: all of them. ``set_headers`` and ``remove_headers`` win over it.
     * ``timeout``: as in the client's methods; by default the client's.
     * ``websocket``: limits, pings and compression of both sides of a
       WebSocket; by default those of the application's and the client's
@@ -192,7 +267,17 @@ class ProxyResponse(StreamResponse):
     client has reached its ``Limits(max_websockets=)``, the answer is a 503.
     """
 
-    __slots__ = ("_client", "_path", "_remove", "_sent", "_set", "_timeout", "_upstream", "_websocket")
+    __slots__ = (
+        "_client",
+        "_credentials",
+        "_path",
+        "_remove",
+        "_sent",
+        "_set",
+        "_timeout",
+        "_upstream",
+        "_websocket",
+    )
 
     def __init__(
         self,
@@ -202,6 +287,7 @@ class ProxyResponse(StreamResponse):
         path: str | None = None,
         set_headers: HeadersInput = None,
         remove_headers: Iterable[str] = (),
+        credentials: ProxyCredentials | None = None,
         timeout: Timeout | float | None | EllipsisType = ...,
         websocket: WebSocketConfig | None = None,
     ) -> None:
@@ -217,11 +303,14 @@ class ProxyResponse(StreamResponse):
             raise TypeError(f"path must be a str or None, not {type(path).__name__}")
         if isinstance(remove_headers, str):
             raise TypeError("remove_headers takes several names, not a str")
+        if credentials is not None and not isinstance(credentials, ProxyCredentials):
+            raise TypeError(f"credentials must be a ProxyCredentials or None, not {type(credentials).__name__}")
         if websocket is not None and not isinstance(websocket, WebSocketConfig):
             raise TypeError(f"websocket must be a WebSocketConfig or None, not {type(websocket).__name__}")
         self._client = client
         self._upstream = base
         self._path = path
+        self._credentials = credentials
         self._websocket = websocket
         self._set: list[tuple[str, str]] = Headers(set_headers).multi_items() if set_headers else []
         for name, value in self._set:
@@ -285,6 +374,8 @@ class ProxyResponse(StreamResponse):
         trusted = any(peer in network for network in cast("Iterable[Any]", request.app.config.trusted_proxies))
         replaced = self._remove | {_key(name) for name, _ in self._set}
         dropped = _REQUEST_DROPPED | _connection_options(items) | replaced
+        if self._credentials is not None:
+            items = self._credentials._to_upstream(items)
         out: list[tuple[str, str]] = []
         cookies: list[str] = []
         for name, value in items:
@@ -387,6 +478,8 @@ class ProxyResponse(StreamResponse):
         own = [(name, value) for name, value in self.headers.multi_items() if _key(name) not in _FRAMING]
         dropped = _RESPONSE_DROPPED | _connection_options(items)
         dropped |= {_key(name) for name, _ in own} - {"set-cookie"}
+        if self._credentials is not None:
+            items = self._credentials._to_client(items)
         self.headers = Headers._from_list([(name, value) for name, value in items if _key(name) not in dropped] + own)
         self.status = status
         if self._reason is None:

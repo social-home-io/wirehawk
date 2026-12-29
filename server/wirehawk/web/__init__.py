@@ -56,7 +56,7 @@ from .multipart import (
     SyncMultipartReader,
     parse_content_disposition,
 )
-from .proxy import ProxyResponse
+from .proxy import ProxyCredentials, ProxyResponse
 from .refusals import RefusalConfig, RefusalReason, Refusals
 from .request import AsyncRequest, Request, SyncRequest
 from .response import (
@@ -139,6 +139,7 @@ __all__ = [
     "MultipartError",
     "MultipartReader",
     "NetworkList",
+    "ProxyCredentials",
     "ProxyResponse",
     "RateLimiter",
     "RefusalConfig",
