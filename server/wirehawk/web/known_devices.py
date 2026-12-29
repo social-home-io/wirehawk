@@ -48,7 +48,11 @@ class KnownDevices:
     ``secrets.token_bytes(32)``. ``max_age`` is how many seconds a device
     stays known after a login, at most 400 days. ``cookie`` is what the names of
     the cookies begin with. ``secure=False`` is for a server without TLS:
-    browsers take the cookies over HTTPS only otherwise. ``clock`` returns the
+    browsers take the cookies over HTTPS only otherwise. ``secure=None`` is for
+    one reached over both, and goes by ``request.secure``: a device is then
+    known over HTTP and over HTTPS separately. ``network_limit=False`` leaves
+    ``LoginProtection.networks`` out for the attempts of a known device, so that
+    others behind the same address can't use them up. ``clock`` returns the
     seconds since the epoch.
 
     The cookie is no login: it only gives attempts, as many as
@@ -57,7 +61,7 @@ class KnownDevices:
     doesn't name, and a device has one for each. Nothing is stored for it here.
     """
 
-    __slots__ = ("_clock", "_key", "_prefix", "_secure", "max_age")
+    __slots__ = ("_clock", "_cookie", "_key", "_network_limit", "_secure", "max_age")
 
     def __init__(
         self,
@@ -65,7 +69,8 @@ class KnownDevices:
         *,
         max_age: float = 90 * 86400,
         cookie: str = "known_device",
-        secure: bool = True,
+        secure: bool | None = True,
+        network_limit: bool = True,
         clock: Callable[[], float] = time.time,
     ) -> None:
         if not isinstance(key, bytes):
@@ -77,44 +82,62 @@ class KnownDevices:
             raise ValueError(f"max_age must be at most 400 days, as long as browsers keep a cookie, got {max_age!r}")
         if not isinstance(cookie, str) or _COOKIE.fullmatch(cookie) is None or cookie.startswith("__"):
             raise ValueError(f"cookie must be up to 64 letters, digits, '_' and '-' without '__' first, got {cookie!r}")
-        if not isinstance(secure, bool):
-            raise TypeError(f"secure must be a bool, not {type(secure).__name__}")
+        if secure is not None and not isinstance(secure, bool):
+            raise TypeError(f"secure must be a bool or None, not {type(secure).__name__}")
+        if not isinstance(network_limit, bool):
+            raise TypeError(f"network_limit must be a bool, not {type(network_limit).__name__}")
         self.max_age = max_age
         self._key = key
-        # Nobody but this host can set a __Host- cookie, also no other subdomain.
-        self._prefix = f"__Host-{cookie}_" if secure else f"{cookie}_"
+        self._cookie = cookie
         self._secure = secure
+        self._network_limit = network_limit
         self._clock = clock
+
+    @property
+    def network_limit(self) -> bool:
+        """Whether the limit per network applies to the attempts of a known device."""
+        return self._network_limit
 
     def _find(self, request: Request, account: Hashable) -> str | None:
         """The random part of the request's valid cookie for ``account``; ``None``: not a known device."""
         encoded = _encoded(account)
-        value = request.cookies.get(self._name(encoded))
+        prefix = self._prefix(self._is_secure(request))
+        value = request.cookies.get(self._name(prefix, encoded))
         if value is None or (m := _VALUE.fullmatch(value)) is None or int(m["expires"]) <= self._clock():
             return None
-        expected = self._digest(_VALUE_CONTEXT, m["signed"], encoded)
+        expected = self._digest(_VALUE_CONTEXT, prefix, m["signed"], encoded)
         if not hmac.compare_digest(m["signature"].encode("utf-8", "surrogatepass"), expected.encode()):
             return None
         return m["device"]
 
-    def _remember(self, response: StreamResponse, account: Hashable) -> None:
+    def _remember(self, request: Request, response: StreamResponse, account: Hashable) -> None:
         """A new cookie after each login: a copy of an old one shares no attempts with it."""
         encoded = _encoded(account)
+        secure = self._is_secure(request)
+        prefix = self._prefix(secure)
         signed = f"{math.ceil(self._clock() + self.max_age)}.{secrets.token_urlsafe(16)}"
         response.set_cookie(
-            self._name(encoded),
-            f"{signed}.{self._digest(_VALUE_CONTEXT, signed, encoded)}",
+            self._name(prefix, encoded),
+            f"{signed}.{self._digest(_VALUE_CONTEXT, prefix, signed, encoded)}",
             max_age=math.ceil(self.max_age),
-            secure=self._secure,
+            secure=secure,
             httponly=True,
         )
 
-    def _name(self, encoded: bytes) -> str:
-        """One per account, for a device that several people use. It doesn't tell which account."""
-        return self._prefix + self._digest(_NAME_CONTEXT, "", encoded)[:12]
+    def _is_secure(self, request: Request) -> bool:
+        return request.secure if self._secure is None else self._secure
 
-    def _digest(self, context: bytes, signed: str, encoded: bytes) -> str:
-        message = b"%s%s\n%s\n%s" % (context, self._prefix.encode(), signed.encode(), encoded)
+    def _prefix(self, secure: bool) -> str:
+        """What the name begins with. Nobody but this host can set a __Host- cookie, also no other subdomain."""
+        return f"__Host-{self._cookie}_" if secure else f"{self._cookie}_"
+
+    def _name(self, prefix: str, encoded: bytes) -> str:
+        """One per account, for a device that several people use. It doesn't tell which account."""
+        return prefix + self._digest(_NAME_CONTEXT, prefix, "", encoded)[:12]
+
+    def _digest(self, context: bytes, prefix: str, signed: str, encoded: bytes) -> str:
+        """The prefix is signed too: a cookie that went over plain HTTP is worth nothing over HTTPS."""
+        message = b"%s%s\n%s\n%s" % (context, prefix.encode(), signed.encode(), encoded)
         return urlsafe_b64encode(hmac.digest(self._key, message, "sha256")).rstrip(b"=").decode()
 
 

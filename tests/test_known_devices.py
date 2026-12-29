@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Hashable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any
 
@@ -12,7 +14,9 @@ from wirehawk.web import (
     Application,
     AsyncRequest,
     AuthConfig,
+    BanList,
     ExecutionMode,
+    HTTPForbidden,
     HTTPTooManyRequests,
     HTTPUnauthorized,
     KnownDevices,
@@ -168,7 +172,9 @@ def test_what_the_cookie_says(serve, clock) -> None:
 
 
 # ------------------------------------------------------------------ without a server
-def new(protection: LoginProtection, account: Hashable, cookies: dict[str, str] | None = None) -> Any:
+def new(
+    protection: LoginProtection, account: Hashable, cookies: dict[str, str] | None = None, *, secure: bool = True
+) -> Any:
     from ipaddress import ip_address, ip_network
     from types import SimpleNamespace
 
@@ -178,6 +184,7 @@ def new(protection: LoginProtection, account: Hashable, cookies: dict[str, str] 
         client_network=ip_network("203.0.113.7"),
         app=app,
         cookies=cookies or {},
+        secure=secure,
         _config=SimpleNamespace(trusted_proxies=[]),
     )
     return protection.attempt(request, account)
@@ -380,7 +387,8 @@ def test_only_a_successful_login_is_remembered() -> None:
         ({"cookie": ""}, ValueError, "cookie"),
         ({"cookie": "a b"}, ValueError, "cookie"),
         ({"cookie": "__Host-x"}, ValueError, "cookie"),
-        ({"secure": 1}, TypeError, "secure must be a bool"),
+        ({"secure": 1}, TypeError, "secure must be a bool or None, not int"),
+        ({"network_limit": None}, TypeError, "network_limit must be a bool, not NoneType"),
     ],
 )
 def test_refused_options(options, error, match) -> None:
@@ -425,3 +433,274 @@ def test_with_identify(serve, sync, mode) -> None:
         assert [get("wrong") for _ in range(3)] == [401, 401, 429]
         ((name, value),) = known.items()
         assert get("right") == 429 and get("right", Cookie=f"{name}={value}") == 200
+
+
+# ------------------------------------------------------------------ people behind one address
+@FORMS
+def test_strangers_at_the_same_address_leave_a_known_device_alone(serve, sync, mode) -> None:
+    protection = protect(KnownDevices(KEY, network_limit=False), accounts=2, networks=3)
+    events: list[SecurityEvent] = []
+    with serve(make_app(protection, sync=sync, events=events), mode=mode) as srv, fresh_client(srv) as c:
+        known = cookie(attempt(c, "ada", "right"))
+        assert [attempt(c, f"eve{i}", "wrong").status_code for i in range(4)] == [401, 401, 401, 429]
+        assert events[-1].reason is SecurityEventReason.NETWORK_LIMIT
+        assert attempt(c, "ada", "right").status_code == 429
+        assert attempt(c, "bob", "right", known).status_code == 429  # known for ada only
+        assert attempt(c, "ada", "right", known).status_code == 200
+        assert [attempt(c, "ada", "wrong", known).status_code for _ in range(3)] == [401, 401, 429]
+        assert events[-1].reason is SecurityEventReason.ACCOUNT_LIMIT
+
+
+def test_failures_of_a_known_device_use_up_nothing_of_the_network() -> None:
+    protection = protect(KnownDevices(KEY, network_limit=False), accounts=2, networks=3)
+    many = [device_of(protection, "ada") for _ in range(8)]
+    assert sum(failures(protection, "ada", cookies) for cookies in many) == 5 * 2
+    assert [failures(protection, name, {}) for name in ("bob", "eve")] == [2, 1]
+
+
+def test_the_network_counts_unless_the_device_is_known_for_all_accounts() -> None:
+    protection = protect(KnownDevices(KEY, network_limit=False), accounts=10, networks=2)
+    ada, bob = device_of(protection, "ada"), device_of(protection, "bob")
+
+    def guess(accounts: tuple[str, ...], cookies: dict[str, str]) -> None:
+        opened = new(protection, None, cookies)
+        opened._accounts = accounts
+        with opened:
+            opened.failed()
+
+    for _ in range(3):
+        guess(("ada", "bob"), ada | bob)
+    for accounts in (("ada", "bob"), ("bob", "ada")):
+        guess(accounts, ada)
+    for accounts in (("ada", "bob"), ()):  # an API key names no account
+        with pytest.raises(HTTPTooManyRequests):
+            guess(accounts, ada)
+
+
+def test_a_banned_network_is_refused_for_known_devices_too() -> None:
+    protection = LoginProtection(
+        networks=RateLimiter(1000, 900),
+        accounts=RateLimiter(1000, 900),
+        bans=BanList(strikes=2),
+        known_devices=KnownDevices(KEY, network_limit=False),
+    )
+    known = device_of(protection, "ada")
+    for expected in (False, True):
+        with new(protection, "ada", known) as opened:
+            assert opened.failed() is expected
+    with pytest.raises(HTTPForbidden), new(protection, "ada", known):
+        pass
+
+
+def test_the_network_limit_is_on_by_default() -> None:
+    assert KnownDevices(KEY).network_limit is True
+    assert KnownDevices(KEY, network_limit=False).network_limit is False
+
+
+# ------------------------------------------------------------------ HTTP and HTTPS
+def test_secure_none_goes_by_the_request() -> None:
+    protection = protect(KnownDevices(KEY, secure=None))
+
+    def login(secure: bool) -> Any:
+        with new(protection, "ada", secure=secure) as opened:
+            opened.succeeded()
+        response = Response()
+        opened.remember(response)
+        ((name, morsel),) = ((c.name, c) for c in response._cookies.values())
+        return name, morsel
+
+    (http, plain), (https, safe) = login(False), login(True)
+    assert http.startswith("known_device_") and not plain.secure
+    assert https.startswith("__Host-known_device_") and safe.secure
+    for _ in range(2):
+        with new(protection, "ada") as opened:
+            opened.failed()
+    cookies = {http: plain.value, https: safe.value}
+    swapped = {http: safe.value, https: plain.value}
+    for secure in (False, True):
+        with new(protection, "ada", cookies, secure=secure):
+            pass
+        only_other = {(http if secure else https): cookies[http if secure else https]}
+        for useless in (swapped, only_other):
+            with pytest.raises(HTTPTooManyRequests), new(protection, "ada", useless, secure=secure):
+                pass
+
+
+@FORMS
+def test_secure_none_over_plain_http_and_tls(serve, sync, mode, pki) -> None:
+    protection = protect(KnownDevices(KEY, secure=None))
+    app = make_app(protection, sync=sync)
+    for tls, begins in ((None, "known_device_"), (pki.server_tls(), "__Host-known_device_")):
+        protection.clear_account("ada")
+
+        with serve(app, mode=mode, tls=tls) as srv:
+
+            def client(url: str = srv.url()) -> SyncClient:
+                """A new one each time: without the cookies of the last."""
+                return SyncClient(trust_env=False, base_url=url, tls=pki.client_tls())
+
+            with client() as c:
+                response = attempt(c, "ada", "right")
+            (line,) = response.headers.get_all("set-cookie")
+            assert line.startswith(begins) and ("; Secure" in line) is (tls is not None)
+            with client() as c:
+                assert [attempt(c, "ada", "wrong").status_code for _ in range(3)] == [401, 401, 429]
+                assert attempt(c, "ada", "right", cookie(response)).status_code == 200
+
+
+# ------------------------------------------------------------------ clearing
+def clearing(*, accounts: int = 5, networks: int = 1000, devices: bool = True) -> LoginProtection:
+    return LoginProtection(
+        networks=RateLimiter(networks, 900),
+        accounts=RateLimiter(accounts, 900),
+        known_devices=KnownDevices(KEY) if devices else None,
+        clear_account_on_success=True,
+    )
+
+
+def fail(protection: LoginProtection, times: int, cookies: dict[str, str] | None = None) -> None:
+    for _ in range(times):
+        with new(protection, "ada", cookies) as opened:
+            opened.failed()
+
+
+def succeed(protection: LoginProtection, cookies: dict[str, str] | None = None) -> None:
+    with new(protection, "ada", cookies) as opened:
+        opened.succeeded()
+
+
+@FORMS
+def test_a_success_clears_the_failures_of_the_account(serve, sync, mode) -> None:
+    with serve(make_app(clearing(), sync=sync), mode=mode) as srv, fresh_client(srv) as c:
+        for _ in range(3):
+            assert [attempt(c, "ada", "wrong").status_code for _ in range(4)] == [401] * 4
+            assert attempt(c, "ada", "right").status_code == 200
+
+
+@pytest.mark.parametrize("devices", [True, False])
+def test_a_success_clears_the_account_and_never_the_network(devices) -> None:
+    protection = clearing(networks=9, devices=devices)
+    fail(protection, 4)
+    succeed(protection)
+    assert failures(protection, "bob", {}) == 5
+    assert protection.networks.retry_after(new(protection, "ada")._request.client_network) > 0
+
+
+def test_a_success_clears_only_what_it_was_counted_for() -> None:
+    protection = clearing(accounts=2)
+    first, second, *many = [device_of(protection, "ada") for _ in range(20)]
+    fail(protection, 1)
+    fail(protection, 1, first)
+    fail(protection, 1, second)
+    succeed(protection, first)
+    assert failures(protection, "ada", {}) == 1
+    assert failures(protection, "ada", second) == 1
+    assert failures(protection, "ada", first) == 2
+    # The limit of all devices together stays used: whoever knew the old password may have many.
+    assert sum(failures(protection, "ada", cookies) for cookies in many) == 5 * 2 - 5
+
+
+def test_only_a_success_clears() -> None:
+    protection = clearing(accounts=2)
+    fail(protection, 1)
+    with new(protection, "ada"):
+        pass
+    assert failures(protection, "ada", {}) == 1
+
+
+def test_nothing_is_cleared_by_default() -> None:
+    protection = protect(KnownDevices(KEY), accounts=2)
+    assert protection.clear_account_on_success is False and clearing().clear_account_on_success is True
+    fail(protection, 1)
+    succeed(protection)
+    assert failures(protection, "ada", {}) == 1
+
+
+@FORMS
+def test_a_guard_clears_nothing(serve, sync, mode) -> None:
+    """It checks each request: a client that polls would give strangers new guesses all the time."""
+
+    def identify(request: Any) -> LoginCredentials | None:
+        return LoginCredentials(account="ada")
+
+    def check(request: Any) -> str | None:
+        return "ada" if request.headers["X-Password"] == "right" else None
+
+    app = Application(
+        login_protection=clearing(accounts=2),
+        auth=AuthConfig(principal=RequestKey("user", str), identify=identify, verify=check, challenges=["Test"]),
+    )
+
+    @app.get("/")
+    def home(request: SyncRequest) -> Response:
+        return Response()
+
+    with serve(app, mode=mode) as srv, fresh_client(srv) as c:
+        passwords = ("wrong", "right", "wrong", "right")
+        assert [c.get("/", headers={"X-Password": p}).status_code for p in passwords] == [401, 200, 401, 429]
+
+
+@pytest.mark.parametrize("account", ["ada", b"ada", 7, ("home", "ada")])
+def test_clear_account_clears_all_its_devices(account) -> None:
+    protection = protect(KnownDevices(KEY), accounts=2)
+    devices = [device_of(protection, account) for _ in range(6)]
+    other = device_of(protection, "bob")
+    for cookies in ({}, *devices):
+        failures(protection, account, cookies)
+    assert failures(protection, "bob", other) == 2 and failures(protection, "bob", {}) == 2
+    protection.clear_account(account)
+    assert [failures(protection, account, cookies) for cookies in ({}, *devices)] == [2, 2, 2, 2, 2, 2, 0]
+    assert failures(protection, "bob", other) == failures(protection, "bob", {}) == 0
+
+
+def test_clear_account_leaves_the_network_and_works_without_devices() -> None:
+    protection = protect(None, accounts=2, networks=3)
+    fail(protection, 2)
+    protection.clear_account("ada")
+    assert failures(protection, "ada", {}) == 1  # the third of the network
+    protection.clear_account("nobody")
+
+
+def test_clear_account_during_an_attempt() -> None:
+    """The attempt is gone from the count; ending it takes back nothing of the ones after it."""
+    protection = protect(KnownDevices(KEY), accounts=2)
+    known = device_of(protection, "ada")
+    for cookies in ({}, known):
+        with new(protection, "ada", cookies) as opened:
+            protection.clear_account("ada")
+            opened.succeeded()
+        assert failures(protection, "ada", cookies) == 2
+
+
+def test_clear_account_while_others_log_in() -> None:
+    protection = protect(KnownDevices(KEY), accounts=3, networks=1_000_000)
+    known = device_of(protection, "ada")
+    stop = threading.Event()
+
+    def guess(i: int) -> None:
+        while not stop.is_set():
+            failures(protection, f"user{i}", {})
+            failures(protection, "ada", known)
+
+    with ThreadPoolExecutor(4) as pool:
+        running = [pool.submit(guess, i) for i in range(4)]
+        for _ in range(300):
+            protection.clear_account("ada")
+        stop.set()
+        for future in running:
+            future.result(timeout=10)
+    protection.clear_account("ada")
+    assert failures(protection, "ada", known) == 3
+
+
+def test_refused_clearing() -> None:
+    with pytest.raises(TypeError, match="clear_account_on_success must be a bool, not int"):
+        LoginProtection(
+            networks=RateLimiter(1, 1),
+            accounts=RateLimiter(1, 1),
+            clear_account_on_success=1,  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError, match="needs the account"):
+        protect(None).clear_account(None)
+    with pytest.raises(TypeError, match="unhashable"):
+        protect(None).clear_account(["ada"])  # type: ignore[arg-type]
