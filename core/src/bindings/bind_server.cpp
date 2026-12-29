@@ -481,8 +481,9 @@ void init_server(nb::module_& m) {
       .def_rw("enable_connect_protocol", &wh::Http3Settings::enable_connect_protocol);
   nb::class_<wh::HostList>(m, "HostList", "The hosts of ServerConfig.allowed_hosts, normalized as in there.")
       .def(nb::init<std::vector<std::string>>(), nb::arg("hosts"))
-      .def("allows", [](const wh::HostList& h, const std::string& authority) { return h.allows(authority); },
-           nb::arg("authority"), "Whether a request with this authority (Host, :authority) names one of them.");
+      .def(
+          "allows", [](const wh::HostList& h, const std::string& authority) { return h.allows(authority); },
+          nb::arg("authority"), "Whether a request with this authority (Host, :authority) names one of them.");
   nb::class_<wh::RefusalCounter>(m, "RefusalCounter",
                                  "Counts per reason and client what the server refuses before a handler runs. The "
                                  "reasons are the values of wirehawk.web.RefusalReason.")
