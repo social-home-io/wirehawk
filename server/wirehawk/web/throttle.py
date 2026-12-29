@@ -21,14 +21,16 @@ from typing import TYPE_CHECKING, Any, Self, TypeAlias, cast
 
 from ._callbacks import CallbackRunner
 from ._fields import is_async_callable
+from .active import ActiveRequests
 from .config import networks
 from .exceptions import HTTPForbidden
 from .middleware import AsyncHandler, AsyncMiddleware, Middleware, SyncHandler, SyncMiddleware
+from .request import Request
 from .response import StreamResponse
 from .security import SecurityEventKind, SecurityEventOutcome, SecurityEventReason, emit
 
 if TYPE_CHECKING:
-    from .request import AsyncRequest, Request, SyncRequest
+    from .request import AsyncRequest, SyncRequest
 
 __all__ = [
     "AsyncBanMiddleware",
@@ -460,6 +462,13 @@ class BanList:
     steps. Networks with an ``exempt`` address and local ones are never banned
     that way.
 
+    A ban refuses new requests. With ``end_requests=True`` it also ends those
+    of the client that are running, WebSockets included, as
+    :meth:`ActiveRequests.close` does: all that a ban middleware, or an
+    application with :attr:`BanScope.APPLICATION`, has checked by this list. Pass
+    ``keep=request`` to :meth:`strike` and :meth:`ban` for the request that is
+    to be answered nevertheless.
+
     At most ``max_bans`` are kept, in the memory of this process: beyond that
     the ban that ends first goes. The methods never block, and any thread may
     call them.
@@ -476,6 +485,7 @@ class BanList:
         "_lock",
         "_on_change",
         "_order",
+        "_running",
         "_sizes",
         "_strikes",
         "_struck",
@@ -495,12 +505,17 @@ class BanList:
         exempt: Sequence[str | IPv4Network | IPv6Network] = ("127.0.0.0/8", "::1"),
         max_bans: int = 50_000,
         widen: bool | Sequence[WiderBan] = False,
+        end_requests: bool = False,
         clock: Callable[[], float] = time.monotonic,
         on_change: Callable[[], object] | None = None,
     ) -> None:
         _count("strikes", strikes)
         _count("max_bans", max_bans)
         _seconds("duration", duration, finite=False)
+        if not isinstance(end_requests, bool):
+            raise TypeError(f"end_requests must be a bool, not {type(end_requests).__name__}")
+        #: The running requests by the client's address, (IP version, number); None: end_requests is off.
+        self._running = ActiveRequests() if end_requests else None
         self._strikes = RateLimiter(strikes, window, max_keys=max_bans, clock=clock)
         self.duration = duration
         self.exempt = networks("exempt", exempt)
@@ -527,6 +542,11 @@ class BanList:
     def widen(self) -> tuple[WiderBan, ...]:
         """The steps to larger networks, from the smaller to the larger ones; empty: off."""
         return self._widen
+
+    @property
+    def end_requests(self) -> bool:
+        """Whether a ban also ends the running requests of the client."""
+        return self._running is not None
 
     @property
     def on_change(self) -> Callable[[], object] | None:
@@ -566,8 +586,12 @@ class BanList:
         if isinstance(old, _ChangeRunner):
             old.runner.closed = True  # a call that runs already goes on
 
-    def strike(self, client: str | _Address | _Network) -> bool:
-        """Record a failure. True if it got the client banned: the moment to log, notify or save it."""
+    def strike(self, client: str | _Address | _Network, *, keep: Request | None = None) -> bool:
+        """Record a failure. True if it got the client banned: the moment to log, notify or save it.
+
+        ``keep``: with ``end_requests``, the request that a ban doesn't end, so that it gets its answer.
+        """
+        _check_keep(keep)
         network = _client(client)
         if self._exempts(network):
             return False
@@ -584,7 +608,7 @@ class BanList:
             if wider is not None:
                 self._add(wider, now + self.duration, now)
                 self._widened[wider] = network
-        self._changed()
+        self._began(wider or network, keep)
         if wider is not None:
             log.warning("Banned %s: %d networks inside it are banned", wider, count)
         return True
@@ -614,11 +638,15 @@ class BanList:
             if step.version == network.version and step.prefix < network.prefixlen:
                 yield step, network.supernet(new_prefix=step.prefix)
 
-    def ban(self, client: str | _Address | _Network, duration: float | None = None) -> None:
+    def ban(
+        self, client: str | _Address | _Network, duration: float | None = None, *, keep: Request | None = None
+    ) -> None:
         """Ban a client or a network now, for ``duration`` seconds (``math.inf``: until :meth:`unban`).
 
         ``None`` is the list's ``duration``. It replaces a ban of the same network.
+        ``keep``: with ``end_requests``, the request that it doesn't end, such as the administrator's.
         """
+        _check_keep(keep)
         network = _client(client)
         if duration is None:
             duration = self.duration
@@ -630,7 +658,7 @@ class BanList:
             self._add(network, now + duration, now)
             if widened:  # it still stands for those inside: unban() lifts them, too
                 self._widened[network] = None
-        self._changed()
+        self._began(network, keep)
 
     def unban(self, client: str | _Address | _Network) -> bool:
         """End a ban and forget the strikes. False if exactly this client or network was not banned.
@@ -668,6 +696,31 @@ class BanList:
             now = self._clock()
             self._purge(now)
             return {network: end - now for network, end in self._bans.items()}
+
+    def _began(self, network: _Network, keep: Request | None) -> None:
+        """A ban is in force: no request that isn't in ``_running`` yet gets past it. Without the lock."""
+        try:
+            if self._running is not None:
+                version, bits = network.version, network.max_prefixlen - network.prefixlen
+                prefix = int(network.network_address) >> bits
+                clients = [
+                    key
+                    for key in cast("list[tuple[int, int]]", self._running._keys())
+                    if key[0] == version and key[1] >> bits == prefix and not self._exempts(_single(*key))
+                ]
+                if clients:
+                    self._running.close(*clients, keep=keep)
+        finally:
+            self._changed()
+
+    def _note(self, request: Request) -> None:
+        """``request`` ends with a ban of its client. Before the bans are checked: a ban that begins now finds it."""
+        assert self._running is not None
+        ip = request.client_ip
+        if not _is_proxy(ip, request):
+            if isinstance(ip, IPv6Address):
+                ip = ip.ipv4_mapped or ip
+            self._running.add(request, (ip.version, int(ip)))
 
     def _changed(self) -> None:
         """Tell the application. Never with the lock held: the hook may use the list."""
@@ -751,6 +804,24 @@ def _client(value: str | _Address | _Network) -> _Network:
     return networks("client", (value,))[0]
 
 
+def _check_keep(keep: object) -> None:
+    if keep is not None and not isinstance(keep, Request):
+        raise TypeError(f"keep must be a Request or None, not {type(keep).__name__}")
+
+
+def _single(version: int, address: int) -> _Network:
+    return IPv4Network((address, 32)) if version == 4 else IPv6Network((address, 128))
+
+
+def _bars(bans: BanList, request: Request) -> bool:
+    """The check of every request, once each: whether the client is banned."""
+    if bans._running is not None:
+        bans._note(request)
+    # No ban at all is the usual case: then the client's address isn't worked out. A subclass may know more.
+    asked = bool(bans._bans) or type(bans).is_banned is not BanList.is_banned
+    return asked and _is_refused(bans, request)
+
+
 def _is_refused(bans: BanList, request: Request) -> bool:
     # The address, not client_network: a ban may be smaller than that.
     ip = request.client_ip
@@ -758,7 +829,7 @@ def _is_refused(bans: BanList, request: Request) -> bool:
 
 
 def _refuse_banned(bans: BanList, request: Request) -> None:
-    if _is_refused(bans, request):
+    if _bars(bans, request):
         emit(request, SecurityEventKind.BAN, SecurityEventOutcome.DENIED, SecurityEventReason.BANNED)
         raise HTTPForbidden()
 

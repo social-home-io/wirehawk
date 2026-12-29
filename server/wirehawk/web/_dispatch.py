@@ -46,7 +46,7 @@ from .request import AsyncRequest, Request, SyncRequest
 from .response import Response, StreamResponse, request_json_codec
 from .routing import AsyncRouteHandler, BodyDelivery, MatchInfo, Route, RouteMatch, SyncRouteHandler, _RouteTable
 from .security import SecurityEventKind, SecurityEventOutcome, SecurityEventReason, emit
-from .throttle import _is_refused
+from .throttle import _bars
 from .view import AsyncView, SyncView, View, _serving_method
 
 if TYPE_CHECKING:
@@ -234,8 +234,7 @@ class _DispatchBase:
         """
         bans, route = self.bans, match.route
         networks = route.networks if route is not None and route.networks is not None else self.networks
-        # No ban at all is the usual case: then the client's address isn't worked out.
-        if bans is not None and bans._bans and _is_refused(bans, request):
+        if bans is not None and _bars(bans, request):
             kind, reason = SecurityEventKind.BAN, SecurityEventReason.BANNED
         elif networks is not None and not self.in_networks(request, cast("CheckedNetworks", networks)):
             kind, reason = SecurityEventKind.NETWORK, SecurityEventReason.OUTSIDE_NETWORKS

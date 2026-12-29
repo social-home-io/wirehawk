@@ -146,7 +146,12 @@ class LoginAttempt:
         """
         self._settle()
         bans = self._protection.bans
-        banned = bans is not None and bans.strike(self._network)
+        if bans is None:
+            banned = False
+        elif bans.end_requests:  # this request still gets its answer
+            banned = bans.strike(self._network, keep=self._request)
+        else:
+            banned = bans.strike(self._network)
         emit(
             self._request,
             SecurityEventKind.AUTHENTICATION,
