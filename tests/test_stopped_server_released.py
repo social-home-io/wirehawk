@@ -150,12 +150,30 @@ def test_describing_descriptors_keeps_nothing_open(monkeypatch: pytest.MonkeyPat
     def refuse(**kwargs: object) -> None:
         raise OSError(errno.EINVAL, "refused")
 
-    with socket.create_server(("127.0.0.1", 0)) as server:
-        before = len(os.listdir("/dev/fd"))
-        with monkeypatch.context() as patch:
-            patch.setattr(socket, "socket", refuse)
-            assert server.fileno() not in descriptors()
-        assert len(os.listdir("/dev/fd")) == before
+    # Not how many descriptors are open, nor the calls of other threads: what an earlier test left behind may end now.
+    me = threading.get_ident()
+    copies: list[int] = []
+    closed: list[int] = []
+    dup, close = os.dup, os.close
+
+    def note_dup(fd: int) -> int:
+        copy = dup(fd)
+        if threading.get_ident() == me:
+            copies.append(copy)
+        return copy
+
+    def note_close(fd: int) -> None:
+        if threading.get_ident() == me:
+            closed.append(fd)
+        close(fd)
+
+    with socket.create_server(("127.0.0.1", 0)) as server, monkeypatch.context() as patch:
+        patch.setattr(socket, "socket", refuse)
+        patch.setattr(os, "dup", note_dup)
+        patch.setattr(os, "close", note_close)
+        assert server.fileno() not in descriptors()
+    assert copies
+    assert closed == copies
 
 
 def settled() -> dict[int, str]:
