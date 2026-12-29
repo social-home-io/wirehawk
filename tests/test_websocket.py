@@ -6,7 +6,9 @@ import asyncio
 import base64
 import os
 import socket
+import threading
 import time
+from typing import Any
 
 import pytest
 from wirehawk import WebSocketClosed, WirehawkError
@@ -120,3 +122,45 @@ async def test_failed_session_closes_although_peer_stopped_reading(serve):
                     break
                 await asyncio.sleep(0.05)
         assert "error" in state, "the failed session never closed"
+
+
+def test_an_accept_cancelled_as_it_completes_leaves_no_open_connection(serve):
+    """The handler never gets the WebSocket, so nobody else would close it."""
+    app = Application()
+    cancelled = threading.Event()
+
+    class Loop:
+        """Cancels the handler in the same step in which its accept is done."""
+
+        def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+            self.loop = loop
+
+        def create_future(self) -> asyncio.Future[Any]:
+            task = asyncio.current_task()
+            assert task is not None
+            fut = self.loop.create_future()
+            fut.add_done_callback(lambda _: task.cancel())
+            return fut
+
+    @app.websocket("/")
+    async def handler(request: AsyncRequest) -> None:
+        channel: Any = request._channel
+        channel._loop = Loop(channel._loop)
+        try:
+            await request.websocket()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    with serve(app) as srv:
+        a = srv.server.addresses[0]
+        with socket.create_connection((a.host, a.port), timeout=3) as s:
+            s.sendall(
+                b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            )
+            data = b""
+            while chunk := s.recv(65536):  # the end, or a timeout
+                data += chunk
+    assert data.startswith(b"HTTP/1.1 101 ")
+    assert cancelled.is_set()
