@@ -12,12 +12,12 @@
 
 using namespace wh;
 using namespace wh::h3test;
+using std::chrono::milliseconds;
 using wh::test::Mine;
 using wh::test::t_fail_in;
 using wh::test::t_fail_stays;
 using wh::test::t_failed;
 using wh::test::Trouble;
-using std::chrono::milliseconds;
 
 namespace {
 
@@ -28,13 +28,26 @@ const Payload kLargeBody = Payload::from_string(std::string(kLarge));
 const Payload kUnreadBody = Payload::from_string(std::string(8 * 1024 * 1024, 'u'));
 
 enum class Kind {
-  handshake, small, large, streamed, upload, reset, refused, quic_timer, write_timeout, idle, close, stop
+  handshake,
+  small,
+  large,
+  streamed,
+  upload,
+  reset,
+  refused,
+  quic_timer,
+  write_timeout,
+  idle,
+  close,
+  stop
 };
 const char* name(Kind k) {
-  static constexpr const char* names[] = {"a handshake", "a small answer", "a large answer", "a streamed answer",
-                                          "an upload", "a request that the client gives up", "a refused request",
-                                          "the timers of QUIC", "a write timeout", "an idle connection",
-                                          "a close", "a stop"};
+  static constexpr const char* names[] = {"a handshake",       "a small answer",
+                                          "a large answer",    "a streamed answer",
+                                          "an upload",         "a request that the client gives up",
+                                          "a refused request", "the timers of QUIC",
+                                          "a write timeout",   "an idle connection",
+                                          "a close",           "a stop"};
   return names[static_cast<size_t>(k)];
 }
 
@@ -125,7 +138,8 @@ struct Calls {
       read_on(ex, 0);
     } else if (path == "/streamed") {
       bool ok = call([&](Exchange::DoneCb done) { ex->start_response(200, {}, std::move(done)); });
-      for (int i = 0; ok && i < 3; ++i) ok = call([&](Exchange::DoneCb done) { ex->write(kLargeBody, std::move(done)); });
+      for (int i = 0; ok && i < 3; ++i)
+        ok = call([&](Exchange::DoneCb done) { ex->write(kLargeBody, std::move(done)); });
       ok = ok && call([&](Exchange::DoneCb done) { ex->finish({}, std::move(done)); });
       if (!ok) drop(ex);
     } else {
@@ -172,8 +186,9 @@ bool run_one(const TempCert& cert, Kind kind, size_t nth, bool stays, Trouble& t
   if (kind == Kind::idle) cfg.timeouts.keepalive = 0.05;
   if (kind == Kind::write_timeout) cfg.timeouts.write = 0.2;
   std::atomic<bool> own{false};  // the requests are those of the connection under test
-  TestServer srv(engine, cfg, [&](std::shared_ptr<Exchange> ex) { (own ? calls : other_calls).handle(ex); },
-                 server_quic_tls(cert));
+  TestServer srv(
+      engine, cfg, [&](std::shared_ptr<Exchange> ex) { (own ? calls : other_calls).handle(ex); },
+      server_quic_tls(cert));
   const auto tls = client_quic_tls(cert.cert_pem());
   auto& connections = *srv.server->core()->connections;
   auto& clients = *srv.server->core()->clients;
@@ -187,7 +202,7 @@ bool run_one(const TempCert& cert, Kind kind, size_t nth, bool stays, Trouble& t
     H3CHECK(served(others, older.conn, srv.port));
   }
   ClientConnLimits limits;
-  limits.h3_idle_timeout = 2;  // how it finds out if there is no memory to tell it
+  limits.h3_idle_timeout = 2;                     // how it finds out if there is no memory to tell it
   auto began = std::chrono::steady_clock::now();  // before a packet that starts the idle time again
   ConnResult conn;
   const auto dial = [&] { conn = connect(mine, srv.port, tls, std::make_shared<Owner>(), "127.0.0.1", 2.0, limits); };
@@ -267,9 +282,9 @@ bool run_one(const TempCert& cert, Kind kind, size_t nth, bool stays, Trouble& t
       auto result = std::make_shared<std::promise<Result>>();
       answer = result->get_future();
       on_io(mine, [&] {
-        given_up = std::make_shared<PendingRequest>(mine, make_req(srv.port, "GET", "/held"), [result](std::shared_ptr<ClientResponse> r, Error e) {
-          result->set_value({std::move(r), std::move(e)});
-        });
+        given_up = std::make_shared<PendingRequest>(
+            mine, make_req(srv.port, "GET", "/held"),
+            [result](std::shared_ptr<ClientResponse> r, Error e) { result->set_value({std::move(r), std::move(e)}); });
         conn.conn->submit(given_up);
         return true;
       });
@@ -330,7 +345,8 @@ bool run_one(const TempCert& cert, Kind kind, size_t nth, bool stays, Trouble& t
     }
   } else {
     // Until it is over, or for a while after the failure if memory stays out.
-    if (answer.valid()) wait_for([&] { return answer.wait_for(milliseconds(1)) == std::future_status::ready || failed(); });
+    if (answer.valid())
+      wait_for([&] { return answer.wait_for(milliseconds(1)) == std::future_status::ready || failed(); });
     if (stays || kind == Kind::reset) std::this_thread::sleep_for(milliseconds(30));
     if (!stays && answer.valid()) answer.wait_for(std::chrono::seconds(5));
     hit = disarm();
@@ -342,20 +358,24 @@ bool run_one(const TempCert& cert, Kind kind, size_t nth, bool stays, Trouble& t
     } else {
       auto r = answer.get();
       answered = !r.err;
-      if (!r.err && kind == Kind::large && r.resp->body != kLarge) trouble.emplace_back("a part of the answer is missing", nth);
-      if (!r.err && kind == Kind::streamed && r.resp->body.size() != 3 * kLarge.size()) trouble.emplace_back("a part of the answer is missing", nth);
+      if (!r.err && kind == Kind::large && r.resp->body != kLarge)
+        trouble.emplace_back("a part of the answer is missing", nth);
+      if (!r.err && kind == Kind::streamed && r.resp->body.size() != 3 * kLarge.size())
+        trouble.emplace_back("a part of the answer is missing", nth);
       if (!hit && kind != Kind::reset && kind != Kind::close && kind != Kind::stop && r.err) {
         // On a machine that stalls the idle time may run out. Nothing else ends the connection.
         const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
         if (took < limits.h3_idle_timeout)
-          trouble.emplace_back("an error though no allocation failed: " + r.err.message + " after " + std::to_string(took) + " s", nth);
+          trouble.emplace_back(
+              "an error though no allocation failed: " + r.err.message + " after " + std::to_string(took) + " s", nth);
       }
     }
   }
   if (!alone) {
     own = false;
     // A late timer of this one may need memory, too. If that was the allocation that failed, the other goes on.
-    if (!served(others, older.conn, srv.port, stays || (hit && answered))) trouble.emplace_back("the older connection is not served", nth);
+    if (!served(others, older.conn, srv.port, stays || (hit && answered)))
+      trouble.emplace_back("the older connection is not served", nth);
     auto newer = connect(others, srv.port, tls, std::make_shared<Owner>());
     if (!served(others, newer.conn, srv.port)) trouble.emplace_back("a new connection is not served", nth);
     if (newer.conn) newer.conn->close();
@@ -368,15 +388,20 @@ bool run_one(const TempCert& cert, Kind kind, size_t nth, bool stays, Trouble& t
     });
   }
   if (conn.conn && kind != Kind::idle) conn.conn->close();
-  if (!wait_for([&] { return srv.server->connection_count() == 0; }, 7000)) trouble.emplace_back("the connection stays in the books", nth);
-  if (!wait_for([&] { return calls.settled(false); }, 1000)) trouble.emplace_back("a call of the handler was not answered", nth);
-  else if (!calls.settled(true)) trouble.emplace_back("a call was answered twice", nth);
+  if (!wait_for([&] { return srv.server->connection_count() == 0; }, 7000))
+    trouble.emplace_back("the connection stays in the books", nth);
+  if (!wait_for([&] { return calls.settled(false); }, 1000))
+    trouble.emplace_back("a call of the handler was not answered", nth);
+  else if (!calls.settled(true))
+    trouble.emplace_back("a call was answered twice", nth);
   std::vector<ClientLimiter::SlotPtr> slots(6);
-  if (!wait_for([&] {
-        return !connections.full() && std::all_of(slots.begin(), slots.end(), [&](auto& s) {
-          return s || clients.acquire(asio::ip::address_v4::loopback(), s);
-        });
-      }, 1000))
+  if (!wait_for(
+          [&] {
+            return !connections.full() && std::all_of(slots.begin(), slots.end(), [&](auto& s) {
+              return s || clients.acquire(asio::ip::address_v4::loopback(), s);
+            });
+          },
+          1000))
     trouble.emplace_back("a slot stays taken", nth);
   slots.clear();
   given_up.reset();
@@ -396,11 +421,14 @@ void test_a_place_is_returned_later(const TempCert& cert) {
   std::vector<std::shared_ptr<Exchange>> held;
   ServerConfig cfg;
   cfg.http3.max_streams_bidi = 2;
-  TestServer srv(engine, cfg, [&](std::shared_ptr<Exchange> ex) {
-    ex->respond(200, {}, {}, nullptr);
-    std::lock_guard lk(mu);
-    held.push_back(std::move(ex));
-  }, server_quic_tls(cert));
+  TestServer srv(
+      engine, cfg,
+      [&](std::shared_ptr<Exchange> ex) {
+        ex->respond(200, {}, {}, nullptr);
+        std::lock_guard lk(mu);
+        held.push_back(std::move(ex));
+      },
+      server_quic_tls(cert));
   auto conn = connect(mine, srv.port, client_quic_tls(cert.cert_pem()), std::make_shared<Owner>());
   H3CHECK(conn.conn != nullptr);
   if (!conn.conn) return;
@@ -444,7 +472,8 @@ int main(int argc, char** argv) {
     for (const bool stays : {false, true}) {
       const Kind kind = static_cast<Kind>(k);
       cases.push_back(std::make_unique<wh::test::NomemCase>(
-          name(kind), stays, [&cert, kind, stays](size_t nth, Trouble& t) { return run_one(cert, kind, nth, stays, t); }));
+          name(kind), stays,
+          [&cert, kind, stays](size_t nth, Trouble& t) { return run_one(cert, kind, nth, stays, t); }));
     }
   H3CHECK(wh::test::run_nomem_cases(cases, argc, argv));
   return finish("test_h3_server_nomem");

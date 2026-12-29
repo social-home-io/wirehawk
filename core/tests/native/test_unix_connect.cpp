@@ -65,7 +65,8 @@ size_t open_fds(bool show = false) {
       if (show) {
         char target[256] = {};
         const std::string link = std::string(dir) + "/" + e->d_name;
-        if (::readlink(link.c_str(), target, sizeof(target) - 1) > 0) std::fprintf(stderr, "  fd %s -> %s\n", e->d_name, target);
+        if (::readlink(link.c_str(), target, sizeof(target) - 1) > 0)
+          std::fprintf(stderr, "  fd %s -> %s\n", e->d_name, target);
       }
     }
     ::closedir(d);
@@ -98,7 +99,7 @@ struct Listener {
     a.sun_family = AF_UNIX;
     std::memcpy(a.sun_path, path.data(), path.size());
     const auto len = path[0] == '\0' ? static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path.size())
-                                      : static_cast<socklen_t>(sizeof(a));
+                                     : static_cast<socklen_t>(sizeof(a));
     CHECK(::bind(fd, reinterpret_cast<sockaddr*>(&a), len) == 0);
     if (backlog >= 0) CHECK(::listen(fd, backlog) == 0);
   }
@@ -127,12 +128,12 @@ struct Dial {
       spec.timeout = timeout;
       spec.unix_path = path;
       auto returned = std::make_shared<bool>(false);
-      connect_transport(io, std::move(spec),
-                        [pp = p, returned, sentinel, this](std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> i,
-                                                           Error e) {
-                          if (!*returned) inside = true;
-                          pp->set_value(Connected{std::move(t), std::move(i), std::move(e)});
-                        });
+      connect_transport(
+          io, std::move(spec),
+          [pp = p, returned, sentinel, this](std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> i, Error e) {
+            if (!*returned) inside = true;
+            pp->set_value(Connected{std::move(t), std::move(i), std::move(e)});
+          });
       *returned = true;
     });
   }
@@ -201,7 +202,8 @@ void test_connects_and_reports_a_unix_peer() {
     std::promise<size_t> wrote;
     const std::string out = "ping";
     on_io(io, [&] {
-      c.transport->write({asio::buffer(out)}, [&](const asio::error_code& ec, size_t n) { wrote.set_value(ec ? 0 : n); });
+      c.transport->write({asio::buffer(out)},
+                         [&](const asio::error_code& ec, size_t n) { wrote.set_value(ec ? 0 : n); });
     });
     CHECK(wrote.get_future().get() == 4);
     char buf[8] = {};
@@ -388,9 +390,8 @@ Answer ask(const std::shared_ptr<Pool>& pool, const char* scheme, const char* ho
   req.version = version;
   auto p = std::make_shared<std::promise<Answer>>();
   auto f = p->get_future();
-  pool->request(std::move(req), [p](std::shared_ptr<ClientResponse> r, Error e) {
-    p->set_value(Answer{std::move(r), std::move(e)});
-  });
+  pool->request(std::move(req),
+                [p](std::shared_ptr<ClientResponse> r, Error e) { p->set_value(Answer{std::move(r), std::move(e)}); });
   if (f.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
     ++g_failures;
     std::fprintf(stderr, "FAIL %s:%d: the request did not end\n", __FILE__, __LINE__);
@@ -467,7 +468,7 @@ void test_pool_goes_to_the_socket() {
       CHECK(a.response->status == 200 && a.response->body == "ok");
       CHECK(a.response->remote_address == kUnixPeerAddress && a.response->remote_port == 0);
     }
-    CHECK(accepted.load() == 1);       // kept alive
+    CHECK(accepted.load() == 1);  // kept alive
     CHECK(pool->connection_count() == 1);
     Answer other = ask(pool, "http", "other.internal");  // another origin: its own connection, the same socket
     CHECK(!other.error && accepted.load() == 2);

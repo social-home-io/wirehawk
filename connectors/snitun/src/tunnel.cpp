@@ -161,12 +161,8 @@ class Tunnel final : private snitun::SessionEvents {
     if (run != WH_POST_RUN) return;
     Tunnel& t = *command->tunnel;
     switch (command->kind) {
-      case Command::Kind::connect:
-        t.begin(*command);
-        break;
-      case Command::Kind::disconnect:
-        t.stop(command->attempt);
-        break;
+      case Command::Kind::connect: t.begin(*command); break;
+      case Command::Kind::disconnect: t.stop(command->attempt); break;
       case Command::Kind::access_list:
         t.access_ = std::move(command->list);
         if (t.live()) t.apply_access_list();
@@ -189,15 +185,17 @@ class Tunnel final : private snitun::SessionEvents {
   struct Channel {
     wh_conn conn = 0;  // 0: the slot has no connection
     std::uint32_t generation = 0;
-    bool closing = false;  // the server closed it (on_conn_closed): only its output is still owed
-    bool stopped = false;  // on_conn_input_wanted(0) is in force
+    bool closing = false;      // the server closed it (on_conn_closed): only its output is still owed
+    bool stopped = false;      // on_conn_input_wanted(0) is in force
     std::uint64_t unread = 0;  // bytes fed since then: the server has read none of them
-    bool paused = false;  // conn_pause_output(1) is in force
-    bool resume = false;  // the session wants more: conn_pause_output(0) is due
-    bool listed = false;  // the slot is in resume_; outlives the channel, so the list has a slot once
+    bool paused = false;       // conn_pause_output(1) is in force
+    bool resume = false;       // the session wants more: conn_pause_output(0) is due
+    bool listed = false;       // the slot is in resume_; outlives the channel, so the list has a slot once
   };
 
-  static std::uint64_t pack(ChannelId id) noexcept { return (static_cast<std::uint64_t>(id.generation) << 32) | id.index; }
+  static std::uint64_t pack(ChannelId id) noexcept {
+    return (static_cast<std::uint64_t>(id.generation) << 32) | id.index;
+  }
   static ChannelId unpack(std::uint64_t user) noexcept {
     return {static_cast<std::uint32_t>(user), static_cast<std::uint32_t>(user >> 32)};
   }
@@ -475,8 +473,9 @@ class Tunnel final : private snitun::SessionEvents {
     if (rc != WH_OK) {
       // The session answers the server with a Close for this caller. A draining listener refuses
       // here, with WH_E_LISTENER_CLOSED.
-      count(rc == WH_E_ADDRESS ? Counters::refused_address
-                               : rc == WH_E_LISTENER_CLOSED ? Counters::refused_closing : Counters::refused_limit);
+      count(rc == WH_E_ADDRESS           ? Counters::refused_address
+            : rc == WH_E_LISTENER_CLOSED ? Counters::refused_closing
+                                         : Counters::refused_limit);
       return false;
     }
     Channel& channel = channels_[id.index];
@@ -506,7 +505,7 @@ class Tunnel final : private snitun::SessionEvents {
       channel.resume = false;
       if (!std::exchange(channel.paused, true)) host_->conn_pause_output(att_, channel.conn, 1);
     } else if (channel.paused) {
-      channel.resume = true;  // done in pump()
+      channel.resume = true;                                                  // done in pump()
       if (!std::exchange(channel.listed, true)) resume_.push_back(id.index);  // room was reserved
     }
   }
@@ -701,9 +700,9 @@ class Tunnel final : private snitun::SessionEvents {
   bool draining_ = false;
 
   // The attempt, and the tunnel that comes of it.
-  std::uint64_t attempt_ = 0;  // 0: none
-  std::uint64_t begun_ = 0;      // the number of the last attempt that got here
-  std::uint64_t cancelled_ = 0;  // attempts up to this number were ended before they got here
+  std::uint64_t attempt_ = 0;          // 0: none
+  std::uint64_t begun_ = 0;            // the number of the last attempt that got here
+  std::uint64_t cancelled_ = 0;        // attempts up to this number were ended before they got here
   std::unique_ptr<ConnectArgs> args_;  // until the socket is connected
   std::uint64_t deadline_ns_ = 0;
   wh_sock sock_ = 0;
@@ -758,7 +757,8 @@ class Handle {
     command->tunnel = tunnel;
     const int rc = host->post(att, &Tunnel::run, command.get());
     if (rc == WH_OK) {
-      command.release();  // Rule: the host has `arg` until fn is called, which happens exactly once
+      // Rule: the host has `arg` until fn is called, which happens exactly once
+      static_cast<void>(command.release());
       return WH_OK;
     }
     return rc == WH_E_NOMEM ? no_memory : whsnitun::closed;
@@ -792,7 +792,7 @@ int attach(const wh_connector_ref* ref, bool wake_fd, Handle** out) {
   handle->tunnel = tunnel.get();
   const int rc = host->attach(ref->listener, &args, &handle->att);
   if (rc != WH_OK) return rc;  // Rule: if attach() fails, nothing of the plugin is ever called
-  (void)tunnel.release();  // Rule: on_end() comes exactly once, and frees it
+  (void)tunnel.release();      // Rule: on_end() comes exactly once, and frees it
   handle->host = host;
   handle->shared = std::move(shared);
   *out = handle.release();
@@ -810,7 +810,8 @@ bool host_version(const wh_connector_ref* ref, unsigned* major, unsigned* minor)
 int connect(Handle* handle, ConnectArgs args, std::uint64_t* attempt) {
   if (args.host.empty() || args.host.size() > 253 || args.timeout_ms == 0) return invalid;
   if (Session::validate(args.credentials)) return invalid;
-  std::unique_ptr<Tunnel::Command> command(new (std::nothrow) Tunnel::Command{Tunnel::Command::Kind::connect, nullptr, 0, {}, {}});
+  std::unique_ptr<Tunnel::Command> command(new (std::nothrow)
+                                               Tunnel::Command{Tunnel::Command::Kind::connect, nullptr, 0, {}, {}});
   if (command == nullptr) return no_memory;
   command->args = std::move(args);
 
@@ -848,8 +849,8 @@ int disconnect(Handle* handle, std::uint64_t attempt) {
   const std::lock_guard api(handle->api);
   if (handle->closed) return closed;
   if (attempt == 0 || attempt > state(handle).attempt) return invalid;
-  std::unique_ptr<Tunnel::Command> command(
-      new (std::nothrow) Tunnel::Command{Tunnel::Command::Kind::disconnect, nullptr, 0, {}, {}});
+  std::unique_ptr<Tunnel::Command> command(new (std::nothrow)
+                                               Tunnel::Command{Tunnel::Command::Kind::disconnect, nullptr, 0, {}, {}});
   if (command != nullptr) command->attempt = attempt;
   return handle->post(std::move(command));
 }
@@ -858,8 +859,8 @@ int set_access_list(Handle* handle, std::optional<snitun::AccessList> list) {
   if (list && !list->valid()) return invalid;
   const std::lock_guard api(handle->api);
   if (handle->closed) return closed;
-  std::unique_ptr<Tunnel::Command> command(
-      new (std::nothrow) Tunnel::Command{Tunnel::Command::Kind::access_list, nullptr, 0, {}, {}});
+  std::unique_ptr<Tunnel::Command> command(new (std::nothrow)
+                                               Tunnel::Command{Tunnel::Command::Kind::access_list, nullptr, 0, {}, {}});
   if (command != nullptr) command->list = std::move(list);
   return handle->post(std::move(command));
 }

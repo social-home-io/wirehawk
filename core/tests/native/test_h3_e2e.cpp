@@ -80,8 +80,8 @@ void handler(std::shared_ptr<Exchange> ex, IoThread* io) {
   const auto& h = ex->head;
   std::string path = h.target.substr(0, h.target.find('?'));
   if (path == "/hello") {
-    ex->respond(200, {{"Content-Type", "text/plain"}, {"X-Version", ex->http_version()}},
-                Payload::from_string("hello"), nullptr);
+    ex->respond(200, {{"Content-Type", "text/plain"}, {"X-Version", ex->http_version()}}, Payload::from_string("hello"),
+                nullptr);
   } else if (path == "/echo") {
     echo(ex);
   } else if (path == "/stream") {
@@ -89,14 +89,13 @@ void handler(std::shared_ptr<Exchange> ex, IoThread* io) {
   } else if (path == "/big") {
     ex->respond(200, {}, Payload::from_string(pattern(query_num(h.target, "size", 1 << 20))), nullptr);
   } else if (path == "/slow") {
-    auto t = std::make_shared<asio::steady_timer>(io->context(), std::chrono::milliseconds(query_num(h.target, "ms", 1000)));
-    t->async_wait([ex, t](const asio::error_code&) {
-      ex->respond(200, {}, Payload::from_string("slow"), nullptr);
-    });
+    auto t =
+        std::make_shared<asio::steady_timer>(io->context(), std::chrono::milliseconds(query_num(h.target, "ms", 1000)));
+    t->async_wait([ex, t](const asio::error_code&) { ex->respond(200, {}, Payload::from_string("slow"), nullptr); });
   } else if (path == "/info") {
     std::string body = h.method + " " + h.target + " " + h.scheme + " " + h.authority + " v" +
-                       std::to_string(h.version_major) + " peer=" + ex->peer.address + " alpn=" +
-                       (ex->peer.tls ? ex->peer.tls->alpn : "-") + " x-test=" + header(h.headers, "x-test");
+                       std::to_string(h.version_major) + " peer=" + ex->peer.address +
+                       " alpn=" + (ex->peer.tls ? ex->peer.tls->alpn : "-") + " x-test=" + header(h.headers, "x-test");
     ex->respond(200, {}, Payload::from_string(body), nullptr);
   } else if (path == "/badheader") {
     ex->respond(200, {{"x-bad", "a\r\nb"}}, Payload::from_string("x"), [ex](Error e) {
@@ -127,8 +126,8 @@ int main(int argc, char** argv) {
   cfg.http3.max_streams_bidi = 100;
   cfg.limits.inline_body_limit = 64 * 1024;
   cfg.limits.max_body_size = 64ull * 1024 * 1024;
-  auto server = std::make_unique<TestServer>(server_engine, cfg, [&sio](std::shared_ptr<Exchange> ex) { handler(ex, &sio); },
-                                             server_quic_tls(cert));
+  auto server = std::make_unique<TestServer>(
+      server_engine, cfg, [&sio](std::shared_ptr<Exchange> ex) { handler(ex, &sio); }, server_quic_tls(cert));
   uint16_t port = server->port;
   H3CHECK(port != 0);
   auto owner = std::make_shared<Owner>();
@@ -168,7 +167,8 @@ int main(int argc, char** argv) {
     auto r = request_async(cio, conn, req).get();
     H3CHECK(!r.err && r.resp);
     if (r.resp) {
-      std::string want = "GET /info?q=1 https 127.0.0.1:" + std::to_string(port) + " v3 peer=127.0.0.1 alpn=h3 x-test=abc";
+      std::string want =
+          "GET /info?q=1 https 127.0.0.1:" + std::to_string(port) + " v3 peer=127.0.0.1 alpn=h3 x-test=abc";
       if (r.resp->body != want) std::fprintf(stderr, "info: %s\n", r.resp->body.c_str());
       H3CHECK(r.resp->body == want);
     }
@@ -208,8 +208,12 @@ int main(int argc, char** argv) {
     int ok = 0;
     for (auto& f : fs) {
       auto r = f.get();
-      if (!r.err && r.resp && r.resp->status == 200 && r.resp->body == "hello") ++ok;
-      else if (r.err && ok < 1000) { static int once = 0; if (!once++) std::fprintf(stderr, "concurrent: %s\n", r.err.message.c_str()); }
+      if (!r.err && r.resp && r.resp->status == 200 && r.resp->body == "hello")
+        ++ok;
+      else if (r.err && ok < 1000) {
+        static int once = 0;
+        if (!once++) std::fprintf(stderr, "concurrent: %s\n", r.err.message.c_str());
+      }
     }
     if (ok != 300) std::fprintf(stderr, "concurrent ok=%d\n", ok);
     H3CHECK(ok == 300);
@@ -323,13 +327,18 @@ int main(int argc, char** argv) {
     ClientRequest base = make_req(port, "GET", "/hello");
     *fire = [&cio, conn, b, fire, base] {
       ++b->inflight;
-      auto pr = std::make_shared<PendingRequest>(cio, ClientRequest(base), [b, fire](std::shared_ptr<ClientResponse> r, Error e) {
-        if (e || !r || r->status != 200) ++b->errors;
-        else ++b->done;
-        --b->inflight;
-        if (!b->stop.load()) (*fire)();
-        else if (b->inflight.load() == 0) b->finished.set_value();
-      });
+      auto pr = std::make_shared<PendingRequest>(cio, ClientRequest(base),
+                                                 [b, fire](std::shared_ptr<ClientResponse> r, Error e) {
+                                                   if (e || !r || r->status != 200)
+                                                     ++b->errors;
+                                                   else
+                                                     ++b->done;
+                                                   --b->inflight;
+                                                   if (!b->stop.load())
+                                                     (*fire)();
+                                                   else if (b->inflight.load() == 0)
+                                                     b->finished.set_value();
+                                                 });
       conn->submit(pr);
     };
     auto t0 = Clock::now();
@@ -374,7 +383,8 @@ int main(int argc, char** argv) {
     H3CHECK(c3.err && c3.err.kind == ErrorKind::tls && !c3.conn);
     std::fprintf(stderr, "pin mismatch -> %s\n", c3.err.message.c_str());
 
-    std::string cmd = "openssl x509 -in " + cert.cert + " -pubkey -noout | openssl pkey -pubin -outform der | "
+    std::string cmd = "openssl x509 -in " + cert.cert +
+                      " -pubkey -noout | openssl pkey -pubin -outform der | "
                       "openssl dgst -sha256 -binary | base64";
     std::string pin;
     if (FILE* f = popen(cmd.c_str(), "r")) {
@@ -469,10 +479,13 @@ int main(int argc, char** argv) {
     auto engine = Engine::create(2);
     std::weak_ptr<Engine> weak = engine;
     auto kept = std::make_shared<std::pair<std::mutex, std::vector<std::shared_ptr<Exchange>>>>();
-    auto srv = std::make_unique<TestServer>(engine, ServerConfig{}, [kept](std::shared_ptr<Exchange> ex) {
-      std::lock_guard lk(kept->first);
-      kept->second.push_back(std::move(ex));
-    }, server_quic_tls(cert));
+    auto srv = std::make_unique<TestServer>(
+        engine, ServerConfig{},
+        [kept](std::shared_ptr<Exchange> ex) {
+          std::lock_guard lk(kept->first);
+          kept->second.push_back(std::move(ex));
+        },
+        server_quic_tls(cert));
     auto held = [&] {
       std::lock_guard lk(kept->first);
       return kept->second.size();

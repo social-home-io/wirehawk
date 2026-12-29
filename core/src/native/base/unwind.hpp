@@ -13,8 +13,10 @@
 // end up there:  try { ... } WH_RETHROW_FORCED_UNWIND catch (...) { ... }
 #if defined(__GLIBC__)
 #include <cxxabi.h>
-#define WH_RETHROW_FORCED_UNWIND \
-  catch (abi::__forced_unwind&) { throw; }
+#define WH_RETHROW_FORCED_UNWIND  \
+  catch (abi::__forced_unwind&) { \
+    throw;                        \
+  }
 #else
 #define WH_RETHROW_FORCED_UNWIND
 #endif

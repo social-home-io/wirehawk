@@ -476,13 +476,14 @@ void test_connect_does_not_keep_the_resolver_alive(bool h3) {
       spec.dns = DnsUse{r, "dial slow"};
       if (h3) {
         connect_h3(io, spec.origin, spec.origin.port, h3test::client_quic_tls(), {}, spec.timeout, {},
-                   std::move(spec.dns), [sentinel, done](std::shared_ptr<ClientConn>, Error e) {
-                     done->set_value(std::move(e));
-                   });
+                   std::move(spec.dns),
+                   [sentinel, done](std::shared_ptr<ClientConn>, Error e) { done->set_value(std::move(e)); });
         return;
       }
-      connect_transport(io, std::move(spec), [sentinel, done](std::shared_ptr<Transport>, std::shared_ptr<const TlsInfo>,
-                                                               Error e) { done->set_value(std::move(e)); });
+      connect_transport(io, std::move(spec),
+                        [sentinel, done](std::shared_ptr<Transport>, std::shared_ptr<const TlsInfo>, Error e) {
+                          done->set_value(std::move(e));
+                        });
     });
     sentinel.reset();
     CHECK_EQ(on_io(io, [&] { return r->lookups(); }), size_t(1));
@@ -520,9 +521,8 @@ void test_proxy_auth_after_pool_destruction() {
   req.origin.port = 80;
   auto abandoned = std::make_shared<std::promise<Error>>();
   auto result = abandoned->get_future();
-  pool->request(std::move(req), [abandoned](std::shared_ptr<ClientResponse>, Error e) {
-    abandoned->set_value(std::move(e));
-  });
+  pool->request(std::move(req),
+                [abandoned](std::shared_ptr<ClientResponse>, Error e) { abandoned->set_value(std::move(e)); });
 
   std::string greeting(4, '\0');
   listener.async_accept(peer, [&](asio::error_code ec) {

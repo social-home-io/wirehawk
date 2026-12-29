@@ -61,8 +61,8 @@ void H3ServerConn::end_untold() {
   remove_from_core();
 }
 
-bool H3ServerConn::init(const ngtcp2_pkt_hd& hd, const ngtcp2_cid* odcid, const uint8_t* token,
-                        size_t tokenlen, ngtcp2_token_type token_type, const RxPacket& p) {
+bool H3ServerConn::init(const ngtcp2_pkt_hd& hd, const ngtcp2_cid* odcid, const uint8_t* token, size_t tokenlen,
+                        ngtcp2_token_type token_type, const RxPacket& p) {
   auto listener = listener_.lock();
   if (!listener) return false;
   remote_ = p.remote;
@@ -140,8 +140,8 @@ bool H3ServerConn::init(const ngtcp2_pkt_hd& hd, const ngtcp2_cid* odcid, const 
   params.original_dcid_present = 1;
 
   ngtcp2_path path{local_.ng(), remote_.ng(), nullptr};
-  if (ngtcp2_conn_server_new(&conn_, &hd.scid, &scid, &path, hd.version, &callbacks, &settings, &params,
-                             &quic_mem_, static_cast<QuicConnBase*>(this)) != 0)
+  if (ngtcp2_conn_server_new(&conn_, &hd.scid, &scid, &path, hd.version, &callbacks, &settings, &params, &quic_mem_,
+                             static_cast<QuicConnBase*>(this)) != 0)
     return false;
   tls_ = listener->tls.get();
   ssl_ = SSL_new(tls_->native());
@@ -179,16 +179,15 @@ bool H3ServerConn::setup_h3() {
   settings.qpack_encoder_max_dtable_capacity = 4096;
   settings.qpack_blocked_streams = 100;
   settings.enable_connect_protocol = cfg_.http3.enable_connect_protocol ? 1 : 0;
-  if (nghttp3_conn_server_new(&h3_, &callbacks, &settings, &h3_mem_,
-                              static_cast<QuicConnBase*>(this)) != 0)
+  if (nghttp3_conn_server_new(&h3_, &callbacks, &settings, &h3_mem_, static_cast<QuicConnBase*>(this)) != 0)
     return false;
   auto* params = ngtcp2_conn_get_local_transport_params2(conn_);
   nghttp3_conn_set_max_client_streams_bidi(h3_, params->initial_max_streams_bidi);
   int64_t ctrl, enc, dec;
   if (ngtcp2_conn_open_uni_stream(conn_, &ctrl, nullptr) != 0 || nghttp3_conn_bind_control_stream(h3_, ctrl) != 0)
     return false;
-  if (ngtcp2_conn_open_uni_stream(conn_, &enc, nullptr) != 0 || ngtcp2_conn_open_uni_stream(conn_, &dec, nullptr) != 0 ||
-      nghttp3_conn_bind_qpack_streams(h3_, enc, dec) != 0)
+  if (ngtcp2_conn_open_uni_stream(conn_, &enc, nullptr) != 0 ||
+      ngtcp2_conn_open_uni_stream(conn_, &dec, nullptr) != 0 || nghttp3_conn_bind_qpack_streams(h3_, enc, dec) != 0)
     return false;
   return true;
 }
@@ -208,8 +207,8 @@ int H3ServerConn::cb_recv_tx_key(ngtcp2_conn*, ngtcp2_encryption_level level, vo
   return S(ud)->setup_h3() ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
 }
 
-int H3ServerConn::cb_recv_stream_data(ngtcp2_conn* conn, uint32_t flags, int64_t sid, uint64_t,
-                                      const uint8_t* data, size_t len, void* ud, void*) {
+int H3ServerConn::cb_recv_stream_data(ngtcp2_conn* conn, uint32_t flags, int64_t sid, uint64_t, const uint8_t* data,
+                                      size_t len, void* ud, void*) {
   auto* c = S(ud);
   if (!c->setup_h3()) return NGTCP2_ERR_CALLBACK_FAILURE;
   // A request stream counts from its first byte, not from its HEADERS
@@ -226,16 +225,15 @@ int H3ServerConn::cb_recv_stream_data(ngtcp2_conn* conn, uint32_t flags, int64_t
   return 0;
 }
 
-int H3ServerConn::cb_acked_stream_data_offset(ngtcp2_conn*, int64_t sid, uint64_t, uint64_t datalen, void* ud,
-                                              void*) {
+int H3ServerConn::cb_acked_stream_data_offset(ngtcp2_conn*, int64_t sid, uint64_t, uint64_t datalen, void* ud, void*) {
   auto* c = S(ud);
   if (!c->h3_) return 0;
   if (checked(nghttp3_conn_add_ack_offset(c->h3_, sid, datalen)) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
   return 0;
 }
 
-int H3ServerConn::cb_stream_close(ngtcp2_conn*, uint32_t flags, int64_t sid, uint64_t rx, uint64_t tx,
-                                  void* ud, void*) {
+int H3ServerConn::cb_stream_close(ngtcp2_conn*, uint32_t flags, int64_t sid, uint64_t rx, uint64_t tx, void* ud,
+                                  void*) {
   auto* c = S(ud);
   if (c->h3_) {
     int rv = nghttp3_conn_close_stream2(c->h3_, flags, sid, rx, tx);
@@ -257,8 +255,8 @@ int H3ServerConn::cb_stream_close(ngtcp2_conn*, uint32_t flags, int64_t sid, uin
     }
   }
   if (ngtcp2_is_bidi_stream(sid))
-    c->on_stream_closed(sid, (flags & NGTCP2_STREAM_CLOSE2_FLAG_TX_APP_ERROR_CODE_SET) != 0 &&
-                                 tx != NGHTTP3_H3_NO_ERROR);
+    c->on_stream_closed(sid,
+                        (flags & NGTCP2_STREAM_CLOSE2_FLAG_TX_APP_ERROR_CODE_SET) != 0 && tx != NGHTTP3_H3_NO_ERROR);
   return 0;
 }
 
@@ -309,8 +307,7 @@ int H3ServerConn::cb_get_new_connection_id(ngtcp2_conn*, ngtcp2_cid* cid, ngtcp2
     random_bytes(cid->data, cidlen);
     auto key = cid_key(*cid);
     if (l->by_cid_contains(key)) continue;
-    if (ngtcp2_crypto_generate_stateless_reset_token(token->data, l->reset_secret, sizeof(l->reset_secret), cid) !=
-        0)
+    if (ngtcp2_crypto_generate_stateless_reset_token(token->data, l->reset_secret, sizeof(l->reset_secret), cid) != 0)
       return NGTCP2_ERR_CALLBACK_FAILURE;
     l->register_cid(key, c);
     return 0;
@@ -325,8 +322,7 @@ int H3ServerConn::cb_remove_connection_id(ngtcp2_conn*, const ngtcp2_cid* cid, v
 }
 
 // ---- nghttp3 callbacks
-int H3ServerConn::h3_recv_data(nghttp3_conn*, int64_t sid, const uint8_t* data, size_t len, void* ud,
-                               void* sud) {
+int H3ServerConn::h3_recv_data(nghttp3_conn*, int64_t sid, const uint8_t* data, size_t len, void* ud, void* sud) {
   auto* c = S(ud);
   if (!sud) {
     c->consume(sid, len);
@@ -380,8 +376,8 @@ bool H3ServerConn::has_live_streams() const {
   return false;
 }
 
-int H3ServerConn::h3_recv_header(nghttp3_conn*, int64_t, int32_t, nghttp3_rcbuf* name, nghttp3_rcbuf* value,
-                                 uint8_t, void* ud, void* sud) {
+int H3ServerConn::h3_recv_header(nghttp3_conn*, int64_t, int32_t, nghttp3_rcbuf* name, nghttp3_rcbuf* value, uint8_t,
+                                 void* ud, void* sud) {
   if (sud) S(ud)->on_req_header(static_cast<H3Exchange*>(sud), rcbuf_view(name), rcbuf_view(value));
   return 0;
 }
@@ -585,7 +581,7 @@ void H3ServerConn::on_stream_closed(int64_t sid, bool tx_error) {
   streams_.erase(it);
   ex->closed = true;
   if (!ex->aborted) ex->lost_to(Loss::client);  // not this side's doing: the client reset or stopped the stream
-  release_body_credit(ex.get());  // unread request bytes must not keep connection credit
+  release_body_credit(ex.get());                // unread request bytes must not keep connection credit
   if (!has_live_streams()) arm_idle();
 }
 

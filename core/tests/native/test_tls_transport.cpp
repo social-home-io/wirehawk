@@ -63,10 +63,10 @@ struct Pair {
   std::shared_ptr<TlsContext> ours, theirs;
   SSL* ssl = nullptr;
   BIO *in = nullptr, *out = nullptr;
-  std::string raw;               // from the socket, not a whole record yet
-  std::vector<size_t> records;   // of application data (TLS 1.3: and what looks like it)
-  std::string plain;             // what the peer read
-  bool reading = true;           // the peer takes what arrives
+  std::string raw;              // from the socket, not a whole record yet
+  std::vector<size_t> records;  // of application data (TLS 1.3: and what looks like it)
+  std::string plain;            // what the peer read
+  bool reading = true;          // the peer takes what arrives
   bool peer_eof = false;
   Result shaken;
   // The loop's work without memory: its `fail_in`-th allocation from here on fails, and not the
@@ -87,7 +87,9 @@ struct Pair {
     theirs = context(!server, version);
     t = std::make_shared<TlsTransport>(*io, std::move(s), ours);
     ssl = SSL_new(theirs->native());
-    if (suite) CHECK_EQ(version == TLS1_3_VERSION ? SSL_set_ciphersuites(ssl, suite) : SSL_set_strict_cipher_list(ssl, suite), 1);
+    if (suite)
+      CHECK_EQ(version == TLS1_3_VERSION ? SSL_set_ciphersuites(ssl, suite) : SSL_set_strict_cipher_list(ssl, suite),
+               1);
     in = BIO_new(BIO_s_mem());
     out = BIO_new(BIO_s_mem());
     BIO_set_mem_eof_return(in, -1);
@@ -186,7 +188,9 @@ struct Pair {
   void settle(int ms = 60) {
     wait([] { return false; }, ms);
   }
-  void send(std::string_view data) { CHECK_EQ(SSL_write(ssl, data.data(), static_cast<int>(data.size())), static_cast<int>(data.size())); }
+  void send(std::string_view data) {
+    CHECK_EQ(SSL_write(ssl, data.data(), static_cast<int>(data.size())), static_cast<int>(data.size()));
+  }
 };
 
 // Buffers are joined: only the last record of a write is not full, wherever its parts begin and end.
@@ -572,8 +576,8 @@ void test_a_write_goes_on_without_memory(bool server, bool kernel = false) {
     const size_t before = c.loop_allocations;
     CHECK(c.wait([&] { return w.calls == 1; }));
     const size_t sends = (data.size() + 65535) / 65536;
-    std::fprintf(stderr, "a write of 1 MiB, %s: %zu allocations on the loop for %zu sends\n", server ? "server" : "client",
-                 c.loop_allocations - before, sends);
+    std::fprintf(stderr, "a write of 1 MiB, %s: %zu allocations on the loop for %zu sends\n",
+                 server ? "server" : "client", c.loop_allocations - before, sends);
     if (!kernel) CHECK(c.loop_allocations - before <= 2 * (sends - 1));
   }
   int told = 0, whole = 0;
@@ -643,8 +647,12 @@ void test_a_write_goes_on_without_memory(bool server, bool kernel = false) {
   }
   CHECK(threw >= (kernel ? 1 : 3));
   CHECK(broke >= 1);
-  std::fprintf(stderr, "a write of 1 MiB, %s: %d allocations failed in turn; %d writes ended with an error, %d were whole\n",
-               kernel ? "kernel" : server ? "server" : "client", static_cast<int>(n) - 1, told, whole - 1);
+  std::fprintf(stderr,
+               "a write of 1 MiB, %s: %d allocations failed in turn; %d writes ended with an error, %d were whole\n",
+               kernel   ? "kernel"
+               : server ? "server"
+                        : "client",
+               static_cast<int>(n) - 1, told, whole - 1);
   CHECK(n < 200);
   CHECK(told >= (kernel ? 1 : 3));
 }

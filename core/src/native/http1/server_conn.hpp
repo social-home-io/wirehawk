@@ -17,11 +17,9 @@ namespace wh {
 class H1Exchange;
 
 class H1ResumedStream;
-class H1ServerConn final : public ServerConnection,
-                           public std::enable_shared_from_this<H1ServerConn> {
+class H1ServerConn final : public ServerConnection, public std::enable_shared_from_this<H1ServerConn> {
  public:
-  H1ServerConn(std::shared_ptr<ServerCore> core, std::shared_ptr<Transport> t,
-               std::shared_ptr<const TlsInfo> tls);
+  H1ServerConn(std::shared_ptr<ServerCore> core, std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> tls);
   ~H1ServerConn() override;
 
   void start(std::string initial);
@@ -87,8 +85,8 @@ class H1ServerConn final : public ServerConnection,
     std::string tail;
     Exchange::DoneCb done;
     std::shared_ptr<FileBody> file;  // sent instead of the fields above
-    bool last = false;  // completes a response
-    double write_timeout = 0;  // the exchange's (queue_write())
+    bool last = false;               // completes a response
+    double write_timeout = 0;        // the exchange's (queue_write())
     size_t size() const noexcept { return head.size() + body.size + tail.size(); }
   };
   void queue_write(OutItem item);
@@ -147,7 +145,7 @@ class H1ServerConn final : public ServerConnection,
   size_t head_bytes_ = 0;
   bool streaming_ = false;
   bool message_done_ = false;
-  bool headers_done_ = false;      // later header callbacks are chunked trailers
+  bool headers_done_ = false;  // later header callbacks are chunked trailers
   size_t trailer_count_ = 0;
   bool continue_sent_ = false;
   // The declared length is over the server-wide cap: the body stays unread
@@ -169,9 +167,9 @@ class H1ServerConn final : public ServerConnection,
   bool keep_alive_ = true;
   bool closing_ = false;  // close once the output queue is flushed
   bool graceful_close_ = false;
-  bool lingering_ = false;  // closing, draining unread input (linger_close)
-  size_t linger_unsent_ = 0;    // response bytes in the socket at the last check
-  double linger_stalled_ = 0;    // seconds since fewer were left
+  bool lingering_ = false;           // closing, draining unread input (linger_close)
+  size_t linger_unsent_ = 0;         // response bytes in the socket at the last check
+  double linger_stalled_ = 0;        // seconds since fewer were left
   bool linger_half_closed_ = false;  // close_notify (TLS) sent, then SHUT_WR
   bool linger_eof_ = false;          // the client has closed, for sending at least (kernel TLS)
   bool linger_fin_ = false;          // the FIN that had to wait is sent (kernel TLS)

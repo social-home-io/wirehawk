@@ -107,8 +107,8 @@ size_t accept_one(const TempCert& cert, const Case& c, size_t fail) {
   const size_t per_client = !c.client_limit ? 0 : c.token ? 1 : 2;
   cfg.limits.max_connections_per_client = per_client;
   if (c.token && !c.client_limit) h3::set_retry_threshold(0);
-  TestServer srv(engine, cfg, [](std::shared_ptr<Exchange> ex) { ex->respond(200, {}, {}, nullptr); },
-                 server_quic_tls(cert));
+  TestServer srv(
+      engine, cfg, [](std::shared_ptr<Exchange> ex) { ex->respond(200, {}, {}, nullptr); }, server_quic_tls(cert));
   auto& connections = *srv.server->core()->connections;
   auto& clients = *srv.server->core()->clients;
   RawClient raw(srv.port);
@@ -250,7 +250,8 @@ bool tell_one(const TempCert& cert, Calls calls, size_t fail, bool stays) {
   auto client_engine = Engine::create(1);
   IoThread& io = engine->at(0);
   static std::shared_ptr<Exchange> held;  // the loop's
-  TestServer srv(engine, ServerConfig{}, [](std::shared_ptr<Exchange> ex) { held = std::move(ex); }, server_quic_tls(cert));
+  TestServer srv(
+      engine, ServerConfig{}, [](std::shared_ptr<Exchange> ex) { held = std::move(ex); }, server_quic_tls(cert));
   auto r = connect(client_engine->at(0), srv.port, client_quic_tls(cert.cert_pem()), std::make_shared<Owner>());
   H3CHECK(!r.err && r.conn);
   if (!r.conn) return false;
@@ -284,26 +285,21 @@ bool tell_one(const TempCert& cert, Calls calls, size_t fail, bool stays) {
     // Made before: they are the caller's.
     Exchange::DoneCb done[3] = {told(0), told(1), told(2)};
     std::function<void(Payload, bool, Error)> got = [&asked](Payload, bool, Error) { ++asked[0].times; };
-    Payload body[2] = {Payload::from_string(std::string(300'000, 'b')), Payload::from_string(std::string(300'000, 'b'))};
+    Payload body[2] = {Payload::from_string(std::string(300'000, 'b')),
+                       Payload::from_string(std::string(300'000, 'b'))};
     const Headers head{{"Content-Length", "200000"}};
     t_failed = 0;
     wh::test::t_fail_stays = stays;
     t_fail_in = fail;
     switch (calls) {
-      case Calls::whole:
-        call(0, [&] { held->respond(200, {}, std::move(body[0]), std::move(done[0])); });
-        break;
+      case Calls::whole: call(0, [&] { held->respond(200, {}, std::move(body[0]), std::move(done[0])); }); break;
       case Calls::streamed:
         call(0, [&] { held->start_response(200, {}, std::move(done[0])); });
         call(1, [&] { held->write(std::move(body[0]), std::move(done[1])); });
         call(2, [&] { held->write(std::move(body[1]), std::move(done[2])); });
         break;
-      case Calls::file:
-        call(0, [&] { held->respond_file(200, head, std::move(file), std::move(done[0])); });
-        break;
-      case Calls::read:
-        call(0, [&] { held->read_body(std::move(got)); });
-        break;
+      case Calls::file: call(0, [&] { held->respond_file(200, head, std::move(file), std::move(done[0])); }); break;
+      case Calls::read: call(0, [&] { held->read_body(std::move(got)); }); break;
     }
     t_fail_in = 0;
     wh::test::t_fail_stays = false;
@@ -357,17 +353,21 @@ int main() {
   for (const bool stays : {false, true}) {
     forced = 0;
     for (size_t nth = 1; nth < 100 && force_one(cert, nth, stays); ++nth) ++forced;
-    std::fprintf(stderr, "%zu allocations of a forced close failed %s\n", forced, stays ? "with all that followed" : "in turn");
+    std::fprintf(stderr, "%zu allocations of a forced close failed %s\n", forced,
+                 stays ? "with all that followed" : "in turn");
     H3CHECK(forced >= 1 && forced < 99);
   }
   std::fprintf(stderr, "[whoever waits is told]\n");
-  const std::pair<Calls, const char*> all[] = {
-      {Calls::whole, "an answer"}, {Calls::streamed, "a streamed answer"}, {Calls::file, "a file"}, {Calls::read, "a read"}};
+  const std::pair<Calls, const char*> all[] = {{Calls::whole, "an answer"},
+                                               {Calls::streamed, "a streamed answer"},
+                                               {Calls::file, "a file"},
+                                               {Calls::read, "a read"}};
   for (const auto& [calls, name] : all)
     for (const bool stays : {false, true}) {
       size_t failed = 0;
       for (size_t nth = 1; nth < 200 && tell_one(cert, calls, nth, stays); ++nth) ++failed;
-      std::fprintf(stderr, "%zu allocations of %s failed %s\n", failed, name, stays ? "with all that followed" : "in turn");
+      std::fprintf(stderr, "%zu allocations of %s failed %s\n", failed, name,
+                   stays ? "with all that followed" : "in turn");
       H3CHECK(failed >= 1 && failed < 199);
     }
   return finish("test_h3_accept_memory");

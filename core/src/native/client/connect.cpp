@@ -76,7 +76,11 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
   double unix_wait = 0.001;
 
   Connector(IoThread& i, ConnectSpec s, ConnectCb c)
-      : io(i), spec(std::move(s)), cb(std::move(c)), resolver(i.context()), deadline(i.context()),
+      : io(i),
+        spec(std::move(s)),
+        cb(std::move(c)),
+        resolver(i.context()),
+        deadline(i.context()),
         stagger(i.context()) {}
 
   void finish(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info, Error e) {
@@ -139,7 +143,9 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
         c(nullptr, nullptr, Error::make(ErrorKind::cancelled, "connect cancelled"));
       else if (self->lost)
         self->finish(nullptr, nullptr, no_memory_error());
-      else if (!ec) self->finish(nullptr, nullptr, Error::make(ErrorKind::timeout, "connect timeout", ErrorDetail::connect_timeout));
+      else if (!ec)
+        self->finish(nullptr, nullptr,
+                     Error::make(ErrorKind::timeout, "connect timeout", ErrorDetail::connect_timeout));
     });
     if (!spec.unix_path.empty()) {
       // Asynchronously, like a lookup: the caller never sees its callback
@@ -156,8 +162,8 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
       connect_port = px->port;
       // A pinned origin is always tunnelled: a forwarding proxy would look
       // the name up itself.
-      tunnel = px->scheme.rfind("socks", 0) == 0 || spec.origin.secure() || spec.force_tunnel ||
-               !spec.origin.pin.empty();
+      tunnel =
+          px->scheme.rfind("socks", 0) == 0 || spec.origin.secure() || spec.force_tunnel || !spec.origin.pin.empty();
       if (px->scheme == "https") {
         fail_later(Error::make(ErrorKind::proxy, "https:// proxies are not supported; use http:// or socks5://"));
         return;
@@ -191,19 +197,20 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
       // the lookup and the connect together.
       auto dns = std::move(spec.dns.resolver);
       dns_wait = dns->resolve(connect_host, 0, copyable(self->safely([self](DnsAnswer a, Error e) {
-        if (self->done) return;
-        self->dns_wait.reset();
-        if (e) {
-          // Whatever the resolver could not do: no address, so nothing was dialled.
-          if (e.kind == ErrorKind::connect) e.detail = ErrorDetail::resolve;
-          self->finish(nullptr, nullptr, std::move(e));
-          return;
-        }
-        Endpoints all;
-        for (const auto& addr : a.addresses) all.emplace_back(addr, self->connect_port);
-        self->eps = interleave(all);
-        self->attempt();
-      })), spec.dns.tag);
+                                if (self->done) return;
+                                self->dns_wait.reset();
+                                if (e) {
+                                  // Whatever the resolver could not do: no address, so nothing was dialled.
+                                  if (e.kind == ErrorKind::connect) e.detail = ErrorDetail::resolve;
+                                  self->finish(nullptr, nullptr, std::move(e));
+                                  return;
+                                }
+                                Endpoints all;
+                                for (const auto& addr : a.addresses) all.emplace_back(addr, self->connect_port);
+                                self->eps = interleave(all);
+                                self->attempt();
+                              })),
+                              spec.dns.tag);
       return;
     }
     resolving = true;
@@ -377,16 +384,18 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
     if (err == EINPROGRESS || err == EINTR) {
       // The connect goes on in the kernel: the socket is writable once it ended.
       tcp::socket& s = *sock;
-      s.async_wait(tcp::socket::wait_write, self->safely([self, sock = std::move(sock)](const asio::error_code& e) mutable {
-        if (self->done) return;
-        int soerr = e ? e.value() : 0;
-        socklen_t len = sizeof(soerr);
-        if (!e && ::getsockopt(sock->native_handle(), SOL_SOCKET, SO_ERROR, &soerr, &len) != 0) soerr = errno;
-        if (soerr)
-          self->fail_unix("connect to", soerr);
-        else
-          self->unix_connected(std::move(sock));
-      }));
+      s.async_wait(tcp::socket::wait_write,
+                   self->safely([self, sock = std::move(sock)](const asio::error_code& e) mutable {
+                     if (self->done) return;
+                     int soerr = e ? e.value() : 0;
+                     socklen_t len = sizeof(soerr);
+                     if (!e && ::getsockopt(sock->native_handle(), SOL_SOCKET, SO_ERROR, &soerr, &len) != 0)
+                       soerr = errno;
+                     if (soerr)
+                       self->fail_unix("connect to", soerr);
+                     else
+                       self->unix_connected(std::move(sock));
+                   }));
       return;
     }
     // ENOENT: no such file; EACCES: no write permission on it, or no search
@@ -435,28 +444,31 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
         return;
       }
       auto buf = std::make_shared<asio::streambuf>(16 * 1024);
-      asio::async_read_until(*sock, *buf, "\r\n\r\n", self->safely([self, sock, buf](const asio::error_code& e, size_t n) {
-        if (self->done) return;
-        if (e) {
-          self->finish(nullptr, nullptr, Error::make(ErrorKind::proxy, "proxy CONNECT failed: " + e.message()));
-          return;
-        }
-        std::string head(asio::buffers_begin(buf->data()), asio::buffers_begin(buf->data()) + static_cast<long>(n));
-        // "HTTP/1.x 200 ..."
-        int status = 0;
-        if (head.size() > 12 && head.rfind("HTTP/1.", 0) == 0)
-          std::from_chars(head.data() + 9, head.data() + 12, status);
-        if (status < 200 || status >= 300) {
-          self->finish(nullptr, nullptr,
-                       Error::make(ErrorKind::proxy, "proxy CONNECT rejected: " + printable(std::string_view(head).substr(0, head.find("\r\n")), 200)));
-          return;
-        }
-        if (buf->size() > n) {
-          self->finish(nullptr, nullptr, Error::make(ErrorKind::proxy, "proxy sent data after CONNECT response"));
-          return;
-        }
-        self->secure(std::move(*sock));
-      }));
+      asio::async_read_until(
+          *sock, *buf, "\r\n\r\n", self->safely([self, sock, buf](const asio::error_code& e, size_t n) {
+            if (self->done) return;
+            if (e) {
+              self->finish(nullptr, nullptr, Error::make(ErrorKind::proxy, "proxy CONNECT failed: " + e.message()));
+              return;
+            }
+            std::string head(asio::buffers_begin(buf->data()), asio::buffers_begin(buf->data()) + static_cast<long>(n));
+            // "HTTP/1.x 200 ..."
+            int status = 0;
+            if (head.size() > 12 && head.rfind("HTTP/1.", 0) == 0)
+              std::from_chars(head.data() + 9, head.data() + 12, status);
+            if (status < 200 || status >= 300) {
+              self->finish(nullptr, nullptr,
+                           Error::make(ErrorKind::proxy,
+                                       "proxy CONNECT rejected: " +
+                                           printable(std::string_view(head).substr(0, head.find("\r\n")), 200)));
+              return;
+            }
+            if (buf->size() > n) {
+              self->finish(nullptr, nullptr, Error::make(ErrorKind::proxy, "proxy sent data after CONNECT response"));
+              return;
+            }
+            self->secure(std::move(*sock));
+          }));
     }));
   }
 
@@ -471,7 +483,9 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
       *greet = std::string("\x05\x01\x00", 3);
     auto self = shared_from_this();
     auto buf = std::make_shared<std::array<uint8_t, 512>>();
-    auto fail = [self](const std::string& m) { self->finish(nullptr, nullptr, Error::make(ErrorKind::proxy, "SOCKS5: " + m)); };
+    auto fail = [self](const std::string& m) {
+      self->finish(nullptr, nullptr, Error::make(ErrorKind::proxy, "SOCKS5: " + m));
+    };
     asio::async_write(*sock, asio::buffer(*greet), self->safely([=](const asio::error_code& ec, size_t) {
       if (self->done) return;
       if (ec) return fail("write failed");
@@ -483,7 +497,8 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
           auto req = std::make_shared<std::string>(std::string("\x05\x01\x00", 3));
           asio::error_code aec;
           const auto& pin = self->spec.origin.pin;
-          auto ip = pin.empty() ? asio::ip::make_address(self->spec.origin.host, aec) : pinned_address(pin.front(), aec);
+          auto ip =
+              pin.empty() ? asio::ip::make_address(self->spec.origin.host, aec) : pinned_address(pin.front(), aec);
           if (aec && !pin.empty()) return fail("invalid pinned address");
           if (!aec && ip.is_v4()) {
             req->push_back('\x01');
@@ -516,11 +531,12 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
                 case 3: rest = static_cast<size_t>((*buf)[4]) + 2; break;
                 default: return fail("bad address type");
               }
-              asio::async_read(*sock, asio::buffer(buf->data(), rest), self->safely([=](const asio::error_code& e4, size_t) {
-                if (self->done) return;
-                if (e4) return fail("short connect reply");
-                self->secure(std::move(*sock));
-              }));
+              asio::async_read(*sock, asio::buffer(buf->data(), rest),
+                               self->safely([=](const asio::error_code& e4, size_t) {
+                                 if (self->done) return;
+                                 if (e4) return fail("short connect reply");
+                                 self->secure(std::move(*sock));
+                               }));
             }));
           }));
         };
@@ -574,23 +590,23 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
     handshaking = t;
     t->set_on_lost([] {});  // the handler says it
     t->handshake(asio::ssl::stream_base::client, copyable(self->safely([self, t](const asio::error_code& ec) {
-      if (self->done) return;
-      if (ec) {
-        throw_if_no_memory(ec);  // the certificate may not have been looked at yet
-        std::string detail = TlsContext::verify_failure(t->ssl());
-        if (detail.empty()) detail = ec.message();
-        self->finish(nullptr, nullptr, Error::make(ErrorKind::tls, "TLS handshake failed: " + detail));
-        return;
-      }
-      Error perr;
-      if (!self->spec.tls->verify_peer(t->ssl(), perr)) {
-        self->finish(nullptr, nullptr, perr);
-        return;
-      }
-      auto info = std::make_shared<TlsInfo>(TlsContext::info(t->ssl()));
-      t->set_on_lost(nullptr);
-      self->finish(t, info, {});
-    })));
+                   if (self->done) return;
+                   if (ec) {
+                     throw_if_no_memory(ec);  // the certificate may not have been looked at yet
+                     std::string detail = TlsContext::verify_failure(t->ssl());
+                     if (detail.empty()) detail = ec.message();
+                     self->finish(nullptr, nullptr, Error::make(ErrorKind::tls, "TLS handshake failed: " + detail));
+                     return;
+                   }
+                   Error perr;
+                   if (!self->spec.tls->verify_peer(t->ssl(), perr)) {
+                     self->finish(nullptr, nullptr, perr);
+                     return;
+                   }
+                   auto info = std::make_shared<TlsInfo>(TlsContext::info(t->ssl()));
+                   t->set_on_lost(nullptr);
+                   self->finish(t, info, {});
+                 })));
   }
 };
 

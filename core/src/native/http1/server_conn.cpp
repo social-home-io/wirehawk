@@ -31,7 +31,8 @@ class H1ResumedStream final : public ByteStream, public std::enable_shared_from_
       buf_ = buf;
       cb_ = std::move(cb);
     } else if (ec_ || off_ < data_.size()) {
-      t_->io().submit([self = shared_from_this(), buf, cb = std::move(cb)]() mutable { self->deliver(buf, std::move(cb)); });
+      t_->io().submit(
+          [self = shared_from_this(), buf, cb = std::move(cb)]() mutable { self->deliver(buf, std::move(cb)); });
     } else {
       t_->read_some(buf, std::move(cb));
     }
@@ -359,8 +360,13 @@ struct H1Callbacks {
 // ------------------------------------------------------------- H1ServerConn
 H1ServerConn::H1ServerConn(std::shared_ptr<ServerCore> core, std::shared_ptr<Transport> t,
                            std::shared_ptr<const TlsInfo> tls)
-    : core_(std::move(core)), t_(std::move(t)), tls_(std::move(tls)), cfg_(core_->config),
-      alt_svc_(!t_->is_adopted()), deadline_(t_->io()), write_deadline_(t_->io()) {
+    : core_(std::move(core)),
+      t_(std::move(t)),
+      tls_(std::move(tls)),
+      cfg_(core_->config),
+      alt_svc_(!t_->is_adopted()),
+      deadline_(t_->io()),
+      write_deadline_(t_->io()) {
   io = &t_->io();
   llhttp_init(&parser_, HTTP_REQUEST, &H1Callbacks::settings());
   parser_.data = this;
@@ -633,8 +639,8 @@ void H1ServerConn::parse_once() {
       // A response is already under way, so no error response can be sent:
       // the body reader learns about the malformed body instead.
       if (response_started_ && !cur_->body_finished())
-        cur_->body_fail(Error::make(ErrorKind::protocol, std::string("malformed request body: ") +
-                                                             (reason ? reason : "parse error")));
+        cur_->body_fail(Error::make(ErrorKind::protocol,
+                                    std::string("malformed request body: ") + (reason ? reason : "parse error")));
       if (cur_->body_failed()) {
         cur_->pump();
         if (phase_ == Phase::closed) return;
@@ -710,8 +716,8 @@ void H1ServerConn::body_rejected(H1Exchange* ex) {
   paused_ = true;
 }
 
-bool H1ServerConn::build_head(int status, const Headers& headers, int64_t body_size, bool& keep_alive,
-                              std::string& out, ResponseFraming& f, bool& chunked) {
+bool H1ServerConn::build_head(int status, const Headers& headers, int64_t body_size, bool& keep_alive, std::string& out,
+                              ResponseFraming& f, bool& chunked) {
   const bool is10 = cur_->head.version_minor == 0;
   out.reserve(256 + headers.size() * 48);
   out += is10 ? "HTTP/1.0 " : "HTTP/1.1 ";
@@ -721,8 +727,8 @@ bool H1ServerConn::build_head(int status, const Headers& headers, int64_t body_s
   out += ' ';
   out += response_reason(status, headers);
   out += "\r\n";
-  bool ok = build_response_head(cfg_, cur_->head.method, status, headers, body_size, /*http1=*/true,
-                                alt_svc_, f, [&out](std::string_view k, std::string_view v) {
+  bool ok = build_response_head(cfg_, cur_->head.method, status, headers, body_size, /*http1=*/true, alt_svc_, f,
+                                [&out](std::string_view k, std::string_view v) {
                                   out += k;
                                   out += ": ";
                                   out += v;
@@ -904,20 +910,17 @@ void H1ServerConn::on_file_part(std::shared_ptr<FileBody> file, FileProgress pro
   if (phase_ == Phase::closed) return on_written(asio::error::operation_aborted);
   if (const auto ec = t_->kernel_tls_error()) return on_written(ec);
   switch (progress.state) {
-    case State::more:
-      return send_file_part(std::move(file));
+    case State::more: return send_file_part(std::move(file));
     case State::done:
       file.reset();  // before the callbacks: nothing is left to abort
       return on_written({});
-    case State::truncated:
-      return on_output(short_response_error());
+    case State::truncated: return on_output(short_response_error());
     case State::read_failed:
-      return on_output(Error::make(ErrorKind::internal, "file read failed: " +
-                                                            asio::error_code(progress.error, asio::system_category()).message()));
-    case State::write_failed:
-      return on_written(asio::error_code(progress.error, asio::system_category()));
-    case State::blocked:
-      break;
+      return on_output(
+          Error::make(ErrorKind::internal,
+                      "file read failed: " + asio::error_code(progress.error, asio::system_category()).message()));
+    case State::write_failed: return on_written(asio::error_code(progress.error, asio::system_category()));
+    case State::blocked: break;
   }
   write_deadline_.expire_after(write_timeout_);
   t_->socket().async_wait(tcp::socket::wait_write,
@@ -970,8 +973,8 @@ void H1ServerConn::abort_exchange(H1Exchange* ex) {
   // Reset the connection instead (SO_LINGER 0 makes close() send RST).
   // Bodies with a Content-Length or chunked framing are visibly cut short,
   // and a WebSocket handshake (upgraded) has no body to pass off.
-  if (phase_ != Phase::upgraded && response_started_ && !response_ending_ && !response_head_only_ && !response_chunked_ &&
-      response_remaining_ < 0) {
+  if (phase_ != Phase::upgraded && response_started_ && !response_ending_ && !response_head_only_ &&
+      !response_chunked_ && response_remaining_ < 0) {
     t_->reset_on_close();
   }
   close_now();
@@ -1078,8 +1081,8 @@ void H1ServerConn::response_queued() {
 // written. They wait for as long as the peer doesn't read, so only small ones
 // may pile up: no file, and little memory.
 bool H1ServerConn::may_read_ahead() const noexcept {
-  return !pending_responses_ || (pending_responses_ < cfg_.http1.max_pipelined && !unwritten_files_ &&
-                                 unwritten_bytes_ <= kMaxReadAheadBytes);
+  return !pending_responses_ ||
+         (pending_responses_ < cfg_.http1.max_pipelined && !unwritten_files_ && unwritten_bytes_ <= kMaxReadAheadBytes);
 }
 
 // Move on to the next request once the current response is queued (or, past
@@ -1089,8 +1092,8 @@ void H1ServerConn::advance() {
   if (phase_ == Phase::upgraded || phase_ == Phase::closed) return;
   // A refused Upgrade leaves llhttp in upgrade mode and the peer may already
   // be speaking the new protocol: never parse further bytes as HTTP/1.
-  bool can_continue = keep_alive_ && message_done_ && !read_eof_ && !shutting_down_ &&
-                      !(cur_ && cur_->head.upgrade) && !core_->draining.load(std::memory_order_relaxed);
+  bool can_continue = keep_alive_ && message_done_ && !read_eof_ && !shutting_down_ && !(cur_ && cur_->head.upgrade) &&
+                      !core_->draining.load(std::memory_order_relaxed);
   if (can_continue && !may_read_ahead()) {
     advance_waiting_ = true;  // on_written() calls back
     return;
@@ -1152,7 +1155,7 @@ void H1ServerConn::fail_request(int status, const char* why) {
     cur_.reset();
   }
   std::string msg = why;
-  msg += "\n";
+  msg += '\n';
   OutItem it;
   std::string& out = it.head;
   char num[24];
@@ -1464,8 +1467,7 @@ void H1ServerConn::give_up() {
   }
 }
 
-void H1ServerConn::upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions opts,
-                                     Exchange::WsCb cb) {
+void H1ServerConn::upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions opts, Exchange::WsCb cb) {
   if (ex != cur_.get() || response_started_ || phase_ == Phase::closed) {
     cb(nullptr, Error::make(ErrorKind::invalid, "cannot upgrade: response already started"));
     return;
@@ -1481,15 +1483,11 @@ void H1ServerConn::upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions 
     switch (classify_response_field(k)) {
       case ResponseField::plain:
       case ResponseField::date:
-      case ResponseField::alt_svc:
-        break;
-      case ResponseField::server:
-        has_server = true;
-        break;
-      default:
-        continue;  // framing and connection-specific fields are ours
+      case ResponseField::alt_svc: break;
+      case ResponseField::server: has_server = true; break;
+      default: continue;  // framing and connection-specific fields are ours
     }
-    head += k + ": " + v + "\r\n";
+    head.append(k).append(": ").append(v).append("\r\n");
   }
   if (!has_server && !cfg_.server_header.empty()) head += "Server: " + cfg_.server_header + "\r\n";
   head += "\r\n";
@@ -1511,8 +1509,8 @@ void H1ServerConn::upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions 
     auto self = shared_from_this();
     opts.is_client = false;
     std::vector<asio::const_buffer> bufs{asio::buffer(*head_ptr)};
-    auto do_upgrade = [self, head_ptr, stream = std::move(stream), leftover = std::move(leftover), opts, cb = std::move(cb)](
-                          const asio::error_code& ec, size_t) mutable {
+    auto do_upgrade = [self, head_ptr, stream = std::move(stream), leftover = std::move(leftover), opts,
+                       cb = std::move(cb)](const asio::error_code& ec, size_t) mutable {
       std::shared_ptr<WebSocket> ws;
       const auto core = self->core_;
       const auto id = self->id;

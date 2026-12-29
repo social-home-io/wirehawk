@@ -6,6 +6,10 @@
 # installing wirehawk-core, so its runtime dependency is listed here too.
 ruff>=0.17.8
 mypy>=2.5.0
+# The C++ code (.clang-format, .clang-tidy). Pinned: another version formats
+# differently and has other findings.
+clang-format==23.1.8
+clang-tidy==23.1.8
 nbjson>=2026.12.20
 
 # Building core/ outside pip (CMake presets, sanitizer builds). The versions must

@@ -9,15 +9,24 @@ PyObject* interned(const char* s) {
   PyObject* o = PyUnicode_InternFromString(s);
   return o;  // immortal enough: kept for process lifetime
 }
-PyObject* s_done() { static PyObject* o = interned("done"); return o; }
-PyObject* s_set_result() { static PyObject* o = interned("set_result"); return o; }
-PyObject* s_set_exception() { static PyObject* o = interned("set_exception"); return o; }
+PyObject* s_done() {
+  static PyObject* o = interned("done");
+  return o;
+}
+PyObject* s_set_result() {
+  static PyObject* o = interned("set_result");
+  return o;
+}
+PyObject* s_set_exception() {
+  static PyObject* o = interned("set_exception");
+  return o;
+}
 
 // args[0] is the object.
 template <std::size_t N>
 PyObject* call_method(PyObject* name, PyObject* (&&args)[N]) {
-  PyObject* r = call_python(
-      [&] { return PyObject_VectorcallMethod(name, args, N | PY_VECTORCALL_ARGUMENTS_OFFSET, nullptr); });
+  PyObject* r =
+      call_python([&] { return PyObject_VectorcallMethod(name, args, N | PY_VECTORCALL_ARGUMENTS_OFFSET, nullptr); });
   if (!r) throw nb::python_error();
   return r;
 }
@@ -78,8 +87,8 @@ void set_error_factory(nb::object factory) {
 
 nb::object make_exception(const wh::Error& e) {
   // Messages may quote peer bytes: never fail on invalid UTF-8.
-  nb::object msg = nb::steal(
-      PyUnicode_DecodeUTF8(e.message.data(), static_cast<Py_ssize_t>(e.message.size()), "backslashreplace"));
+  nb::object msg =
+      nb::steal(PyUnicode_DecodeUTF8(e.message.data(), static_cast<Py_ssize_t>(e.message.size()), "backslashreplace"));
   if (!msg) throw nb::python_error();
   if (g_error_factory) {
     nb::handle f(g_error_factory);

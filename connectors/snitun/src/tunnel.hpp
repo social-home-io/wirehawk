@@ -20,9 +20,9 @@
 namespace whsnitun {
 
 /// Results of the functions below that are not a WH_* value of the host.
-inline constexpr int busy = -1;         ///< connect(): a tunnel is up or being made
-inline constexpr int invalid = -2;      ///< connect(): credentials or arguments the session refuses
-inline constexpr int closed = -3;       ///< the handle was closed, or its attachment has ended
+inline constexpr int busy = -1;     ///< connect(): a tunnel is up or being made
+inline constexpr int invalid = -2;  ///< connect(): credentials or arguments the session refuses
+inline constexpr int closed = -3;   ///< the handle was closed, or its attachment has ended
 inline constexpr int no_memory = -4;
 
 /// Why a connect attempt or a tunnel ended: a value of snitun::errc, or one of these.
@@ -50,9 +50,9 @@ enum class Phase : std::uint8_t {
 struct State {
   std::uint64_t serial = 0;
   Phase phase = Phase::idle;
-  std::uint64_t attempt = 0;         ///< the number of the last connect()
-  int connect_error = reason_none;   ///< of that attempt, once it is over without a tunnel
-  std::uint64_t disconnects = 0;     ///< tunnels that were up and ended
+  std::uint64_t attempt = 0;            ///< the number of the last connect()
+  int connect_error = reason_none;      ///< of that attempt, once it is over without a tunnel
+  std::uint64_t disconnects = 0;        ///< tunnels that were up and ended
   int disconnect_reason = reason_none;  ///< of the last of them
 };
 

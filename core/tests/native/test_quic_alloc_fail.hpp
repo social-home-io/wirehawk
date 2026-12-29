@@ -95,7 +95,8 @@ inline bool run_nomem_cases(std::vector<std::unique_ptr<NomemCase>>& cases, int 
   for (auto& t : threads) t.join();
   bool good = true;
   for (auto& c : cases) {
-    std::fprintf(stderr, "%s: %zu allocations failed %s\n", c->name, c->failed, c->stays ? "with all that followed" : "in turn");
+    std::fprintf(stderr, "%s: %zu allocations failed %s\n", c->name, c->failed,
+                 c->stays ? "with all that followed" : "in turn");
     std::sort(c->trouble.begin(), c->trouble.end());
     for (auto& [what, nth] : c->trouble) std::fprintf(stderr, "    %zu: %s\n", nth, what.c_str());
     good &= c->trouble.empty() && c->failed > 0;

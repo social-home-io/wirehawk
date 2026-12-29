@@ -1,5 +1,5 @@
 """
-wirehawk native engine (C++20 / Asio / AWS-LC / nghttp2 / ngtcp2 / nghttp3)
+wirehawk native engine (C++23 / Asio / AWS-LC / nghttp2 / ngtcp2 / nghttp3)
 """
 
 import asyncio

@@ -20,8 +20,7 @@ class ContentDecoder {
   virtual Error finish(std::string& out) = 0;
 
   // Returns nullptr for identity; sets err for unsupported codings.
-  static std::unique_ptr<ContentDecoder> create(std::string_view content_encoding, uint64_t limit,
-                                                Error& err);
+  static std::unique_ptr<ContentDecoder> create(std::string_view content_encoding, uint64_t limit, Error& err);
 };
 
 // One-shot encoders, used by the server compression helpers.

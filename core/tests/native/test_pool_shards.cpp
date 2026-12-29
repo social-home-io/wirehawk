@@ -80,19 +80,20 @@ class Server {
     });
   }
   void read(std::shared_ptr<Conn> c) {
-    asio::async_read_until(c->socket, asio::dynamic_buffer(c->in), "\r\n\r\n", [this, c](asio::error_code ec, size_t n) {
-      if (ec) return ended(c);
-      const std::string head = c->in.substr(0, n);
-      c->in.erase(0, n);
-      const std::string target = head.substr(head.find(' ') + 1, head.find(" HTTP/") - head.find(' ') - 1);
-      if (head.find("chunked") == std::string::npos) return request(c, target);
-      asio::async_read_until(c->socket, asio::dynamic_buffer(c->in), "0\r\n\r\n",
-                             [this, c, target](asio::error_code ec, size_t n) {
-                               if (ec) return ended(c);
-                               c->in.erase(0, n);
-                               request(c, target);
-                             });
-    });
+    asio::async_read_until(
+        c->socket, asio::dynamic_buffer(c->in), "\r\n\r\n", [this, c](asio::error_code ec, size_t n) {
+          if (ec) return ended(c);
+          const std::string head = c->in.substr(0, n);
+          c->in.erase(0, n);
+          const std::string target = head.substr(head.find(' ') + 1, head.find(" HTTP/") - head.find(' ') - 1);
+          if (head.find("chunked") == std::string::npos) return request(c, target);
+          asio::async_read_until(c->socket, asio::dynamic_buffer(c->in), "0\r\n\r\n",
+                                 [this, c, target](asio::error_code ec, size_t n) {
+                                   if (ec) return ended(c);
+                                   c->in.erase(0, n);
+                                   request(c, target);
+                                 });
+        });
   }
   void request(std::shared_ptr<Conn> c, const std::string& target) {
     {
@@ -107,9 +108,8 @@ class Server {
   }
   void respond(std::shared_ptr<Conn> c) {
     static const std::string answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
-    asio::async_write(c->socket, asio::buffer(answer), [this, c](asio::error_code ec, size_t) {
-      ec ? ended(c) : read(c);
-    });
+    asio::async_write(c->socket, asio::buffer(answer),
+                      [this, c](asio::error_code ec, size_t) { ec ? ended(c) : read(c); });
   }
   void ended(const std::shared_ptr<Conn>&) { --live_; }
 
@@ -507,12 +507,15 @@ void test_a_slot_given_back_unseen(int rounds) {
     std::atomic<int> ready{0};
     std::thread other([&] {
       ++ready;
-      while (ready < 2) {}
-      for (const auto until = Clock::now() + std::chrono::nanoseconds(round % 500 * 20); Clock::now() < until;) {}
+      while (ready < 2) {
+      }
+      for (const auto until = Clock::now() + std::chrono::nanoseconds(round % 500 * 20); Clock::now() < until;) {
+      }
       slots[round / 2 % 2].reset();
     });
     ++ready;
-    while (ready < 2) {}
+    while (ready < 2) {
+    }
     auto call = g.send(home, o, "/");
     const Error e = call->wait();
     CHECK(!e);
@@ -771,13 +774,16 @@ void test_no_memory_to_send(bool queued, bool stays) {
       if (++call->results == 1) call->promise.set_value(std::move(e));
     };
     bool threw = false;
-    const bool more = fails_at(k, [&] {
-      try {
-        call->handle = t.group.pools[0]->request(std::move(r), std::move(cb));
-      } catch (const std::bad_alloc&) {
-        threw = true;
-      }
-    }, stays);
+    const bool more = fails_at(
+        k,
+        [&] {
+          try {
+            call->handle = t.group.pools[0]->request(std::move(r), std::move(cb));
+          } catch (const std::bad_alloc&) {
+            threw = true;
+          }
+        },
+        stays);
     r = {};
     cb = nullptr;
     if (threw) {

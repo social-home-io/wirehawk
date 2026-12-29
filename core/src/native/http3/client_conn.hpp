@@ -24,7 +24,7 @@ struct H3Dial {
   std::function<void(double seconds)> hurry;
 };
 H3Dial connect_h3(IoThread& io, const Origin& origin, uint16_t port, std::shared_ptr<TlsContext> tls,
-                const ClientConnLimits& limits, double timeout, std::weak_ptr<ConnOwner> owner,
-                DnsUse dns, H3ConnectCb cb);
+                  const ClientConnLimits& limits, double timeout, std::weak_ptr<ConnOwner> owner, DnsUse dns,
+                  H3ConnectCb cb);
 
 }  // namespace wh

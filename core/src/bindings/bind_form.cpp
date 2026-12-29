@@ -11,8 +11,8 @@ namespace {
 
 void quote_into(std::string& out, PyObject* text) {
   if (PyUnicode_IS_ASCII(text)) {
-    wh::form::quote_into(out, {static_cast<const char*>(PyUnicode_DATA(text)),
-                               static_cast<size_t>(PyUnicode_GET_LENGTH(text))});
+    wh::form::quote_into(
+        out, {static_cast<const char*>(PyUnicode_DATA(text)), static_cast<size_t>(PyUnicode_GET_LENGTH(text))});
     return;
   }
   // Not PyUnicode_AsUTF8AndSize(): it would keep the UTF-8 copy in the caller's string.

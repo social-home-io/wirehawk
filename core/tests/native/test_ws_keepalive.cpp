@@ -21,7 +21,7 @@ class FakeStream final : public ByteStream {
   explicit FakeStream(IoThread& io) : io_(io) {}
   std::function<void()> on_ping;  // the next one
   int pings = 0;
-  bool hold = false;                // writes complete with complete(), whatever happens to the stream
+  bool hold = false;  // writes complete with complete(), whatever happens to the stream
   int closes = 0, aborts = 0;
   std::vector<std::string> writes;  // the bytes of each
 
@@ -83,7 +83,10 @@ class FakeStream final : public ByteStream {
 };
 
 constexpr std::string_view kPong("\x8a\x80\0\0\0\0", 6);
-constexpr std::string_view kAutoPing("\x89\x02wh", 4), kAppPing("\x89\x03" "app", 5);
+constexpr std::string_view kAutoPing("\x89\x02wh", 4), kAppPing(
+                                                           "\x89\x03"
+                                                           "app",
+                                                           5);
 
 size_t count(std::string_view data, std::string_view frame) {
   size_t n = 0;
@@ -232,7 +235,7 @@ void test_missed_pong_closes(bool stalled) {
     s.stream->hold = true;
     s.ws->send(WsMessage::text, Payload::from_string("stalled"), nullptr);
   }
-  s.turn(kPast);  // the ping is due
+  s.turn(kPast);                                              // the ping is due
   if (stalled && s.stream->reading()) s.stream->feed(kPong);  // not its answer
   s.turn(kPast);
   s.turn(kPast);
@@ -454,7 +457,8 @@ void test_no_message_has_a_hole(bool fragments) {
     if (s.stream->reading()) s.stream->feed(next);
     s.turn();
     while (auto m = s.ws->take()) got->add(std::move(*m));  // what waits, if the step that failed used the receiver up
-    const bool whole = !got->all.empty() && got->all[0] == first && (fragments || (got->all.size() >= 2 && got->all[1] == b));
+    const bool whole =
+        !got->all.empty() && got->all[0] == first && (fragments || (got->all.size() >= 2 && got->all[1] == b));
     if (!hit) {
       CHECK(whole);
       break;
@@ -714,7 +718,8 @@ void check_burst_and_close(const FakeStream& peer, int n, int code = 4001) {
   CHECK_EQ(got.size(), at + 8);
   if (got.size() != at + 8) return;
   CHECK_EQ(int(static_cast<uint8_t>(got[at])), 0x88);
-  CHECK_EQ((static_cast<uint8_t>(got[at + 6] ^ got[at + 2]) << 8) + static_cast<uint8_t>(got[at + 7] ^ got[at + 3]), code);
+  CHECK_EQ((static_cast<uint8_t>(got[at + 6] ^ got[at + 2]) << 8) + static_cast<uint8_t>(got[at + 7] ^ got[at + 3]),
+           code);
 }
 
 // One side sends more than the other takes, then closes and lets go of its I/O
@@ -1209,7 +1214,12 @@ void test_a_callback_that_sends_starts_one_write() {
   on_loop([] {});
   for (int i = 0; i < 3; ++i) on_loop([&] { stream->complete(); });
   on_loop([&] {
-    CHECK((stream->writes == std::vector<std::string>{"\x81\x01" "a", "\x81\x01" "b", "\x81\x01" "c"}));
+    CHECK((stream->writes == std::vector<std::string>{"\x81\x01"
+                                                      "a",
+                                                      "\x81\x01"
+                                                      "b",
+                                                      "\x81\x01"
+                                                      "c"}));
     CHECK(!stream->writing());
   });
   ws->abort();

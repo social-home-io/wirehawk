@@ -189,7 +189,6 @@ void test_streamed_body_limits() {
   }
 }
 
-
 // Reads until `pred(buf)` holds, EOF/error (sets *eof) or the timeout.
 std::string recv_until(int fd, const std::function<bool(const std::string&)>& pred, int timeout_ms,
                        bool* eof = nullptr) {
@@ -246,9 +245,8 @@ void test_collected_body() {
   };
   auto read = [](const std::shared_ptr<Exchange>& ex) {
     auto done = std::make_shared<std::promise<std::pair<std::string, bool>>>();
-    ex->read_body([done](Payload p, bool eof, Error e) {
-      done->set_value({e ? "error" : std::string(p.data, p.size), eof});
-    });
+    ex->read_body(
+        [done](Payload p, bool eof, Error e) { done->set_value({e ? "error" : std::string(p.data, p.size), eof}); });
     return done->get_future().get();
   };
   auto app = [&](std::shared_ptr<Exchange> ex) {
@@ -283,7 +281,7 @@ void test_collected_body() {
     }
     CHECK(!end.get());
     CHECK(ex->body_touched());
-    CHECK(read(ex).second);  // once, then the end
+    CHECK(read(ex).second);     // once, then the end
     CHECK(!collect(ex).get());  // nothing left to wait for
     ex->respond(200, {}, Payload::from_string(std::to_string(before + body.size())), nullptr);
   };
@@ -349,7 +347,8 @@ void test_paused_stream_survives_write_timeout() {
   });
   int fd = connect_to(srv.port);
   send_all(fd, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
-  std::string out = recv_until(fd, [](const std::string& b) { return b.find("\r\n0\r\n\r\n") != std::string::npos; }, 5000);
+  std::string out =
+      recv_until(fd, [](const std::string& b) { return b.find("\r\n0\r\n\r\n") != std::string::npos; }, 5000);
   CHECK(out.find("first;") != std::string::npos);
   CHECK(out.find("second;") != std::string::npos);
   CHECK(out.find("\r\n0\r\n\r\n") != std::string::npos);
@@ -541,9 +540,8 @@ void test_a_written_body_is_released_first() {
 void test_unbuildable_head_without_callback() {
   auto engine = Engine::create(1);
   ServerConfig cfg;
-  TestServer srv(engine, cfg, [](std::shared_ptr<Exchange> ex) {
-    ex->respond(150, {}, Payload::from_string("x"), nullptr);
-  });
+  TestServer srv(engine, cfg,
+                 [](std::shared_ptr<Exchange> ex) { ex->respond(150, {}, Payload::from_string("x"), nullptr); });
   int fd = connect_to(srv.port);
   send_all(fd, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
   bool eof = false;
@@ -567,8 +565,9 @@ std::string ws_frame(uint8_t opcode, std::string_view payload) {
 
 int ws_connect(uint16_t port, std::string& rest) {
   int fd = connect_to(port);
-  send_all(fd, "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-               "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+  send_all(fd,
+           "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
   std::string out = recv_until(fd, [](const std::string& b) { return b.find("\r\n\r\n") != std::string::npos; }, 3000);
   CHECK(out.rfind("HTTP/1.1 101", 0) == 0);
   size_t end = out.find("\r\n\r\n");
@@ -603,7 +602,12 @@ void test_websocket_shutdown() {
   });
   std::string rest;
   int fd = ws_connect(srv.port, rest);
-  CHECK(wait_for([&] { std::lock_guard lk(mu); return held != nullptr; }, 2000));
+  CHECK(wait_for(
+      [&] {
+        std::lock_guard lk(mu);
+        return held != nullptr;
+      },
+      2000));
   CHECK_EQ(srv.server->connection_count(), size_t(1));
   auto t0 = std::chrono::steady_clock::now();
   std::promise<void> stopped;
@@ -639,7 +643,12 @@ void test_websocket_shutdown() {
     });
   });
   fd = ws_connect(srv2.port, rest);
-  CHECK(wait_for([&] { std::lock_guard lk(mu); return held2 != nullptr; }, 2000));
+  CHECK(wait_for(
+      [&] {
+        std::lock_guard lk(mu);
+        return held2 != nullptr;
+      },
+      2000));
   t0 = std::chrono::steady_clock::now();
   srv2.stop(0.3);
   secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -843,8 +852,8 @@ void test_huge_content_length() {
     for (const char* cl : {"9223372036854775808", "18446744073709551615"}) {
       int fd = connect_to(srv.port);
       CHECK(fd >= 0);
-      send_all(fd, std::string("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ") + cl + "\r\n\r\n" +
-                       std::string(4096, 'a'));
+      send_all(
+          fd, std::string("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ") + cl + "\r\n\r\n" + std::string(4096, 'a'));
       bool eof = false;
       std::string out = recv_to_eof(fd, 3000, &eof);
       CHECK(out.rfind("HTTP/1.1 413", 0) == 0);
@@ -879,7 +888,7 @@ void test_check_request_target() {
   CHECK_EQ(status("GET", "ftp://evil.example/x"), 400);
   CHECK_EQ(status("GET", "x"), 400);
   CHECK_EQ(status("GET", "?q"), 400);
-  CHECK_EQ(status("CONNECT", "h:443"), 405);  // plain CONNECT: not served, whatever its target
+  CHECK_EQ(status("CONNECT", "h:443"), 405);             // plain CONNECT: not served, whatever its target
   CHECK_EQ(status("CONNECT", "/chat", "websocket"), 0);  // extended CONNECT (RFC 8441)
   CHECK_EQ(status("CONNECT", "*", "websocket"), 400);
   CHECK_EQ(status("GET", "/chat", "websocket"), 400);  // :protocol without CONNECT
@@ -897,9 +906,26 @@ void test_check_request_host() {
   };
   for (const char* ok : {"app.example", "APP.example.:80", "a.b.dev.example", "[::1]", "[::1]:8443", "app.example:"})
     CHECK_EQ(status(ok), 0);
-  for (const char* bad : {"", ".", ":", ":80", "[", "]", "[]", "[::1", "[::1]x", "[::1].", "dev.example",
-                          ".dev.example", "x.app.example", "app.example:8x", "app.example:80:80", "*.dev.example",
-                          "a..dev.example", "a,b.dev.example", "a.*.dev.example", "%61.dev.example"})
+  for (const char* bad : {"",
+                          ".",
+                          ":",
+                          ":80",
+                          "[",
+                          "]",
+                          "[]",
+                          "[::1",
+                          "[::1]x",
+                          "[::1].",
+                          "dev.example",
+                          ".dev.example",
+                          "x.app.example",
+                          "app.example:8x",
+                          "app.example:80:80",
+                          "*.dev.example",
+                          "a..dev.example",
+                          "a,b.dev.example",
+                          "a.*.dev.example",
+                          "%61.dev.example"})
     CHECK_EQ(status(bad), 421);
   CHECK_EQ(status(std::string(8000, '.') + "dev.example"), 421);
   CHECK_EQ(status("evil example"), 400);  // no authority at all

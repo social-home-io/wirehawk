@@ -5,8 +5,8 @@
 #include "codec/decoder.hpp"
 
 namespace {
-const char* kCodings[] = {"gzip", "deflate", "br", "zstd", "gzip, br", "deflate, gzip", "br, zstd", "zstd, gzip",
-                          "x-gzip", "identity", "gzip, gzip, gzip"};
+const char* kCodings[] = {"gzip",     "deflate",    "br",     "zstd",     "gzip, br",        "deflate, gzip",
+                          "br, zstd", "zstd, gzip", "x-gzip", "identity", "gzip, gzip, gzip"};
 constexpr uint64_t kLimit = 1 << 20;
 }  // namespace
 

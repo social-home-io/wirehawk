@@ -6,12 +6,12 @@
 #include <optional>
 #include <utility>
 #include "connector/host.hpp"
+#include "memory_stream.hpp"
 #include "net/kernel_tls.hpp"
 #include "proxy/forward.hpp"
 #include "server/file_send.hpp"
 #include "server/find_file.hpp"
 #include "server/server.hpp"
-#include "memory_stream.hpp"
 #include "worker_pool.hpp"
 
 namespace whpy {
@@ -25,8 +25,7 @@ wh::Headers response_headers(nb::handle seq) {
   wh::Headers h = to_headers(seq);
   for (auto& [k, v] : h) {
     if (k != wh::kReasonField && !wh::is_token(k)) throw nb::value_error(("invalid header name: " + k).c_str());
-    if (!wh::is_valid_field_value(v))
-      throw nb::value_error(("header value contains CR, LF or NUL: " + k).c_str());
+    if (!wh::is_valid_field_value(v)) throw nb::value_error(("header value contains CR, LF or NUL: " + k).c_str());
   }
   return h;
 }
@@ -112,8 +111,8 @@ struct DisconnectHook {
 
 class PyServer {
  public:
-  PyServer(std::shared_ptr<wh::Engine> engine, wh::ServerConfig cfg, nb::object handler,
-           std::shared_ptr<Bridge> bridge, unsigned workers, const DisconnectHook* on_disconnect)
+  PyServer(std::shared_ptr<wh::Engine> engine, wh::ServerConfig cfg, nb::object handler, std::shared_ptr<Bridge> bridge,
+           unsigned workers, const DisconnectHook* on_disconnect)
       : bridge_(std::move(bridge)), handler_(ref(handler)) {
     if (on_disconnect && !bridge_) throw nb::value_error("on_disconnect requires a bridge");
     // Weak: a WebSocket or request that the application keeps holds the native
@@ -199,9 +198,7 @@ class PyServer {
   }
   void stop(double grace, std::shared_ptr<Bridge> b, nb::handle fut) {
     auto f = ref(fut);
-    srv_->stop(grace, [b, f] {
-      post_settle(b, f, [](nb::handle fu) { resolve(fu, nb::none()); });
-    });
+    srv_->stop(grace, [b, f] { post_settle(b, f, [](nb::handle fu) { resolve(fu, nb::none()); }); });
   }
   void stop_sync(double grace) {
     auto slot = std::make_shared<wh::SyncSlot<bool>>();
@@ -284,10 +281,11 @@ class PyServer {
                          nb::object call_soon_threadsafe) {
     return make_stream_loop(srv_->core(), std::move(bridge), call_soon, call_later, call_soon_threadsafe);
   }
-  nb::object adopt_loop_stream(uint32_t id, const std::string& address, nb::object loop, nb::object write, nb::object pause_reading, nb::object resume_reading,
-                               nb::object close, nb::object abort) {
-    return whpy::adopt_loop_stream(*srv_, id, peer_address(address), loop, write, pause_reading, resume_reading,
-                                   close, abort);
+  nb::object adopt_loop_stream(uint32_t id, const std::string& address, nb::object loop, nb::object write,
+                               nb::object pause_reading, nb::object resume_reading, nb::object close,
+                               nb::object abort) {
+    return whpy::adopt_loop_stream(*srv_, id, peer_address(address), loop, write, pause_reading, resume_reading, close,
+                                   abort);
   }
   nb::object adopt_blocking_stream(uint32_t id, const std::string& address) {
     return whpy::adopt_blocking_stream(*srv_, id, peer_address(address));
@@ -300,7 +298,7 @@ class PyServer {
     nb::capsule made(&listener->ref, WH_CONNECTOR_CAPSULE, [](void* ref) noexcept {
       delete static_cast<wh::connector::Listener*>(static_cast<wh_connector_ref*>(ref)->listener);
     });
-    listener.release();
+    static_cast<void>(listener.release());
     return made;
 #else
     (void)id;
@@ -415,8 +413,7 @@ std::optional<FoundFile> FileQuery::result() {
     p.size = static_cast<size_t>(f->size);
     p.owner = std::move(data);
   }
-  return FoundFile{f->mode, f->size, f->mtime, f->mtime_ns, f->is_index, std::move(content),
-                   std::move(f->file)};
+  return FoundFile{f->mode, f->size, f->mtime, f->mtime_ns, f->is_index, std::move(content), std::move(f->file)};
 }
 
 nb::bytes chunk_to_py(const wh::Payload& p, bool eof) {
@@ -427,12 +424,15 @@ nb::bytes chunk_to_py(const wh::Payload& p, bool eof) {
 }  // namespace
 
 void init_server(nb::module_& m) {
-  m.def("check_response_head", [](int status, nb::handle headers) {
-    check_status(status);
-    response_headers(headers);
-  }, nb::arg("status"), nb::arg("headers"),
-     nb::sig("def check_response_head(status: int, headers: " WH_HEADERS ") -> None"),
-     "Raise the ValueError with which an exchange refuses this head (for mocked requests).");
+  m.def(
+      "check_response_head",
+      [](int status, nb::handle headers) {
+        check_status(status);
+        response_headers(headers);
+      },
+      nb::arg("status"), nb::arg("headers"),
+      nb::sig("def check_response_head(status: int, headers: " WH_HEADERS ") -> None"),
+      "Raise the ValueError with which an exchange refuses this head (for mocked requests).");
   nb::class_<wh::ServerLimits>(m, "ServerLimits")
       .def(nb::init<>())
       .def_rw("max_request_line", &wh::ServerLimits::max_request_line)
@@ -481,30 +481,39 @@ void init_server(nb::module_& m) {
       .def_rw("enable_connect_protocol", &wh::Http3Settings::enable_connect_protocol);
   nb::class_<wh::HostList>(m, "HostList", "The hosts of ServerConfig.allowed_hosts, normalized as in there.")
       .def(nb::init<std::vector<std::string>>(), nb::arg("hosts"))
-      .def("allows", [](const wh::HostList& h, const std::string& authority) { return h.allows(authority); },
-           nb::arg("authority"), "Whether a request with this authority (Host, :authority) names one of them.");
+      .def(
+          "allows", [](const wh::HostList& h, const std::string& authority) { return h.allows(authority); },
+          nb::arg("authority"), "Whether a request with this authority (Host, :authority) names one of them.");
   nb::class_<wh::RefusalCounter>(m, "RefusalCounter",
                                  "Counts per reason and client what the server refuses before a handler runs. The "
                                  "reasons are the values of wirehawk.web.RefusalReason.")
-      .def(nb::init<size_t, unsigned, std::vector<std::string>>(), nb::arg("max_groups"),
-           nb::arg("client_ipv6_prefix"), nb::arg("trusted_proxies"))
-      .def("count", [](wh::RefusalCounter& c, const std::string& reason, const std::string& client) {
-        const auto r = wh::refusal_of(reason);
-        if (!r) throw nb::value_error("unknown refusal reason");
-        c.count(*r, client);
-      }, nb::arg("reason"), nb::arg("client"), "Count one refusal of `client`, an IP address.")
-      .def("take", [](wh::RefusalCounter& c) {
-        nb::list out;
-        for (const auto& g : c.take()) {
-          nb::object client = nb::none();
-          if (g.client)
-            client = nb::bytes(reinterpret_cast<const char*>(g.client->bytes.data()), g.client->v4 ? 4 : 16);
-          out.append(nb::make_tuple(nb::str(wh::kRefusalNames[static_cast<size_t>(g.reason)].data()), client, g.count));
-        }
-        return out;
-      }, nb::sig("def take(self) -> list[tuple[str, bytes | None, int]]"),
-         "(reason, client, count) of what was counted since the last call. The client is the packed address, of an "
-         "IPv6 network the first one. None: unknown, a trusted proxy, or past `max_groups`.");
+      .def(nb::init<size_t, unsigned, std::vector<std::string>>(), nb::arg("max_groups"), nb::arg("client_ipv6_prefix"),
+           nb::arg("trusted_proxies"))
+      .def(
+          "count",
+          [](wh::RefusalCounter& c, const std::string& reason, const std::string& client) {
+            const auto r = wh::refusal_of(reason);
+            if (!r) throw nb::value_error("unknown refusal reason");
+            c.count(*r, client);
+          },
+          nb::arg("reason"), nb::arg("client"), "Count one refusal of `client`, an IP address.")
+      .def(
+          "take",
+          [](wh::RefusalCounter& c) {
+            nb::list out;
+            for (const auto& g : c.take()) {
+              nb::object client = nb::none();
+              if (g.client)
+                client = nb::bytes(reinterpret_cast<const char*>(g.client->bytes.data()), g.client->v4 ? 4 : 16);
+              // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage): a literal, null-terminated
+              const char* reason = wh::kRefusalNames[static_cast<size_t>(g.reason)].data();
+              out.append(nb::make_tuple(nb::str(reason), client, g.count));
+            }
+            return out;
+          },
+          nb::sig("def take(self) -> list[tuple[str, bytes | None, int]]"),
+          "(reason, client, count) of what was counted since the last call. The client is the packed address, of an "
+          "IPv6 network the first one. None: unknown, a trusted proxy, or past `max_groups`.");
   nb::class_<wh::ServerConfig>(m, "ServerConfig")
       .def(nb::init<>())
       .def_rw("limits", &wh::ServerConfig::limits)
@@ -527,107 +536,137 @@ void init_server(nb::module_& m) {
         "Whether this system has kernel TLS: Linux with its `tls` module loaded.");
 
   nb::class_<FileRange>(m, "FileRange", "Part of a file for Exchange.respond_file(). The constructor duplicates `fd`.")
-      .def("__init__", [](FileRange* self, int fd, int64_t offset, int64_t length, size_t chunk) {
-        wh::Fd own(::fcntl(fd, F_DUPFD_CLOEXEC, 0));
-        if (!own) {
-          PyErr_SetFromErrno(PyExc_OSError);
-          throw nb::python_error();
-        }
-        new (self) FileRange(FileRange::of(own, offset, length, chunk));
-      }, nb::arg("fd"), nb::arg("offset"), nb::arg("length"), nb::arg("chunk_size"));
+      .def(
+          "__init__",
+          [](FileRange* self, int fd, int64_t offset, int64_t length, size_t chunk) {
+            wh::Fd own(::fcntl(fd, F_DUPFD_CLOEXEC, 0));
+            if (!own) {
+              PyErr_SetFromErrno(PyExc_OSError);
+              throw nb::python_error();
+            }
+            new (self) FileRange(FileRange::of(own, offset, length, chunk));
+          },
+          nb::arg("fd"), nb::arg("offset"), nb::arg("length"), nb::arg("chunk_size"));
 
   nb::class_<Content>(m, "Content", "What a native thread read of a file. Exchange.respond() sends it without a copy.")
       .def("__len__", [](const Content& c) { return c.data.size; })
       .def("__bytes__", [](const Content& c) { return to_bytes(c.data.view()); })
-      .def("part", [](const Content& c, size_t offset, size_t length) {
-        if (offset > c.data.size || length > c.data.size - offset) throw nb::value_error("not a part of the content");
-        Content part = c;
-        part.data.data += offset;
-        part.data.size = length;
-        return part;
-      }, nb::arg("offset"), nb::arg("length"), "A part of it, which shares the memory.");
+      .def(
+          "part",
+          [](const Content& c, size_t offset, size_t length) {
+            if (offset > c.data.size || length > c.data.size - offset)
+              throw nb::value_error("not a part of the content");
+            Content part = c;
+            part.data.data += offset;
+            part.data.size = length;
+            return part;
+          },
+          nb::arg("offset"), nb::arg("length"), "A part of it, which shares the memory.");
   nb::class_<FoundFile>(m, "FoundFile", "What find_file() found, with the names of os.stat_result.")
       .def_ro("st_mode", &FoundFile::mode)
       .def_ro("st_size", &FoundFile::size)
-      .def_prop_ro("st_mtime_ns", [](const FoundFile& f) {  // after the year 2262 it needs more than 64 bits
-        return nb::int_(f.mtime) * nb::int_(1'000'000'000) + nb::int_(f.mtime_ns);
-      }, nb::sig("def st_mtime_ns(self) -> int"))
+      .def_prop_ro(
+          "st_mtime_ns",
+          [](const FoundFile& f) {  // after the year 2262 it needs more than 64 bits
+            return nb::int_(f.mtime) * nb::int_(1'000'000'000) + nb::int_(f.mtime_ns);
+          },
+          nb::sig("def st_mtime_ns(self) -> int"))
       .def_ro("is_index", &FoundFile::is_index, "The path is a directory, and this its index file.")
       .def_ro("content", &FoundFile::content, "The whole file, or None if it was not read.")
-      .def("detach", [](FoundFile& f) -> std::optional<int> {
-        if (!f.file) return std::nullopt;
-        return f.file.release();
-      }, "The descriptor of a file that is too large to be read, once: the caller closes it. None: it isn't open.")
+      .def(
+          "detach",
+          [](FoundFile& f) -> std::optional<int> {
+            if (!f.file) return std::nullopt;
+            return f.file.release();
+          },
+          "The descriptor of a file that is too large to be read, once: the caller closes it. None: it isn't open.")
       .def_prop_ro("is_open", [](const FoundFile& f) { return static_cast<bool>(f.file); })
-      .def("close", [](FoundFile& f) {
-        wh::Fd file(std::move(f.file));
-        GilRelease release;  // it may block
-        file = wh::Fd();
-      }, "Close the file if it is still open.")
-      .def("range", [](FoundFile& f, int64_t offset, int64_t length, size_t chunk) {
-        if (!f.file) throw nb::value_error("the file is not open");
-        return FileRange::of(f.file, offset, length, chunk);
-      }, nb::arg("offset"), nb::arg("length"), nb::arg("chunk_size"),
-         "Part of the open file for Exchange.respond_file(), which takes its descriptor.");
-  m.def("find_file", [](nb::bytes root, nb::bytes path, std::optional<nb::bytes> index, int64_t max_read) {
-    FileQuery q(root, path, index, max_read);
-    {
-      GilRelease release;
-      q.run();
-    }
-    return q.result();
-  }, nb::arg("root"), nb::arg("path"), nb::arg("index").none(), nb::arg("max_read"),
-     "The regular file `path` below the directory `root` (`index`: if that is a directory, this one in it), without "
-     "following symlinks. Its content comes with it if it has at most `max_read` bytes; a larger one is open (-1: neither). Blocks.");
+      .def(
+          "close",
+          [](FoundFile& f) {
+            wh::Fd file(std::move(f.file));
+            GilRelease release;  // it may block
+            file = wh::Fd();
+          },
+          "Close the file if it is still open.")
+      .def(
+          "range",
+          [](FoundFile& f, int64_t offset, int64_t length, size_t chunk) {
+            if (!f.file) throw nb::value_error("the file is not open");
+            return FileRange::of(f.file, offset, length, chunk);
+          },
+          nb::arg("offset"), nb::arg("length"), nb::arg("chunk_size"),
+          "Part of the open file for Exchange.respond_file(), which takes its descriptor.");
+  m.def(
+      "find_file",
+      [](nb::bytes root, nb::bytes path, std::optional<nb::bytes> index, int64_t max_read) {
+        FileQuery q(root, path, index, max_read);
+        {
+          GilRelease release;
+          q.run();
+        }
+        return q.result();
+      },
+      nb::arg("root"), nb::arg("path"), nb::arg("index").none(), nb::arg("max_read"),
+      "The regular file `path` below the directory `root` (`index`: if that is a directory, this one in it), without "
+      "following symlinks. Its content comes with it if it has at most `max_read` bytes; a larger one is open (-1: "
+      "neither). Blocks.");
   m.def("_openat2", &wh::openat2_for_tests, nb::arg("state").none() = nb::none(),
         "For the tests only: how find_file() uses openat2(), and set that. None: this build doesn't have it.");
 
   nb::class_<wh::FileWorkers>(m, "FileWorkers", "Threads for file system calls, without the GIL. Started on demand.")
       .def(nb::init<unsigned>(), nb::arg("threads"))
-      .def("find_file", [](wh::FileWorkers& w, nb::bytes root, nb::bytes path, std::optional<nb::bytes> index,
-                           int64_t max_read, std::shared_ptr<Bridge> b, nb::handle fut) {
-        auto q = std::make_shared<FileQuery>(root, path, index, max_read);
-        // The thread hands `f` on, and doesn't hold `b`: to release one of them it would have to wait for the GIL.
-        bool queued = w.post([q = std::move(q), done = b->queue(), f = ref(fut)]() mutable {
-          q->run();
-          done->push([q = std::move(q), f = std::move(f)] {
-            settle(f->get(), [&] { resolve(f->get(), nb::cast(q->result())); });
-          });
-        });
-        if (!queued) throw std::runtime_error("no thread for file operations");
-      }, nb::arg("root"), nb::arg("path"), nb::arg("index").none(), nb::arg("max_read"), nb::arg("bridge"),
-         nb::arg("future"),
-         nb::sig("def find_file(self, root: bytes, path: bytes, index: bytes | None, max_read: int, bridge: Bridge, "
-                 "future: " WH_FUTURE("FoundFile | None") ") -> None"));
+      .def(
+          "find_file",
+          [](wh::FileWorkers& w, nb::bytes root, nb::bytes path, std::optional<nb::bytes> index, int64_t max_read,
+             std::shared_ptr<Bridge> b, nb::handle fut) {
+            auto q = std::make_shared<FileQuery>(root, path, index, max_read);
+            // The thread hands `f` on, and doesn't hold `b`: to release one of them it would have to wait for the GIL.
+            bool queued = w.post([q = std::move(q), done = b->queue(), f = ref(fut)]() mutable {
+              q->run();
+              done->push([q = std::move(q), f = std::move(f)] {
+                settle(f->get(), [&] { resolve(f->get(), nb::cast(q->result())); });
+              });
+            });
+            if (!queued) throw std::runtime_error("no thread for file operations");
+          },
+          nb::arg("root"), nb::arg("path"), nb::arg("index").none(), nb::arg("max_read"), nb::arg("bridge"),
+          nb::arg("future"),
+          nb::sig("def find_file(self, root: bytes, path: bytes, index: bytes | None, max_read: int, bridge: Bridge, "
+                  "future: " WH_FUTURE("FoundFile | None") ") -> None"));
 
   // Held by shared_ptr so the exit hook can reach (and outlive) live pools.
   nb::class_<WorkerPool>(m, "WorkerPool")
       .def(nb::new_([](unsigned threads) {
-        check_running();
-        auto p = WorkerPool::create(threads);
-        register_pool(p);
-        return p;
-      }), nb::arg("threads"))
-      .def("submit", [](WorkerPool& p, nb::callable fn, nb::args args) {
-        auto f = ref(fn);
-        auto a = ref(args);
-        bool queued = p.push([f, a] {
-          try {
-            auto call_args = nb::borrow<nb::tuple>(a->get());
-            call_python([&] { f->get()(*call_args); });
-          } catch (nb::python_error& e) {
-            write_unraisable(e, "wirehawk worker");
-          }
-          WH_RETHROW_FORCED_UNWIND
-          catch (...) {
-            report_native_exception("wirehawk worker");
-          }
-        });
-        // A stopped pool never runs the job: tell the caller (the dispatcher
-        // then fails the exchange) instead of dropping it silently.
-        if (!queued) raise_error(wh::Error::make(wh::ErrorKind::closed, "worker pool is stopped"));
-      }, nb::arg("fn"), nb::arg("args"),
-         nb::sig("def submit(self, fn: collections.abc.Callable[..., object], /, *args: object) -> None"))
+             check_running();
+             auto p = WorkerPool::create(threads);
+             register_pool(p);
+             return p;
+           }),
+           nb::arg("threads"))
+      .def(
+          "submit",
+          [](WorkerPool& p, nb::callable fn, nb::args args) {
+            auto f = ref(fn);
+            auto a = ref(args);
+            bool queued = p.push([f, a] {
+              try {
+                auto call_args = nb::borrow<nb::tuple>(a->get());
+                call_python([&] { f->get()(*call_args); });
+              } catch (nb::python_error& e) {
+                write_unraisable(e, "wirehawk worker");
+              }
+              WH_RETHROW_FORCED_UNWIND
+              catch (...) {
+                report_native_exception("wirehawk worker");
+              }
+            });
+            // A stopped pool never runs the job: tell the caller (the dispatcher
+            // then fails the exchange) instead of dropping it silently.
+            if (!queued) raise_error(wh::Error::make(wh::ErrorKind::closed, "worker pool is stopped"));
+          },
+          nb::arg("fn"), nb::arg("args"),
+          nb::sig("def submit(self, fn: collections.abc.Callable[..., object], /, *args: object) -> None"))
       .def("stop", [](WorkerPool& p) {
         GilRelease r;
         p.stop();
@@ -637,17 +676,21 @@ void init_server(nb::module_& m) {
                              "Calls `callback(exchange)` on the bridge's loop when the client of an exchange went "
                              "away before its response was handed over (Server(on_disconnect=...)). The callback "
                              "must not refer to the server: Python's garbage collector can't see through this.")
-      .def("__init__", [](DisconnectHook* self, const Bridge& bridge, nb::callable callback) {
-        new (self) DisconnectHook{
-            std::make_shared<DisconnectHook::State>(DisconnectHook::State{bridge.queue(), ref(callback)})};
-      }, nb::arg("bridge"), nb::arg("callback"),
-         nb::sig("def __init__(self, bridge: Bridge, callback: collections.abc.Callable[[Exchange], object]) -> None"));
+      .def(
+          "__init__",
+          [](DisconnectHook* self, const Bridge& bridge, nb::callable callback) {
+            new (self) DisconnectHook{
+                std::make_shared<DisconnectHook::State>(DisconnectHook::State{bridge.queue(), ref(callback)})};
+          },
+          nb::arg("bridge"), nb::arg("callback"),
+          nb::sig(
+              "def __init__(self, bridge: Bridge, callback: collections.abc.Callable[[Exchange], object]) -> None"));
 
   nb::class_<PyServer>(m, "Server")
       .def(nb::init<std::shared_ptr<wh::Engine>, wh::ServerConfig, nb::object, std::shared_ptr<Bridge>, unsigned,
                     const DisconnectHook*>(),
-           nb::arg("engine"), nb::arg("config"), nb::arg("handler"), nb::arg("bridge").none(),
-           nb::arg("workers") = 0, nb::arg("on_disconnect").none() = nb::none(),
+           nb::arg("engine"), nb::arg("config"), nb::arg("handler"), nb::arg("bridge").none(), nb::arg("workers") = 0,
+           nb::arg("on_disconnect").none() = nb::none(),
            nb::sig("def __init__(self, engine: Engine, config: ServerConfig, "
                    "handler: collections.abc.Callable[[Exchange], object], bridge: Bridge | None, "
                    "workers: int = 0, on_disconnect: DisconnectHook | None = None) -> None"),
@@ -693,9 +736,8 @@ void init_server(nb::module_& m) {
                    "collections.abc.Callable[..., object]) -> StreamLoop"),
            "On the thread of a running event loop: that loop as an I/O thread of the server's engine, on which "
            "adopt_loop_stream() serves connections. `bridge`: the loop's.")
-      .def("adopt_loop_stream", &PyServer::adopt_loop_stream, nb::arg("listener"), nb::arg("address"),
-           nb::arg("loop"), nb::arg("write"), nb::arg("pause_reading"), nb::arg("resume_reading"), nb::arg("close"),
-           nb::arg("abort"),
+      .def("adopt_loop_stream", &PyServer::adopt_loop_stream, nb::arg("listener"), nb::arg("address"), nb::arg("loop"),
+           nb::arg("write"), nb::arg("pause_reading"), nb::arg("resume_reading"), nb::arg("close"), nb::arg("abort"),
            nb::sig("def adopt_loop_stream(self, listener: int, address: str, loop: StreamLoop, write: "
                    "collections.abc.Callable[[bytes], object], pause_reading: collections.abc.Callable[[], object], "
                    "resume_reading: collections.abc.Callable[[], object], close: collections.abc.Callable[[], "
@@ -717,287 +759,365 @@ void init_server(nb::module_& m) {
 
   nb::class_<wh::Exchange>(m, "Exchange")
       .def_prop_ro("method", [](const wh::Exchange& e) { return e.head.method; })
-      .def_prop_ro("target", [](const wh::Exchange& e) {
-        return nb::steal<nb::str>(PyUnicode_DecodeLatin1(e.head.target.data(),
-                                                         static_cast<Py_ssize_t>(e.head.target.size()), nullptr));
-      })
+      .def_prop_ro("target",
+                   [](const wh::Exchange& e) {
+                     return nb::steal<nb::str>(PyUnicode_DecodeLatin1(
+                         e.head.target.data(), static_cast<Py_ssize_t>(e.head.target.size()), nullptr));
+                   })
       .def_prop_ro("scheme", [](const wh::Exchange& e) { return e.head.scheme; })
-      .def_prop_ro("authority", [](const wh::Exchange& e) {
-        return nb::steal<nb::str>(PyUnicode_DecodeLatin1(e.head.authority.data(),
-                                                         static_cast<Py_ssize_t>(e.head.authority.size()), nullptr));
-      })
-      .def_prop_ro("protocol", [](const wh::Exchange& e) {
-        return nb::steal<nb::str>(PyUnicode_DecodeLatin1(e.head.protocol.data(),
-                                                         static_cast<Py_ssize_t>(e.head.protocol.size()), nullptr));
-      })
+      .def_prop_ro("authority",
+                   [](const wh::Exchange& e) {
+                     return nb::steal<nb::str>(PyUnicode_DecodeLatin1(
+                         e.head.authority.data(), static_cast<Py_ssize_t>(e.head.authority.size()), nullptr));
+                   })
+      .def_prop_ro("protocol",
+                   [](const wh::Exchange& e) {
+                     return nb::steal<nb::str>(PyUnicode_DecodeLatin1(
+                         e.head.protocol.data(), static_cast<Py_ssize_t>(e.head.protocol.size()), nullptr));
+                   })
       .def_prop_ro("version", [](const wh::Exchange& e) { return e.http_version(); })
       .def_prop_ro("keep_alive", [](const wh::Exchange& e) { return e.head.keep_alive; })
       .def_prop_ro("upgrade", [](const wh::Exchange& e) { return e.head.upgrade; })
       .def_prop_ro("content_length", [](const wh::Exchange& e) { return e.head.content_length; })
-      .def_prop_ro("headers", [](const wh::Exchange& e) { return headers_to_list(e.head.headers); },
-                   nb::for_getter(nb::sig("def headers(self, /) -> list[tuple[str, str]]")))
+      .def_prop_ro(
+          "headers", [](const wh::Exchange& e) { return headers_to_list(e.head.headers); },
+          nb::for_getter(nb::sig("def headers(self, /) -> list[tuple[str, str]]")))
       .def_prop_ro("empty_stream", &wh::Exchange::empty_stream)
-      .def_prop_ro("body_touched", [](const wh::Exchange& e) { return e.body_touched(); },
-                   "Whether anything read (part of) the body.")
+      .def_prop_ro(
+          "body_touched", [](const wh::Exchange& e) { return e.body_touched(); },
+          "Whether anything read (part of) the body.")
       .def_prop_ro("body_complete", [](const wh::Exchange& e) { return !e.collecting() && e.body_complete; })
       // Inspect an inline body without taking it or committing the request cap.
       .def_prop_ro("has_inline_body", [](const wh::Exchange& e) { return !e.collecting() && !e.body.empty(); })
-      .def("take_body", [](ExPtr ex) {
-        if (ex->collecting()) return nb::bytes("", 0);  // the I/O thread's; read() hands it out
-        // The first body access commits the cap: a declared length or inline
-        // body over it is not read any further and raises here.
-        if (ex->commit_body_limit()) {
-          ex->reject_body();
-          raise_error(wh::Error::make(wh::ErrorKind::too_large, "request body too large"));
-        }
-        // The inline body, handed out once (avoids keeping two copies).
-        ex->body_taken();
-        nb::bytes b(ex->body.data(), ex->body.size());
-        std::string().swap(ex->body);
-        return b;
-      })
+      .def("take_body",
+           [](ExPtr ex) {
+             if (ex->collecting()) return nb::bytes("", 0);  // the I/O thread's; read() hands it out
+             // The first body access commits the cap: a declared length or inline
+             // body over it is not read any further and raises here.
+             if (ex->commit_body_limit()) {
+               ex->reject_body();
+               raise_error(wh::Error::make(wh::ErrorKind::too_large, "request body too large"));
+             }
+             // The inline body, handed out once (avoids keeping two copies).
+             ex->body_taken();
+             nb::bytes b(ex->body.data(), ex->body.size());
+             std::string().swap(ex->body);
+             return b;
+           })
       .def_prop_ro("max_body_size", [](const wh::Exchange& e) { return e.body_limit(); })
-      .def("set_max_body_size", [](wh::Exchange& e, uint64_t n) { return e.set_body_limit(n); }, nb::arg("size"),
-           "Change the body cap (0 = unlimited); False once the body was taken or read.")
+      .def(
+          "set_max_body_size", [](wh::Exchange& e, uint64_t n) { return e.set_body_limit(n); }, nb::arg("size"),
+          "Change the body cap (0 = unlimited); False once the body was taken or read.")
       // Timeouts in seconds; the exchange starts with the server's.
       .def_prop_ro("body_read_timeout", [](const wh::Exchange& e) { return e.body_timeout(); })
-      .def("set_body_read_timeout", [](wh::Exchange& e, double s) { e.set_body_timeout(s); }, nb::arg("seconds"))
+      .def(
+          "set_body_read_timeout", [](wh::Exchange& e, double s) { e.set_body_timeout(s); }, nb::arg("seconds"))
       .def_prop_ro("body_total_timeout", [](const wh::Exchange& e) { return e.body_total(); })
-      .def("set_body_total_timeout", [](wh::Exchange& e, double s) { e.set_body_total(s); }, nb::arg("seconds"),
-           "Limit for the time that the body takes to arrive (0 = unlimited).")
-      .def("set_write_timeout", [](wh::Exchange& e, double s) { e.set_write_timeout(s); }, nb::arg("seconds"),
-           "For a response that brings no write timeout of its own.")
-      .def_prop_ro("remote", [](const wh::Exchange& e) { return nb::make_tuple(e.peer.address, e.peer.port); },
-                   nb::for_getter(nb::sig("def remote(self, /) -> tuple[str, int]")))
+      .def(
+          "set_body_total_timeout", [](wh::Exchange& e, double s) { e.set_body_total(s); }, nb::arg("seconds"),
+          "Limit for the time that the body takes to arrive (0 = unlimited).")
+      .def(
+          "set_write_timeout", [](wh::Exchange& e, double s) { e.set_write_timeout(s); }, nb::arg("seconds"),
+          "For a response that brings no write timeout of its own.")
+      .def_prop_ro(
+          "remote", [](const wh::Exchange& e) { return nb::make_tuple(e.peer.address, e.peer.port); },
+          nb::for_getter(nb::sig("def remote(self, /) -> tuple[str, int]")))
       // Only listen_unix() and open_adopted() above set a tag, so every one is a PyHandle.
-      .def_prop_ro("listener", [](const wh::Exchange& e) -> nb::object {
-        if (!e.peer.listener_tag) return nb::none();
-        return nb::borrow(static_cast<const PyHandle*>(e.peer.listener_tag.get())->get());
-      }, nb::for_getter(nb::sig("def listener(self, /) -> object | None")),
-                   "None: an IP listener; otherwise the `listener` given to Server.listen_unix(), and `remote` is "
-                   "('::', 0). The exchange keeps the object alive.")
-      .def_prop_ro("tls", [](const wh::Exchange& e) -> nb::object {
-        if (!e.peer.tls) return nb::none();
-        return nb::cast(*e.peer.tls);
-      }, nb::for_getter(nb::sig("def tls(self, /) -> TlsInfo | None")))
-      .def_prop_ro("disconnected", [](wh::Exchange& e) { return e.disconnected(); },
-                   "Whether the client went away before the response was handed over completely (or a WebSocket "
-                   "accepted, or the exchange aborted). Unless the server watches every exchange, the first "
-                   "read starts watching and answers False.")
-      .def_prop_ro("loss", [](const wh::Exchange& e) { return wh::loss_text(e.loss()); },
-                   "Why, once `disconnected` is true: 'client disconnected', 'response write timeout' (the client "
-                   "took none of the response for its write timeout), 'listener stopped' (the server closed the "
-                   "connection), 'ended by the application' (end()) or 'connection closed' (nothing says who ended it). Empty until then.")
+      .def_prop_ro(
+          "listener",
+          [](const wh::Exchange& e) -> nb::object {
+            if (!e.peer.listener_tag) return nb::none();
+            return nb::borrow(static_cast<const PyHandle*>(e.peer.listener_tag.get())->get());
+          },
+          nb::for_getter(nb::sig("def listener(self, /) -> object | None")),
+          "None: an IP listener; otherwise the `listener` given to Server.listen_unix(), and `remote` is "
+          "('::', 0). The exchange keeps the object alive.")
+      .def_prop_ro(
+          "tls",
+          [](const wh::Exchange& e) -> nb::object {
+            if (!e.peer.tls) return nb::none();
+            return nb::cast(*e.peer.tls);
+          },
+          nb::for_getter(nb::sig("def tls(self, /) -> TlsInfo | None")))
+      .def_prop_ro(
+          "disconnected", [](wh::Exchange& e) { return e.disconnected(); },
+          "Whether the client went away before the response was handed over completely (or a WebSocket "
+          "accepted, or the exchange aborted). Unless the server watches every exchange, the first "
+          "read starts watching and answers False.")
+      .def_prop_ro(
+          "loss", [](const wh::Exchange& e) { return wh::loss_text(e.loss()); },
+          "Why, once `disconnected` is true: 'client disconnected', 'response write timeout' (the client "
+          "took none of the response for its write timeout), 'listener stopped' (the server closed the "
+          "connection), 'ended by the application' (end()) or 'connection closed' (nothing says who ended it). Empty "
+          "until then.")
       .def_prop_ro("response_claimed", &wh::Exchange::response_claimed,
                    "A response (or WebSocket) was accepted for sending. One with an invalid head never is.")
-      .def("respond", [](ExPtr ex, int status, nb::handle headers, nb::handle body,
-                         std::shared_ptr<Bridge> bridge, nb::handle on_head, std::optional<double> write_timeout) {
-        check_status(status);
-        wh::Headers h = response_headers(headers);
-        wh::Payload p = to_payload(body);
-        wh::Exchange::DoneCb done;
-        if (!on_head.is_none()) {
-          if (!bridge) throw nb::value_error("on_head requires a bridge");
-          // Report the head result on the loop, never on the I/O thread.
-          // Neither the handler nor a worker waits for socket writability.
-          done = [bridge, cb = ref(on_head)](wh::Error e) {
-            bridge->post([cb, sent = !e] { cb->get()(sent); });
-          };
-        }
-        if (!claim_response(*ex, write_timeout)) return false;
-        ex->respond(status, std::move(h), std::move(p), std::move(done), /*notify_head=*/true);
-        return true;
-      }, nb::arg("status"), nb::arg("headers"), nb::arg("body").none(),
-         nb::arg("bridge") = nb::none(), nb::arg("on_head") = nb::none(), nb::arg("write_timeout") = nb::none(),
-         nb::sig("def respond(self, status: int, headers: " WH_HEADERS ", body: Content | " WH_BODY
-                 " | None, bridge: Bridge | None = None, on_head: collections.abc.Callable[[bool], None] | None = None, "
-                 "write_timeout: float | None = None) -> bool"))
-      .def("start_response", [](ExPtr ex, int status, nb::handle headers, std::shared_ptr<Bridge> b, nb::handle fut,
-                                std::optional<double> write_timeout) {
-        check_status(status);
-        wh::Headers h = response_headers(headers);
-        if (!claim_response(*ex, write_timeout)) return false;
-        op_async(b, fut, [&](wh::Exchange::DoneCb cb) { ex->start_response(status, std::move(h), std::move(cb)); });
-        return true;
-      }, nb::arg("status"), nb::arg("headers"), nb::arg("bridge"), nb::arg("future").none(),
-         nb::arg("write_timeout") = nb::none(),
-         nb::sig("def start_response(self, status: int, headers: " WH_HEADERS ", bridge: Bridge, future: "
-                 WH_FUTURE("None") " | None, write_timeout: float | None = None) -> bool"))
-      .def("start_response_sync", [](ExPtr ex, int status, nb::handle headers, std::optional<double> write_timeout) {
-        check_status(status);
-        wh::Headers h = response_headers(headers);
-        if (!claim_response(*ex, write_timeout)) return false;
-        op_sync([&](wh::Exchange::DoneCb cb) { ex->start_response(status, std::move(h), std::move(cb)); });
-        return true;
-      }, nb::arg("status"), nb::arg("headers"), nb::arg("write_timeout") = nb::none(),
-         nb::sig("def start_response_sync(self, status: int, headers: " WH_HEADERS
-                 ", write_timeout: float | None = None) -> bool"))
-      .def("write", [](ExPtr ex, nb::handle data, std::shared_ptr<Bridge> b, nb::handle fut) {
-        wh::Payload p = to_payload(data, /*borrow_small=*/true);
-        op_async(b, fut, [&](wh::Exchange::DoneCb cb) { ex->write(std::move(p), std::move(cb)); });
-      }, nb::arg("data"), nb::arg("bridge"), nb::arg("future").none(),
-         nb::sig("def write(self, data: " WH_BODY ", bridge: Bridge, future: " WH_FUTURE("None") " | None) -> None"))
-      .def("write_sync", [](ExPtr ex, nb::handle data) {
-        wh::Payload p = to_payload(data, /*borrow_small=*/true);
-        op_sync([&](wh::Exchange::DoneCb cb) { ex->write(std::move(p), std::move(cb)); });
-      }, nb::arg("data"), nb::sig("def write_sync(self, data: " WH_BODY ") -> None"))
-      .def("write_ahead", [](ExPtr ex, nb::handle data) {
-        // Small chunks are copied: freeing a borrowed one takes the GIL, and the sender goes on using that.
-        return ex->write_ahead(to_payload(data));
-      }, nb::arg("data"), nb::sig("def write_ahead(self, data: " WH_BODY ") -> bool"),
-         "Hand over a chunk without waiting until it is written. False: it was not taken, because too much is "
-         "under way, an earlier chunk failed or the exchange was aborted; use write(), which reports that.")
-      .def("respond_file", [](ExPtr ex, int status, nb::handle headers, FileRange& file, std::shared_ptr<Bridge> b,
-                              nb::handle fut, std::optional<double> write_timeout) {
-        auto f = file.take();  // first: closed as well if the head is refused
-        check_status(status);
-        wh::Headers h = response_headers(headers);
-        if (!claim_response(*ex, write_timeout)) return false;
-        op_async(b, fut, [&](wh::Exchange::DoneCb cb) {
-          ex->respond_file(status, std::move(h), std::move(f), std::move(cb));
-        });
-        return true;
-      }, nb::arg("status"), nb::arg("headers"), nb::arg("file"), nb::arg("bridge"), nb::arg("future"),
-         nb::arg("write_timeout") = nb::none(),
-         nb::sig("def respond_file(self, status: int, headers: " WH_HEADERS ", file: FileRange, bridge: Bridge, "
-                 "future: " WH_FUTURE("None") ", write_timeout: float | None = None) -> bool"))
-      .def("respond_file_sync", [](ExPtr ex, int status, nb::handle headers, FileRange& file,
-                                   std::optional<double> write_timeout) {
-        auto f = file.take();  // first: closed as well if the head is refused
-        check_status(status);
-        wh::Headers h = response_headers(headers);
-        if (!claim_response(*ex, write_timeout)) return false;
-        op_sync([&](wh::Exchange::DoneCb cb) {
-          ex->respond_file(status, std::move(h), std::move(f), std::move(cb));
-        });
-        return true;
-      }, nb::arg("status"), nb::arg("headers"), nb::arg("file"), nb::arg("write_timeout") = nb::none(),
-         nb::sig("def respond_file_sync(self, status: int, headers: " WH_HEADERS
-                 ", file: FileRange, write_timeout: float | None = None) -> bool"))
-      .def("relay", [](ExPtr ex, int status, nb::handle headers, std::shared_ptr<wh::ResponseBody> body,
-                       std::shared_ptr<Bridge> b, nb::handle fut, std::optional<double> write_timeout) {
-        check_status(status);
-        wh::Headers h = response_headers(headers);
-        if (!claim_response(*ex, write_timeout)) return false;
-        auto f = ref(fut);
-        wh::relay_response(ex, status, std::move(h), std::move(body), [b, f](wh::RelayResult r) {
-          post_settle(b, f, [r = std::move(r)](nb::handle fu) {
-            settle_error(fu, r.error, [&] { return nb::bool_(!r.peer_gone); });
-          });
-        });
-        return true;
-      }, nb::arg("status"), nb::arg("headers"), nb::arg("body"), nb::arg("bridge"), nb::arg("future"),
-         nb::arg("write_timeout") = nb::none(),
-         nb::sig("def relay(self, status: int, headers: " WH_HEADERS ", body: ResponseStream, bridge: Bridge, "
-                 "future: " WH_FUTURE("bool") ", write_timeout: float | None = None) -> bool"),
-         "Send a client response's body as this response. The future: False if the peer went away; an error if the "
-         "upstream's body broke off (the exchange is then aborted).")
-      .def("relay_sync", [](ExPtr ex, int status, nb::handle headers, std::shared_ptr<wh::ResponseBody> body,
-                            std::optional<double> write_timeout) -> std::optional<bool> {
-        check_status(status);
-        wh::Headers h = response_headers(headers);
-        if (!claim_response(*ex, write_timeout)) return std::nullopt;
-        auto slot = std::make_shared<wh::SyncSlot<wh::RelayResult>>();
-        wh::relay_response(ex, status, std::move(h), std::move(body), [slot](wh::RelayResult r) { slot->set(std::move(r)); });
-        wh::RelayResult r = wait_slot(slot);
-        if (r.error) raise_error(r.error);
-        return !r.peer_gone;
-      }, nb::arg("status"), nb::arg("headers"), nb::arg("body"), nb::arg("write_timeout") = nb::none(),
-         nb::sig("def relay_sync(self, status: int, headers: " WH_HEADERS ", body: ResponseStream, "
-                 "write_timeout: float | None = None) -> bool | None"),
-         "Blocking :meth:`relay`; ``None``: the response was already started.")
-      .def("finish", [](ExPtr ex, nb::handle trailers, std::shared_ptr<Bridge> b, nb::handle fut) {
-        wh::Headers t = response_headers(trailers);
-        op_async(b, fut, [&](wh::Exchange::DoneCb cb) { ex->finish(std::move(t), std::move(cb)); });
-      }, nb::arg("trailers").none(), nb::arg("bridge"), nb::arg("future").none(),
-         nb::sig("def finish(self, trailers: " WH_HEADERS " | None, bridge: Bridge, future: " WH_FUTURE("None")
-                 " | None) -> None"))
-      .def("finish_sync", [](ExPtr ex, nb::handle trailers) {
-        wh::Headers t = response_headers(trailers);
-        op_sync([&](wh::Exchange::DoneCb cb) { ex->finish(std::move(t), std::move(cb)); });
-      }, nb::arg("trailers").none(), nb::sig("def finish_sync(self, trailers: " WH_HEADERS " | None) -> None"))
-      .def("read", [](ExPtr ex, std::shared_ptr<Bridge> b, nb::handle fut) {
-        auto f = ref(fut);
-        ex->read_body([b, f](wh::Payload p, bool eof, wh::Error e) {
-          post_settle(b, f, [p = std::move(p), eof, e = std::move(e)](nb::handle fu) {
-            settle_error(fu, e, [&] { return chunk_to_py(p, eof); });
-          });
-        });
-      }, nb::arg("bridge"), nb::arg("future"),
-         nb::sig("def read(self, bridge: Bridge, future: " WH_FUTURE("bytes") ") -> None"))
-      .def("collect", [](ExPtr ex, std::shared_ptr<Bridge> b, nb::handle fut) {
-        auto f = ref(fut);
-        ex->collect_body([b, f](wh::Error) { post_settle(b, f, [](nb::handle fu) { resolve(fu, nb::none()); }); });
-      }, nb::arg("bridge"), nb::arg("future"),
-         nb::sig("def collect(self, bridge: Bridge, future: " WH_FUTURE("None") ") -> None"),
-         "Receive the rest of the body, then settle the future: the body is complete (``body_complete``), or "
-         "the next read raises why it isn't.")
-      .def("collect_sync", [](ExPtr ex) {
-        auto slot = std::make_shared<wh::SyncSlot<bool>>();
-        ex->collect_body([slot](wh::Error) { slot->set(true); });
-        wait_slot(slot);
-      }, "Blocking :meth:`collect`.")
-      .def("collect_then", [](ExPtr ex, std::shared_ptr<WorkerPool> pool, nb::callable then) {
-        // `then` moves on to the worker, so that this thread is never the one to free it (it would
-        // wait for the GIL). A server that stops ends every connection, and with it the wait, before
-        // its pool: a refused job is one of a process that exits.
-        ex->collect_body([ex, pool, h = ref(then)](wh::Error) mutable {
-          if (!pool->push(handler_job(std::move(h), ex))) ex->abort();
-        });
-      }, nb::arg("workers"), nb::arg("then"),
-         nb::sig("def collect_then(self, workers: WorkerPool, then: collections.abc.Callable[[Exchange], object]) "
-                 "-> None"),
-         "As :meth:`collect`, then call ``then(exchange)`` on a thread of ``workers``.")
-      .def("read_sync", [](ExPtr ex) {
-        struct R {
-          wh::Payload p;
-          bool eof = false;
-          wh::Error e;
-        };
-        auto slot = std::make_shared<wh::SyncSlot<R>>();
-        ex->read_body([slot](wh::Payload p, bool eof, wh::Error e) { slot->set(R{std::move(p), eof, std::move(e)}); });
-        R r = wait_slot(slot);
-        if (r.e) raise_error(r.e);
-        return chunk_to_py(r.p, r.eof);
-      })
-      .def("accept_websocket", [](ExPtr ex, nb::handle headers, wh::WsOptions opts, std::shared_ptr<Bridge> b,
-                                  nb::handle fut) {
-        wh::Headers h = response_headers(headers);
-        auto f = ref(fut);
-        if (!ex->try_claim_response()) raise_error(wh::Error::make(wh::ErrorKind::invalid, "response already started"));
-        ex->accept_websocket(std::move(h), opts, [b, f](std::shared_ptr<wh::WebSocket> ws, wh::Error e) {
-          b->post([f, ws = std::move(ws), e = std::move(e)] {
-            settle(f->get(), [&] {
-              // Nobody awaits a cancelled accept: close the session it produced.
-              if (!e && ws && future_is_done(f->get())) {
-                ws->abort();
-                return;
-              }
-              settle_error(f->get(), e, [&] { return nb::cast(ws); });
+      .def(
+          "respond",
+          [](ExPtr ex, int status, nb::handle headers, nb::handle body, std::shared_ptr<Bridge> bridge,
+             nb::handle on_head, std::optional<double> write_timeout) {
+            check_status(status);
+            wh::Headers h = response_headers(headers);
+            wh::Payload p = to_payload(body);
+            wh::Exchange::DoneCb done;
+            if (!on_head.is_none()) {
+              if (!bridge) throw nb::value_error("on_head requires a bridge");
+              // Report the head result on the loop, never on the I/O thread.
+              // Neither the handler nor a worker waits for socket writability.
+              done = [bridge, cb = ref(on_head)](wh::Error e) { bridge->post([cb, sent = !e] { cb->get()(sent); }); };
+            }
+            if (!claim_response(*ex, write_timeout)) return false;
+            ex->respond(status, std::move(h), std::move(p), std::move(done), /*notify_head=*/true);
+            return true;
+          },
+          nb::arg("status"), nb::arg("headers"), nb::arg("body").none(), nb::arg("bridge") = nb::none(),
+          nb::arg("on_head") = nb::none(), nb::arg("write_timeout") = nb::none(),
+          nb::sig(
+              "def respond(self, status: int, headers: " WH_HEADERS ", body: Content | " WH_BODY
+              " | None, bridge: Bridge | None = None, on_head: collections.abc.Callable[[bool], None] | None = None, "
+              "write_timeout: float | None = None) -> bool"))
+      .def(
+          "start_response",
+          [](ExPtr ex, int status, nb::handle headers, std::shared_ptr<Bridge> b, nb::handle fut,
+             std::optional<double> write_timeout) {
+            check_status(status);
+            wh::Headers h = response_headers(headers);
+            if (!claim_response(*ex, write_timeout)) return false;
+            op_async(b, fut, [&](wh::Exchange::DoneCb cb) { ex->start_response(status, std::move(h), std::move(cb)); });
+            return true;
+          },
+          nb::arg("status"), nb::arg("headers"), nb::arg("bridge"), nb::arg("future").none(),
+          nb::arg("write_timeout") = nb::none(),
+          nb::sig("def start_response(self, status: int, headers: " WH_HEADERS ", bridge: Bridge, future: " WH_FUTURE(
+              "None") " | None, write_timeout: float | None = None) -> bool"))
+      .def(
+          "start_response_sync",
+          [](ExPtr ex, int status, nb::handle headers, std::optional<double> write_timeout) {
+            check_status(status);
+            wh::Headers h = response_headers(headers);
+            if (!claim_response(*ex, write_timeout)) return false;
+            op_sync([&](wh::Exchange::DoneCb cb) { ex->start_response(status, std::move(h), std::move(cb)); });
+            return true;
+          },
+          nb::arg("status"), nb::arg("headers"), nb::arg("write_timeout") = nb::none(),
+          nb::sig("def start_response_sync(self, status: int, headers: " WH_HEADERS
+                  ", write_timeout: float | None = None) -> bool"))
+      .def(
+          "write",
+          [](ExPtr ex, nb::handle data, std::shared_ptr<Bridge> b, nb::handle fut) {
+            wh::Payload p = to_payload(data, /*borrow_small=*/true);
+            op_async(b, fut, [&](wh::Exchange::DoneCb cb) { ex->write(std::move(p), std::move(cb)); });
+          },
+          nb::arg("data"), nb::arg("bridge"), nb::arg("future").none(),
+          nb::sig("def write(self, data: " WH_BODY ", bridge: Bridge, future: " WH_FUTURE("None") " | None) -> None"))
+      .def(
+          "write_sync",
+          [](ExPtr ex, nb::handle data) {
+            wh::Payload p = to_payload(data, /*borrow_small=*/true);
+            op_sync([&](wh::Exchange::DoneCb cb) { ex->write(std::move(p), std::move(cb)); });
+          },
+          nb::arg("data"), nb::sig("def write_sync(self, data: " WH_BODY ") -> None"))
+      .def(
+          "write_ahead",
+          [](ExPtr ex, nb::handle data) {
+            // Small chunks are copied: freeing a borrowed one takes the GIL, and the sender goes on using that.
+            return ex->write_ahead(to_payload(data));
+          },
+          nb::arg("data"), nb::sig("def write_ahead(self, data: " WH_BODY ") -> bool"),
+          "Hand over a chunk without waiting until it is written. False: it was not taken, because too much is "
+          "under way, an earlier chunk failed or the exchange was aborted; use write(), which reports that.")
+      .def(
+          "respond_file",
+          [](ExPtr ex, int status, nb::handle headers, FileRange& file, std::shared_ptr<Bridge> b, nb::handle fut,
+             std::optional<double> write_timeout) {
+            auto f = file.take();  // first: closed as well if the head is refused
+            check_status(status);
+            wh::Headers h = response_headers(headers);
+            if (!claim_response(*ex, write_timeout)) return false;
+            op_async(b, fut, [&](wh::Exchange::DoneCb cb) {
+              ex->respond_file(status, std::move(h), std::move(f), std::move(cb));
             });
-          });
-        });
-      }, nb::arg("headers"), nb::arg("options"), nb::arg("bridge"), nb::arg("future"),
-         nb::sig("def accept_websocket(self, headers: " WH_HEADERS ", options: WsOptions, bridge: Bridge, future: "
-                 WH_FUTURE("WebSocket") ") -> None"))
-      .def("accept_websocket_sync", [](ExPtr ex, nb::handle headers, wh::WsOptions opts) {
-        wh::Headers h = response_headers(headers);
-        struct R {
-          std::shared_ptr<wh::WebSocket> ws;
-          wh::Error e;
-        };
-        auto slot = std::make_shared<wh::SyncSlot<R>>();
-        if (!ex->try_claim_response()) raise_error(wh::Error::make(wh::ErrorKind::invalid, "response already started"));
-        ex->accept_websocket(std::move(h), opts,
-                             [slot](std::shared_ptr<wh::WebSocket> ws, wh::Error e) { slot->set(R{std::move(ws), std::move(e)}); });
-        R r = wait_slot(slot);
-        if (r.e) raise_error(r.e);
-        return r.ws;
-      }, nb::arg("headers"), nb::arg("options"),
-         nb::sig("def accept_websocket_sync(self, headers: " WH_HEADERS ", options: WsOptions) -> WebSocket"))
-      .def("abort", [](ExPtr ex, bool connection) { ex->abort(connection); }, nb::arg("connection") = false)
-      .def("end", [](ExPtr ex) { ex->end(); },
-           "Drop the exchange from outside of its handler, for which the client is gone then. Never blocks.");
+            return true;
+          },
+          nb::arg("status"), nb::arg("headers"), nb::arg("file"), nb::arg("bridge"), nb::arg("future"),
+          nb::arg("write_timeout") = nb::none(),
+          nb::sig("def respond_file(self, status: int, headers: " WH_HEADERS ", file: FileRange, bridge: Bridge, "
+                  "future: " WH_FUTURE("None") ", write_timeout: float | None = None) -> bool"))
+      .def(
+          "respond_file_sync",
+          [](ExPtr ex, int status, nb::handle headers, FileRange& file, std::optional<double> write_timeout) {
+            auto f = file.take();  // first: closed as well if the head is refused
+            check_status(status);
+            wh::Headers h = response_headers(headers);
+            if (!claim_response(*ex, write_timeout)) return false;
+            op_sync(
+                [&](wh::Exchange::DoneCb cb) { ex->respond_file(status, std::move(h), std::move(f), std::move(cb)); });
+            return true;
+          },
+          nb::arg("status"), nb::arg("headers"), nb::arg("file"), nb::arg("write_timeout") = nb::none(),
+          nb::sig("def respond_file_sync(self, status: int, headers: " WH_HEADERS
+                  ", file: FileRange, write_timeout: float | None = None) -> bool"))
+      .def(
+          "relay",
+          [](ExPtr ex, int status, nb::handle headers, std::shared_ptr<wh::ResponseBody> body,
+             std::shared_ptr<Bridge> b, nb::handle fut, std::optional<double> write_timeout) {
+            check_status(status);
+            wh::Headers h = response_headers(headers);
+            if (!claim_response(*ex, write_timeout)) return false;
+            auto f = ref(fut);
+            wh::relay_response(ex, status, std::move(h), std::move(body), [b, f](wh::RelayResult r) {
+              post_settle(b, f, [r = std::move(r)](nb::handle fu) {
+                settle_error(fu, r.error, [&] { return nb::bool_(!r.peer_gone); });
+              });
+            });
+            return true;
+          },
+          nb::arg("status"), nb::arg("headers"), nb::arg("body"), nb::arg("bridge"), nb::arg("future"),
+          nb::arg("write_timeout") = nb::none(),
+          nb::sig("def relay(self, status: int, headers: " WH_HEADERS ", body: ResponseStream, bridge: Bridge, "
+                  "future: " WH_FUTURE("bool") ", write_timeout: float | None = None) -> bool"),
+          "Send a client response's body as this response. The future: False if the peer went away; an error if the "
+          "upstream's body broke off (the exchange is then aborted).")
+      .def(
+          "relay_sync",
+          [](ExPtr ex, int status, nb::handle headers, std::shared_ptr<wh::ResponseBody> body,
+             std::optional<double> write_timeout) -> std::optional<bool> {
+            check_status(status);
+            wh::Headers h = response_headers(headers);
+            if (!claim_response(*ex, write_timeout)) return std::nullopt;
+            auto slot = std::make_shared<wh::SyncSlot<wh::RelayResult>>();
+            wh::relay_response(ex, status, std::move(h), std::move(body),
+                               [slot](wh::RelayResult r) { slot->set(std::move(r)); });
+            wh::RelayResult r = wait_slot(slot);
+            if (r.error) raise_error(r.error);
+            return !r.peer_gone;
+          },
+          nb::arg("status"), nb::arg("headers"), nb::arg("body"), nb::arg("write_timeout") = nb::none(),
+          nb::sig("def relay_sync(self, status: int, headers: " WH_HEADERS ", body: ResponseStream, "
+                  "write_timeout: float | None = None) -> bool | None"),
+          "Blocking :meth:`relay`; ``None``: the response was already started.")
+      .def(
+          "finish",
+          [](ExPtr ex, nb::handle trailers, std::shared_ptr<Bridge> b, nb::handle fut) {
+            wh::Headers t = response_headers(trailers);
+            op_async(b, fut, [&](wh::Exchange::DoneCb cb) { ex->finish(std::move(t), std::move(cb)); });
+          },
+          nb::arg("trailers").none(), nb::arg("bridge"), nb::arg("future").none(),
+          nb::sig("def finish(self, trailers: " WH_HEADERS
+                  " | None, bridge: Bridge, future: " WH_FUTURE("None") " | None) -> None"))
+      .def(
+          "finish_sync",
+          [](ExPtr ex, nb::handle trailers) {
+            wh::Headers t = response_headers(trailers);
+            op_sync([&](wh::Exchange::DoneCb cb) { ex->finish(std::move(t), std::move(cb)); });
+          },
+          nb::arg("trailers").none(), nb::sig("def finish_sync(self, trailers: " WH_HEADERS " | None) -> None"))
+      .def(
+          "read",
+          [](ExPtr ex, std::shared_ptr<Bridge> b, nb::handle fut) {
+            auto f = ref(fut);
+            ex->read_body([b, f](wh::Payload p, bool eof, wh::Error e) {
+              post_settle(b, f, [p = std::move(p), eof, e = std::move(e)](nb::handle fu) {
+                settle_error(fu, e, [&] { return chunk_to_py(p, eof); });
+              });
+            });
+          },
+          nb::arg("bridge"), nb::arg("future"),
+          nb::sig("def read(self, bridge: Bridge, future: " WH_FUTURE("bytes") ") -> None"))
+      .def(
+          "collect",
+          [](ExPtr ex, std::shared_ptr<Bridge> b, nb::handle fut) {
+            auto f = ref(fut);
+            ex->collect_body([b, f](wh::Error) { post_settle(b, f, [](nb::handle fu) { resolve(fu, nb::none()); }); });
+          },
+          nb::arg("bridge"), nb::arg("future"),
+          nb::sig("def collect(self, bridge: Bridge, future: " WH_FUTURE("None") ") -> None"),
+          "Receive the rest of the body, then settle the future: the body is complete (``body_complete``), or "
+          "the next read raises why it isn't.")
+      .def(
+          "collect_sync",
+          [](ExPtr ex) {
+            auto slot = std::make_shared<wh::SyncSlot<bool>>();
+            ex->collect_body([slot](wh::Error) { slot->set(true); });
+            wait_slot(slot);
+          },
+          "Blocking :meth:`collect`.")
+      .def(
+          "collect_then",
+          [](ExPtr ex, std::shared_ptr<WorkerPool> pool, nb::callable then) {
+            // `then` moves on to the worker, so that this thread is never the one to free it (it would
+            // wait for the GIL). A server that stops ends every connection, and with it the wait, before
+            // its pool: a refused job is one of a process that exits.
+            ex->collect_body([ex, pool, h = ref(then)](wh::Error) mutable {
+              if (!pool->push(handler_job(std::move(h), ex))) ex->abort();
+            });
+          },
+          nb::arg("workers"), nb::arg("then"),
+          nb::sig("def collect_then(self, workers: WorkerPool, then: collections.abc.Callable[[Exchange], object]) "
+                  "-> None"),
+          "As :meth:`collect`, then call ``then(exchange)`` on a thread of ``workers``.")
+      .def("read_sync",
+           [](ExPtr ex) {
+             struct R {
+               wh::Payload p;
+               bool eof = false;
+               wh::Error e;
+             };
+             auto slot = std::make_shared<wh::SyncSlot<R>>();
+             ex->read_body(
+                 [slot](wh::Payload p, bool eof, wh::Error e) { slot->set(R{std::move(p), eof, std::move(e)}); });
+             R r = wait_slot(slot);
+             if (r.e) raise_error(r.e);
+             return chunk_to_py(r.p, r.eof);
+           })
+      .def(
+          "accept_websocket",
+          [](ExPtr ex, nb::handle headers, wh::WsOptions opts, std::shared_ptr<Bridge> b, nb::handle fut) {
+            wh::Headers h = response_headers(headers);
+            auto f = ref(fut);
+            if (!ex->try_claim_response())
+              raise_error(wh::Error::make(wh::ErrorKind::invalid, "response already started"));
+            ex->accept_websocket(std::move(h), opts, [b, f](std::shared_ptr<wh::WebSocket> ws, wh::Error e) {
+              b->post([f, ws = std::move(ws), e = std::move(e)] {
+                settle(f->get(), [&] {
+                  // Nobody awaits a cancelled accept: close the session it produced.
+                  if (!e && ws && future_is_done(f->get())) {
+                    ws->abort();
+                    return;
+                  }
+                  settle_error(f->get(), e, [&] { return nb::cast(ws); });
+                });
+              });
+            });
+          },
+          nb::arg("headers"), nb::arg("options"), nb::arg("bridge"), nb::arg("future"),
+          nb::sig("def accept_websocket(self, headers: " WH_HEADERS
+                  ", options: WsOptions, bridge: Bridge, future: " WH_FUTURE("WebSocket") ") -> None"))
+      .def(
+          "accept_websocket_sync",
+          [](ExPtr ex, nb::handle headers, wh::WsOptions opts) {
+            wh::Headers h = response_headers(headers);
+            struct R {
+              std::shared_ptr<wh::WebSocket> ws;
+              wh::Error e;
+            };
+            auto slot = std::make_shared<wh::SyncSlot<R>>();
+            if (!ex->try_claim_response())
+              raise_error(wh::Error::make(wh::ErrorKind::invalid, "response already started"));
+            ex->accept_websocket(std::move(h), opts, [slot](std::shared_ptr<wh::WebSocket> ws, wh::Error e) {
+              slot->set(R{std::move(ws), std::move(e)});
+            });
+            R r = wait_slot(slot);
+            if (r.e) raise_error(r.e);
+            return r.ws;
+          },
+          nb::arg("headers"), nb::arg("options"),
+          nb::sig("def accept_websocket_sync(self, headers: " WH_HEADERS ", options: WsOptions) -> WebSocket"))
+      .def(
+          "abort", [](ExPtr ex, bool connection) { ex->abort(connection); }, nb::arg("connection") = false)
+      .def(
+          "end", [](ExPtr ex) { ex->end(); },
+          "Drop the exchange from outside of its handler, for which the client is gone then. Never blocks.");
 }
 
 }  // namespace whpy

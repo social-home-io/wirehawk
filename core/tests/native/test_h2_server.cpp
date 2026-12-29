@@ -313,7 +313,9 @@ void test_timeout_and_reset(std::shared_ptr<Engine> engine, IoThread& cio) {
   auto req = make_req(srv.port, "GET", "/never");
   req.read_timeout = 0.3;
   auto r = request_async(cio, conn, req).get();
-  if (r.err.kind != ErrorKind::timeout) std::fprintf(stderr, "  timeout test: kind=%d msg=%s resp=%d\n", (int)r.err.kind, r.err.message.c_str(), r.resp ? r.resp->status : 0);
+  if (r.err.kind != ErrorKind::timeout)
+    std::fprintf(stderr, "  timeout test: kind=%d msg=%s resp=%d\n", (int)r.err.kind, r.err.message.c_str(),
+                 r.resp ? r.resp->status : 0);
   CHECK(r.err.kind == ErrorKind::timeout);
   // the client RST the stream: a late response fails cleanly on the server
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -456,8 +458,8 @@ void test_connection_buffer_cap(std::shared_ptr<Engine> engine, IoThread& cio) {
   // Reading the bodies returns the credit: every upload completes.
   for (auto& ex : exs)
     read_all(ex, [ex](std::string b, Error e) {
-      ex->respond(e ? 500 : 200, {}, Payload::from_string(e ? e.message : std::to_string(b.size()) + ":" +
-                                                                         std::to_string(checksum(b))),
+      ex->respond(e ? 500 : 200, {},
+                  Payload::from_string(e ? e.message : std::to_string(b.size()) + ":" + std::to_string(checksum(b))),
                   nullptr);
     });
   int ok = 0;

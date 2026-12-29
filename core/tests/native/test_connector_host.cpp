@@ -11,9 +11,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <csignal>
-#include <algorithm>
 #include <functional>
 #include <future>
 #include <map>
@@ -92,9 +92,9 @@ struct Fixture {
 struct Plugin {
   wh_att* att = nullptr;
   std::atomic<int> starts{0}, drains{0}, ends{0}, reason{0};
-  std::atomic<int> late{0};      // calls after on_end(): always 0
-  std::atomic<int> early{0};     // calls before on_start() that are not on_end() or a dropped task: always 0
-  std::atomic<int> nested{0};    // a plugin function called while another one runs: always 0
+  std::atomic<int> late{0};    // calls after on_end(): always 0
+  std::atomic<int> early{0};   // calls before on_start() that are not on_end() or a dropped task: always 0
+  std::atomic<int> nested{0};  // a plugin function called while another one runs: always 0
   std::atomic<int> ran{0}, dropped{0}, posts{0};
   std::atomic<uint64_t> drain_deadline{0};
   std::atomic<bool> end_returned{false};
@@ -113,7 +113,7 @@ struct Plugin {
   std::function<void(wh_sock, uint64_t, int)> in_written;
   std::function<void(wh_conn, uint64_t, const uint8_t*, size_t)> in_output;
   std::function<void(wh_conn, uint64_t, int)> in_wanted, in_conn_closed;
-  std::map<uint64_t, std::string> rx, out;  // under mu
+  std::map<uint64_t, std::string> rx, out;          // under mu
   std::atomic<int> conn_inside{0}, conn_nested{0};  // an on_conn_* function inside another one: always 0
   std::atomic<int> outputs{0}, biggest_output{0};
   std::string received(uint64_t user) {
@@ -265,7 +265,8 @@ struct Plugin {
   }
 
   // ---- for the I/O thread
-  wh_sock connect(uint16_t port, uint64_t user, int* result = nullptr, const char* name = "127.0.0.1", uint32_t timeout_ms = 5000) {
+  wh_sock connect(uint16_t port, uint64_t user, int* result = nullptr, const char* name = "127.0.0.1",
+                  uint32_t timeout_ms = 5000) {
     wh_tcp_connect c{};
     c.size = WH_TCP_CONNECT_SIZE_1_0;
     c.timeout_ms = timeout_ms;
@@ -379,8 +380,10 @@ struct Plugin {
     auto* j = new Job{this, std::move(fn), {}, label};
     if (called) *called = j->done.get_future();
     const int rc = host->post(att, job, j);
-    if (rc != WH_OK) delete j;
-    else ++posts;
+    if (rc != WH_OK)
+      delete j;
+    else
+      ++posts;
     return rc;
   }
   // Runs `fn` on the I/O thread and waits for it. False: it was not run.
@@ -695,11 +698,14 @@ void test_tasks_are_dropped_at_the_end() {
   std::atomic<int> after_detach{-1}, in_dropped{-1};
   std::promise<void> go;
   f.engine->at(0).submit([wait = go.get_future().share()] { wait.wait(); });
-  CHECK_EQ(p.post([&] {
-    CHECK_EQ(host->detach(p.att), WH_OK);
-    after_detach = p.post(nullptr);  // from the moment detach() returned
-    CHECK_EQ(p.ends.load(), 0);      // on_end() is never called from inside a host function
-  }, &called[0], 0), WH_OK);
+  CHECK_EQ(p.post(
+               [&] {
+                 CHECK_EQ(host->detach(p.att), WH_OK);
+                 after_detach = p.post(nullptr);  // from the moment detach() returned
+                 CHECK_EQ(p.ends.load(), 0);      // on_end() is never called from inside a host function
+               },
+               &called[0], 0),
+           WH_OK);
   for (int i = 1; i < 4; ++i) CHECK_EQ(p.post(nullptr, &called[i], i), WH_OK);
   p.in_end = [&] { in_dropped = p.post(nullptr); };
   go.set_value();
@@ -956,15 +962,19 @@ void test_ended_from_inside_each_function() {
           // The task is dropped, and in it the plugin lets go of the attachment.
           auto* j = new Plugin::Job{&p, nullptr, {}, 0};
           dropped = j->done.get_future();
-          CHECK_EQ(host->post(p.att, [](void* arg, int run) noexcept {
-            std::unique_ptr<Plugin::Job> job(static_cast<Plugin::Job*>(arg));
-            Plugin& plugin = *job->plugin;
-            Plugin::Inside in(plugin);
-            ++(run ? plugin.ran : plugin.dropped);
-            plugin.note(run ? "run:0" : "drop:0");
-            if (!run) host->release(plugin.att);
-            job->done.set_value(run);
-          }, j), WH_OK);
+          CHECK_EQ(host->post(
+                       p.att,
+                       [](void* arg, int run) noexcept {
+                         std::unique_ptr<Plugin::Job> job(static_cast<Plugin::Job*>(arg));
+                         Plugin& plugin = *job->plugin;
+                         Plugin::Inside in(plugin);
+                         ++(run ? plugin.ran : plugin.dropped);
+                         plugin.note(run ? "run:0" : "drop:0");
+                         if (!run) host->release(plugin.att);
+                         job->done.set_value(run);
+                       },
+                       j),
+                   WH_OK);
           ++posted;
         }
         CHECK_EQ(host->detach(p.att), WH_OK);
@@ -980,7 +990,9 @@ void test_ended_from_inside_each_function() {
       const bool released = by_release || at == "dropped";
       if (!released) host->release(p.att);
       CHECK(wait_for([&] { return conn::live_attachments() == before; }));
-      CHECK_EQ(p.reason.load(), at == "drain" && by_release ? WH_END_DETACHED : at == "drain" ? WH_END_DETACHED : WH_END_DETACHED);
+      CHECK_EQ(p.reason.load(), at == "drain" && by_release ? WH_END_DETACHED
+                                : at == "drain"             ? WH_END_DETACHED
+                                                            : WH_END_DETACHED);
       CHECK_EQ(p.count("timer:"), at == "timer" ? 1 : 0);
       p.check_whole(posted);
       (void)results;
@@ -1025,7 +1037,8 @@ void test_listener_close_and_server_stop() {
     for (Plugin* x : {&p, &q}) {
       CHECK_EQ(x->drains.load(), 1);
       CHECK_EQ(x->reason.load(), WH_END_LISTENER_CLOSED);
-      CHECK(x->drain_deadline.load() >= asked + 4'900'000'000ull && x->drain_deadline.load() <= now_ns() + 5'000'000'000ull);
+      CHECK(x->drain_deadline.load() >= asked + 4'900'000'000ull &&
+            x->drain_deadline.load() <= now_ns() + 5'000'000'000ull);
       const std::vector<std::string> expect = {"start", "drain", "end:2"};
       CHECK(x->seen() == expect);
       CHECK_EQ(host->detach(x->att), WH_E_STOPPED);
@@ -1548,7 +1561,8 @@ std::string hex(const uint8_t* data, size_t size) {
 }
 std::vector<uint8_t> unhex(std::string_view text) {
   std::vector<uint8_t> out;
-  for (size_t i = 0; i + 1 < text.size(); i += 2) out.push_back(static_cast<uint8_t>(std::stoi(std::string(text.substr(i, 2)), nullptr, 16)));
+  for (size_t i = 0; i + 1 < text.size(); i += 2)
+    out.push_back(static_cast<uint8_t>(std::stoi(std::string(text.substr(i, 2)), nullptr, 16)));
   return out;
 }
 
@@ -2458,7 +2472,8 @@ BodyRead read_all(const std::shared_ptr<Exchange>& ex) {
 }
 
 std::string post_head(const char* target, size_t length) {
-  return std::string("POST ") + target + " HTTP/1.1\r\nHost: x\r\nContent-Length: " + std::to_string(length) + "\r\n\r\n";
+  return std::string("POST ") + target + " HTTP/1.1\r\nHost: x\r\nContent-Length: " + std::to_string(length) +
+         "\r\n\r\n";
 }
 
 // conn_close(conn, reset) of an open connection whose handler does not read. reset 0: all that was
@@ -3301,9 +3316,7 @@ void test_ends_out_of_memory() {
 // A socket's read and its write take their memory from the socket (two slots), which is what keeps
 // an allocation out of the place where asio cannot bear one to fail. Nothing in this program was
 // larger than its slot or came while the slot was taken.
-void test_slots_suffice() {
-  CHECK_EQ(conn::slot_misses(), 0);
-}
+void test_slots_suffice() { CHECK_EQ(conn::slot_misses(), 0); }
 
 // A child of fork() with a socket and connections open: every function says WH_E_STOPPED there and
 // touches nothing, and the parent's handles work on.
@@ -3499,7 +3512,8 @@ void test_crypto() {
       wh_cipher* cipher = nullptr;
       auto bytes = unhex(plain);
       uint8_t sum[32];
-      if (host->cipher_new(&mine, &cipher) == WH_OK && host->cipher_update(cipher, bytes.data(), bytes.size()) == WH_OK &&
+      if (host->cipher_new(&mine, &cipher) == WH_OK &&
+          host->cipher_update(cipher, bytes.data(), bytes.size()) == WH_OK &&
           hex(bytes.data(), bytes.size()) == secret && host->sha256(bytes.data(), bytes.size(), sum) == WH_OK)
         ++good;
       host->cipher_free(cipher);
@@ -3517,12 +3531,12 @@ int main(int argc, char** argv) {
   const auto wanted = [&](const char* name) {
     return argc < 2 || std::find(argv + 1, argv + argc, std::string(name)) != argv + argc;
   };
-#define RUN(name)                             \
-  if (wanted(#name)) {                        \
+#define RUN(name)                          \
+  if (wanted(#name)) {                     \
     std::fprintf(stderr, "[%s]\n", #name); \
-    test_##name();                            \
-    baseline();                               \
-  }                                           \
+    test_##name();                         \
+    baseline();                            \
+  }                                        \
   static_cast<void>(0)
   RUN(the_table);
   RUN(attach_start_detach);

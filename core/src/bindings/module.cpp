@@ -36,7 +36,7 @@ void engine_blocking(void (*fn)(void*), void* arg) {
 }  // namespace
 
 NB_MODULE(_core, m) {
-  m.doc() = "wirehawk native engine (C++20 / Asio / AWS-LC / nghttp2 / ngtcp2 / nghttp3)";
+  m.doc() = "wirehawk native engine (C++23 / Asio / AWS-LC / nghttp2 / ngtcp2 / nghttp3)";
   m.attr("tls_library") = OpenSSL_version(OPENSSL_VERSION);
 #ifdef NDEBUG
   // Interpreter shutdown with live daemon threads skips module cleanup, so

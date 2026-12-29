@@ -42,8 +42,8 @@ inline int hex_digit(char c) noexcept {
 // An IPv6 address without a zone.
 inline bool parse_v6(std::string_view s, std::array<uint8_t, 16>& out) noexcept {
   std::array<uint8_t, 16> got{};
-  size_t n = 0;           // bytes in `got`
-  size_t gap = 17;        // where "::" stands; 17: nowhere
+  size_t n = 0;     // bytes in `got`
+  size_t gap = 17;  // where "::" stands; 17: nowhere
   size_t i = 0;
   if (s.starts_with("::")) {
     gap = 0;
@@ -83,7 +83,8 @@ inline bool parse_v6(std::string_view s, std::array<uint8_t, 16>& out) noexcept 
   if (n > 14) return false;  // "::" is at least one group
   out = {};
   std::copy_n(got.begin(), gap, out.begin());
-  std::copy_n(got.begin() + static_cast<std::ptrdiff_t>(gap), n - gap, out.end() - static_cast<std::ptrdiff_t>(n - gap));
+  std::copy_n(got.begin() + static_cast<std::ptrdiff_t>(gap), n - gap,
+              out.end() - static_cast<std::ptrdiff_t>(n - gap));
   return true;
 }
 

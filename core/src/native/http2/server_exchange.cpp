@@ -85,8 +85,8 @@ void H2Exchange::on_body_rejected() {
 }
 
 // ========================================================= response side
-bool Impl::build_head(const std::string& method, int status, const Headers& headers, int64_t body_size,
-                      h2::NvList& nv, ResponseFraming& f) {
+bool Impl::build_head(const std::string& method, int status, const Headers& headers, int64_t body_size, h2::NvList& nv,
+                      ResponseFraming& f) {
   char num[24];
   auto r = std::to_chars(num, num + sizeof(num), status);
   nv.add(":status", std::string(num, r.ptr));
@@ -150,8 +150,7 @@ void Impl::respond(int32_t id, int status, Headers headers, Payload body, h2::Do
   h2::NvList nv;
   ResponseFraming f;
   if (!build_head(s->ex->head.method, status, headers, static_cast<int64_t>(body.size), nv, f)) {
-    if (done)
-      done(Error::make(ErrorKind::invalid, "invalid status or header (CR/LF/NUL or bad name)"));
+    if (done) done(Error::make(ErrorKind::invalid, "invalid status or header (CR/LF/NUL or bad name)"));
     // An access-log notification only observes the outcome. It cannot
     // submit a replacement or reset a rejected response.
     if (notify_head || !done) reset_stream(id, NGHTTP2_INTERNAL_ERROR);
@@ -229,8 +228,7 @@ void Impl::write(int32_t id, Payload chunk, h2::DoneFn done) {
 
 void Impl::finish(int32_t id, Headers trailers, h2::DoneFn done) {
   SStream* s = find(id);
-  if (closed || !s || !s->resp_started || s->write_expired || (s->out_eof && !s->head_only) ||
-      s->finish_done) {
+  if (closed || !s || !s->resp_started || s->write_expired || (s->out_eof && !s->head_only) || s->finish_done) {
     if (done) done(h2_closed_error("response not writable"));
     return;
   }
@@ -279,8 +277,7 @@ void Impl::body_rejected(int32_t id) {
   flush();
 }
 
-void Impl::accept_websocket(const std::shared_ptr<H2Exchange>& ex, Headers headers, WsOptions opts,
-                            Exchange::WsCb cb) {
+void Impl::accept_websocket(const std::shared_ptr<H2Exchange>& ex, Headers headers, WsOptions opts, Exchange::WsCb cb) {
   SStream* s = find(ex->id());
   if (closed || !s) {
     cb(nullptr, h2_closed_error("stream closed"));

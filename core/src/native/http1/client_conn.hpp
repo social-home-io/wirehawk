@@ -14,7 +14,7 @@
 namespace wh {
 
 struct H1ClientOptions {
-  bool absolute_form = false;      // plain HTTP via an HTTP proxy
+  bool absolute_form = false;       // plain HTTP via an HTTP proxy
   std::string proxy_authorization;  // sent with absolute-form requests
   bool force_close = false;         // "Connection: close" and no reuse (PoolOptions)
   ClientConnLimits limits;
@@ -22,8 +22,8 @@ struct H1ClientOptions {
 
 class H1ClientConn final : public ClientConn {
  public:
-  H1ClientConn(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> tls, Origin origin,
-               H1ClientOptions opts, std::weak_ptr<ConnOwner> owner);
+  H1ClientConn(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> tls, Origin origin, H1ClientOptions opts,
+               std::weak_ptr<ConnOwner> owner);
   ~H1ClientConn() override;
 
   void start();
@@ -143,9 +143,9 @@ class WebSocketDial final : public ClientConn {
 
 // Perform an RFC 6455 client handshake over `t` (already connected, TLS
 // done). `req.headers` may carry Sec-WebSocket-Protocol, Origin, auth, ...
-using WsHandshakeCb = std::function<void(std::shared_ptr<WebSocket>, std::shared_ptr<ClientResponse>,
-                                         std::string extensions, Error)>;
-void h1_websocket_handshake(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> tls,
-                            const ClientRequest& req, WsOptions opts, WsHandshakeCb cb);
+using WsHandshakeCb =
+    std::function<void(std::shared_ptr<WebSocket>, std::shared_ptr<ClientResponse>, std::string extensions, Error)>;
+void h1_websocket_handshake(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> tls, const ClientRequest& req,
+                            WsOptions opts, WsHandshakeCb cb);
 
 }  // namespace wh

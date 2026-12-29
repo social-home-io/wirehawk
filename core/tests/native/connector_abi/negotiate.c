@@ -145,7 +145,8 @@ static void pair(const host_lib* h, const plugin_lib* p) {
   p->destroy(x);
 
   if (p->minor > h->minor) {
-    printf("plugin 1.%d that needs host 1.%d on host 1.%d: WH_E_VERSION, and nothing is called\n", p->minor, p->minor, h->minor);
+    printf("plugin 1.%d that needs host 1.%d on host 1.%d: WH_E_VERSION, and nothing is called\n", p->minor, p->minor,
+           h->minor);
     x = p->make();
     CHECK(p->attach(x, h->ref(), p->minor) == WH_E_VERSION);
     h->run();
@@ -163,16 +164,19 @@ static void several(const host_lib* h, const plugin_lib* p0, const plugin_lib* p
   void* b = p1->make();
   void* c = p1->make();
   void* d = p0->make();
-  printf("plugins 1.%d, 1.%d and 1.%d attached at once on host 1.%d: each has its own version, state and end\n", p0->minor,
-         p1->minor, p1->minor, h->minor);
-  CHECK(p0->attach(a, h->ref(), 0) == WH_OK && p1->attach(b, h->ref(), 0) == WH_OK && p1->attach(c, h->ref(), 0) == WH_OK);
+  printf("plugins 1.%d, 1.%d and 1.%d attached at once on host 1.%d: each has its own version, state and end\n",
+         p0->minor, p1->minor, p1->minor, h->minor);
+  CHECK(p0->attach(a, h->ref(), 0) == WH_OK && p1->attach(b, h->ref(), 0) == WH_OK &&
+        p1->attach(c, h->ref(), 0) == WH_OK);
   CHECK(p0->att(a) != p1->att(b) && p1->att(b) != p1->att(c) && h->get(STUB_HOST_LIVE) == live + 3);
   h->run();
-  CHECK(p0->get(a, STUB_PLUGIN_STARTED) == 1 && p1->get(b, STUB_PLUGIN_STARTED) == 1 && p1->get(c, STUB_PLUGIN_STARTED) == 1);
+  CHECK(p0->get(a, STUB_PLUGIN_STARTED) == 1 && p1->get(b, STUB_PLUGIN_STARTED) == 1 &&
+        p1->get(c, STUB_PLUGIN_STARTED) == 1);
   CHECK(p0->http(a) == (v0 >= 1 ? WH_OK : -1) && p1->http(b) == (v1 >= 1 ? WH_OK : -1));
   h->run();
   CHECK(h->get(STUB_HOST_HTTP_CALLS) == calls + (v0 >= 1) + (v1 >= 1));
-  CHECK(p0->get(a, STUB_PLUGIN_HTTP_STATUS) == (v0 >= 1 ? 204 : 0) && p1->get(b, STUB_PLUGIN_HTTP_STATUS) == (v1 >= 1 ? 204 : 0));
+  CHECK(p0->get(a, STUB_PLUGIN_HTTP_STATUS) == (v0 >= 1 ? 204 : 0) &&
+        p1->get(b, STUB_PLUGIN_HTTP_STATUS) == (v1 >= 1 ? 204 : 0));
   CHECK(p1->get(c, STUB_PLUGIN_HTTP_STATUS) == 0); /* the same library, another attachment */
 
   /* b ends; a and c go on. */
@@ -398,11 +402,12 @@ static void refusals(const host_lib* h) {
   CHECK(host->info(att, &info.i) == WH_E_INVALID);
   info.i.size = WH_INFO_SIZE_1_0 + 4; /* ends inside a member */
   CHECK(host->info(att, &info.i) == WH_E_INVALID);
-  CHECK(info.i.iov_max == 0xeeeeeeeeu); /* a failed call has done nothing */
+  CHECK(info.i.iov_max == 0xeeeeeeeeu);       /* a failed call has done nothing */
   info.i.size = (uint32_t)sizeof(info.bytes); /* longer than any host here knows: rule (c) does not apply */
   CHECK(host->info(att, &info.i) == WH_OK);
   n = h->minor >= 1 ? (uint32_t)sizeof(stub_info_1_1) : WH_INFO_SIZE_1_0;
-  CHECK(info.i.size == n && info.i.iov_max >= 64 && info.bytes[n] == 0xee && info.bytes[sizeof(info.bytes) - 1] == 0xee);
+  CHECK(info.i.size == n && info.i.iov_max >= 64 && info.bytes[n] == 0xee &&
+        info.bytes[sizeof(info.bytes) - 1] == 0xee);
   memset(&info, 0xee, sizeof(info));
   info.i.size = (uint32_t)sizeof(info.bytes);
   CHECK(host->info(old, &info.i) == WH_OK && info.i.size == WH_INFO_SIZE_1_0 && info.bytes[WH_INFO_SIZE_1_0] == 0xee);

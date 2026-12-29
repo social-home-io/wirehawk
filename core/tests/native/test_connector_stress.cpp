@@ -98,8 +98,10 @@ struct P {
     In in(p);
     if (!p.starts) ++p.before_start;
     auto it = p.armed.find(id);
-    if (it == p.armed.end() || !it->second) ++p.bad_timer;
-    else it->second = false;
+    if (it == p.armed.end() || !it->second)
+      ++p.bad_timer;
+    else
+      it->second = false;
     ++p.timers;
     if (p.in_timer) p.in_timer(p, id);
   }
@@ -147,8 +149,10 @@ struct P {
   int post(std::function<void(P&)> fn, int poster = -1, long seq = 0) {
     auto* j = new Job{this, std::move(fn), poster, seq};
     const int rc = host->post(att, job, j);
-    if (rc == WH_OK) ++accepted;
-    else delete j;
+    if (rc == WH_OK)
+      ++accepted;
+    else
+      delete j;
     return rc;
   }
 };
@@ -226,8 +230,9 @@ void case_done_before_end() {
       busy.go();
       stopper.join();
       CHECK(w.ready());
-      std::printf("done_before_end: attachments=%d mode=%s: on_end returned for %d of %d when `done` ran; after stop %d\n", k,
-                  mode ? "close_adopted" : "server.stop", at_done.load(), k, ended());
+      std::printf(
+          "done_before_end: attachments=%d mode=%s: on_end returned for %d of %d when `done` ran; after stop %d\n", k,
+          mode ? "close_adopted" : "server.stop", at_done.load(), k, ended());
       CHECK_EQ(at_done.load(), k);
       for (auto& p : ps) host->release(p->att);
     }
@@ -259,10 +264,14 @@ void case_timer_spin() {
   std::this_thread::sleep_for(Ms(50));
   const long fired_before = p.timers.load();
   const auto posted = std::chrono::steady_clock::now();
-  p.post([&](P&) { other_ran_after_ms = std::chrono::duration_cast<Ms>(std::chrono::steady_clock::now() - posted).count(); });
+  p.post([&](P&) {
+    other_ran_after_ms = std::chrono::duration_cast<Ms>(std::chrono::steady_clock::now() - posted).count();
+  });
   CHECK(wait_for([&] { return other_ran_after_ms.load() >= 0; }, 4000));
-  std::printf("timer_spin: on_timer fired %ld times in 50 ms; a task posted then ran after %ld ms (the plugin stops re-arming after 1500 ms)\n",
-              fired_before, other_ran_after_ms.load());
+  std::printf(
+      "timer_spin: on_timer fired %ld times in 50 ms; a task posted then ran after %ld ms (the plugin stops re-arming "
+      "after 1500 ms)\n",
+      fired_before, other_ran_after_ms.load());
   CHECK(other_ran_after_ms.load() < 500);
   host->release(p.att);
   CHECK(wait_for([&] { return p.end_returned.load(); }));
@@ -286,14 +295,16 @@ void case_halt_drain() {
   busy.go();
   halter.join();
   const bool c = closed.ready(1500), s = stopped.ready(100);
-  std::printf("halt_drain: close_adopted found=%d; 1.5 s after the halt returned: close done=%d, stop done=%d, on_end=%d\n", found, c, s,
-              p.ends.load());
+  std::printf(
+      "halt_drain: close_adopted found=%d; 1.5 s after the halt returned: close done=%d, stop done=%d, on_end=%d\n",
+      found, c, s, p.ends.load());
   Waiter late;
   srv.server->stop(0.05, late.done());
   std::printf("halt_drain: a stop() asked after the halt: done=%d\n", late.ready(500));
   CHECK(c && s);
   engine->stop();
-  std::printf("halt_drain: after Engine::stop(): close done=%d, stop done=%d, on_end=%d\n", closed.ready(200), stopped.ready(200), p.ends.load());
+  std::printf("halt_drain: after Engine::stop(): close done=%d, stop done=%d, on_end=%d\n", closed.ready(200),
+              stopped.ready(200), p.ends.load());
   host->release(p.att);
 }
 
@@ -330,14 +341,20 @@ void case_fork_lock(unsigned posters_n, int forks) {
     }
     int status = 0;
     ::waitpid(pid, &status, 0);
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 13) ++hung;
-    else if (WIFEXITED(status) && WEXITSTATUS(status) == 0) ++ok;
-    else ++other;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 13)
+      ++hung;
+    else if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      ++ok;
+    else
+      ++other;
     if (hung >= 5) break;
   }
   stop = true;
   for (auto& t : posters) t.join();
-  std::printf("fork_lock: %u posting threads: children: %d returned from release(), %d hung inside release() itself, %d other\n", posters_n, ok, hung, other);
+  std::printf(
+      "fork_lock: %u posting threads: children: %d returned from release(), %d hung inside release() itself, %d "
+      "other\n",
+      posters_n, ok, hung, other);
   CHECK_EQ(hung, 0);
   host->release(p.att);
   CHECK(wait_for([&] { return p.end_returned.load(); }));
@@ -377,7 +394,9 @@ void case_chaos(unsigned seed, int rounds) {
           if (host->timer_set(q.att, tid + 3, host->now_ns() + 200000) != WH_OK) q.armed[tid + 3] = false;
         }
         if (tid % 17 == 5) host->detach(q.att);
-        if (tid % 23 == 7) host->detach(ps[static_cast<size_t>(tid) % static_cast<size_t>(shared)]->att);  // another one's, on this or another thread
+        if (tid % 23 == 7)
+          host->detach(ps[static_cast<size_t>(tid) % static_cast<size_t>(shared)]
+                           ->att);  // another one's, on this or another thread
       };
       CHECK_EQ(p.attach(ls[i % 2]->ref.listener), WH_OK);
       attached[static_cast<size_t>(i)] = 1;
@@ -398,7 +417,8 @@ void case_chaos(unsigned seed, int rounds) {
                 const uint64_t tid = static_cast<uint64_t>(seq % 50);
                 if (what < 6) {
                   q.armed[tid] = true;
-                  if (host->timer_set(q.att, tid, what == 0 ? 1 : host->now_ns() + what * 100000ull) != WH_OK) q.armed[tid] = false;
+                  if (host->timer_set(q.att, tid, what == 0 ? 1 : host->now_ns() + what * 100000ull) != WH_OK)
+                    q.armed[tid] = false;
                 } else if (what < 8) {
                   if (host->timer_cancel(q.att, tid) == WH_OK) q.armed[tid] = false;
                 } else if (what == 8) {
@@ -417,15 +437,9 @@ void case_chaos(unsigned seed, int rounds) {
         go.wait();
         std::this_thread::sleep_for(std::chrono::microseconds(delay));
         switch (kind) {
-          case 0:
-            engine->stop();
-            break;
-          case 1:
-            srv->server->stop(0.001 * static_cast<double>(r() % 20), [] {});
-            break;
-          case 2:
-            (void)srv->server->close_adopted(ids[r() % 2], 0.001 * static_cast<double>(r() % 20), [] {});
-            break;
+          case 0: engine->stop(); break;
+          case 1: srv->server->stop(0.001 * static_cast<double>(r() % 20), [] {}); break;
+          case 2: (void)srv->server->close_adopted(ids[r() % 2], 0.001 * static_cast<double>(r() % 20), [] {}); break;
           case 3:
             for (int i = 0; i < shared; ++i) host->detach(ps[static_cast<size_t>(i)]->att);
             break;
@@ -447,8 +461,7 @@ void case_chaos(unsigned seed, int rounds) {
               });
             break;
           }
-          default:
-            break;  // nothing: the end of the round ends them
+          default: break;  // nothing: the end of the round ends them
         }
       });
     // late attachers, racing with the enders
@@ -487,7 +500,8 @@ void case_chaos(unsigned seed, int rounds) {
       if (attached[i] && static_cast<int>(i) != n - 1 && static_cast<int>(i) != n - 2) host->detach(ps[i]->att);
     (void)wait_for([&] {
       for (size_t i = 0; i < ps.size(); ++i)
-        if (attached[i] && static_cast<int>(i) != n - 1 && static_cast<int>(i) != n - 2 && !ps[i]->end_returned) return false;
+        if (attached[i] && static_cast<int>(i) != n - 1 && static_cast<int>(i) != n - 2 && !ps[i]->end_returned)
+          return false;
       return true;
     });
     for (size_t i = 0; i < ps.size(); ++i)
@@ -497,7 +511,9 @@ void case_chaos(unsigned seed, int rounds) {
         if (attached[i] && !ps[i]->end_returned) return false;
       return true;
     });
-    if (!all) std::printf("chaos round %d (seed %u): an attachment got no on_end() (threads=%u fin=%d)\n", round, seed, threads, fin);
+    if (!all)
+      std::printf("chaos round %d (seed %u): an attachment got no on_end() (threads=%u fin=%d)\n", round, seed, threads,
+                  fin);
     CHECK(all);
     for (size_t i = 0; i < ps.size(); ++i) {
       P& p = *ps[i];
@@ -516,19 +532,24 @@ void case_chaos(unsigned seed, int rounds) {
       CHECK_EQ(p.before_start.load(), 0);
       CHECK_EQ(p.bad_timer.load(), 0L);
       CHECK_EQ(p.bad_order.load(), 0L);
-      if (p.not_stopped.load()) std::printf("chaos round %d: not_stopped code %ld (index %zu, reason %d, threads %u)\n", round, p.not_stopped.load(), i, p.reason.load(), threads);
+      if (p.not_stopped.load())
+        std::printf("chaos round %d: not_stopped code %ld (index %zu, reason %d, threads %u)\n", round,
+                    p.not_stopped.load(), i, p.reason.load(), threads);
       CHECK_EQ(p.not_stopped.load(), 0L);
       CHECK_EQ(p.ran.load() + p.dropped.load(), p.accepted.load());
       CHECK(p.reason.load() >= 1 && p.reason.load() <= 4);
       // After the end, and until release(), `att` answers.
     }
     CHECK(wait_for([&] { return conn::live_attachments() == base; }));
-    if (conn::live_attachments() != base) std::printf("chaos round %d: %ld attachments left\n", round, conn::live_attachments() - base);
+    if (conn::live_attachments() != base)
+      std::printf("chaos round %d: %ld attachments left\n", round, conn::live_attachments() - base);
     srv.reset();
     engine->stop();
   }
-  std::printf("chaos: seed %u, %d rounds, %ld attachments, %ld tasks, %ld timer calls; reasons detached=%ld closed=%ld forced=%ld engine=%ld\n", seed,
-              rounds, total_att, total_posts, total_timers, by_reason[1], by_reason[2], by_reason[3], by_reason[4]);
+  std::printf(
+      "chaos: seed %u, %d rounds, %ld attachments, %ld tasks, %ld timer calls; reasons detached=%ld closed=%ld "
+      "forced=%ld engine=%ld\n",
+      seed, rounds, total_att, total_posts, total_timers, by_reason[1], by_reason[2], by_reason[3], by_reason[4]);
 }
 
 // ---- 6. The boundary: what a faulty plugin passes.
@@ -639,9 +660,10 @@ void case_boundary() {
     CHECK_EQ(wide.i.size, 32u);
     CHECK_EQ(wide.more[0], 0xeeeeeeeeu);  // "leaves the rest alone"
     CHECK(wide.i.iov_max >= 64 && wide.i.conn_input_low <= wide.i.conn_input_high && wide.i.conn_output_max > 0);
-    std::printf("boundary: info: flags=%u in_high=%u in_low=%u out_max=%u tcp_read_max=%u iov_max=%u write_timeout_ms=%u\n", wide.i.listener_flags,
-                wide.i.conn_input_high, wide.i.conn_input_low, wide.i.conn_output_max, wide.i.tcp_read_max, wide.i.iov_max,
-                wide.i.write_timeout_ms);
+    std::printf(
+        "boundary: info: flags=%u in_high=%u in_low=%u out_max=%u tcp_read_max=%u iov_max=%u write_timeout_ms=%u\n",
+        wide.i.listener_flags, wide.i.conn_input_high, wide.i.conn_input_low, wide.i.conn_output_max,
+        wide.i.tcp_read_max, wide.i.iov_max, wide.i.write_timeout_ms);
     // timers: extremes
     for (uint64_t d : {uint64_t{0}, uint64_t{1}, UINT64_MAX, UINT64_MAX / 2, host->now_ns() + 1000000}) {
       q.armed[d] = true;
@@ -715,7 +737,6 @@ void case_boundary() {
   engine->stop();
 }
 
-
 // ---- 8. The engine stops while a batch of tasks is being run: is each task called exactly once?
 struct Counted {
   std::atomic<int> run{0}, dropped{0};
@@ -752,8 +773,8 @@ void case_double_call() {
   CHECK(wait_for([&] { return engine->at(0).stopped(); }));
   let_a.set_value();
   stopper.join();
-  std::printf("double_call: task a: run=%d dropped=%d; task b: run=%d dropped=%d; on_end=%d reason=%d\n", a.run.load(), a.dropped.load(),
-              b.run.load(), b.dropped.load(), p.ends.load(), p.reason.load());
+  std::printf("double_call: task a: run=%d dropped=%d; task b: run=%d dropped=%d; on_end=%d reason=%d\n", a.run.load(),
+              a.dropped.load(), b.run.load(), b.dropped.load(), p.ends.load(), p.reason.load());
   CHECK_EQ(a.run.load() + a.dropped.load(), 1);
   CHECK_EQ(b.run.load() + b.dropped.load(), 1);
   host->release(p.att);

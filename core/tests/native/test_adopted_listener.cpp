@@ -188,9 +188,7 @@ void who(std::shared_ptr<Exchange> ex) {
               nullptr);
 }
 
-std::string seen(uint32_t id, const char* address = "203.0.113.7") {
-  return std::to_string(id) + " " + address + " 0";
-}
+std::string seen(uint32_t id, const char* address = "203.0.113.7") { return std::to_string(id) + " " + address + " 0"; }
 
 struct Held {
   std::mutex mu;
@@ -797,15 +795,13 @@ void test_dropped_while_sockets_are_handed_over() {
     engine->stop();  // nothing runs any more
     std::vector<std::unique_ptr<Pair>> pairs;
     // Taken and closed, and each said to have met a loop that no longer runs.
-    for (int i = 0; i < 3; ++i)
-      pairs.push_back(std::make_unique<Pair>(*srv.server, id, kPeer, Adopted::loop_stopped));
+    for (int i = 0; i < 3; ++i) pairs.push_back(std::make_unique<Pair>(*srv.server, id, kPeer, Adopted::loop_stopped));
     for (auto& pair : pairs) CHECK(pair->closed(2000));
     srv.server.reset();
     srv.engine.reset();
     engine.reset();
   }
 }
-
 
 // ------------------------------------------------- one drain, and who joins it
 // What waits for a close or a stop.

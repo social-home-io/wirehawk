@@ -40,11 +40,11 @@ static const uint32_t len_http_request[KNOWN] = {sizeof(stub_http_request), size
 struct wh_att {
   plugin_table plugin; /* the host's copy; what the plugin's table did not hold is null */
   void* ctx;
-  int minor;    /* the version that applies: the lower of the two */
-  int started;  /* on_start() was called */
-  int ending;   /* 0, or the WH_END_* reason */
-  int ended;    /* on_end() has returned */
-  int released; /* release() was called */
+  int minor;          /* the version that applies: the lower of the two */
+  int started;        /* on_start() was called */
+  int ending;         /* 0, or the WH_END_* reason */
+  int ended;          /* on_end() has returned */
+  int released;       /* release() was called */
   uint64_t http;      /* the open exchange of the 1.1 entry, 0: none */
   uint64_t http_user; /* its `user` */
   int http_answered;
@@ -61,7 +61,7 @@ static int check_size(const void* theirs, const uint32_t* lengths, uint32_t* siz
   if (!theirs) return WH_E_INVALID;
   memcpy(size, theirs, sizeof(*size));
   if (*size < lengths[0] || *size % 8 || *size > 4096) return WH_E_INVALID; /* no length is above 4096 */
-  if (*size > lengths[KNOWN - 1]) return WH_OK; /* of a later version */
+  if (*size > lengths[KNOWN - 1]) return WH_OK;                             /* of a later version */
   for (i = 0; i < KNOWN; ++i)
     if (*size == lengths[i]) return WH_OK;
   return WH_E_INVALID; /* between two lengths this host knows */

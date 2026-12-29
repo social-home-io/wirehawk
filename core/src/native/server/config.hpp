@@ -17,23 +17,23 @@ namespace wh {
 
 struct ServerLimits {
   size_t max_request_line = 8 * 1024;
-  size_t max_header_size = 16 * 1024;   // total request head bytes
+  size_t max_header_size = 16 * 1024;  // total request head bytes
   size_t max_headers = 128;
   uint64_t max_body_size = 64ull * 1024 * 1024;  // 0 = unlimited
-  size_t inline_body_limit = 256 * 1024;  // bodies up to this arrive with the request
-  size_t body_high_water = 1024 * 1024;   // stream backpressure threshold
-  size_t max_connections = 0;             // 0 = unlimited
-  size_t max_connections_per_client = 0;  // 0 = unlimited; see ClientLimiter
-  unsigned client_ipv6_prefix = 64;       // IPv6 addresses that share it are one client
-  std::vector<std::string> exempt_clients;  // networks ("10.0.0.0/8") without a per-client limit
+  size_t inline_body_limit = 256 * 1024;         // bodies up to this arrive with the request
+  size_t body_high_water = 1024 * 1024;          // stream backpressure threshold
+  size_t max_connections = 0;                    // 0 = unlimited
+  size_t max_connections_per_client = 0;         // 0 = unlimited; see ClientLimiter
+  unsigned client_ipv6_prefix = 64;              // IPv6 addresses that share it are one client
+  std::vector<std::string> exempt_clients;       // networks ("10.0.0.0/8") without a per-client limit
 };
 
 struct ServerTimeouts {
-  double keepalive = 75.0;      // idle keep-alive connection
-  double request_header = 30.0; // first byte -> complete head (slowloris)
-  double body_read = 60.0;      // idle gap while receiving a request body
-  double body_total = 0;        // until a request body has arrived; 0 = unlimited
-  double write = 60.0;          // idle gap while sending a response
+  double keepalive = 75.0;       // idle keep-alive connection
+  double request_header = 30.0;  // first byte -> complete head (slowloris)
+  double body_read = 60.0;       // idle gap while receiving a request body
+  double body_total = 0;         // until a request body has arrived; 0 = unlimited
+  double write = 60.0;           // idle gap while sending a response
   double tls_handshake = 10.0;
 };
 
@@ -67,7 +67,7 @@ struct Http3Settings {
   uint64_t initial_max_data = 16 * 1024 * 1024;
   uint64_t initial_max_stream_data = 1024 * 1024;
   uint32_t alt_svc_max_age = 86400;
-  uint16_t alt_svc_port = 0;  // 0 = the port of the QUIC listener
+  uint16_t alt_svc_port = 0;            // 0 = the port of the QUIC listener
   bool enable_connect_protocol = true;  // RFC 9220
 };
 
@@ -83,7 +83,7 @@ struct ServerConfig {
   // Kernel TLS (see kernel_tls.hpp) for files of at least this size, over
   // HTTP/1.x. 0: never.
   uint64_t kernel_tls_min_file = 0;
-  std::string alt_svc;  // computed when HTTP/3 listeners exist
+  std::string alt_svc;     // computed when HTTP/3 listeners exist
   HostList allowed_hosts;  // others get a 421
   // Added to the error responses the server answers itself, before (or
   // without) the application seeing the request: 400, 408, 413, 414, 421, 431,

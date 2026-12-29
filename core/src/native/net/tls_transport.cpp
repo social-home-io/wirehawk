@@ -1,5 +1,5 @@
-#include <asio/ssl/error.hpp>
 #include <sys/socket.h>
+#include <asio/ssl/error.hpp>
 
 #include <algorithm>
 #include <array>
@@ -301,7 +301,8 @@ void TlsTransport::more_input(Done done) {
     in_.reset();
     in_cap_ = in_pos_ = in_end_ = 0;
     in_.reset(new (std::nothrow) char[cap]);
-    if (!in_) return asio::post(io_.context(), [keep = self(), done = std::move(done)] { done(asio::error::no_memory); });
+    if (!in_)
+      return asio::post(io_.context(), [keep = self(), done = std::move(done)] { done(asio::error::no_memory); });
     in_cap_ = cap;
   }
   auto r = std::make_shared<Reading>();
@@ -331,8 +332,8 @@ void TlsTransport::read_on(asio::mutable_buffer buf, IoCallback cb, bool first) 
   ERR_clear_error();
   while (n < buf.size()) {
     if (n && in_pos_ == in_end_ && !SSL_pending(ssl_)) break;
-    const int r = SSL_read(ssl_, static_cast<char*>(buf.data()) + n,
-                           static_cast<int>(std::min<size_t>(buf.size() - n, INT_MAX)));
+    const int r =
+        SSL_read(ssl_, static_cast<char*>(buf.data()) + n, static_cast<int>(std::min<size_t>(buf.size() - n, INT_MAX)));
     if (r > 0) {
       n += static_cast<size_t>(r);
       continue;
@@ -373,7 +374,7 @@ void TlsTransport::read_on(asio::mutable_buffer buf, IoCallback cb, bool first) 
 // ---- Writing
 
 void TlsTransport::write(const std::vector<asio::const_buffer>& bufs, IoCallback cb) {
-  kernel_tls_error();  // is in `broken_` then
+  static_cast<void>(kernel_tls_error());  // is in `broken_` then
   auto w = std::make_shared<Write>();
   w->bufs = bufs;
   w->cb = std::move(cb);
@@ -439,7 +440,7 @@ void TlsTransport::send_plain(const std::shared_ptr<Write>& w) {
 // True: the write goes on with the socket, and `w` hears of it there.
 bool TlsTransport::write_step(const std::shared_ptr<Write>& w, asio::error_code& ec) {
   if (auto s = sending_.lock()) {
-    s->after.push_back([this, w]() mutable { write_on(std::move(w), false); });
+    s->after.push_back([this, w] { write_on(w, false); });
     return true;
   }
   size_t taken = 0;
@@ -457,12 +458,12 @@ bool TlsTransport::write_step(const std::shared_ptr<Write>& w, asio::error_code&
     }
   }
   if (ec || !taken) return false;
-  send(w->progress, taken, [this, w, taken](const asio::error_code& e) mutable {
+  send(w->progress, taken, [this, w, taken](const asio::error_code& e) {
     if (e) return w->cb(e, w->written);
     w->written += taken;
     if (!w->left) return w->cb({}, w->written);
     if (w->progress) w->progress->fn();
-    write_on(std::move(w), false);
+    write_on(w, false);
   });
   return true;
 }
@@ -538,11 +539,14 @@ void TlsTransport::shutdown(std::function<void()> done) {
   timer->async_wait([keep](const asio::error_code& ec) {
     if (!ec) keep->close();
   });
-  drive(shutdown_step, [keep, timer, done = std::move(done)](const asio::error_code&) {
-    timer->cancel();
-    keep->close();
-    if (done) done();
-  }, true);
+  drive(
+      shutdown_step,
+      [keep, timer, done = std::move(done)](const asio::error_code&) {
+        timer->cancel();
+        keep->close();
+        if (done) done();
+      },
+      true);
 }
 
 void TlsTransport::send_close_notify(std::function<void()> done) {

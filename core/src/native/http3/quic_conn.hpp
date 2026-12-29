@@ -12,9 +12,9 @@
 // connection too, but not before the library has returned.
 #pragma once
 
+#include <nghttp3/nghttp3.h>
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
-#include <nghttp3/nghttp3.h>
 #include <openssl/ssl.h>
 
 #include <memory>
@@ -86,7 +86,8 @@ class QuicConnBase {
   template <class R, class Lib, class... A, R (*F)(Lib*, A...)>
   struct FromC<F> {
     static R call(Lib* lib, A... args) {
-      constexpr R kFailed = std::is_same_v<Lib, ngtcp2_conn> ? NGTCP2_ERR_CALLBACK_FAILURE : NGHTTP3_ERR_CALLBACK_FAILURE;
+      constexpr R kFailed =
+          std::is_same_v<Lib, ngtcp2_conn> ? NGTCP2_ERR_CALLBACK_FAILURE : NGHTTP3_ERR_CALLBACK_FAILURE;
       QuicConnBase* const conn = user(args...);
       if (conn->no_memory_) return kFailed;  // it ends already
       try {
@@ -175,14 +176,13 @@ class QuicConnBase {
   SockAddr remote_;
   SockAddr local_;
   std::weak_ptr<void> weak_;
-  int in_lib_ = 0;  // > 0 while inside ngtcp2/nghttp3 (callbacks may run)
+  int in_lib_ = 0;          // > 0 while inside ngtcp2/nghttp3 (callbacks may run)
   bool no_memory_ = false;  // something had none: the connection ends, see step()
 
  private:
-  static ngtcp2_ssize write_pkt_cb(ngtcp2_conn* conn, ngtcp2_path* path, ngtcp2_pkt_info* pi,
-                                   uint8_t* dest, size_t destlen, ngtcp2_tstamp ts, void* ud);
-  ngtcp2_ssize write_pkt(ngtcp2_path* path, ngtcp2_pkt_info* pi, uint8_t* dest, size_t destlen,
-                         ngtcp2_tstamp ts);
+  static ngtcp2_ssize write_pkt_cb(ngtcp2_conn* conn, ngtcp2_path* path, ngtcp2_pkt_info* pi, uint8_t* dest,
+                                   size_t destlen, ngtcp2_tstamp ts, void* ud);
+  ngtcp2_ssize write_pkt(ngtcp2_path* path, ngtcp2_pkt_info* pi, uint8_t* dest, size_t destlen, ngtcp2_tstamp ts);
   bool write_loop();
   void arm_close_timer();
   void send_close_packet();

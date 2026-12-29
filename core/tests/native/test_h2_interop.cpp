@@ -37,9 +37,8 @@ void handler(std::shared_ptr<Exchange> ex) {
   } else if (path == "/stream") {
     ex->start_response(200, {}, [ex](Error e) {
       if (e) return;
-      ex->write(Payload::from_string(std::string(100000, 'x')), [ex](Error) {
-        ex->finish({{"x-trailer", "done"}}, [](Error) {});
-      });
+      ex->write(Payload::from_string(std::string(100000, 'x')),
+                [ex](Error) { ex->finish({{"x-trailer", "done"}}, [](Error) {}); });
     });
   } else if (path == "/ws") {
     ex->accept_websocket({}, WsOptions{}, [](std::shared_ptr<WebSocket> ws, Error e) {
@@ -206,14 +205,15 @@ void test_curl(uint16_t h2c_port, uint16_t tls_port, const std::filesystem::path
     return;
   }
   int st = 0;
-  auto out = run_cmd("curl -s --http2-prior-knowledge -w ' %{http_version}' http://127.0.0.1:" +
-                     std::to_string(h2c_port) + "/hello", &st);
+  auto out = run_cmd(
+      "curl -s --http2-prior-knowledge -w ' %{http_version}' http://127.0.0.1:" + std::to_string(h2c_port) + "/hello",
+      &st);
   CHECK_EQ(out, std::string("hello 2"));
   out = run_cmd("curl -sk --http2 -w ' %{http_version}' https://127.0.0.1:" + std::to_string(tls_port) + "/hello", &st);
   CHECK_EQ(out, std::string("hello 2"));
   auto file = write_tmp(dir, "upload.bin", std::string(5 << 20, 'u'));
-  out = run_cmd("curl -s --http2-prior-knowledge --data-binary @" + file + " http://127.0.0.1:" +
-                    std::to_string(h2c_port) + "/sum",
+  out = run_cmd("curl -s --http2-prior-knowledge --data-binary @" + file +
+                    " http://127.0.0.1:" + std::to_string(h2c_port) + "/sum",
                 &st);
   CHECK_EQ(out, std::to_string(5 << 20));
   out = run_cmd("curl -sI --http2-prior-knowledge http://127.0.0.1:" + std::to_string(h2c_port) + "/hello", &st);
@@ -234,7 +234,8 @@ void test_nghttp(uint16_t h2c_port, uint16_t tls_port) {
   CHECK(out.find("x-trailer: done") != std::string::npos);
   // many concurrent streams in one connection
   std::string urls;
-  for (int i = 0; i < 100; ++i) urls += " http://127.0.0.1:" + std::to_string(h2c_port) + "/hello?i=" + std::to_string(i);
+  for (int i = 0; i < 100; ++i)
+    urls += " http://127.0.0.1:" + std::to_string(h2c_port) + "/hello?i=" + std::to_string(i);
   out = run_cmd("nghttp -ns" + urls + " 2>&1 | grep -c '/hello'");
   CHECK(std::atoi(out.c_str()) == 100);
   std::fprintf(stderr, "  nghttp ok\n");
@@ -250,8 +251,8 @@ void test_h2load(uint16_t h2c_port, uint16_t tls_port) {
   out = run_cmd("h2load -n 5000 -c 10 -m 10 https://127.0.0.1:" + std::to_string(tls_port) + "/hello 2>&1");
   CHECK(out.find("5000 succeeded, 0 failed, 0 errored") != std::string::npos);
   // POST bodies (data frames in both directions)
-  out = run_cmd("h2load -n 2000 -c 4 -m 8 -d /etc/os-release http://127.0.0.1:" + std::to_string(h2c_port) +
-                "/sum 2>&1");
+  out =
+      run_cmd("h2load -n 2000 -c 4 -m 8 -d /etc/os-release http://127.0.0.1:" + std::to_string(h2c_port) + "/sum 2>&1");
   CHECK(out.find("2000 succeeded, 0 failed, 0 errored") != std::string::npos);
   std::fprintf(stderr, "  h2load ok\n");
 }
@@ -274,7 +275,8 @@ void test_python(uint16_t h2c_port, const std::filesystem::path& dir) {
   CHECK_EQ(out, std::string("WS 1 200 hello-ws\n"));
   // accept_websocket on a plain GET is refused
   if (have("curl")) {
-    out = run_cmd("curl -s -o /dev/null -w '%{http_code}' --http2-prior-knowledge http://127.0.0.1:" + port + "/not-ws");
+    out =
+        run_cmd("curl -s -o /dev/null -w '%{http_code}' --http2-prior-knowledge http://127.0.0.1:" + port + "/not-ws");
     CHECK_EQ(out, std::string("400"));
   }
 }

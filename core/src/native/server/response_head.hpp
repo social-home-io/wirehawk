@@ -65,8 +65,7 @@ inline ResponseField classify_response_field(std::string_view n) noexcept {
     case 17:
       if (iequals(n, "transfer-encoding")) return ResponseField::dropped;
       break;
-    default:
-      break;
+    default: break;
   }
   return ResponseField::plain;
 }
@@ -121,22 +120,14 @@ bool build_response_head(const ServerConfig& cfg, std::string_view method, int s
       case ResponseField::connection:
         if (http1 && header_has_token(v, "close")) out.close = true;
         continue;
-      case ResponseField::dropped:
-        continue;
+      case ResponseField::dropped: continue;
       case ResponseField::upgrade:
         if (!http1) continue;
         break;
-      case ResponseField::server:
-        has_server = true;
-        break;
-      case ResponseField::date:
-        has_date = true;
-        break;
-      case ResponseField::alt_svc:
-        has_alt = true;
-        break;
-      case ResponseField::plain:
-        break;
+      case ResponseField::server: has_server = true; break;
+      case ResponseField::date: has_date = true; break;
+      case ResponseField::alt_svc: has_alt = true; break;
+      case ResponseField::plain: break;
     }
     emit(std::string_view(k), std::string_view(v));
   }
@@ -166,10 +157,8 @@ void for_each_trailer(const Headers& hs, Emit&& emit) {
       case ResponseField::content_length:
       case ResponseField::connection:
       case ResponseField::upgrade:
-      case ResponseField::dropped:
-        continue;
-      default:
-        emit(std::string_view(k), std::string_view(v));
+      case ResponseField::dropped: continue;
+      default: emit(std::string_view(k), std::string_view(v));
     }
   }
 }

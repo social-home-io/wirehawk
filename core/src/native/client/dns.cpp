@@ -123,13 +123,10 @@ Error status_error(const std::string& host, int status) {
   switch (status) {
     case ARES_ETIMEOUT:
       return Error::make(ErrorKind::timeout, "timed out resolving " + name, ErrorDetail::connect_timeout);
-    case ARES_ENODATA:
-      return Error::make(ErrorKind::connect, "cannot resolve " + name + ": no addresses");
+    case ARES_ENODATA: return Error::make(ErrorKind::connect, "cannot resolve " + name + ": no addresses");
     case ARES_ECANCELLED:
-    case ARES_EDESTRUCTION:
-      return Error::make(ErrorKind::cancelled, "DNS lookup of " + name + " cancelled");
-    default:
-      return Error::make(ErrorKind::connect, "cannot resolve " + name + ": " + ares_strerror(status));
+    case ARES_EDESTRUCTION: return Error::make(ErrorKind::cancelled, "DNS lookup of " + name + " cancelled");
+    default: return Error::make(ErrorKind::connect, "cannot resolve " + name + ": " + ares_strerror(status));
   }
 }
 
@@ -451,9 +448,8 @@ void DnsWaiter::settle(DnsAnswer a, Error e) {
   auto f = std::move(cb_);
   cb_ = nullptr;
   timer_.cancel();
-  asio::post(io_.context(), [f = std::move(f), a = std::move(a), e = std::move(e)]() mutable {
-    f(std::move(a), std::move(e));
-  });
+  asio::post(io_.context(),
+             [f = std::move(f), a = std::move(a), e = std::move(e)]() mutable { f(std::move(a), std::move(e)); });
 }
 
 void DnsWaiter::leave(Error e) {
@@ -478,8 +474,7 @@ std::shared_ptr<DnsResolver> DnsResolver::create(IoThread& io, DnsOptions opts) 
   return std::shared_ptr<DnsResolver>(new DnsResolver(io, std::move(opts)));
 }
 
-DnsResolver::DnsResolver(IoThread& io, DnsOptions opts)
-    : io_(io), opts_(std::move(opts)) {
+DnsResolver::DnsResolver(IoThread& io, DnsOptions opts) : io_(io), opts_(std::move(opts)) {
   config_error_ = validate_dns_options(opts_);
   if (!config_error_) servers_csv(opts_, servers_csv_);
 }
@@ -683,8 +678,8 @@ std::shared_ptr<DnsWaiter> DnsResolver::resolve(const std::string& host, double 
   }
   if (use_files_ && !files_ && !config_error_) {
     // Without the files channel the hosts file cannot be consulted.
-    w->settle({}, Error::make(ErrorKind::connect, "cannot resolve " + printable(host, 254) +
-                                                      ": DNS resolver unavailable"));
+    w->settle({},
+              Error::make(ErrorKind::connect, "cannot resolve " + printable(host, 254) + ": DNS resolver unavailable"));
     return w;
   }
   if (!use_dns_ && !config_error_) {
@@ -694,8 +689,8 @@ std::shared_ptr<DnsWaiter> DnsResolver::resolve(const std::string& host, double 
   size_t waiting = queue_.size();
   for (auto& [k, l] : lookups_) waiting += l->waiting();
   if (waiting >= kMaxDnsWaiters) {
-    w->settle({}, Error::make(ErrorKind::connect, "cannot resolve " + printable(host, 254) +
-                                                      ": too many DNS lookups in flight"));
+    w->settle({}, Error::make(ErrorKind::connect,
+                              "cannot resolve " + printable(host, 254) + ": too many DNS lookups in flight"));
     return w;
   }
   std::string key = host;

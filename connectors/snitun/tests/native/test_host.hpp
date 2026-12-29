@@ -55,9 +55,8 @@ inline bool allocation_fails() noexcept {
 }
 
 inline std::uint64_t now_ns() noexcept {
-  const auto real = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now().time_since_epoch())
-                        .count();
+  const auto real =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
   return static_cast<std::uint64_t>(real) + clock_offset.load() + 1;
 }
 
@@ -82,7 +81,7 @@ struct Peer {
   std::string inbox;
   std::string token;
   bool answer_ok = false;
-  std::vector<Frame> frames;       // every frame the client sent, in order
+  std::vector<Frame> frames;                // every frame the client sent, in order
   std::map<std::string, std::string> data;  // channel id -> payload received
   std::uint8_t challenge[32];
 
@@ -110,7 +109,8 @@ struct Peer {
     }
     while (inbox.size() >= 32) {
       const auto* h = reinterpret_cast<const std::uint8_t*>(inbox.data());
-      const std::size_t size = (std::size_t{h[17]} << 24) | (std::size_t{h[18]} << 16) | (std::size_t{h[19]} << 8) | h[20];
+      const std::size_t size =
+          (std::size_t{h[17]} << 24) | (std::size_t{h[18]} << 16) | (std::size_t{h[19]} << 8) | h[20];
       const std::size_t payload = h[16] == type_data ? size : 0;
       if (inbox.size() < 32 + payload) break;
       Frame frame;
@@ -131,7 +131,8 @@ struct Peer {
     return n;
   }
 
-  static std::string header(const std::string& id, std::uint8_t type, std::uint32_t size, const std::string& extra = {}) {
+  static std::string header(const std::string& id, std::uint8_t type, std::uint32_t size,
+                            const std::string& extra = {}) {
     std::string h(32, '\0');
     std::memcpy(h.data(), id.data(), 16);
     h[16] = static_cast<char>(type);
@@ -162,11 +163,11 @@ struct Conn {
   wh_address remote{};
   bool server_closed = false;
   bool paused = false;
-  bool echo = false;        // what is fed comes back as output, from inside conn_feed()
-  bool stopped = false;     // on_conn_input_wanted(0) was sent for stop_input_at
-  std::string fed;          // what the plugin fed (the first 64 MiB of it)
+  bool echo = false;     // what is fed comes back as output, from inside conn_feed()
+  bool stopped = false;  // on_conn_input_wanted(0) was sent for stop_input_at
+  std::string fed;       // what the plugin fed (the first 64 MiB of it)
   std::size_t fed_bytes = 0;
-  std::string pending;      // output the server has not handed over yet
+  std::string pending;  // output the server has not handed over yet
   std::size_t delivered = 0;
 };
 
@@ -187,17 +188,17 @@ struct World {
   // ---- what a test sets before it attaches or connects (or inside run())
   std::uint32_t listener_flags = WH_LISTENER_TLS;
   int attach_result = WH_OK;
-  int connect_result = WH_OK;   // of tcp_connect()'s on_tcp_connected(); WH_E_TIMEOUT comes after timeout_ms
+  int connect_result = WH_OK;  // of tcp_connect()'s on_tcp_connected(); WH_E_TIMEOUT comes after timeout_ms
   int conn_open_result = WH_OK;
-  bool hold_writes = false;     // a tcp_writev() does not complete until release_write()
-  bool echo = false;            // for connections opened from now on
-  bool silent_peer = false;     // the peer takes the token and never sends its challenge
+  bool hold_writes = false;       // a tcp_writev() does not complete until release_write()
+  bool echo = false;              // for connections opened from now on
+  bool silent_peer = false;       // the peer takes the token and never sends its challenge
   std::size_t stop_input_at = 0;  // not 0: on_conn_input_wanted(0) from inside the conn_feed() that reaches it
-  int timer_result = WH_OK;     // of timer_set()
+  int timer_result = WH_OK;       // of timer_set()
   std::uint32_t write_timeout_ms = 30000;
   std::atomic<long> fail_posted{-1};     // allocations_left while a task of post() runs
   std::atomic<long> fail_connected{-1};  // and while on_tcp_connected() runs
-  bool hold_posted = false;     // under mu: tasks of post() wait
+  bool hold_posted = false;              // under mu: tasks of post() wait
 
   // ---- what a test reads inside run()
   Peer peer;

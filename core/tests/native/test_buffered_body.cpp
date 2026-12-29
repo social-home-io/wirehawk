@@ -33,7 +33,8 @@ Got receive(IoThread& io, const std::string& length, size_t chunks, size_t chunk
     });
     pr->deliver_head(200, {{"content-length", length}}, "1.1", nullptr, "", 0);
     const std::string data(chunk, 'x');
-    for (size_t i = 0; i < chunks && pr->deliver_data(data.data(), data.size()); ++i) {}
+    for (size_t i = 0; i < chunks && pr->deliver_data(data.data(), data.size()); ++i) {
+    }
     pr->deliver_end({});
     done.set_value();
   });
@@ -52,7 +53,8 @@ int main() {
     const size_t size = chunks * 64 * kib;
     const Got got = receive(io, std::to_string(size), chunks, 64 * kib);
     CHECK(!got.error && got.response && got.response->body == std::string(size, 'x'));
-    CHECK(got.response && got.response->body.capacity() < (chunks % 100 == 17 || chunks == 300 ? 2 * size : size) + kib);
+    CHECK(got.response &&
+          got.response->body.capacity() < (chunks % 100 == 17 || chunks == 300 ? 2 * size : size) + kib);
   }
   // Only a claim: what arrived decides.
   for (const char* claim : {"1099511627776", "18446744073709551615"}) {

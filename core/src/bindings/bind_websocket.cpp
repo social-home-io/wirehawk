@@ -23,8 +23,7 @@ nb::object ws_message_to_py(const wh::WsMessage& m) {
   } else {
     data = nb::none();
   }
-  return nb::make_tuple(static_cast<int>(m.type), data, m.close_code,
-                        nb::str(m.reason.data(), m.reason.size()));
+  return nb::make_tuple(static_cast<int>(m.type), data, m.close_code, nb::str(m.reason.data(), m.reason.size()));
 }
 
 namespace {
@@ -57,16 +56,16 @@ std::optional<wh::WsMessage> receive_sync(const WsPtr& ws, double timeout, bool 
   std::weak_ptr<wh::WebSocket> weak = ws;
   uint64_t id = ws->receive(
       [st, weak](wh::WsMessage m) {
-    {
-      std::lock_guard lk(st->mu);
-      if (!st->abandoned) {
-        st->msg = std::move(m);
-        st->done = true;
-        st->cv.notify_all();
-        return;
-      }
-    }
-    if (auto w = weak.lock()) w->unreceive(std::move(m));
+        {
+          std::lock_guard lk(st->mu);
+          if (!st->abandoned) {
+            st->msg = std::move(m);
+            st->done = true;
+            st->cv.notify_all();
+            return;
+          }
+        }
+        if (auto w = weak.lock()) w->unreceive(std::move(m));
       },
       drain);
   using Clock = std::chrono::steady_clock;
@@ -137,12 +136,15 @@ void init_websocket(nb::module_& m) {
 
   m.def("ws_accept_key", [](const std::string& key) { return wh::ws::accept_key(key); });
   m.def("ws_valid_key", [](const std::string& key) { return wh::ws::valid_key(key); });
-  m.def("ws_negotiate_deflate", [](const std::string& offer, wh::WsOptions opts) {
-    std::string resp;
-    bool ok = wh::ws::negotiate_deflate_server(offer, opts, resp);
-    return nb::make_tuple(ok, resp, opts);
-  }, nb::arg("offer"), nb::arg("options"),
-     nb::sig("def ws_negotiate_deflate(offer: str, options: WsOptions) -> tuple[bool, str, WsOptions]"));
+  m.def(
+      "ws_negotiate_deflate",
+      [](const std::string& offer, wh::WsOptions opts) {
+        std::string resp;
+        bool ok = wh::ws::negotiate_deflate_server(offer, opts, resp);
+        return nb::make_tuple(ok, resp, opts);
+      },
+      nb::arg("offer"), nb::arg("options"),
+      nb::sig("def ws_negotiate_deflate(offer: str, options: WsOptions) -> tuple[bool, str, WsOptions]"));
 
   nb::class_<wh::WebSocket>(m, "WebSocket")
       .def_prop_ro("closed", &wh::WebSocket::closed)
@@ -150,91 +152,124 @@ void init_websocket(nb::module_& m) {
       .def_prop_ro("close_reason", &wh::WebSocket::close_reason)
       .def_prop_ro("ended", &wh::WebSocket::ended, "end() was called: no message is for the handler any more.")
       .def_prop_ro("failure", &wh::WebSocket::failure)
-      .def("receive", [](WsPtr ws, std::shared_ptr<Bridge> b, nb::handle fut, bool drain) {
-        auto f = ref(fut);
-        std::weak_ptr<wh::WebSocket> weak = ws;
-        return ws->receive(
-            [b, f, weak](wh::WsMessage msg) {
-              b->post([f, weak, msg = std::move(msg)]() mutable {
-                settle(f->get(), [&] {
-                  // The receiver went away (cancelled): never lose the message.
-                  if (future_is_done(f->get())) {
-                    if (auto w = weak.lock()) w->unreceive(std::move(msg));
-                    return;
-                  }
-                  resolve(f->get(), ws_message_to_py(msg));
-                });
-              });
-            },
-            drain);
-      }, nb::arg("bridge"), nb::arg("future"), nb::arg("drain") = false,
-         nb::sig("def receive(self, bridge: Bridge, future: " WH_FUTURE("tuple[int, str | bytes | None, int, str]")
-                 ", drain: bool = False) -> int"))
-      .def("take", [](WsPtr ws) -> nb::object {
-        auto m = ws->take();
-        if (!m) return nb::none();
-        return ws_message_to_py(*m);
-      }, nb::sig("def take(self) -> tuple[int, str | bytes | None, int, str] | None"),
-         "The next message if one waits already; not while a `receive` has not been answered.")
+      .def(
+          "receive",
+          [](WsPtr ws, std::shared_ptr<Bridge> b, nb::handle fut, bool drain) {
+            auto f = ref(fut);
+            std::weak_ptr<wh::WebSocket> weak = ws;
+            return ws->receive(
+                [b, f, weak](wh::WsMessage msg) {
+                  b->post([f, weak, msg = std::move(msg)]() mutable {
+                    settle(f->get(), [&] {
+                      // The receiver went away (cancelled): never lose the message.
+                      if (future_is_done(f->get())) {
+                        if (auto w = weak.lock()) w->unreceive(std::move(msg));
+                        return;
+                      }
+                      resolve(f->get(), ws_message_to_py(msg));
+                    });
+                  });
+                },
+                drain);
+          },
+          nb::arg("bridge"), nb::arg("future"), nb::arg("drain") = false,
+          nb::sig("def receive(self, bridge: Bridge, future: " WH_FUTURE(
+              "tuple[int, str | bytes | None, int, str]") ", drain: bool = False) -> int"))
+      .def(
+          "take",
+          [](WsPtr ws) -> nb::object {
+            auto m = ws->take();
+            if (!m) return nb::none();
+            return ws_message_to_py(*m);
+          },
+          nb::sig("def take(self) -> tuple[int, str | bytes | None, int, str] | None"),
+          "The next message if one waits already; not while a `receive` has not been answered.")
       .def("interrupt_receive", &wh::WebSocket::interrupt_receive)
-      .def("receive_sync", [](WsPtr ws, std::optional<double> timeout, bool drain) -> nb::object {
-        double t = -1.0;  // no limit: None, inf, NaN or beyond any real wait
-        if (timeout && std::isfinite(*timeout) && *timeout <= 1e9) t = std::max(*timeout, 0.0);
-        auto m = receive_sync(ws, t, drain);
-        if (!m) return nb::none();
-        return ws_message_to_py(*m);
-      }, nb::arg("timeout").none() = nb::none(), nb::arg("drain") = false,
-         nb::sig("def receive_sync(self, timeout: float | None = None, drain: bool = False) -> "
-                 "tuple[int, str | bytes | None, int, str] | None"))
-      .def("send", [](WsPtr ws, int opcode, nb::handle data, std::shared_ptr<Bridge> b, nb::handle fut) {
-        wh::Payload p = to_payload(data);
-        done_to_future(b, fut, [&](wh::WebSocket::DoneCb cb) { ws->send(opcode, std::move(p), std::move(cb)); });
-      }, nb::arg("opcode"), nb::arg("data"), nb::arg("bridge"), nb::arg("future").none(),
-         nb::sig("def send(self, opcode: int, data: " WH_BODY ", bridge: Bridge, future: " WH_FUTURE("None")
-                 " | None) -> None"))
-      .def("try_send", [](WsPtr ws, int opcode, nb::handle data) {
-        // A text is copied: not one that is too long anyway (in UTF-8 it is no shorter).
-        if (PyUnicode_Check(data.ptr()) &&
-            static_cast<size_t>(PyUnicode_GET_LENGTH(data.ptr())) > wh::WebSocket::kMaxUnsent)
-          return false;
-        wh::Payload p = to_payload(data);
-        return ws->try_send(opcode, p);
-      }, nb::arg("opcode"), nb::arg("data"), nb::sig("def try_send(self, opcode: int, data: " WH_BODY ") -> bool"),
-         "Queue a text or binary message; false if the session has ended or enough wait to be written: use `send`.")
-      .def("send_sync", [](WsPtr ws, int opcode, nb::handle data) {
-        wh::Payload p = to_payload(data);
-        done_sync([&](wh::WebSocket::DoneCb cb) { ws->send(opcode, std::move(p), std::move(cb)); });
-      }, nb::arg("opcode"), nb::arg("data"), nb::sig("def send_sync(self, opcode: int, data: " WH_BODY ") -> None"))
-      .def("set_max_message_size", [](WsPtr ws, uint64_t size) { ws->set_max_message_size(size); },
-           nb::arg("size"))
-      .def("close", [](WsPtr ws, uint16_t code, std::string reason, std::shared_ptr<Bridge> b, nb::handle fut) {
-        done_to_future(b, fut, [&](wh::WebSocket::DoneCb cb) { ws->close(code, std::move(reason), std::move(cb)); });
-      }, nb::arg("code"), nb::arg("reason"), nb::arg("bridge"), nb::arg("future").none(),
-         nb::sig("def close(self, code: int, reason: str, bridge: Bridge, future: " WH_FUTURE("None")
-                 " | None) -> None"))
-      .def("close_sync", [](WsPtr ws, uint16_t code, std::string reason) {
-        done_sync([&](wh::WebSocket::DoneCb cb) { ws->close(code, std::move(reason), std::move(cb)); });
-      }, nb::arg("code"), nb::arg("reason"))
-      .def("end", [](WsPtr ws, uint16_t code, std::string reason) { ws->end(code, std::move(reason)); },
-           nb::arg("code"), nb::arg("reason"),
-           "Close the session from outside of its handler: nothing the peer sent reaches a receive() any more, "
-           "which gets CLOSE at once. Never blocks.")
+      .def(
+          "receive_sync",
+          [](WsPtr ws, std::optional<double> timeout, bool drain) -> nb::object {
+            double t = -1.0;  // no limit: None, inf, NaN or beyond any real wait
+            if (timeout && std::isfinite(*timeout) && *timeout <= 1e9) t = std::max(*timeout, 0.0);
+            auto m = receive_sync(ws, t, drain);
+            if (!m) return nb::none();
+            return ws_message_to_py(*m);
+          },
+          nb::arg("timeout").none() = nb::none(), nb::arg("drain") = false,
+          nb::sig("def receive_sync(self, timeout: float | None = None, drain: bool = False) -> "
+                  "tuple[int, str | bytes | None, int, str] | None"))
+      .def(
+          "send",
+          [](WsPtr ws, int opcode, nb::handle data, std::shared_ptr<Bridge> b, nb::handle fut) {
+            wh::Payload p = to_payload(data);
+            done_to_future(b, fut, [&](wh::WebSocket::DoneCb cb) { ws->send(opcode, std::move(p), std::move(cb)); });
+          },
+          nb::arg("opcode"), nb::arg("data"), nb::arg("bridge"), nb::arg("future").none(),
+          nb::sig("def send(self, opcode: int, data: " WH_BODY
+                  ", bridge: Bridge, future: " WH_FUTURE("None") " | None) -> None"))
+      .def(
+          "try_send",
+          [](WsPtr ws, int opcode, nb::handle data) {
+            // A text is copied: not one that is too long anyway (in UTF-8 it is no shorter).
+            if (PyUnicode_Check(data.ptr()) &&
+                static_cast<size_t>(PyUnicode_GET_LENGTH(data.ptr())) > wh::WebSocket::kMaxUnsent)
+              return false;
+            wh::Payload p = to_payload(data);
+            return ws->try_send(opcode, p);
+          },
+          nb::arg("opcode"), nb::arg("data"), nb::sig("def try_send(self, opcode: int, data: " WH_BODY ") -> bool"),
+          "Queue a text or binary message; false if the session has ended or enough wait to be written: use `send`.")
+      .def(
+          "send_sync",
+          [](WsPtr ws, int opcode, nb::handle data) {
+            wh::Payload p = to_payload(data);
+            done_sync([&](wh::WebSocket::DoneCb cb) { ws->send(opcode, std::move(p), std::move(cb)); });
+          },
+          nb::arg("opcode"), nb::arg("data"), nb::sig("def send_sync(self, opcode: int, data: " WH_BODY ") -> None"))
+      .def(
+          "set_max_message_size", [](WsPtr ws, uint64_t size) { ws->set_max_message_size(size); }, nb::arg("size"))
+      .def(
+          "close",
+          [](WsPtr ws, uint16_t code, std::string reason, std::shared_ptr<Bridge> b, nb::handle fut) {
+            done_to_future(b, fut,
+                           [&](wh::WebSocket::DoneCb cb) { ws->close(code, std::move(reason), std::move(cb)); });
+          },
+          nb::arg("code"), nb::arg("reason"), nb::arg("bridge"), nb::arg("future").none(),
+          nb::sig(
+              "def close(self, code: int, reason: str, bridge: Bridge, future: " WH_FUTURE("None") " | None) -> None"))
+      .def(
+          "close_sync",
+          [](WsPtr ws, uint16_t code, std::string reason) {
+            done_sync([&](wh::WebSocket::DoneCb cb) { ws->close(code, std::move(reason), std::move(cb)); });
+          },
+          nb::arg("code"), nb::arg("reason"))
+      .def(
+          "end", [](WsPtr ws, uint16_t code, std::string reason) { ws->end(code, std::move(reason)); }, nb::arg("code"),
+          nb::arg("reason"),
+          "Close the session from outside of its handler: nothing the peer sent reaches a receive() any more, "
+          "which gets CLOSE at once. Never blocks.")
       .def("abort", [](WsPtr ws) { ws->abort(); });
 
-  m.def("relay_websockets", [](WsPtr a, WsPtr b, std::shared_ptr<Bridge> bridge, nb::handle fut) {
-    auto f = ref(fut);
-    wh::relay_websockets(std::move(a), std::move(b), [bridge, f] {
-      post_settle(bridge, f, [](nb::handle fu) { settle_error(fu, {}, [] { return nb::none(); }); });
-    });
-  }, nb::arg("a"), nb::arg("b"), nb::arg("bridge"), nb::arg("future"),
-     nb::sig("def relay_websockets(a: WebSocket, b: WebSocket, bridge: Bridge, future: " WH_FUTURE("None") ") -> None"),
-     "Pass messages and the closing on in both directions; the future is done once both sessions have ended.");
-  m.def("relay_websockets_sync", [](WsPtr a, WsPtr b) {
-    auto slot = std::make_shared<wh::SyncSlot<wh::Error>>();
-    wh::relay_websockets(std::move(a), std::move(b), [slot] { slot->set({}); });
-    wait_slot(slot);
-  }, nb::arg("a"), nb::arg("b"), nb::sig("def relay_websockets_sync(a: WebSocket, b: WebSocket) -> None"),
-     "Blocking :func:`relay_websockets`.");
+  m.def(
+      "relay_websockets",
+      [](WsPtr a, WsPtr b, std::shared_ptr<Bridge> bridge, nb::handle fut) {
+        auto f = ref(fut);
+        wh::relay_websockets(std::move(a), std::move(b), [bridge, f] {
+          post_settle(bridge, f, [](nb::handle fu) { settle_error(fu, {}, [] { return nb::none(); }); });
+        });
+      },
+      nb::arg("a"), nb::arg("b"), nb::arg("bridge"), nb::arg("future"),
+      nb::sig(
+          "def relay_websockets(a: WebSocket, b: WebSocket, bridge: Bridge, future: " WH_FUTURE("None") ") -> None"),
+      "Pass messages and the closing on in both directions; the future is done once both sessions have ended.");
+  m.def(
+      "relay_websockets_sync",
+      [](WsPtr a, WsPtr b) {
+        auto slot = std::make_shared<wh::SyncSlot<wh::Error>>();
+        wh::relay_websockets(std::move(a), std::move(b), [slot] { slot->set({}); });
+        wait_slot(slot);
+      },
+      nb::arg("a"), nb::arg("b"), nb::sig("def relay_websockets_sync(a: WebSocket, b: WebSocket) -> None"),
+      "Blocking :func:`relay_websockets`.");
 }
 
 }  // namespace whpy

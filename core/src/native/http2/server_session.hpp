@@ -10,11 +10,9 @@
 
 namespace wh {
 
-class H2ServerSession final : public ServerConnection,
-                              public std::enable_shared_from_this<H2ServerSession> {
+class H2ServerSession final : public ServerConnection, public std::enable_shared_from_this<H2ServerSession> {
  public:
-  H2ServerSession(std::shared_ptr<ServerCore> core, std::shared_ptr<Transport> t,
-                  std::shared_ptr<const TlsInfo> tls);
+  H2ServerSession(std::shared_ptr<ServerCore> core, std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> tls);
   ~H2ServerSession() override;
   // `initial` holds bytes already read from the socket (h2c preface sniffing).
   void start(std::string initial);

@@ -145,8 +145,9 @@ void test_h1_nothing_after_the_response(Over how, bool watch_first) {
   TestServer srv(engine, ServerConfig{}, parked.handler(false));
   int fd = connect_to(srv.port);
   if (how == Over::websocket)
-    send_all(fd, "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                 "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+    send_all(fd,
+             "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+             "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
   else
     send_all(fd, kGet);
   auto ex = parked.wait();
@@ -161,9 +162,7 @@ void test_h1_nothing_after_the_response(Over how, bool watch_first) {
   std::shared_ptr<WebSocket> ws;
   std::promise<void> done;
   switch (how) {
-    case Over::respond:
-      ex->respond(200, {}, Payload::from_string("done"), [&](Error) { done.set_value(); });
-      break;
+    case Over::respond: ex->respond(200, {}, Payload::from_string("done"), [&](Error) { done.set_value(); }); break;
     case Over::finish:
       ex->start_response(200, {}, nullptr);
       ex->write(Payload::from_string("part"), nullptr);
@@ -239,7 +238,8 @@ void test_h1_write_timeout() {
   std::promise<Error> written;
   ex->start_response(200, {}, nullptr);
   // More than the socket buffers hold, and the client reads none of it.
-  ex->write(Payload::from_string(std::string(64 * 1024 * 1024, 'x')), [&](Error e) { written.set_value(std::move(e)); });
+  ex->write(Payload::from_string(std::string(64 * 1024 * 1024, 'x')),
+            [&](Error e) { written.set_value(std::move(e)); });
   auto f = written.get_future();
   CHECK(f.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
   if (f.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
@@ -375,15 +375,18 @@ void test_h2(std::shared_ptr<TlsContext> server_ctx, std::shared_ptr<TlsContext>
   std::mutex mu;
   std::map<std::string, std::shared_ptr<Exchange>> by_target;
   std::map<std::string, int> gone;
-  TestServer srv(engine, ServerConfig{}, [&](std::shared_ptr<Exchange> ex) {
-    std::string target = ex->head.target;
-    ex->on_disconnect([&, target](const std::shared_ptr<Exchange>&) {
-      std::lock_guard lk(mu);
-      ++gone[target];
-    });
-    std::lock_guard lk(mu);
-    by_target[target] = std::move(ex);
-  }, server_ctx);
+  TestServer srv(
+      engine, ServerConfig{},
+      [&](std::shared_ptr<Exchange> ex) {
+        std::string target = ex->head.target;
+        ex->on_disconnect([&, target](const std::shared_ptr<Exchange>&) {
+          std::lock_guard lk(mu);
+          ++gone[target];
+        });
+        std::lock_guard lk(mu);
+        by_target[target] = std::move(ex);
+      },
+      server_ctx);
   auto find = [&](const std::string& target) {
     eventually([&] {
       std::lock_guard lk(mu);

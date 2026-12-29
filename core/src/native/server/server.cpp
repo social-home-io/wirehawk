@@ -530,7 +530,7 @@ bool ServerCore::drain(uint32_t listener, Clock::time_point deadline, std::funct
   } catch (...) {
   }
   if (quiet) give_up(std::nullopt);  // nobody to tell: nothing in it asks for memory
-  finish(ended);  // last: `done` may destroy the server, and this with it
+  finish(ended);                     // last: `done` may destroy the server, and this with it
   return begun;
 }
 
@@ -694,8 +694,8 @@ void ServerCore::broadcast(bool force, uint32_t listener) {
   }
 }
 
-void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, const tcp::endpoint& peer,
-                           std::shared_ptr<TlsContext> tls, ConnectionSlots slots) {
+void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, const tcp::endpoint& peer, std::shared_ptr<TlsContext> tls,
+                           ConnectionSlots slots) {
   asio::error_code ec;
   if (draining.load() || !slots.pending) {  // stop() ran since the accept; admit() always sets a hold
     sock.close(ec);
@@ -891,8 +891,8 @@ void ServerCore::begin(C& c, std::string initial) {
   }
 }
 
-void ServerCore::start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
-                          std::string initial, ConnectionSlots slots) {
+void ServerCore::start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info, std::string initial,
+                          ConnectionSlots slots) {
   auto keep = t;
   const auto hold = slots.pending;  // its listener's close waits until `t` is closed, if it is refused below
   auto c = std::make_shared<H1ServerConn>(shared_from_this(), std::move(t), std::move(info));
@@ -904,8 +904,8 @@ void ServerCore::start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const Tl
   begin(*c, std::move(initial));
 }
 
-void ServerCore::start_h2(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
-                          std::string initial, ConnectionSlots slots) {
+void ServerCore::start_h2(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info, std::string initial,
+                          ConnectionSlots slots) {
   auto keep = t;
   const auto hold = slots.pending;  // its listener's close waits until `t` is closed, if it is refused below
   auto c = std::make_shared<H2ServerSession>(shared_from_this(), std::move(t), std::move(info));
@@ -992,7 +992,7 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
   IoThread& io;
   tcp::acceptor acceptor;
   std::shared_ptr<ServerCore> core;
-  TlsSlot tls;  // null: plaintext
+  TlsSlot tls;                        // null: plaintext
   std::shared_ptr<Http3Listener> h3;  // the QUIC listener on the same port, if any
   size_t group = 0;                   // the listen() call it belongs to
 };
@@ -1003,7 +1003,8 @@ struct Server::UnixListener : std::enable_shared_from_this<UnixListener> {
 #if defined(ASIO_HAS_LOCAL_SOCKETS)
   using protocol = asio::local::stream_protocol;
 
-  UnixListener(IoThread& io, std::shared_ptr<ServerCore> core) : io(io), acceptor(io.context()), core(std::move(core)) {}
+  UnixListener(IoThread& io, std::shared_ptr<ServerCore> core)
+      : io(io), acceptor(io.context()), core(std::move(core)) {}
   // Also when nothing closed it (the server was dropped while it ran).
   ~UnixListener() { remove_file(); }
 
@@ -1078,7 +1079,7 @@ struct Server::UnixListener : std::enable_shared_from_this<UnixListener> {
     acceptor.bind(protocol::endpoint(path), ec);
     if (ec) return Error::make_bind("bind " + path, ec);
     // The file is this listener's from here on: remove_file() tells by these.
-    struct stat st {};
+    struct stat st{};
     if (::lstat(path.c_str(), &st) != 0) return fail("bind", errno);
     if (!S_ISSOCK(st.st_mode)) return fail("bind", EBUSY, "the path was replaced while the listener started");
     dev = st.st_dev;
@@ -1104,7 +1105,7 @@ struct Server::UnixListener : std::enable_shared_from_this<UnixListener> {
     if (errno != ENOTSUP) return errno;
     const int fd = ::open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return errno;
-    struct stat st {};
+    struct stat st{};
     int err = 0;
     if (::fstat(fd, &st) != 0)
       err = errno;
@@ -1124,9 +1125,8 @@ struct Server::UnixListener : std::enable_shared_from_this<UnixListener> {
 
   // A file is in the way. Only a socket that nobody listens on any more goes.
   Error clear_stale() {
-    struct stat st {};
-    if (::lstat(path.c_str(), &st) != 0)
-      return errno == ENOENT ? Error{} : in_the_way(errno, std::strerror(errno));
+    struct stat st{};
+    if (::lstat(path.c_str(), &st) != 0) return errno == ENOENT ? Error{} : in_the_way(errno, std::strerror(errno));
     if (!S_ISSOCK(st.st_mode)) return in_the_way(EEXIST, "the path exists and is not a socket");
     const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return in_the_way(errno, std::strerror(errno));
@@ -1139,10 +1139,9 @@ struct Server::UnixListener : std::enable_shared_from_this<UnixListener> {
     // Connected, queued, or no way to tell (no permission): somebody may serve it.
     if (!refused) return in_the_way(EADDRINUSE, "another process listens on the socket");
     const uid_t me = ::geteuid();
-    if (st.st_uid != me && me != 0)
-      return in_the_way(EADDRINUSE, "a socket of another user is left there; remove it");
+    if (st.st_uid != me && me != 0) return in_the_way(EADDRINUSE, "a socket of another user is left there; remove it");
     // The probe may have taken long enough for another process to replace the file.
-    struct stat current {};
+    struct stat current{};
     if (::lstat(path.c_str(), &current) != 0)
       return errno == ENOENT ? Error{} : in_the_way(errno, std::strerror(errno));
     if (current.st_dev != st.st_dev || current.st_ino != st.st_ino || !S_ISSOCK(current.st_mode))
@@ -1162,7 +1161,7 @@ struct Server::UnixListener : std::enable_shared_from_this<UnixListener> {
   }
 
   bool is_own_file() const {
-    struct stat st {};
+    struct stat st{};
     return ::lstat(path.c_str(), &st) == 0 && S_ISSOCK(st.st_mode) && st.st_dev == dev && st.st_ino == ino;
   }
   // Removes the socket file, once, and only the one bind() made: not what
@@ -1269,8 +1268,8 @@ Error Server::bind(const ListenSpec& spec, const asio::ip::address& addr, uint16
   l->acceptor.listen(spec.backlog > 0 ? spec.backlog : asio::socket_base::max_listen_connections, ec);
   if (ec) return Error::make_bind("listen " + where, ec);
   if (spec.http3) {
-    if (Error e = Http3Listener::create(core_, io, addr.to_string(), l->acceptor.local_endpoint().port(),
-                                        spec.quic_tls, spec.reuse_port, v6_only, l->h3))
+    if (Error e = Http3Listener::create(core_, io, addr.to_string(), l->acceptor.local_endpoint().port(), spec.quic_tls,
+                                        spec.reuse_port, v6_only, l->h3))
       return e;
   }
   out = std::move(l);
@@ -1366,7 +1365,8 @@ Error Server::listen_unix(const UnixListenSpec& spec, uint32_t& id) {
     return Error::make(ErrorKind::invalid, "a Unix socket needs an absolute path");
   if (spec.path.size() >= sizeof(sockaddr_un{}.sun_path))
     return Error::make(ErrorKind::invalid, "Unix socket path is longer than " +
-                                               std::to_string(sizeof(sockaddr_un{}.sun_path) - 1) + " bytes: " + spec.path);
+                                               std::to_string(sizeof(sockaddr_un{}.sun_path) - 1) +
+                                               " bytes: " + spec.path);
   if (spec.mode & ~0777u) return Error::make(ErrorKind::invalid, "Unix socket mode must be permission bits (0o777)");
   std::lock_guard lk(listeners_mu_);
   // stop() sets this under the lock: seeing it false here means stop() will

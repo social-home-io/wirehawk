@@ -129,8 +129,7 @@ void read_on(const CallPtr& call, const std::shared_ptr<ResponseBody>& body) {
   });
 }
 
-CallPtr send(Pool& pool, uint16_t port, const Case& c, const char* target = "/",
-             const char* host = nullptr) {
+CallPtr send(Pool& pool, uint16_t port, const Case& c, const char* target = "/", const char* host = nullptr) {
   auto call = std::make_shared<Call>();
   if (c.closes) call->closes = &pool;
   ClientRequest r = make_req(port, c.upload || c.large ? "POST" : "GET", target, is_secure(c.kind));
@@ -170,14 +169,15 @@ void test_each_allocation(uint16_t port, uint16_t tls_port, Case c) {
   const bool secure = is_secure(c.kind);
   const uint16_t to = secure ? tls_port : port;
   const std::string what = std::string(name(c.kind)) + (c.upload ? ", upload" : "") + (c.large ? ", large body" : "") +
-                           (c.other == Case::Other::idle   ? ", instead of another origin"
-                            : c.other == Case::Other::busy ? ", after another origin"
+                           (c.other == Case::Other::idle        ? ", instead of another origin"
+                            : c.other == Case::Other::busy      ? ", after another origin"
                             : c.other == Case::Other::cancelled ? ", instead of a dial for nobody"
-                            : c.other == Case::Other::cancels ? ", instead of a dial once that is for nobody"
-                                                           : "") + (c.kept ? ", kept" : "") + (c.stream ? ", streamed" : "") +
-                           (c.more ? ", with others" : "") + (c.one_request ? ", one per connection" : "") +
-                           (c.per_host ? ", limit per origin" : "") + (c.closes ? ", closes the pool" : "") +
-                           (c.stays ? ", memory stays out" : "") + (c.total ? ", total timeout" : "");
+                            : c.other == Case::Other::cancels   ? ", instead of a dial once that is for nobody"
+                                                                : "") +
+                           (c.kept ? ", kept" : "") + (c.stream ? ", streamed" : "") + (c.more ? ", with others" : "") +
+                           (c.one_request ? ", one per connection" : "") + (c.per_host ? ", limit per origin" : "") +
+                           (c.closes ? ", closes the pool" : "") + (c.stays ? ", memory stays out" : "") +
+                           (c.total ? ", total timeout" : "");
   static const auto h2 = client_tls(), h1 = client_tls({"http/1.1"});
   std::map<std::string, int> seen;
   std::string lost, stuck, twice, open, taken;
@@ -305,9 +305,8 @@ void test_a_cancel_that_success_overtakes(bool limited) {
   req.origin = {"ws", "127.0.0.1", listener.local_endpoint().port(), {}, {}};
   std::promise<std::pair<bool, Error>> result;
   auto ended = result.get_future();
-  auto handle = pool->websocket(std::move(req), {}, [&](WsConnectResult r, Error e) {
-    result.set_value({r.ws != nullptr, std::move(e)});
-  });
+  auto handle = pool->websocket(std::move(req), {},
+                                [&](WsConnectResult r, Error e) { result.set_value({r.ws != nullptr, std::move(e)}); });
   listener.accept(peer);
   std::string head;
   asio::read_until(peer, asio::dynamic_buffer(head), "\r\n\r\n");
@@ -324,7 +323,8 @@ void test_a_cancel_that_success_overtakes(bool limited) {
   const std::string field = "Sec-WebSocket-Key: ";
   const std::string key = head.substr(head.find(field) + field.size(), 24);
   asio::write(peer, asio::buffer("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                                 "Sec-WebSocket-Accept: " + ws::accept_key(key) + "\r\n\r\n"));
+                                 "Sec-WebSocket-Accept: " +
+                                 ws::accept_key(key) + "\r\n\r\n"));
   const bool ready = ended.wait_for(seconds(5)) == std::future_status::ready;
   CHECK(ready);
   if (ready) {
@@ -349,8 +349,9 @@ int main(int argc, char** argv) {
   const RequestHandler handler = [](std::shared_ptr<Exchange> ex) {
     if (ex->head.target == "/hold") return g_held.put(ex);
     if (ex->head.target == "/ws")
-      return ex->accept_websocket({{"Sec-WebSocket-Accept", ws::accept_key(header(ex->head.headers, "sec-websocket-key"))}},
-                                  {}, [](std::shared_ptr<WebSocket>, Error) {});
+      return ex->accept_websocket(
+          {{"Sec-WebSocket-Accept", ws::accept_key(header(ex->head.headers, "sec-websocket-key"))}}, {},
+          [](std::shared_ptr<WebSocket>, Error) {});
     ex->respond(200, {}, Payload::from_string(kAnswer), nullptr);
   };
   TestServer plain(engine, {}, handler), secure(engine, {}, handler, tls);

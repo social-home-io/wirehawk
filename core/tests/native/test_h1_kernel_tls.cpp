@@ -69,7 +69,8 @@ struct Setup {
   Files files;
   std::shared_ptr<TlsContext> theirs = client_tls({"http/1.1"});
   TestServer server;
-  Setup() : server(Engine::create(2), config(), [this](std::shared_ptr<Exchange> ex) { files(ex); }, server_tls(cert)) {}
+  Setup()
+      : server(Engine::create(2), config(), [this](std::shared_ptr<Exchange> ex) { files(ex); }, server_tls(cert)) {}
   static ServerConfig config() {
     ServerConfig cfg;
     cfg.kernel_tls_min_file = 1 << 20;

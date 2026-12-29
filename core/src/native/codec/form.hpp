@@ -10,8 +10,8 @@ namespace wh::form {
 inline void quote_into(std::string& out, std::string_view input) {
   constexpr char hex[] = "0123456789ABCDEF";
   for (unsigned char c : input) {
-    if (('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') ||
-        c == '-' || c == '_' || c == '.' || c == '~') {
+    if (('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || c == '-' || c == '_' ||
+        c == '.' || c == '~') {
       out.push_back(static_cast<char>(c));
     } else if (c == ' ') {
       out.push_back('+');

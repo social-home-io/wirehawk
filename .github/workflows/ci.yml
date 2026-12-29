@@ -36,6 +36,8 @@ jobs:
         run: python scripts/sync_readme.py --check
       - run: ruff check .
       - run: ruff format --check .
+      - name: clang-format
+        run: git ls-files '*.c' '*.cpp' '*.h' '*.hpp' | xargs clang-format --dry-run --Werror
       - name: mypy
         run: mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing -p wirehawk.plugins -p wirehawk.plugins.snitun
       - name: mypy (typing checks of the public API)
@@ -145,8 +147,8 @@ jobs:
           echo | tee -a "$GITHUB_STEP_SUMMARY"
           python benchmarks/file_send.py | tee -a "$GITHUB_STEP_SUMMARY"
 
-  # Decides whether the sanitizer and macOS jobs run: only when a pull request
-  # or push changes what they compile.
+  # Decides whether the sanitizer, clang-tidy and macOS jobs run: only when a pull
+  # request or push changes what they compile or check.
   native-changes:
     name: C++ core changes
     if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
@@ -171,12 +173,13 @@ jobs:
           # The native side of the connector plugins counts too: the macOS job
           # is the only one that builds them there.
           # tests/testbyte is a connector in C for the tests.
+          # The settings and the version of clang-tidy count for its job.
           # An unknown base (after a force push) makes git fail: run the jobs then.
-          if git diff --quiet --no-renames "$BASE" HEAD -- core connectors tests/testbyte \
+          if git diff --quiet --no-renames "$BASE" HEAD -- core connectors tests/testbyte .clang-tidy \
               ':!core/python' ':!core/*.md' ':!core/LICENSE' ':!core/pyproject.toml' \
               ':!connectors/*.md' ':!connectors/*.py' ':!connectors/*.pyi' \
               ':!connectors/*/LICENSE' ':!connectors/*/pyproject.toml' &&
-            git diff --quiet --no-renames -G'^nanobind' "$BASE" HEAD -- requirements-dev.txt
+            git diff --quiet --no-renames -G'^(nanobind|clang-tidy)' "$BASE" HEAD -- requirements-dev.txt
           then changed=false; else changed=true; fi
           echo "changed=$changed" | tee -a "$GITHUB_OUTPUT"
 
@@ -252,6 +255,40 @@ jobs:
           export PYTHONPATH="$PWD/core/python:$PWD/client:$PWD/server:$PWD/pytest-plugin"
           export LD_PRELOAD="$(gcc -print-file-name=libasan.so) $(gcc -print-file-name=libubsan.so)"
           python -m pytest -q
+
+  clang-tidy:
+    name: clang-tidy
+    needs: native-changes
+    if: ${{ needs.native-changes.outputs.changed == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.14"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: .deps-cache
+          key: deps-${{ hashFiles('core/cmake/WirehawkDeps.cmake') }}
+      - run: pip install -r requirements-dev.txt
+      - name: Configure
+        run: |
+          cmake -S core -B core/build/tidy -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DPython_EXECUTABLE=$(which python)
+          cmake -S connectors/snitun/tests/native -B build/snitun-tidy -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      - name: Build the libraries, for their headers
+        run: >
+          cmake --build core/build/tidy -j4 --target
+          ep_awslc ep_nghttp2 ep_nghttp3 ep_ngtcp2 ep_zlibng ep_brotli ep_zstd ep_cares ep_uring
+      - name: Core
+        run: git ls-files 'core/src/*.cpp' | xargs -P4 -n1 clang-tidy -p core/build/tidy --quiet
+      - name: SniTun connector
+        run: >
+          clang-tidy -p build/snitun-tidy --quiet
+          --extra-arg=-I$(python -c "import sysconfig; print(sysconfig.get_path('include'))")
+          connectors/snitun/src/*.cpp
 
   thread-sanitizer:
     name: TSan

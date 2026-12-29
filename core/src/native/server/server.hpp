@@ -130,7 +130,9 @@ constexpr bool took_descriptor(Adopted a) noexcept {
 class ServerCore : public std::enable_shared_from_this<ServerCore> {
  public:
   ServerCore(std::shared_ptr<Engine> e, ServerConfig c, RequestHandler h)
-      : config(std::move(c)), handler(std::move(h)), engine(std::move(e)),
+      : config(std::move(c)),
+        handler(std::move(h)),
+        engine(std::move(e)),
         file_workers(std::make_shared<FileWorkers>(config.file_threads)),
         connections(std::make_shared<ConnectionLimiter>(config.limits.max_connections)),
         clients(std::make_shared<ClientLimiter>(config.limits)) {}
@@ -295,10 +297,10 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   template <class T>
   void serve_tls(std::shared_ptr<T> t, ConnectionSlots slots);
   void serve_plain(std::shared_ptr<Transport> t, ConnectionSlots slots);
-  void start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
-                std::string initial, ConnectionSlots slots);
-  void start_h2(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
-                std::string initial, ConnectionSlots slots);
+  void start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info, std::string initial,
+                ConnectionSlots slots);
+  void start_h2(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info, std::string initial,
+                ConnectionSlots slots);
   // C: H1ServerConn or H2ServerSession, registered. Calls its start(); never throws.
   template <class C>
   void begin(C& c, std::string initial);
@@ -311,9 +313,9 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
     bool manual = false;  // lives on a manual loop
   };
   struct Held {
-    std::weak_ptr<Transport> transport;  // once watch() knows it
+    std::weak_ptr<Transport> transport;          // once watch() knows it
     std::shared_ptr<const ListenerOwner> owner;  // own(), closing()
-    bool forced = false;  // the owner was told
+    bool forced = false;                         // the owner was told
   };
   // Everything a drain's end needs is made when it begins, where a failure can
   // still be reported: the end runs in destructors (~ListenerHold(), on any
@@ -340,9 +342,9 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
     ListenerKind kind = ListenerKind::unix_socket;
     std::shared_ptr<TlsSlot> tls;     // adopted; holds null for plaintext
     std::shared_ptr<const void> tag;  // adopted: AdoptedListenSpec::tag
-    size_t count = 0;         // registered connections
-    size_t manual_count = 0;  // of them, on a manual loop
-    size_t owners = 0;        // of `pending`
+    size_t count = 0;                 // registered connections
+    size_t manual_count = 0;          // of them, on a manual loop
+    size_t owners = 0;                // of `pending`
     std::unique_ptr<Drain> drain;
     std::unordered_map<uint64_t, Held> pending;  // by ListenerHold::key
   };
@@ -391,9 +393,9 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   void tell_owners(Ended& ended, uint32_t which, Forced why) noexcept;
   // Without it. Never throws: a waiter that does is not heard, and the others are told.
   void finish(Ended& ended) noexcept;
-  void park();            // once: thread_stopped() as each of the engine's threads stops
+  void park();  // once: thread_stopped() as each of the engine's threads stops
   void thread_stopped();
-  void engine_gone();     // the last of them has
+  void engine_gone();                         // the last of them has
   void arm(uint32_t which, size_t thread);    // the deadline of that drain, on that thread of the engine
   void force(uint32_t which, size_t thread);  // its forced end
   // kForcedWait later: no connection is waited for any more. `told`: they were at the deadline.
@@ -414,10 +416,10 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   Groups groups_;
   Group server_;  // count: all of conns_
   std::atomic<uint64_t> next_id_{1};
-  bool stop_done_ = false;  // the server's drain is complete
-  bool forsaken_ = false;   // forsake_owners()
-  bool over_ = false;       // give_up()
-  std::mutex park_mu_;  // parked_: set once, by park()
+  bool stop_done_ = false;                // the server's drain is complete
+  bool forsaken_ = false;                 // forsake_owners()
+  bool over_ = false;                     // give_up()
+  std::mutex park_mu_;                    // parked_: set once, by park()
   std::vector<IoThread::Ticket> parked_;  // one per thread of the engine
   std::atomic<size_t> running_{0};        // of those threads, once parked
 };
@@ -425,20 +427,20 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
 struct ListenSpec {
   std::vector<std::string> addresses = {"127.0.0.1"};  // IP literals, all bound to one port
   uint16_t port = 0;
-  bool ipv6_only = false;  // an IPv6 wildcard address doesn't take IPv4 connections
+  bool ipv6_only = false;           // an IPv6 wildcard address doesn't take IPv4 connections
   std::shared_ptr<TlsContext> tls;  // TCP listener TLS
   bool reuse_port = false;
   int backlog = 1024;
-  bool http3 = false;               // also listen on UDP (QUIC)
+  bool http3 = false;  // also listen on UDP (QUIC)
   std::shared_ptr<TlsContext> quic_tls;
 };
 
 // A Unix domain socket to listen on, for plaintext HTTP/1.1 and (if
 // Http2Settings::cleartext is set) HTTP/2 with prior knowledge.
 struct UnixListenSpec {
-  std::string path;       // absolute; the socket file is created there and removed when the listener closes
-  unsigned mode = 0600;   // permission bits of the socket file
-  int64_t group = -1;     // group id that gets the socket file; -1: the process's
+  std::string path;      // absolute; the socket file is created there and removed when the listener closes
+  unsigned mode = 0600;  // permission bits of the socket file
+  int64_t group = -1;    // group id that gets the socket file; -1: the process's
   int backlog = 1024;
   // Anything the application wants to find again as PeerInfo::listener_tag of
   // the listener's requests. The listener, its connections and their
@@ -527,8 +529,8 @@ class Server {
   // connection that is served on the application's own thread); null: one of
   // the engine's. `out` is set with Adopted::taken only: with any other
   // result there is no connection, and nothing of `app` was called.
-  Adopted adopt_memory(uint32_t id, const tcp::endpoint& peer, std::unique_ptr<MemoryTransport::Peer> app,
-                       IoThread* io, std::shared_ptr<MemoryTransport>& out) {
+  Adopted adopt_memory(uint32_t id, const tcp::endpoint& peer, std::unique_ptr<MemoryTransport::Peer> app, IoThread* io,
+                       std::shared_ptr<MemoryTransport>& out) {
     return core_->adopt_memory(id, peer, std::move(app), io, out);
   }
   // Close one adopted listener and nothing else: adopt() takes no more for

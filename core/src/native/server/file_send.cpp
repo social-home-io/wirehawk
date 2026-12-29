@@ -64,7 +64,7 @@ bool FileWorkers::post(std::function<void()> job) {
         std::thread([st] { run(st); }).detach();
         ++st->threads;
       } catch (const std::system_error&) {  // out of threads: the running ones do the work
-      } catch (const std::bad_alloc&) {  // the same
+      } catch (const std::bad_alloc&) {     // the same
       }
       pthread_sigmask(SIG_SETMASK, &old, nullptr);
       if (!st->threads) {

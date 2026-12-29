@@ -52,7 +52,8 @@ class FakeTransport final : public Transport {
   void close() override {
     open_ = false;
     if (held_) asio::post(io().context(), [cb = std::exchange(held_, {})] { cb(asio::error::operation_aborted, 0); });
-    if (reader_) asio::post(io().context(), [cb = std::exchange(reader_, {})] { cb(asio::error::operation_aborted, 0); });
+    if (reader_)
+      asio::post(io().context(), [cb = std::exchange(reader_, {})] { cb(asio::error::operation_aborted, 0); });
   }
   void shutdown(std::function<void()> done) override {
     close();
@@ -189,11 +190,13 @@ void test_a_window_that_opens_late(IoThread& io, bool server_reads) {
     req.body = Payload::from_string(std::string(32768, 'x'));
     req.read_timeout = req.write_timeout = timeout;
     conn->submit(std::make_shared<PendingRequest>(
-        io, std::move(req), [done = std::move(done)](std::shared_ptr<ClientResponse>, Error e) { done(std::move(e)); }));
+        io, std::move(req),
+        [done = std::move(done)](std::shared_ptr<ClientResponse>, Error e) { done(std::move(e)); }));
   };
   asio::steady_timer takes(io.context()), opens(io.context());
   io.submit([&] {
-    conn = make_h2_client_conn(t, nullptr, {.scheme = "http", .host = "localhost", .port = 80, .pin = {}, .pin_id = {}}, {}, owner);
+    conn = make_h2_client_conn(t, nullptr, {.scheme = "http", .host = "localhost", .port = 80, .pin = {}, .pin_id = {}},
+                               {}, owner);
     t->say(frame(4, 0, 0, std::string("\0\4\0\0\0\0", 6)));  // SETTINGS: streams start with a closed window
     asio::post(io.context(), [&] {
       post(30, [](Error) {});

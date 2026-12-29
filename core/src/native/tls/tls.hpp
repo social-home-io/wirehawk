@@ -18,12 +18,12 @@ struct TlsOptions {
   bool server = false;
 
   // ---- peer verification
-  bool verify = true;            // client: verify server chain
-  bool check_hostname = true;    // client: RFC 6125 name check
-  bool use_system_store = true;  // load the OS trust store
-  std::string ca_file;           // PEM bundle path
-  std::string ca_dir;            // hashed directory
-  std::string ca_data;           // PEM text
+  bool verify = true;                    // client: verify server chain
+  bool check_hostname = true;            // client: RFC 6125 name check
+  bool use_system_store = true;          // load the OS trust store
+  std::string ca_file;                   // PEM bundle path
+  std::string ca_dir;                    // hashed directory
+  std::string ca_data;                   // PEM text
   std::vector<std::string> pins_sha256;  // base64(sha256(SPKI)) pins (client only)
 
   // ---- our own certificate (server cert, or client cert for mTLS)
@@ -41,12 +41,12 @@ struct TlsOptions {
 
   // ---- protocol knobs
   int min_version = TLS1_2_VERSION;
-  int max_version = 0;  // 0 = highest supported
-  std::string ciphers;  // TLS <= 1.2 cipher list; TLS 1.3 suites are fixed
+  int max_version = 0;            // 0 = highest supported
+  std::string ciphers;            // TLS <= 1.2 cipher list; TLS 1.3 suites are fixed
   std::vector<std::string> alpn;  // preference order
   // NSS key log (debugging only): a private regular file, see open_keylog().
   std::string keylog_file;
-  bool quic = false;              // configure for QUIC (ngtcp2)
+  bool quic = false;  // configure for QUIC (ngtcp2)
 };
 
 struct TlsInfo {
@@ -54,8 +54,8 @@ struct TlsInfo {
   std::string cipher;
   std::string alpn;
   std::string sni;
-  std::string peer_cert_der;               // leaf
-  std::vector<std::string> peer_chain_der; // leaf first
+  std::string peer_cert_der;                // leaf
+  std::vector<std::string> peer_chain_der;  // leaf first
   bool session_reused = false;
 };
 
@@ -104,8 +104,7 @@ class TlsContext : public std::enable_shared_from_this<TlsContext> {
   std::vector<std::string> alpn_wire_;
   std::vector<std::string> pins_raw_;  // decoded 32-byte digests
 
-  friend int alpn_select_cb(SSL*, const unsigned char**, unsigned char*, const unsigned char*,
-                            unsigned int, void*);
+  friend int alpn_select_cb(SSL*, const unsigned char**, unsigned char*, const unsigned char*, unsigned int, void*);
 };
 
 // The context a listener gives to new connections. Replaced while the server

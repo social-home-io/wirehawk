@@ -218,6 +218,7 @@ Run what CI runs (`.github/workflows/ci.yml`):
 
 ```bash
 ruff check . && ruff format --check .
+git ls-files '*.c' '*.cpp' '*.h' '*.hpp' | xargs clang-format --dry-run --Werror  # -i formats
 mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing -p wirehawk.plugins -p wirehawk.plugins.snitun
 mypy tests/typing
 python scripts/check_version.py
@@ -231,6 +232,9 @@ Native changes (`core/src`, bindings):
 - Never rely on the state of a moved-from object. In particular, a moved-from
   `std::function` can stay callable on libc++. Use `std::exchange(x, {})` or reset
   the source explicitly. CI runs `test_h2_server` with libc++ on macOS.
+- CI runs clang-tidy (`.clang-tidy`) when the C++ code changes; `docs/development.md` shows how to
+  run it locally. Fix what it finds. For a false positive, add a `NOLINTNEXTLINE` with the name of
+  the check and the reason.
 - Rebuild the extension (`pip install -e ./core` with the editable setup above).
 - Regenerate the stubs with `python scripts/gen_core_stubs.py`. CI checks them with `--check`.
 - CI also runs the C++ tests under ASan/UBSan and ThreadSanitizer and the macOS tests (all only when the C++ core changes), and a fuzz smoke test. The `sanitizers`, `thread-sanitizer` and `fuzz-smoke` jobs in `ci.yml` show how to run them locally.

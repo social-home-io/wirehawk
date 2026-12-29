@@ -5,11 +5,11 @@
 #include <atomic>
 
 #include <deque>
+#include <list>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
-#include <list>
-#include <map>
 #include <vector>
 
 #include "base/io.hpp"
@@ -90,7 +90,7 @@ class RequestHandle : public std::enable_shared_from_this<RequestHandle> {
   std::shared_ptr<RequestHandle> placed_;
   // I/O thread only.
   std::weak_ptr<PendingRequest> pr_;
-  std::weak_ptr<DnsWaiter> dns_;         // Pool::resolve() in progress
+  std::weak_ptr<DnsWaiter> dns_;  // Pool::resolve() in progress
   // Of a WebSocket. Under a limit, cancel() gives its place back on the calling thread, unless the handshake is over.
   // Set before anybody can call that.
   std::shared_ptr<WebSocketOpening> opening_;
@@ -202,9 +202,9 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
     std::unordered_map<std::string, size_t> connecting_by_pin;
     // Advertised HTTP/3 dials in flight by pin_id: to shorten one for a request that joins it.
     std::unordered_map<std::string, std::function<void(double seconds)>> h3_dials;
-    bool h2_known = false;  // previous ALPN said h2: don't open parallel conns
+    bool h2_known = false;       // previous ALPN said h2: don't open parallel conns
     size_t h2_limit = SIZE_MAX;  // requests at once on one connection, as the server said last
-    bool h3_racing = false;  // Alt-Svc upgrade dialling next to a TCP connection
+    bool h3_racing = false;      // Alt-Svc upgrade dialling next to a TCP connection
     // No new one before this, after requests took the slot of the last ones.
     Clock::time_point race_after{};
     double race_pause = 0;  // seconds, doubles each time
@@ -236,7 +236,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // From here on, running out of memory fails requests (or connections) and is no exception for the caller.
   void enqueue(std::shared_ptr<PendingRequest> pr);
   void unqueue(const std::shared_ptr<PendingRequest>& pr);
-  // Serves the requests of `h`, as far as there are connections and room for new ones. Forgets `h` if it is unused then.
+  // Serves the requests of `h`, as far as there are connections and room for new ones. Forgets `h` if it is unused
+  // then.
   void dispatch(Host& h);
   void release(Host& h);  // the end of its `busy`
   // Out of memory: a request that waits at `h` fails, first of all one that no dial serves. false: there is none.
@@ -259,7 +260,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // The origin that has had such a dial for the longest.
   Host* find_unwanted();
   bool abandon_unwanted(Host* h);  // the last one of `h`, which may be null
-  void abandon(uint64_t dial);  // its place is free at once, and on_connected() hears nothing of it
+  void abandon(uint64_t dial);     // its place is free at once, and on_connected() hears nothing of it
   void tell_slots(Host& h);
   void erase_host(std::unordered_map<std::string, Host>::iterator it);
   // requested: HTTP/3 if the request forces it, else TCP; advertised: HTTP/3
@@ -330,11 +331,11 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   IoThread& io_;
   PoolOptions opts_;
   const std::shared_ptr<PoolSlots> slots_;
-  std::shared_ptr<WaitQueue> queue_;  // of the group; null: requests wait here
-  size_t shard_ = 0;                  // this pool in the group
-  asio::steady_timer queue_alarm_;    // WaitQueue::expire(), for the first pool of the group
+  std::shared_ptr<WaitQueue> queue_;           // of the group; null: requests wait here
+  size_t shard_ = 0;                           // this pool in the group
+  asio::steady_timer queue_alarm_;             // WaitQueue::expire(), for the first pool of the group
   std::shared_ptr<const ProxyOptions> proxy_;  // shared by dials that can outlive this pool
-  std::shared_ptr<DnsResolver> dns_;  // opts_.dns.enabled; I/O thread only
+  std::shared_ptr<DnsResolver> dns_;           // opts_.dns.enabled; I/O thread only
   std::unordered_map<std::string, Host> hosts_;
   std::unordered_map<std::string, AltSvc> alt_svc_;
   // Origins whose advertised HTTP/3 endpoint failed: ignore Alt-Svc until then.
@@ -343,9 +344,9 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   std::atomic<size_t> origins_{0};      // hosts_.size(), for origin_count()
   void count_origins() noexcept { origins_.store(hosts_.size(), std::memory_order_relaxed); }
   bool closed_ = false;
-  void end_all(const Error& why);      // close(), on the pool's thread or when that has stopped
-  IoThread::Ticket parked_;            // end_all() when the loop stops
-  uint64_t queue_seq_ = 0;  // PendingRequest::queue_seq
+  void end_all(const Error& why);  // close(), on the pool's thread or when that has stopped
+  IoThread::Ticket parked_;        // end_all() when the loop stops
+  uint64_t queue_seq_ = 0;         // PendingRequest::queue_seq
   // Origins waiting for a slot under max_connections, by the queue_seq of
   // their oldest request that lacked one when marked.
   std::map<uint64_t, Host*> starved_;
@@ -353,7 +354,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   struct Dialing {
     Host* host;  // stays in hosts_ meanwhile, until the pool closes
     std::string pin;
-    uint64_t seq;  // requests queued when it started
+    uint64_t seq;             // requests queued when it started
     Clock::time_point until;  // its deadline
     bool race;
     bool alt_svc;  // HTTP/3 that only Alt-Svc asked for, so TCP is left if it failed
@@ -371,9 +372,9 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   asio::steady_timer wake_timer_;
   bool wake_armed_ = false;
   bool wake_posted_ = false;
-  bool waking_ = false;     // inside wake_pass()
-  uint64_t wake_no_ = 0;    // counts them
-  uint64_t progress_ = 0;   // requests handed out + dials opened (wake_pass)
+  bool waking_ = false;    // inside wake_pass()
+  uint64_t wake_no_ = 0;   // counts them
+  uint64_t progress_ = 0;  // requests handed out + dials opened (wake_pass)
   asio::steady_timer reaper_;
   bool reaper_armed_ = false;
 };

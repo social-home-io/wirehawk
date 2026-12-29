@@ -34,9 +34,9 @@ struct FoundFile {
   int64_t size = 0;
   int64_t mtime = 0;  // seconds, and nanoseconds
   int64_t mtime_ns = 0;
-  bool is_index = false;          // the path is a directory, this is its index file
+  bool is_index = false;            // the path is a directory, this is its index file
   std::unique_ptr<char[]> content;  // all `size` bytes, if they were read
-  Fd file;                        // at its beginning, if it is too large for that
+  Fd file;                          // at its beginning, if it is too large for that
 };
 
 // The regular file `path` below the directory `root`, or `index` below it if it

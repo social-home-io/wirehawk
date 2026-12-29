@@ -22,9 +22,9 @@ namespace wh {
 namespace {
 // The kernel's interface (linux/tls.h). Its headers in the manylinux images
 // are older than TLS 1.3 and two of the ciphers.
-constexpr int kTcpUlp = 31;   // TCP_ULP
-constexpr int kSolTls = 282;  // SOL_TLS
-constexpr int kTlsTx = 1;     // TLS_TX
+constexpr int kTcpUlp = 31;        // TCP_ULP
+constexpr int kSolTls = 282;       // SOL_TLS
+constexpr int kTlsTx = 1;          // TLS_TX
 constexpr int kSetRecordType = 1;  // TLS_SET_RECORD_TYPE
 
 struct Info {  // tls_crypto_info
@@ -136,17 +136,10 @@ bool kernel_tls_start(int fd, const SSL* ssl) noexcept {
   if (!cipher || !SSL_is_server(ssl) || SSL_in_init(ssl)) return false;
   bool ok = false;
   switch (SSL_CIPHER_get_cipher_nid(cipher)) {
-    case NID_aes_128_gcm:
-      ok = start<Aes128Gcm>(fd, ssl, cipher);
-      break;
-    case NID_aes_256_gcm:
-      ok = start<Aes256Gcm>(fd, ssl, cipher);
-      break;
-    case NID_chacha20_poly1305:
-      ok = start<ChaCha20Poly1305>(fd, ssl, cipher);
-      break;
-    default:
-      break;
+    case NID_aes_128_gcm: ok = start<Aes128Gcm>(fd, ssl, cipher); break;
+    case NID_aes_256_gcm: ok = start<Aes256Gcm>(fd, ssl, cipher); break;
+    case NID_chacha20_poly1305: ok = start<ChaCha20Poly1305>(fd, ssl, cipher); break;
+    default: break;
   }
   ERR_clear_error();
   return ok;

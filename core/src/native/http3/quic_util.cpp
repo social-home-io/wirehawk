@@ -57,9 +57,7 @@ asio::ip::udp::endpoint SockAddr::endpoint() const {
   return ep;
 }
 
-std::string SockAddr::ip() const {
-  return unmapped(endpoint().address()).to_string();
-}
+std::string SockAddr::ip() const { return unmapped(endpoint().address()).to_string(); }
 
 uint16_t SockAddr::port() const noexcept {
   if (ss.ss_family == AF_INET) return ntohs(reinterpret_cast<const sockaddr_in*>(&ss)->sin_port);
@@ -70,18 +68,11 @@ uint16_t SockAddr::port() const noexcept {
 std::string describe_ccerr(const ngtcp2_ccerr& e) {
   std::string out;
   switch (e.type) {
-    case NGTCP2_CCERR_TYPE_TRANSPORT:
-      out = "QUIC transport error 0x";
-      break;
-    case NGTCP2_CCERR_TYPE_APPLICATION:
-      out = "HTTP/3 error 0x";
-      break;
-    case NGTCP2_CCERR_TYPE_VERSION_NEGOTIATION:
-      return "version negotiation failed";
-    case NGTCP2_CCERR_TYPE_IDLE_CLOSE:
-      return "idle timeout";
-    default:
-      out = "error 0x";
+    case NGTCP2_CCERR_TYPE_TRANSPORT: out = "QUIC transport error 0x"; break;
+    case NGTCP2_CCERR_TYPE_APPLICATION: out = "HTTP/3 error 0x"; break;
+    case NGTCP2_CCERR_TYPE_VERSION_NEGOTIATION: return "version negotiation failed";
+    case NGTCP2_CCERR_TYPE_IDLE_CLOSE: return "idle timeout";
+    default: out = "error 0x";
   }
   char buf[32];
   std::snprintf(buf, sizeof(buf), "%llx", static_cast<unsigned long long>(e.error_code));
@@ -209,11 +200,13 @@ namespace {
 void parse_cmsgs(msghdr& mh, RxPacket& p, const SockAddr& bound) {
   p.local = bound;
   for (cmsghdr* c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c)) {
-    if (c->cmsg_level == IPPROTO_IP && (c->cmsg_type == IP_TOS
+    if (c->cmsg_level == IPPROTO_IP &&
+        (c->cmsg_type == IP_TOS
 #if defined(IP_RECVTOS) && defined(__APPLE__)
-                                        || c->cmsg_type == IP_RECVTOS
+         || c->cmsg_type == IP_RECVTOS
 #endif
-                                        ) && c->cmsg_len) {
+         ) &&
+        c->cmsg_len) {
       unsigned char tos = *reinterpret_cast<unsigned char*>(CMSG_DATA(c));
       p.ecn = tos & 0x3;
     } else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_TCLASS) {
@@ -341,8 +334,8 @@ size_t UdpSocket::recv_batch(std::vector<RxPacket>& out, asio::error_code& ec) {
 }
 
 // Returns 0 on success, or an errno value.
-int UdpSocket::send_one(const SockAddr* local, const SockAddr& remote, unsigned ecn, const uint8_t* data,
-                        size_t len, size_t gso) {
+int UdpSocket::send_one(const SockAddr* local, const SockAddr& remote, unsigned ecn, const uint8_t* data, size_t len,
+                        size_t gso) {
 #if !defined(_WIN32)
   int fd = sock_.native_handle();
   iovec iov{const_cast<uint8_t*>(data), len};
@@ -446,8 +439,8 @@ int UdpSocket::send_one(const SockAddr* local, const SockAddr& remote, unsigned 
 #endif
 }
 
-UdpSocket::SendResult UdpSocket::send(const SockAddr* local, const SockAddr& remote, unsigned ecn,
-                                      const uint8_t* data, size_t len, size_t gso, size_t& sent) {
+UdpSocket::SendResult UdpSocket::send(const SockAddr* local, const SockAddr& remote, unsigned ecn, const uint8_t* data,
+                                      size_t len, size_t gso, size_t& sent) {
   sent = 0;
   if (!sock_.is_open()) return SendResult::error;
   if (gso == 0 || gso >= len) gso = 0;

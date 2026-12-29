@@ -4,10 +4,10 @@
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 
-#include <exception>
 #include <cassert>
 #include <charconv>
 #include <cstring>
+#include <exception>
 
 #include "base/unwind.hpp"
 
@@ -43,8 +43,7 @@ bool valid_key(std::string_view key) {
   if (key.size() != 24) return false;
   uint8_t out[32];
   size_t outlen = 0;
-  return EVP_DecodeBase64(out, &outlen, sizeof(out), reinterpret_cast<const uint8_t*>(key.data()),
-                          key.size()) == 1 &&
+  return EVP_DecodeBase64(out, &outlen, sizeof(out), reinterpret_cast<const uint8_t*>(key.data()), key.size()) == 1 &&
          outlen == 16;
 }
 
@@ -250,17 +249,24 @@ std::string utf8_prefix(std::string_view s, size_t max) {
 bool valid_close_code(uint16_t c) {
   if (c >= 3000 && c <= 4999) return true;
   switch (c) {
-    case 1000: case 1001: case 1002: case 1003: case 1007: case 1008:
-    case 1009: case 1010: case 1011: case 1012: case 1013: case 1014:
-      return true;
-    default:
-      return false;
+    case 1000:
+    case 1001:
+    case 1002:
+    case 1003:
+    case 1007:
+    case 1008:
+    case 1009:
+    case 1010:
+    case 1011:
+    case 1012:
+    case 1013:
+    case 1014: return true;
+    default: return false;
   }
 }
 }  // namespace
 
-std::shared_ptr<WebSocket> WebSocket::create(std::shared_ptr<ByteStream> s, WsOptions opts,
-                                             std::string leftover) {
+std::shared_ptr<WebSocket> WebSocket::create(std::shared_ptr<ByteStream> s, WsOptions opts, std::string leftover) {
   return std::shared_ptr<WebSocket>(new WebSocket(std::move(s), opts, std::move(leftover)));
 }
 
@@ -430,7 +436,7 @@ void WebSocket::on_read(const asio::error_code& ec, size_t n) {
 
 bool WebSocket::process() {
   if (processing_) return true;  // the caller further up goes on
-  struct Scope {  // also if a callback throws
+  struct Scope {                 // also if a callback throws
     bool& flag;
     ~Scope() { flag = false; }
   } scope{processing_ = true};
@@ -462,26 +468,50 @@ bool WebSocket::process_frames() {
       if (avail < 4) break;
       len = (uint64_t(p[2]) << 8) | p[3];
       hdr = 4;
-      if (len < 126) { fail(1002, "non-minimal length"); return false; }
+      if (len < 126) {
+        fail(1002, "non-minimal length");
+        return false;
+      }
     } else if (len == 127) {
       if (avail < 10) break;
       len = 0;
       for (int i = 0; i < 8; ++i) len = (len << 8) | p[2 + i];
       hdr = 10;
-      if (len < 65536 || (len >> 63)) { fail(1002, "invalid length"); return false; }
+      if (len < 65536 || (len >> 63)) {
+        fail(1002, "invalid length");
+        return false;
+      }
     }
-    if (rsv23 || (rsv1 && !opts_.compress)) { fail(1002, "reserved bits set"); return false; }
+    if (rsv23 || (rsv1 && !opts_.compress)) {
+      fail(1002, "reserved bits set");
+      return false;
+    }
     if (masked == opts_.is_client) {
       fail(1002, opts_.is_client ? "masked frame from server" : "unmasked frame from client");
       return false;
     }
     bool control = opcode & 0x8;
-    if (control && (len > 125 || !fin)) { fail(1002, "invalid control frame"); return false; }
-    if (control && rsv1) { fail(1002, "compressed control frame"); return false; }
-    if (!control && opcode != 0 && opcode != 1 && opcode != 2) { fail(1002, "unknown opcode"); return false; }
-    if (control && opcode != 8 && opcode != 9 && opcode != 10) { fail(1002, "unknown opcode"); return false; }
+    if (control && (len > 125 || !fin)) {
+      fail(1002, "invalid control frame");
+      return false;
+    }
+    if (control && rsv1) {
+      fail(1002, "compressed control frame");
+      return false;
+    }
+    if (!control && opcode != 0 && opcode != 1 && opcode != 2) {
+      fail(1002, "unknown opcode");
+      return false;
+    }
+    if (control && opcode != 8 && opcode != 9 && opcode != 10) {
+      fail(1002, "unknown opcode");
+      return false;
+    }
     uint64_t limit = opts_.max_message_size;
-    if (limit && !control && len + frag_.size() > limit) { fail(1009, "message too big"); return false; }
+    if (limit && !control && len + frag_.size() > limit) {
+      fail(1009, "message too big");
+      return false;
+    }
     size_t mask_off = hdr;
     if (masked) hdr += 4;
     if (avail < hdr + len) {
@@ -548,12 +578,21 @@ bool WebSocket::handle_frame(int opcode, bool fin, bool rsv1, std::string_view p
     case WsMessage::close: {
       uint16_t code = 1005;
       std::string reason;
-      if (pl.size() == 1) { fail(1002, "invalid close payload"); return false; }
+      if (pl.size() == 1) {
+        fail(1002, "invalid close payload");
+        return false;
+      }
       if (pl.size() >= 2) {
         code = static_cast<uint16_t>((uint8_t(pl[0]) << 8) | uint8_t(pl[1]));
-        if (!valid_close_code(code)) { fail(1002, "invalid close code"); return false; }
+        if (!valid_close_code(code)) {
+          fail(1002, "invalid close code");
+          return false;
+        }
         reason.assign(pl.substr(2));
-        if (!ws::valid_utf8(reason)) { fail(1007, "invalid close reason"); return false; }
+        if (!ws::valid_utf8(reason)) {
+          fail(1007, "invalid close reason");
+          return false;
+        }
       }
       close_received_ = true;
       close_code_ = code;
@@ -590,14 +629,19 @@ bool WebSocket::handle_frame(int opcode, bool fin, bool rsv1, std::string_view p
       }
       return true;
     }
-    default:
-      break;
+    default: break;
   }
   if (opcode == 0) {
-    if (frag_opcode_ == 0) { fail(1002, "unexpected continuation"); return false; }
+    if (frag_opcode_ == 0) {
+      fail(1002, "unexpected continuation");
+      return false;
+    }
     frag_.append(pl);
   } else {
-    if (frag_opcode_ != 0) { fail(1002, "expected continuation"); return false; }
+    if (frag_opcode_ != 0) {
+      fail(1002, "expected continuation");
+      return false;
+    }
     frag_opcode_ = opcode;
     frag_compressed_ = rsv1;
     frag_.assign(pl);
@@ -869,8 +913,8 @@ void WebSocket::put_back(WsMessage m) {
 }
 
 namespace {
-// Counts a message in, and out once: by out(), or at the latest when it is destroyed. (A copy, which std::function wants to be
-// able to make, counts nothing.)
+// Counts a message in, and out once: by out(), or at the latest when it is destroyed. (A copy, which std::function
+// wants to be able to make, counts nothing.)
 class Counted {
  public:
   Counted(std::atomic<size_t>& total, size_t n) noexcept : total_(&total), n_(n) {
@@ -902,36 +946,38 @@ void WebSocket::send(int opcode, Payload data, DoneCb done) {
 
 void WebSocket::post_message(int opcode, Payload data, DoneCb done, Told* told) {
   auto self = shared_from_this();
-  route([self, opcode, data = std::move(data), done = std::move(done)]() mutable {
-    if (self->state_ != State::open) {
-      if (done) done(Error::make(ErrorKind::closed, "websocket is closed"));
-      return;
-    }
-    if (opcode != WsMessage::text && opcode != WsMessage::binary && opcode != WsMessage::ping &&
-        opcode != WsMessage::pong) {
-      if (done) done(Error::make(ErrorKind::invalid, "invalid opcode"));
-      return;
-    }
-    bool control = opcode >= 8;
-    if (control && data.size > 125) {
-      if (done) done(Error::make(ErrorKind::invalid, "control frame payload too large"));
-      return;
-    }
-    if (!control && self->deflater_ && data.size >= self->opts_.compress_threshold) {
-      bool sent = false;
-      self->step([&] {
-        std::string comp;
-        if (!self->deflater_->compress(data.view(), comp)) return;
-        sent = true;
-        Payload p = Payload::from_string(std::move(comp));
-        std::string_view v = p.view();
-        self->queue_frame(opcode, v, std::move(p), true, std::move(done));
-      });
-      if (sent || self->state_ == State::closed) return;
-    }
-    std::string_view v = data.view();
-    self->step([&] { self->queue_frame(opcode, v, std::move(data), false, std::move(done)); });
-  }, /*here=*/true, told);
+  route(
+      [self, opcode, data = std::move(data), done = std::move(done)]() mutable {
+        if (self->state_ != State::open) {
+          if (done) done(Error::make(ErrorKind::closed, "websocket is closed"));
+          return;
+        }
+        if (opcode != WsMessage::text && opcode != WsMessage::binary && opcode != WsMessage::ping &&
+            opcode != WsMessage::pong) {
+          if (done) done(Error::make(ErrorKind::invalid, "invalid opcode"));
+          return;
+        }
+        bool control = opcode >= 8;
+        if (control && data.size > 125) {
+          if (done) done(Error::make(ErrorKind::invalid, "control frame payload too large"));
+          return;
+        }
+        if (!control && self->deflater_ && data.size >= self->opts_.compress_threshold) {
+          bool sent = false;
+          self->step([&] {
+            std::string comp;
+            if (!self->deflater_->compress(data.view(), comp)) return;
+            sent = true;
+            Payload p = Payload::from_string(std::move(comp));
+            std::string_view v = p.view();
+            self->queue_frame(opcode, v, std::move(p), true, std::move(done));
+          });
+          if (sent || self->state_ == State::closed) return;
+        }
+        std::string_view v = data.view();
+        self->step([&] { self->queue_frame(opcode, v, std::move(data), false, std::move(done)); });
+      },
+      /*here=*/true, told);
 }
 
 bool WebSocket::try_send(int opcode, Payload& data) {
@@ -1057,23 +1103,25 @@ void WebSocket::write_timed_out() {
 void WebSocket::close(uint16_t code, std::string reason, DoneCb done) {
   auto self = shared_from_this();
   Told* const told = tell_once(done);
-  route([self, code, reason = std::move(reason), done = std::move(done)]() mutable {
-    if (self->close_sent_ || self->state_ == State::closed) {
-      if (done) done({});
-      return;
-    }
-    // 1005: without a code, as the peer of a relayed session did it.
-    const bool bare = code == 1005 && reason.empty();
-    if ((!bare && !valid_close_code(code)) || reason.size() > 123 || !ws::valid_utf8(reason)) {
-      if (done) done(Error::make(ErrorKind::invalid, "invalid close code or reason too long"));
-      return;
-    }
-    self->step([&] {
-      self->begin_close(code, reason);
-      if (done) done({});
-      self->do_read();
-    });
-  }, /*here=*/true, told);
+  route(
+      [self, code, reason = std::move(reason), done = std::move(done)]() mutable {
+        if (self->close_sent_ || self->state_ == State::closed) {
+          if (done) done({});
+          return;
+        }
+        // 1005: without a code, as the peer of a relayed session did it.
+        const bool bare = code == 1005 && reason.empty();
+        if ((!bare && !valid_close_code(code)) || reason.size() > 123 || !ws::valid_utf8(reason)) {
+          if (done) done(Error::make(ErrorKind::invalid, "invalid close code or reason too long"));
+          return;
+        }
+        self->step([&] {
+          self->begin_close(code, reason);
+          if (done) done({});
+          self->do_read();
+        });
+      },
+      /*here=*/true, told);
 }
 
 void WebSocket::begin_close(uint16_t code, std::string_view reason) {
