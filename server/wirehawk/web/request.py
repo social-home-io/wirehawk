@@ -20,7 +20,7 @@ from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
 from ._channel import AsyncChannel, SyncChannel
 from ._fields import check_timeout
 from ._forwarded import client_ip, forwarded_host, forwarded_scheme, origin_of, peer_ip
-from ._save import StrPath, save_async, save_sync
+from ._save import Digest, StrPath, save_async, save_sync
 from .exceptions import HTTPBadRequest, HTTPUnsupportedMediaType
 from .forms import FormData, _parse_pairs
 from .keys import RequestKey, RequestState
@@ -724,7 +724,14 @@ class AsyncRequest(Request):
         while chunk := await content.readany():
             yield chunk
 
-    async def save_body(self, path: StrPath, *, max_size: int | None = None, replace: bool = False) -> int:
+    async def save_body(
+        self,
+        path: StrPath,
+        *,
+        max_size: int | None = None,
+        replace: bool = False,
+        digest: Digest | None = None,
+    ) -> int:
         """Write the body to the new file ``path`` as it arrives; returns its size in bytes.
 
         The file appears under its name once it is complete: until then it is
@@ -739,13 +746,19 @@ class AsyncRequest(Request):
         be done already.
         Other errors of the file system, such as a full disk, are an ``OSError``.
 
+        ``digest``: a hash object such as ``hashlib.sha256()``, updated with
+        what is written, so the saved file need not be read again. Use a new one
+        for each file: after an error it has a part of the data.
+
         The body is not kept, unless :meth:`read` did already. After reads
         from :attr:`content` the rest is saved; if there is none, that is a
         ``RuntimeError``.
         """
         if self._body is not None:
-            return await save_async(AsyncBodyReader._buffered(self._body).readany, path, max_size, replace)
-        return await save_async(self.content.readany, path, max_size, replace, self._to_save())
+            return await save_async(
+                AsyncBodyReader._buffered(self._body).readany, path, max_size, replace, digest=digest
+            )
+        return await save_async(self.content.readany, path, max_size, replace, digest=digest, declared=self._to_save())
 
     async def multipart(
         self,
@@ -854,14 +867,21 @@ class SyncRequest(Request):
             return
         yield from self.content.iter_any()
 
-    def save_body(self, path: StrPath, *, max_size: int | None = None, replace: bool = False) -> int:
+    def save_body(
+        self,
+        path: StrPath,
+        *,
+        max_size: int | None = None,
+        replace: bool = False,
+        digest: Digest | None = None,
+    ) -> int:
         """Write the body to the new file ``path`` as it arrives (see :meth:`AsyncRequest.save_body`)."""
         kept = self._body
         if kept is None and self._origin is not None:
             kept = self._origin._body
         if kept is not None:
-            return save_sync(SyncBodyReader._buffered(kept).readany, path, max_size, replace)
-        return save_sync(self.content.readany, path, max_size, replace, self._to_save())
+            return save_sync(SyncBodyReader._buffered(kept).readany, path, max_size, replace, digest=digest)
+        return save_sync(self.content.readany, path, max_size, replace, digest=digest, declared=self._to_save())
 
     def multipart(
         self,

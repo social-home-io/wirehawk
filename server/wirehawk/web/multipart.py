@@ -17,7 +17,7 @@ from urllib.parse import unquote_to_bytes
 from wirehawk.http import Headers
 from wirehawk.http.charset import text_codec
 
-from ._save import StrPath, save_async, save_sync
+from ._save import Digest, StrPath, save_async, save_sync
 from .exceptions import HTTPBadRequest
 from .streams import AsyncBodyReader, BodyReader, SyncBodyReader
 
@@ -536,7 +536,14 @@ class AsyncBodyPartReader(BodyPartReader):
         codec = self._codec(encoding)
         return (await self.read()).decode(codec, errors="replace")
 
-    async def save(self, path: StrPath, *, max_size: int | None = None, replace: bool = False) -> int:
+    async def save(
+        self,
+        path: StrPath,
+        *,
+        max_size: int | None = None,
+        replace: bool = False,
+        digest: Digest | None = None,
+    ) -> int:
         """Write the rest of the part's data to the new file ``path``; returns its size in bytes.
 
         The file appears under its name once it is complete: until then it is
@@ -550,9 +557,13 @@ class AsyncBodyPartReader(BodyPartReader):
         cancelled during that last step, it can be done already. Other errors of the file system, such as
         a full disk, are an ``OSError``. A part whose data was read to its end
         already is a ``RuntimeError``.
+
+        ``digest``: a hash object such as ``hashlib.sha256()``, updated with
+        what is written, so the saved file need not be read again. Use a new one
+        for each file: after an error it has a part of the data.
         """
         self._check_unread()
-        return await save_async(lambda: self._reader._read(self, -1), path, max_size, replace)
+        return await save_async(lambda: self._reader._read(self, -1), path, max_size, replace, digest=digest)
 
     async def release(self) -> None:
         """Skip the rest of the part's data."""
@@ -702,10 +713,17 @@ class SyncBodyPartReader(BodyPartReader):
         codec = self._codec(encoding)
         return self.read().decode(codec, errors="replace")
 
-    def save(self, path: StrPath, *, max_size: int | None = None, replace: bool = False) -> int:
+    def save(
+        self,
+        path: StrPath,
+        *,
+        max_size: int | None = None,
+        replace: bool = False,
+        digest: Digest | None = None,
+    ) -> int:
         """Write the rest of the part's data to the new file ``path`` (see :meth:`AsyncBodyPartReader.save`)."""
         self._check_unread()
-        return save_sync(lambda: self._reader._read(self, -1), path, max_size, replace)
+        return save_sync(lambda: self._reader._read(self, -1), path, max_size, replace, digest=digest)
 
     def release(self) -> None:
         while self._reader._read(self, -1):

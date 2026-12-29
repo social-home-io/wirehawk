@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import hashlib
+import hmac
 import os
 import socket
 import stat
@@ -556,3 +558,140 @@ def test_what_was_read_before_sync(tmp_path):
 def test_max_size_is_checked(tmp_path, max_size, error):
     with pytest.raises(error, match="max_size"):
         make_mocked_sync_request("POST", "/", body=b"").save_body(tmp_path / "saved", max_size=max_size)
+
+
+@forms
+@pytest.mark.parametrize("data", [b"", b"small", BIG], ids=["empty", "small", "big"])
+def test_the_digest_of_the_body(serve, tmp_path, form, data):
+    digest = hashlib.sha256()
+    with serve(make_app(form, tmp_path / "saved", digest=digest), mode=form[0]) as srv, SyncClient(config=CFG) as c:
+        response = c.post(srv.url() + "/body", content=data)
+        assert (response.status_code, response.text) == (200, str(len(data)))
+    assert digest.digest() == hashlib.sha256(data).digest()
+    assert (tmp_path / "saved").read_bytes() == data
+
+
+@forms
+def test_the_digest_of_a_part(serve, tmp_path, form):
+    """Of its data only. One for several parts goes on."""
+    digest = hmac.new(b"key", digestmod="sha256")
+    body, headers = multipart(("a", BIG), ("b", b"\r\n--x"))
+    with serve(make_app(form, tmp_path / "part-", digest=digest), mode=form[0]) as srv, SyncClient(config=CFG) as c:
+        assert c.post(srv.url() + "/parts", content=body, headers=headers).text == str([len(BIG), 5])
+    assert digest.digest() == hmac.digest(b"key", BIG + b"\r\n--x", "sha256")
+
+
+class Updates:
+    """A hash object that notes who calls it."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.data = b""
+        self.threads: set[int] = set()
+        self.error = error
+
+    def update(self, data: bytes, /) -> None:
+        self.data += data
+        self.threads.add(threading.get_ident())
+        if self.error is not None:
+            raise self.error
+
+
+async def test_the_digest_is_made_where_the_file_is_written(tmp_path, monkeypatch):
+    """Not on the event loop, and once per block even if the disk takes it in pieces."""
+    monkeypatch.setattr(_save, "_write", lambda fd, data: os.write(fd, data[:1000]))
+    digest = Updates()
+    request = make_mocked_async_request("POST", "/", body=BIG[:100_000])
+    assert await request.save_body(tmp_path / "saved", digest=digest) == 100_000
+    assert digest.data == BIG[:100_000]
+    assert digest.threads and threading.get_ident() not in digest.threads
+
+    digest = Updates()
+    kept = make_mocked_async_request("POST", "/", body=b"abc")
+    await kept.read()
+    assert await kept.save_body(tmp_path / "kept", digest=digest) == 3
+    assert digest.data == b"abc"
+
+
+def test_the_digest_of_what_is_left_sync(tmp_path):
+    digest = Updates()
+    request = make_mocked_sync_request("POST", "/", body=b"abcdef")
+    assert request.content.readexactly(2) == b"ab"
+    assert request.save_body(tmp_path / "saved", digest=digest) == 4
+    assert (digest.data, digest.threads) == (b"cdef", {threading.get_ident()})
+
+
+@pytest.mark.parametrize("error", [ValueError("broken"), OSError(errno.EIO, "broken", "device")])
+async def test_an_error_of_the_digest(tmp_path, error):
+    """It comes out as it is, and no file stays."""
+    with pytest.raises(type(error)) as caught:
+        await make_mocked_async_request("POST", "/", body=b"new").save_body(tmp_path / "a", digest=Updates(error))
+    assert caught.value is error
+    with pytest.raises(type(error)) as caught:
+        make_mocked_sync_request("POST", "/", body=b"new").save_body(tmp_path / "a", digest=Updates(error))
+    assert caught.value is error
+    assert os.listdir(tmp_path) == []
+
+
+async def test_a_cancelled_save_leaves_the_digest_alone(tmp_path, monkeypatch):
+    """Once the handler goes on, no thread updates it any more."""
+    writing, go_on = threading.Event(), threading.Event()
+
+    def write(fd: int, data: bytes) -> int:
+        writing.set()
+        assert go_on.wait(10)
+        return os.write(fd, data)
+
+    monkeypatch.setattr(_save, "_write", write)
+    digest = Updates()
+    request = make_mocked_async_request("POST", "/", body=b"new")
+    task = asyncio.create_task(request.save_body(tmp_path / "saved", digest=digest))
+    assert await asyncio.to_thread(writing.wait, 10)
+    task.cancel()
+    await asyncio.sleep(0.02)
+    assert not task.done()
+    go_on.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert digest.data == b"new"  # that write was under way
+    assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize("digest", ["sha256", b"", hashlib.sha256, hashlib.blake2b, 1])
+async def test_what_is_no_digest(tmp_path, digest):
+    """Refused before the upload is read."""
+    request = make_mocked_async_request("POST", "/", body=b"new")
+    with pytest.raises(TypeError, match=r"digest must be a hash object such as hashlib.sha256\(\)"):
+        await request.save_body(tmp_path / "saved", digest=digest)
+    assert request.can_read_body
+    body, headers = multipart(("a", b"abc"))
+    part = make_mocked_sync_request("POST", "/", body=body, headers=headers).multipart().next()
+    assert part is not None
+    with pytest.raises(TypeError, match="digest"):
+        part.save(tmp_path / "saved", digest=digest)
+    assert part.read() == b"abc"
+    assert os.listdir(tmp_path) == []
+
+
+async def test_an_async_digest_is_refused(tmp_path):
+    """Nobody would await it, and the hash would be that of no data."""
+
+    class Async:
+        async def update(self, data: bytes, /) -> None:
+            raise AssertionError
+
+    digest: Any = Async()
+    request = make_mocked_async_request("POST", "/", body=b"new")
+    with pytest.raises(TypeError, match=r"update\(\) must be a plain def"):
+        await request.save_body(tmp_path / "saved", digest=digest)
+    with pytest.raises(TypeError, match=r"update\(\) must be a plain def"):
+        make_mocked_sync_request("POST", "/", body=b"new").save_body(tmp_path / "saved", digest=digest)
+    assert os.listdir(tmp_path) == []
+
+
+@forms
+def test_a_wrong_digest_is_not_hidden_by_a_large_upload(serve, tmp_path, form):
+    errors: list[BaseException] = []
+    app = make_app(form, tmp_path / "saved", errors, max_size=1, digest="sha256")
+    with serve(app, mode=form[0]) as srv, SyncClient(config=CFG) as c:
+        assert c.post(srv.url() + "/body", content=b"large").status_code == 500
+    assert isinstance(errors[0], TypeError)

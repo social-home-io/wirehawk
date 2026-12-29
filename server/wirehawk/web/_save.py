@@ -10,8 +10,9 @@ import secrets
 import stat
 import threading
 from collections.abc import Awaitable, Callable, Iterator
-from typing import TypeAlias
+from typing import Protocol, TypeAlias
 
+from ._fields import is_async_callable
 from .exceptions import HTTPRequestEntityTooLarge
 
 StrPath: TypeAlias = "str | os.PathLike[str]"
@@ -21,12 +22,30 @@ _BLOCK = 256 * 1024
 _write = os.write
 
 
+class Digest(Protocol):
+    """What ``digest=`` takes: an object of :mod:`hashlib` or :mod:`hmac`, or any other with their ``update()``."""
+
+    # Some return themselves, as blake3 does. No `object`: a coroutine would be one, too.
+    def update(self, data: bytes, /) -> Digest | None: ...
+
+
+def _check_digest(digest: Digest | None) -> None:
+    if digest is None:
+        return
+    update = None if isinstance(digest, type) else getattr(digest, "update", None)
+    if not callable(update):
+        raise TypeError(f"digest must be a hash object such as hashlib.sha256(), or None, not {type(digest).__name__}")
+    if is_async_callable(update):  # called by the thread that writes: nobody could await it
+        raise TypeError("digest: its update() must be a plain def, as that of hashlib.sha256(), not async def")
+
+
 class _Upload:
     """A file that gets its name once it is complete. Its methods block, and one waits for another on any thread."""
 
-    __slots__ = ("_directory", "_fd", "_lock", "_named", "_over", "_replace", "_target", "_temporary")
+    __slots__ = ("_digest", "_directory", "_fd", "_lock", "_named", "_over", "_replace", "_target", "_temporary")
 
-    def __init__(self, path: StrPath, replace: bool) -> None:
+    def __init__(self, path: StrPath, replace: bool, digest: Digest | None) -> None:
+        self._digest = digest
         self._target = os.fspath(path)
         self._directory = os.path.dirname(self._target)
         self._temporary = ""
@@ -75,12 +94,15 @@ class _Upload:
                 return None
 
     def write(self, data: bytes) -> None:
-        with self._lock, self._names_target():
+        with self._lock:
             if self._over:
                 return
-            done = _write(self._fd, data)
-            while done < len(data):
-                done += _write(self._fd, data[done:])
+            with self._names_target():
+                done = _write(self._fd, data)
+                while done < len(data):
+                    done += _write(self._fd, data[done:])
+            if self._digest is not None:
+                self._digest.update(data)
 
     def commit(self) -> None:
         """Give the complete file its name."""
@@ -171,15 +193,22 @@ class _Limit:
 
 
 async def save_async(
-    read: Callable[[], Awaitable[bytes]], path: StrPath, max_size: int | None, replace: bool, declared: int = 0
+    read: Callable[[], Awaitable[bytes]],
+    path: StrPath,
+    max_size: int | None,
+    replace: bool,
+    *,
+    digest: Digest | None,
+    declared: int = 0,
 ) -> int:
     """Write what ``read()`` returns until it is empty to ``path``; returns the size.
 
-    ``declared``: the bytes that are known to come. The file is written by
+    ``digest`` gets what is written. ``declared``: the bytes that are known to come. The file is written by
     threads of the event loop's default executor, one step at a time.
     """
+    _check_digest(digest)
     limit = _Limit(max_size, declared)
-    upload = _Upload(path, replace)
+    upload = _Upload(path, replace, digest)
     loop = asyncio.get_running_loop()
     try:
         await loop.run_in_executor(None, upload.open)
@@ -209,10 +238,19 @@ async def save_async(
     return limit.size
 
 
-def save_sync(read: Callable[[], bytes], path: StrPath, max_size: int | None, replace: bool, declared: int = 0) -> int:
+def save_sync(
+    read: Callable[[], bytes],
+    path: StrPath,
+    max_size: int | None,
+    replace: bool,
+    *,
+    digest: Digest | None,
+    declared: int = 0,
+) -> int:
     """:func:`save_async` for blocking code: the calling thread writes the file."""
+    _check_digest(digest)
     limit = _Limit(max_size, declared)
-    upload = _Upload(path, replace)
+    upload = _Upload(path, replace, digest)
     try:
         upload.open()
         pieces: list[bytes] = []

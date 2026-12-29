@@ -266,6 +266,158 @@ Both return the number of bytes.
   save it in a directory that they can't enter. The file is not flushed to the disk
   (`fsync`), so a power failure can still lose an upload that was just saved.
 
+(upload-digest)=
+### A hash of the upload
+
+To find duplicates, to store files by their content or to compare with a checksum that the client sent, pass a new hash
+object as `digest`. It is updated with what is written, by the same thread, so nothing is read twice.
+This stores each file under its SHA-256:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+import hashlib
+import os
+import uuid
+from pathlib import Path
+
+from wirehawk.web import Application, AsyncRequest, Response
+
+app = Application()
+FILES = Path("files")
+FILES.mkdir(exist_ok=True)
+
+
+@app.post("/files", max_body_size=200 * 1024 * 1024)
+async def add_file(request: AsyncRequest) -> Response:
+    digest = hashlib.sha256()
+    new = FILES / f"{uuid.uuid4().hex}.new"
+    await request.save_body(new, digest=digest)
+    name = digest.hexdigest()
+    try:
+        os.replace(new, FILES / name)  # the same content again takes the place of the first
+    except OSError:
+        new.unlink()
+        raise
+    return Response(text=name)
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+import hashlib
+import os
+import uuid
+from pathlib import Path
+
+from wirehawk.web import Application, Response, SyncRequest
+
+app = Application()
+FILES = Path("files")
+FILES.mkdir(exist_ok=True)
+
+
+@app.post("/files", max_body_size=200 * 1024 * 1024)
+def add_file(request: SyncRequest) -> Response:
+    digest = hashlib.sha256()
+    new = FILES / f"{uuid.uuid4().hex}.new"
+    request.save_body(new, digest=digest)
+    name = digest.hexdigest()
+    try:
+        os.replace(new, FILES / name)  # the same content again takes the place of the first
+    except OSError:
+        new.unlink()
+        raise
+    return Response(text=name)
+```
+
+:::
+::::
+
+- `part.save()` takes it, too, for the data of that part. Without `digest`, nothing is hashed.
+- **Any object with an `update()`** that takes bytes will do, such as those of `hashlib` and `hmac`. An algorithm's name
+  and an `async def update()` are a `TypeError`.
+- **After an error or a cancellation**, the hash object has a part of the data, and a thread may still be updating it. Don't use it.
+- What was read before saving is not in the file, so it is not in the hash either.
+
+To compare with a checksum, save the file under another name first, in the same directory. With `replace=True` and the
+final name, the old file would be gone by the time you compare:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+import hashlib
+import hmac
+import os
+from pathlib import Path
+from uuid import uuid4
+
+from wirehawk.web import Application, AsyncRequest, HTTPBadRequest, Response
+
+app = Application()
+BACKUP = Path("backup.tar")
+
+
+@app.put("/backup", max_body_size=8 * 1024**3, body_total_timeout=3600)
+async def backup(request: AsyncRequest) -> Response:
+    digest = hashlib.sha256()
+    new = BACKUP.with_name(f"{uuid4().hex}.new")
+    await request.save_body(new, digest=digest)
+    try:
+        expected = request.headers.get("X-Checksum-SHA256", "")
+        if not hmac.compare_digest(digest.hexdigest().encode(), expected.lower().encode()):
+            raise HTTPBadRequest(text="wrong checksum")
+        os.replace(new, BACKUP)
+    finally:
+        new.unlink(missing_ok=True)
+    return Response(status=204)
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+import hashlib
+import hmac
+import os
+from pathlib import Path
+from uuid import uuid4
+
+from wirehawk.web import Application, HTTPBadRequest, Response, SyncRequest
+
+app = Application()
+BACKUP = Path("backup.tar")
+
+
+@app.put("/backup", max_body_size=8 * 1024**3, body_total_timeout=3600)
+def backup(request: SyncRequest) -> Response:
+    digest = hashlib.sha256()
+    new = BACKUP.with_name(f"{uuid4().hex}.new")
+    request.save_body(new, digest=digest)
+    try:
+        expected = request.headers.get("X-Checksum-SHA256", "")
+        if not hmac.compare_digest(digest.hexdigest().encode(), expected.lower().encode()):
+            raise HTTPBadRequest(text="wrong checksum")
+        os.replace(new, BACKUP)
+    finally:
+        new.unlink(missing_ok=True)
+    return Response(status=204)
+```
+
+:::
+::::
+
 ## Aborting a request
 
 `request.abort()` (on `AsyncRequest` and `SyncRequest`, from handlers or
