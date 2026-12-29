@@ -20,7 +20,9 @@ from wirehawk.web import (
     LoginCredentials,
     LoginProtection,
     NetworkList,
+    RateLimit,
     RateLimiter,
+    RateLimitKey,
     Request,
     RequestKey,
     Response,
@@ -341,6 +343,32 @@ with app.update_routes() as update:
     update.add_routes(routes)
     update.get("/", auth_policy="optional")  # type: ignore[arg-type]
     update.add_static("/static", ".", auth_policy=AuthPolicy.PUBLIC)
+
+
+# ---------------------------------------------------------------- rate limits
+async def refuse_async(request: AsyncRequest, retry_after: int) -> Response:
+    return Response(status=429)
+
+
+def refuse_sync(request: SyncRequest, retry_after: int) -> Response:
+    return Response(status=429)
+
+
+def by_path(request: Request) -> str:
+    return request.path
+
+
+per_user = RateLimit(20, 60, refusal=refuse_async)
+per_client = RateLimit(lambda: 100, 1.5, key=RateLimitKey.CLIENT, refusal=refuse_sync)
+RateLimit(1, 60, key=by_path, max_keys=10)
+assert_type(Application(rate_limit=per_user).rate_limit, tuple[RateLimit, ...])
+Application().get("/limited", rate_limit=[per_user, per_client])
+Application().websocket("/limited-ws", rate_limit=per_user)
+Application().add_static("/limited-files", ".", rate_limit=None)
+RouteTableDef(rate_limit=per_client)
+RateLimit(20, 60, by_path)  # type: ignore[call-arg]
+RateLimit("20", 60)  # type: ignore[arg-type]
+Application().get("/limited", rate_limit=20)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------- groups of routes

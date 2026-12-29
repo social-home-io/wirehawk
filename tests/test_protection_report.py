@@ -89,6 +89,7 @@ def test_an_open_route(handler):
         signed=None,
         cross_site=CrossSite.ALLOW,
         cors=None,
+        rate_limits=(),
         max_body_size=64 * 1024 * 1024,
     )
 
@@ -436,6 +437,7 @@ def test_json(handler):
                     "expose_headers": [],
                     "allow_credentials": False,
                 },
+                "rate_limits": [],
                 "max_body_size": 67108864,
             },
             {
@@ -449,6 +451,7 @@ def test_json(handler):
                 "signed": None,
                 "cross_site": "allow",
                 "cors": None,
+                "rate_limits": [],
                 "max_body_size": 67108864,
             },
         ],

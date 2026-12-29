@@ -14,7 +14,8 @@ from .auth import AuthConfig, AuthPolicy, CheckedNetworks, NetworkList
 from .config import SecurityPolicy
 from .cors import CORSConfig
 from .cross_site import CrossSite, CrossSiteConfig
-from .routing import Route
+from .rate_limit import RateLimit, RateLimitKey
+from .routing import DefaultLimit, Route
 from .signed_links import SignedLinks
 
 if TYPE_CHECKING:
@@ -65,6 +66,9 @@ class RouteProtection:
     cors: CORSConfig | None
     #: In bytes. ``None``: no limit, as for the tunnel (``CONNECT``) of a WebSocket.
     max_body_size: int | None
+    #: Of the route, or else of the application, in the order in which they are asked. Empty: none, or the server
+    #: only reports what they would refuse (``ServerConfig.report_only``).
+    rate_limits: tuple[RateLimit, ...]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -143,6 +147,9 @@ def _entries(app: Application, config: ServerConfig, route: Route, others: Set[s
     networks = route.networks if route.networks is not None else app.networks
     auth = None if route.auth_policy is AuthPolicy.PUBLIC else route.auth or app.auth
     limit = config.limits.max_body_size if route.max_body_size is None else route.max_body_size
+    limits = app._limits if route._limits is DefaultLimit.APPLICATION else route._limits
+    if SecurityPolicy.RATE_LIMIT in config.report_only:
+        limits = None
     for method in methods:
         yield RouteProtection(
             path=route._label,
@@ -156,6 +163,7 @@ def _entries(app: Application, config: ServerConfig, route: Route, others: Set[s
             cross_site=CrossSite.ALLOW if _enforced_cross_site(app, config) is None else route.cross_site,
             cors=route.cors if route.cors is not None else app.cors,
             max_body_size=None if method == "CONNECT" else limit or None,
+            rate_limits=() if limits is None else (*limits.before, *limits.after),
         )
 
 
@@ -185,6 +193,15 @@ def _route_data(route: RouteProtection) -> dict[str, Any]:
         "cross_site": route.cross_site,
         "cors": None if cors is None else _cors_data(cors),
         "max_body_size": route.max_body_size,
+        "rate_limits": [_rate_limit_data(limit) for limit in route.rate_limits],
+    }
+
+
+def _rate_limit_data(limit: RateLimit) -> dict[str, Any]:
+    return {
+        "limit": _function_name(limit.limit) if callable(limit.limit) else limit.limit,
+        "window": limit.window,
+        "key": limit.key if isinstance(limit.key, RateLimitKey) else _function_name(limit.key),
     }
 
 

@@ -1,7 +1,8 @@
-"""CPU time of the server per request, for routes with and without a signed link.
+"""CPU time of the server per request, for routes with and without a signed link or a rate limit.
 
 ``python benchmarks/signed_routes.py [case ...]``. Cases: ``plain`` (no link), ``manual``
-(``links.check(request)`` in the handler) and ``signed`` (``signed=links``). To compare
+(``links.check(request)`` in the handler), ``signed`` (``signed=links``), ``hit``
+(``RateLimiter.hit()`` in the handler) and ``limited`` (``rate_limit=``). To compare
 two versions of the server, run ``plain`` with each of them on PYTHONPATH, in turns.
 """
 
@@ -22,17 +23,21 @@ from wirehawk.web import (
     ExecutionConfig,
     ExecutionMode,
     ListenConfig,
+    RateLimit,
+    RateLimiter,
     Response,
     ServerConfig,
     SignedLinks,
 )
 
-CASES = ("plain", "manual", "signed")
+CASES = ("plain", "manual", "signed", "hit", "limited")
 FORMS = ("async", "def", "threaded")
 CONNECTIONS = 32
 REQUESTS = 40_000  # per round
 ROUNDS = 5
 links = SignedLinks(bytes(range(32)))
+# Never reached. The window holds a few hundred requests, as that of a real limit does.
+limiter = RateLimiter(10**6, 0.01)
 
 
 def make_app(form: str, case: str) -> Application:
@@ -43,21 +48,27 @@ def make_app(form: str, case: str) -> Application:
             access_log=AccessLogConfig(enabled=False),
         )
     )
-    check = links.check if case == "manual" else lambda request: None
     options: dict[str, Any] = {"signed": links} if case == "signed" else {}
+    if case == "limited":
+        options["rate_limit"] = RateLimit(10**6, 0.01)
+
+    def check(request: Any) -> None:
+        if case == "manual":
+            links.check(request)
+        elif case == "hit":
+            limiter.hit(request.client_network)
+
     if form == "async":
 
         async def async_handler(request: Any) -> Response:
-            if case == "manual":
-                check(request)
+            check(request)
             return Response(text="ok")
 
         app.get("/files/{name}", **options)(async_handler)
     else:
 
         def sync_handler(request: Any) -> Response:
-            if case == "manual":
-                check(request)
+            check(request)
             return Response(text="ok")
 
         app.get("/files/{name}", **options)(sync_handler)

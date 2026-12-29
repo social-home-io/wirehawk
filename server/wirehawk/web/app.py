@@ -18,6 +18,7 @@ from .decoys import Decoys
 from .keys import AppKey, AppState
 from .login import LoginProtection
 from .middleware import MiddlewareFunc
+from .rate_limit import RateLimit, RateLimitOption, check_rate_limit
 from .refusals import RefusalConfig, check_refusals
 from .routing import Route, RouteMethods, Router, RouteUpdate
 from .security import SecurityEvent, SecurityEvents
@@ -70,6 +71,7 @@ class Application(RouteMethods):
         runtime_routes: bool = False,
         cross_site: CrossSiteConfig | None = None,
         refusals: RefusalConfig | None = None,
+        rate_limit: RateLimitOption = None,
     ) -> None:
         check_cors(cors)
         check_cross_site(cross_site)
@@ -94,6 +96,7 @@ class Application(RouteMethods):
         self._security_events = None if on_security_event is None else SecurityEvents(on_security_event)
         self._refusals = refusals
         self._request_context = request_context
+        self._limits = check_rate_limit(rate_limit)
         self.config = config or ServerConfig()
         self.router = Router(runtime_routes=runtime_routes)
         self.middlewares: list[MiddlewareFunc] = list(middlewares)
@@ -166,6 +169,14 @@ class Application(RouteMethods):
     def refusals(self) -> RefusalConfig | None:
         """Reports what the server refuses before a handler runs (``None``: nothing is counted)."""
         return self._refusals
+
+    @property
+    def rate_limit(self) -> tuple[RateLimit, ...]:
+        """The limits of the routes that have no ``rate_limit`` of their own, which share their counts (empty: none).
+
+        A route's ``rate_limit`` replaces them: ``None`` for no limit.
+        """
+        return () if self._limits is None else self._limits.all
 
     @property
     def request_context(self) -> bool:

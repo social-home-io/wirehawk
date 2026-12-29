@@ -807,6 +807,8 @@ class SecurityPolicy(StrEnum):
     CROSS_SITE = "cross_site"
     #: ``ServerLimits.max_requests_per_client``
     MAX_REQUESTS_PER_CLIENT = "max_requests_per_client"
+    #: ``rate_limit`` of the routes and the application
+    RATE_LIMIT = "rate_limit"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

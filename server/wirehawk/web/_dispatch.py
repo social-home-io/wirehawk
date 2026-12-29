@@ -43,10 +43,20 @@ from .exceptions import (
     HTTPTooManyRequests,
 )
 from .login import BanScope
+from .rate_limit import Limits, RateLimit, count
 from .refusals import RefusalReason
 from .request import AsyncRequest, Request, SyncRequest
 from .response import Response, StreamResponse, request_json_codec
-from .routing import AsyncRouteHandler, BodyDelivery, MatchInfo, Route, RouteMatch, SyncRouteHandler, _RouteTable
+from .routing import (
+    AsyncRouteHandler,
+    BodyDelivery,
+    DefaultLimit,
+    MatchInfo,
+    Route,
+    RouteMatch,
+    SyncRouteHandler,
+    _RouteTable,
+)
 from .security import SecurityEventKind, SecurityEventOutcome, SecurityEventReason, emit
 from .throttle import _bars
 from .view import AsyncView, SyncView, View, _serving_method
@@ -107,6 +117,8 @@ class _DispatchBase:
         #: table can make it a preflight to answer (``_RouteTable.cors``).
         self.cors = app.cors is not None
         self.auth = app.auth
+        #: The rate limits of the routes that have no ``rate_limit`` of their own.
+        self.limits = app._limits
         #: Of the routes that have none of their own.
         self.networks = app.networks
         self.unlisted_proxies = _ErrorRateLimit(ERROR_INTERVAL)
@@ -126,6 +138,8 @@ class _DispatchBase:
                 self.running = None
         #: The places of ServerLimits.max_websockets; None: no limit, nothing to look at per request.
         self.websockets: _core.WebSocketLimit | None = None
+        #: Whether requests above a rate limit are served and reported.
+        self.reports_limits = SecurityPolicy.RATE_LIMIT in self.config.report_only
         #: Whether bans, networks, the cross-site check or one of these limits can refuse or
         #: report any request. Without, only the networks of a route can (``_RouteTable.networks``).
         checks = (self.bans, self.networks, self.cross_site, self.running, self.report_only)
@@ -318,6 +332,47 @@ class _DispatchBase:
             return None
         return self.auth if route.auth is None else route.auth
 
+    def limits_of(self, route: Route) -> Limits | None:
+        """The rate limits of ``route``: its own, or else the application's."""
+        own = route._limits
+        return self.limits if own is DefaultLimit.APPLICATION else own
+
+    def limited(self, request: Request, route: Route, limits: tuple[RateLimit, ...]) -> tuple[RateLimit, float] | None:
+        """Count ``request`` for ``limits``; the one that refuses it and the seconds to wait, or ``None``: go on."""
+        if not limits:
+            return None
+        if _view_methods(route) is not None:  # a 405, as in guard(): it doesn't count
+            cast("type[View]", route.handler)._handler_name(request)
+        auth = (route.auth or self.auth) if route.auth_policy is not AuthPolicy.PUBLIC else None
+        refused = count(limits, request, auth)
+        if refused is None:
+            return None
+        outcome = SecurityEventOutcome.REPORTED if self.reports_limits else SecurityEventOutcome.DENIED
+        emit(request, SecurityEventKind.THROTTLING, outcome, SecurityEventReason.RATE_LIMIT)
+        return None if self.reports_limits else refused
+
+    def admit(self, request: SyncRequest, route: Route) -> StreamResponse | None:
+        """The route's rate limits, guard and login in blocking code; the answer if a limit refuses the request."""
+        limits = self.limits_of(route)
+        if limits is not None and (refused := self.limited(request, route, limits.before)) is not None:
+            return refused[0]._refuse(request, refused[1])
+        auth = self.guard(request, route)
+        if (refused := self.enter(request, route, auth, () if limits is None else limits.after)) is not None:
+            return refused[0]._refuse(request, refused[1])
+        return None
+
+    def enter(
+        self, request: SyncRequest, route: Route, auth: AuthConfig[Any] | None, limits: tuple[RateLimit, ...]
+    ) -> tuple[RateLimit, float] | None:
+        """The login in blocking code. ``limits`` count before ``authorize``: what it refuses isn't free."""
+        if auth is not None:
+            auth._authenticate_sync(request, route.auth_policy is AuthPolicy.OPTIONAL)
+        if limits and (refused := self.limited(request, route, limits)) is not None:
+            return refused
+        if auth is not None and route.permissions:
+            auth._authorize_sync(request, cast("frozenset[str]", route.permissions))
+        return None
+
     def in_networks(self, request: Request, networks: CheckedNetworks) -> bool:
         """Whether the client is in one of ``networks``; warns if one passes that may be an unlisted proxy."""
         config = self.config
@@ -507,22 +562,33 @@ class AsyncDispatcher(_DispatchBase):
         route = request.match_info.route
         if route is None:
             _raise_unmatched(request)
+        limits = self.limits_of(route)
+        if limits is not None and (refused := self.limited(request, route, limits.before)) is not None:
+            return await self._refuse(request, route, *refused)
         auth = self.guard(request, route, awaits=True)
         if route._awaited_links is not None:
             await route._awaited_links._check_with_await(request)
-        permissions = cast("frozenset[str]", route.permissions)
-        optional = route.auth_policy is AuthPolicy.OPTIONAL
-        if auth is not None and auth._is_async:
-            await auth._check_async(request, permissions, optional)
+        after = () if limits is None else limits.after
+        if auth is None or auth._is_async:  # what enter() does, awaiting
+            if auth is not None:
+                await auth._authenticate_async(request, route.auth_policy is AuthPolicy.OPTIONAL)
+            if after and (refused := self.limited(request, route, after)) is not None:
+                return await self._refuse(request, route, *refused)
+            if auth is not None and route.permissions:
+                await auth._authorize_async(request, cast("frozenset[str]", route.permissions))
             auth = None
-        ctx: contextvars.Context | None = None
         waits = _waits_for_body(request, route)
         signature = route._signature
-        if route.is_async or route._static is not None or waits or signature is not None:
-            if (login := auth) is not None:
-                ctx = contextvars.copy_context()
-                await self._in_thread(request, lambda sreq: login._check_sync(sreq, permissions, optional), ctx)
-                auth = None
+        ctx: contextvars.Context | None = None
+        # Whether something comes between the login and a ``def`` handler: otherwise both run in one call.
+        separate = route.is_async or route._static is not None or waits or signature is not None
+        if (separate or (limits is not None and limits.awaits)) and (login := auth) is not None:
+            ctx = contextvars.copy_context()
+            refused = await self._in_thread(request, lambda sreq: self.enter(sreq, route, login, after), ctx)
+            if refused is not None:
+                return await self._refuse(request, route, *refused, ctx)
+            auth = None
+        if separate:
             if waits:  # only now: strangers don't fill the memory
                 await request._channel.collect()
                 if not request._channel.exchange.body_complete:
@@ -541,10 +607,19 @@ class AsyncDispatcher(_DispatchBase):
             return _route_response(await self._in_thread(request, sync_handler, ctx))  # it sees what the login set
 
         def guarded(sreq: SyncRequest) -> StreamResponse | HTTPException | None:
-            auth._check_sync(sreq, permissions, optional)
+            if (refused := self.enter(sreq, route, auth, after)) is not None:
+                return refused[0]._refuse(sreq, refused[1])
             return sync_handler(sreq)
 
         return _route_response(await self._in_thread(request, guarded))
+
+    async def _refuse(
+        self, request: AsyncRequest, route: Route, limit: RateLimit, wait: float, ctx: contextvars.Context | None = None
+    ) -> StreamResponse:
+        """The answer to a request above ``limit``. A plain ``refusal`` runs where the handler would, and in ``ctx``."""
+        if limit.refusal is None or limit._awaits or route.is_async or route._static is not None:
+            return await limit._refuse_async(request, wait)
+        return await self._in_thread(request, lambda sreq: limit._refuse(sreq, wait), ctx)
 
     async def _in_thread[R](
         self, request: AsyncRequest, function: Callable[[SyncRequest], R], ctx: contextvars.Context | None = None
@@ -594,6 +669,7 @@ class AsyncDispatcher(_DispatchBase):
             if (
                 route._static is not None
                 or self.guards(route)
+                or ((limits := self.limits_of(route)) is not None and (route.is_async or limits.awaits))
                 or (route.body is _COMPLETE and (route._signature is not None or _waits_for_body(request, route)))
             ):
                 handler = self._call_route
@@ -737,9 +813,11 @@ class AsyncDispatcher(_DispatchBase):
         token = request_json_codec.set(self.codec) if self.codec is not None else None
         scope = enter_request(sreq) if self.request_context else None
         try:
-            if route.signed is not None:
-                self.guard(sreq, route)
-            result = cast("SyncRouteHandler", route.call)(sreq)
+            result: object = None
+            if route.signed is not None or self.limits_of(route) is not None:
+                result = self.admit(sreq, route)
+            if result is None:
+                result = cast("SyncRouteHandler", route.call)(sreq)
             if not sreq._channel.aborted:
                 response = self.finalize(sreq, result)
                 if response is not None:
@@ -828,20 +906,13 @@ class ThreadedDispatcher(_DispatchBase):
         route = request.match_info.route
         if route is None:
             _raise_unmatched(request)
-        self._admit(request, route)
+        if (refused := self.admit(request, route)) is not None:
+            return refused
         if _waits_for_body(request, route):  # middlewares are around this: their thread has to wait
             request._channel.collect()
             _check_collected(request)
         _check_signature(request, route)
         return _route_response(cast("SyncRouteHandler", route.call)(request))
-
-    def _admit(self, request: SyncRequest, route: Route) -> None:
-        """The route's guard and login."""
-        auth = self.guard(request, route)
-        if auth is not None:
-            auth._check_sync(
-                request, cast("frozenset[str]", route.permissions), route.auth_policy is AuthPolicy.OPTIONAL
-            )
 
     def __call__(self, ex: _core.Exchange) -> None:
         """Serve a request in a context of its own: what its code sets doesn't reach the next one in the queue."""
@@ -882,6 +953,7 @@ class ThreadedDispatcher(_DispatchBase):
                     result = refusal
                 else:
                     request.match_info._set(match)
+                    result = None
                     if (route := match.route) is None:
                         if self.decoys is not None:
                             self.decoys.note(request, request._routing_path())
@@ -893,12 +965,14 @@ class ThreadedDispatcher(_DispatchBase):
                             and not self.app.middlewares
                             and _waits_for_body(request, route)
                         ):
-                            self._admit(request, route)  # only now: strangers don't fill the memory
-                            ctx = contextvars.copy_context()  # the handler sees what the login set
-                            go_on = functools.partial(self._serve, admitted=(request, route, start))
-                            ex.collect_then(self.workers, functools.partial(ctx.run, go_on))
-                            return
-                    result = self.chain(request)
+                            result = self.admit(request, route)  # before the body: strangers don't fill the memory
+                            if result is None:
+                                ctx = contextvars.copy_context()  # the handler sees what the login set
+                                go_on = functools.partial(self._serve, admitted=(request, route, start))
+                                ex.collect_then(self.workers, functools.partial(ctx.run, go_on))
+                                return
+                    if result is None:
+                        result = self.chain(request)
             if not request._channel.aborted:
                 response = self.finalize(request, result)
                 if response is not None:

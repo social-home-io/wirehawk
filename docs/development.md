@@ -149,7 +149,8 @@ pass threshold.
 
 Run `python benchmarks/signed_routes.py` to measure the server's CPU time per request
 for routes without a [signed link](signed-links.md), with a check in the handler and
-with `signed=links`, for `async def` and `def` handlers and in threaded mode. Pass
+with `signed=links`, and for routes with a [rate limit](route-rate-limits) in the handler and as an option,
+for `async def` and `def` handlers and in threaded mode. Pass
 `plain` to run only the first case, for example to compare two versions of the server.
 
 ## Forwarding header benchmark

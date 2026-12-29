@@ -10,7 +10,7 @@ import threading
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Collection, Hashable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
-from enum import StrEnum
+from enum import Enum, StrEnum
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, NoReturn, Self, TypeAlias, TypedDict, Unpack, cast
@@ -23,6 +23,7 @@ from .view import AsyncView, SyncView, View, _call_sync_view, _handler_attribute
 
 if TYPE_CHECKING:
     from .exceptions import HTTPException
+    from .rate_limit import Limits, RateLimitOption
     from .request import AsyncRequest, SyncRequest
     from .response import StreamResponse
     from .signed_links import SignedLinks
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
 __all__ = [
     "AsyncRouteHandler",
     "BodyDelivery",
+    "DefaultLimit",
     "Handler",
     "MatchInfo",
     "Route",
@@ -76,6 +78,12 @@ class BodyDelivery(StrEnum):
     COMPLETE = "complete"
 
 
+class DefaultLimit(Enum):
+    """Stands for the application's ``rate_limit`` on a route that has none of its own, not even ``None``."""
+
+    APPLICATION = "application"
+
+
 class AccessOptions(TypedDict, total=False):
     """The options of a route that say who may call it, WebSocket routes too: see :meth:`RouteDecorators.websocket`."""
 
@@ -83,6 +91,7 @@ class AccessOptions(TypedDict, total=False):
     networks: NetworksOption
     auth_policy: AuthPolicy
     auth: AuthConfig[Any] | None
+    rate_limit: RateLimitOption
 
 
 class StaticOptions(AccessOptions, total=False):
@@ -209,6 +218,9 @@ class Route:
     auth: AuthConfig[Any] | None = None
     #: Whether the application's ``cross_site`` config refuses requests of other sites.
     cross_site: CrossSite = CrossSite.CHECK
+    #: How often it may be called: ``None`` for no limit, several as a tuple once the route is made.
+    #: Without it, the application's ``rate_limit``.
+    rate_limit: RateLimitOption | DefaultLimit = DefaultLimit.APPLICATION
     #: What each path of a dynamic route begins with, up to a "/" (a file tree also has its root, without it).
     #: Empty: unknown.
     _begins: str = field(default="", init=False, repr=False, compare=False)
@@ -221,12 +233,19 @@ class Route:
     _signature: SignedRequests | None = field(default=None, init=False, repr=False, compare=False)
     #: ``signed``, if it is links whose check has to be awaited.
     _awaited_links: SignedLinks | None = field(default=None, init=False, repr=False, compare=False)
+    #: ``rate_limit``, by when the limits are counted.
+    _limits: Limits | DefaultLimit | None = field(
+        default=DefaultLimit.APPLICATION, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         self.method = _route_method(self.method)
         self.permissions = check_access(self.permissions, self.auth_policy)
         self.networks = check_networks(self.networks)
         check_auth(self.auth)
+        if self.rate_limit is not DefaultLimit.APPLICATION:
+            self._limits = limits = _check_rate_limit(self.rate_limit)
+            self.rate_limit = None if limits is None else limits.all
         self._signature = _check_signed(self.signed, self.method, self.max_body_size, self.handler)
         if self._signature is not None:
             self.body = BodyDelivery.COMPLETE
@@ -412,6 +431,12 @@ def _check_signed(
                 f"also has {', '.join(sorted(other))}"
             )
     return None
+
+
+def _check_rate_limit(value: object) -> Limits | None:
+    from .rate_limit import check_rate_limit  # import cycle
+
+    return check_rate_limit(value)
 
 
 def _static_files(handler: Handler) -> StaticFiles | None:
@@ -756,6 +781,7 @@ class RouteDef:
     auth_policy: AuthPolicy = AuthPolicy.REQUIRED
     cross_site: CrossSite = CrossSite.CHECK
     auth: AuthConfig[Any] | None = None
+    rate_limit: RateLimitOption | DefaultLimit = DefaultLimit.APPLICATION
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "method", _route_method(self.method))
@@ -823,6 +849,8 @@ class RouteDecorators(ABC):
         starts once it is there.
         With a :class:`~wirehawk.web.CrossSiteConfig`, ``cross_site=CrossSite.ALLOW``
         accepts the requests of other sites.
+        ``rate_limit`` is a :class:`~wirehawk.web.RateLimit`, or several: routes with the
+        same object share its count. It replaces the application's, ``None`` with no limit.
 
         On a :class:`RouteTableDef`, an option that isn't given is that of the table, and
         ``permissions`` add to those of the table.
@@ -885,9 +913,9 @@ class RouteDecorators(ABC):
     ) -> Callable[[H], H]:
         """Route for WebSocket handlers (GET upgrades and HTTP/2-3 extended CONNECT).
 
-        ``permissions``, ``networks``, ``auth_policy`` and ``auth`` as in :meth:`route`: a refusal answers the
-        handshake. Of the defaults of a :class:`RouteTableDef`, those for the body and the
-        response don't apply.
+        ``permissions``, ``networks``, ``auth_policy``, ``auth`` and ``rate_limit`` as in :meth:`route`: a refusal
+        answers the handshake. Of the defaults of a :class:`RouteTableDef`, those for the body and the response
+        don't apply.
         """
         _check_path(path)
         _check_known(options, _ACCESS_OPTIONS)
@@ -918,6 +946,7 @@ def _check_route_options(options: RouteOptions, method: str) -> None:
     )
     check_access(options.get("permissions", ()), options.get("auth_policy", AuthPolicy.REQUIRED))
     check_auth(options.get("auth"))
+    _check_rate_limit(options.get("rate_limit"))
     if "networks" in options:
         options["networks"] = check_networks(options["networks"])
     _check_signed(options.get("signed"), method, max_body_size)
@@ -980,6 +1009,10 @@ class RouteMethods(RouteDecorators):
 
         If the application has a ``cross_site`` config, a route with
         ``cross_site=CrossSite.ALLOW`` accepts the requests of other sites.
+
+        ``rate_limit`` is a :class:`~wirehawk.web.RateLimit` or a collection of them: how often
+        the route may be called. Routes with the same object share its count. It
+        replaces the application's ``rate_limit``, ``None`` with no limit.
         """
         return self._add(_route(method, path, handler, name, self._options(options)))
 
@@ -1026,7 +1059,7 @@ class RouteMethods(RouteDecorators):
         """Serve files below ``directory`` at ``prefix/...`` (options: see :class:`StaticFiles`).
 
         ``write_timeout``, ``cors``, ``permissions``, ``networks``, ``signed``,
-        ``auth_policy`` and ``auth`` as in :meth:`add_route`, but not ``AuthPolicy.OPTIONAL``: no
+        ``auth_policy``, ``auth`` and ``rate_limit`` as in :meth:`add_route`, but not ``AuthPolicy.OPTIONAL``: no
         handler of yours would decide about a request without a principal.
         """
         _check_known(options, _STATIC_OPTIONS)
@@ -1087,12 +1120,14 @@ class RouteTableDef(RouteMethods):
         self.add_routes(routes)
         if self.routes and options:
             raise ValueError(_NO_DEFAULTS)
-        if options.get("permissions") and options.get("auth_policy") in (AuthPolicy.PUBLIC, AuthPolicy.OPTIONAL):
+        policy = options.get("auth_policy", AuthPolicy.REQUIRED)
+        permissions = check_access(options.get("permissions", ()), AuthPolicy.REQUIRED)
+        if permissions and (policy is AuthPolicy.PUBLIC or policy is AuthPolicy.OPTIONAL):
             raise ValueError("a RouteTableDef with permissions needs AuthPolicy.REQUIRED: they apply to all its routes")
         # The method is not known yet: each route checks how the options fit it.
         _check_route_options(options, "GET")
         if "permissions" in options:
-            options["permissions"] = frozenset(options["permissions"])
+            options["permissions"] = permissions
         self._defaults = options
 
     def _options(self, options: RouteOptions) -> RouteOptions:
@@ -1167,7 +1202,9 @@ class RouteUpdate(RouteMethods):
     route is refused (a duplicate path or name, a route to remove that is
     not registered, an ``async def`` handler in threaded mode, ``permissions``
     where the config asked for the route has no ``authorize``, ``AuthPolicy.OPTIONAL``
-    where it has no ``identify``), the routes stay as they were.
+    where it has no ``identify``, a config of the route's own with ``identify`` but no
+    ``login_protection`` of the application, or with ``async def`` functions in
+    threaded mode), the routes stay as they were.
 
     Removals come first, so one update can replace a route by another with
     the same method and path, or the same name. Requests that already run

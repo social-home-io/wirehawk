@@ -63,6 +63,7 @@ from .multipart import (
 )
 from .protection import ProtectionReport, RouteProtection, SignatureKind
 from .proxy import ProxyCredentials, ProxyResponse
+from .rate_limit import RateLimit, RateLimitKey
 from .refusals import RefusalConfig, RefusalReason, Refusals
 from .request import AsyncRequest, Request, SyncRequest
 from .response import (
@@ -75,7 +76,7 @@ from .response import (
     SyncStreamResponse,
     json_response,
 )
-from .routing import BodyDelivery, MatchInfo, Route, Router, RouteTableDef, RouteUpdate
+from .routing import BodyDelivery, DefaultLimit, MatchInfo, Route, Router, RouteTableDef, RouteUpdate
 from .security import SecurityEvent, SecurityEventKind, SecurityEventOutcome, SecurityEventReason
 from .server import AsyncServer, BoundAddress, Server, SyncServer, run_app
 from .signed_links import SignedLinks
@@ -90,6 +91,7 @@ __all__ = [
     "CORSConfig",
     "CrossSite",
     "CrossSiteConfig",
+    "DefaultLimit",
     "AccessLogConfig",
     "AccessLogFormatter",
     "AdoptedListenConfig",
@@ -152,6 +154,8 @@ __all__ = [
     "ProtectionReport",
     "ProxyCredentials",
     "ProxyResponse",
+    "RateLimit",
+    "RateLimitKey",
     "RateLimiter",
     "RefusalConfig",
     "RefusalReason",

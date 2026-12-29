@@ -15,6 +15,7 @@ from wirehawk.web import (
     CORSConfig,
     CrossSite,
     NetworkList,
+    RateLimit,
     RequestKey,
     Response,
     Route,
@@ -39,6 +40,7 @@ VALUES: dict[str, Any] = {
     "auth_policy": AuthPolicy.PUBLIC,
     "cross_site": CrossSite.ALLOW,
     "auth": AuthConfig(principal=RequestKey("user", str), verify=lambda request: None, challenges=["Test"]),
+    "rate_limit": (RateLimit(5, 60),),
 }
 
 

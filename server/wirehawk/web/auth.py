@@ -281,7 +281,7 @@ class AuthConfig[P]:
             )
         return found
 
-    async def _check_async(self, request: AsyncRequest, permissions: frozenset[str], optional: bool = False) -> None:
+    async def _authenticate_async(self, request: AsyncRequest, optional: bool) -> None:
         """Let ``request`` pass with its principal stored, or raise. ``optional``: also without a principal."""
         try:
             found = await self._verify_async(request)
@@ -301,16 +301,18 @@ class AuthConfig[P]:
             emit(request, SecurityEventKind.AUTHENTICATION, SecurityEventOutcome.ALLOWED, SecurityEventReason.ANONYMOUS)
             return
         emit(request, SecurityEventKind.AUTHENTICATION, SecurityEventOutcome.ALLOWED, SecurityEventReason.VERIFIED)
-        if permissions:
-            authorize = cast("Callable[[AsyncRequest, P, frozenset[str]], Awaitable[bool]]", self.authorize)
-            try:
-                _require(await authorize(request, found, permissions))
-            except Exception as exc:
-                _emit_refusal(request, SecurityEventKind.AUTHORIZATION, exc)
-                raise
-            emit(request, SecurityEventKind.AUTHORIZATION, SecurityEventOutcome.ALLOWED, SecurityEventReason.PERMITTED)
 
-    def _check_sync(self, request: SyncRequest, permissions: frozenset[str], optional: bool = False) -> None:
+    async def _authorize_async(self, request: AsyncRequest, permissions: frozenset[str]) -> None:
+        """Let the principal of an authenticated ``request`` pass, or raise."""
+        authorize = cast("Callable[[AsyncRequest, P, frozenset[str]], Awaitable[bool]]", self.authorize)
+        try:
+            _require(await authorize(request, request[self.principal], permissions))
+        except Exception as exc:
+            _emit_refusal(request, SecurityEventKind.AUTHORIZATION, exc)
+            raise
+        emit(request, SecurityEventKind.AUTHORIZATION, SecurityEventOutcome.ALLOWED, SecurityEventReason.PERMITTED)
+
+    def _authenticate_sync(self, request: SyncRequest, optional: bool) -> None:
         try:
             found = self._verify_sync(request)
             if found is _ABSENT or found is _REJECTED:
@@ -327,14 +329,15 @@ class AuthConfig[P]:
             emit(request, SecurityEventKind.AUTHENTICATION, SecurityEventOutcome.ALLOWED, SecurityEventReason.ANONYMOUS)
             return
         emit(request, SecurityEventKind.AUTHENTICATION, SecurityEventOutcome.ALLOWED, SecurityEventReason.VERIFIED)
-        if permissions:
-            authorize = cast("Callable[[SyncRequest, P, frozenset[str]], bool]", self.authorize)
-            try:
-                _require(authorize(request, found, permissions))
-            except Exception as exc:
-                _emit_refusal(request, SecurityEventKind.AUTHORIZATION, exc)
-                raise
-            emit(request, SecurityEventKind.AUTHORIZATION, SecurityEventOutcome.ALLOWED, SecurityEventReason.PERMITTED)
+
+    def _authorize_sync(self, request: SyncRequest, permissions: frozenset[str]) -> None:
+        authorize = cast("Callable[[SyncRequest, P, frozenset[str]], bool]", self.authorize)
+        try:
+            _require(authorize(request, request[self.principal], permissions))
+        except Exception as exc:
+            _emit_refusal(request, SecurityEventKind.AUTHORIZATION, exc)
+            raise
+        emit(request, SecurityEventKind.AUTHORIZATION, SecurityEventOutcome.ALLOWED, SecurityEventReason.PERMITTED)
 
     async def _verify_async(self, request: AsyncRequest) -> Any:
         """The principal, stored, or one of ``_ABSENT`` and ``_REJECTED``. One login attempt for all sources."""

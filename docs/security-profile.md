@@ -60,6 +60,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |
 | [Running requests per client](requests-per-client) | **One client can keep all handler threads busy** | `limits.max_requests_per_client` |
 | [Open WebSockets](server-websocket-limit) | **They can take all of `max_connections`**, and over HTTP/2 and HTTP/3 there is no limit at all | `limits.max_websockets`; the right number depends on the memory each one takes and the room you keep for other requests |
+| [Rate limits](route-rate-limits) | A client or user can call a route as often as it likes | `Application(rate_limit=...)`, `rate_limit=...` on the route |
 | [More security headers](security-headers) | No `Content-Security-Policy` or `Permissions-Policy`: they depend on what your pages load and use | `security_headers=SecurityHeadersConfig(content_security_policy=..., permissions_policy=...)` |
 | [HTTPS only](hsts) | Browsers may open the site over plain HTTP. They remember the header for months, so the profile doesn't send it for you. | `security_headers=SecurityHeadersConfig(hsts=HSTSConfig(...))` if the server ends TLS itself |
 | [Requests from other sites](cross-site-requests) | **A page on any site can make a browser send requests, with cookies as their `SameSite` allows** | `Application(cross_site=...)`, `cross_site=...` on the route |
@@ -71,7 +72,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Bans of larger networks](wider-bans) | A client with many IPv6 networks goes on from the next after a ban | `BanList(widen=True)` |
 | [Decoys](decoys) for scanners | A client can ask for any number of paths that don't exist | `app.add_decoys([...], bans=...)`; the profile can't know which paths your application doesn't have |
 | [Cancelling on disconnect](client-disconnects) | A handler runs to its end after its client left | `client_disconnect=ClientDisconnect.CANCEL`, once the handlers shield the steps they must finish |
-| [Trying out a policy](report-only) | Each policy you set is enforced at once | `report_only`, for allowed hosts, requests from other sites and running requests per client |
+| [Trying out a policy](report-only) | Each policy you set is enforced at once | `report_only`, for allowed hosts, requests from other sites, running requests per client and rate limits |
 | [WebSockets passed on](client-websocket-limit) by a [`ProxyResponse`](proxying.md) | **Visitors can open any number to the upstream** that the server's connection limits allow | `Limits(max_websockets=...)` of the client that sends to the upstream |
 | [Logins and cookies passed on](proxy-credentials) by a [`ProxyResponse`](proxying.md) | **The upstream gets those of your application, and can replace its cookies** | `ProxyResponse(..., credentials=ProxyCredentials(...))` for each upstream you don't trust with them |
 | [Logins by WebSocket message](websocket-login) | A stranger may send messages up to `websocket.max_message_size`, for as long as it likes | A deadline and a small `max_message_size` in the handler, `ws.set_max_message_size()` after the login |
@@ -154,6 +155,9 @@ The profile doesn't set [`max_requests_per_client`](requests-per-client): the ri
 your `handler_threads`, on how many files your pages load at once, and on how many WebSockets a client keeps
 open. Browsers don't repeat a request that got a 429, so a guessed limit would leave holes in pages.
 
+Nor does it set a [`rate_limit`](route-rate-limits). It is an option of the application, not of the server, and how often a user
+calls a route in normal use depends on what the route is for.
+
 The profile doesn't set [`allowed_hosts`](allowed-hosts), not even if you set `public_origin`: a proxy may send
 another `Host` than the one in the address bar, and health checks often name an IP
 address. With a guessed list, all of these would get a 421.
@@ -220,6 +224,7 @@ def test_protection_is_as_approved():
 | `cross_site` | `CrossSite.ALLOW` for all routes if the application has no [`CrossSiteConfig`](cross-site-requests), or if it is only [reported](report-only) |
 | `cors` | The [`CORSConfig`](cors.md) of the route or else of the application, or `None` |
 | `max_body_size` | [The limit](request-body-limits) of the route or else of the server, in bytes. `None`: no limit |
+| `rate_limits` | [Those](route-rate-limits) of the route or else of the application, in the order in which they are counted. Empty: none, or they are only [reported](report-only). The JSON has the names of functions |
 
 Besides `routes`, the report has what applies to the whole server:
 
@@ -508,10 +513,13 @@ and the later ones don't run.
 | 10 | [`max_websockets`](server-websocket-limit) for a WebSocket handshake, also if no route matches | 503 |
 | 11 | Middlewares, in the order of the list: put a ban middleware of your own first | 403 for a banned client |
 | 12 | A route for the path and method. A request for a [decoy](decoys) that passed step 10 was counted before step 11. | 404, 405 |
-| 13 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
-| 14 | Optional `identify`, then `verify` with login limits, each for the config and its [`fallbacks`](alternative-credentials), then `authorize`. On an [optional route](optional-login) the handler runs without a principal too. | 401, 429, 403 |
-| 15 | The handler checks the query and reads the body | 400, 408, 413 |
-| 16 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
+| 13 | A [`rate_limit`](route-rate-limits) of the route with `RateLimitKey.CLIENT` | 429 |
+| 14 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
+| 15 | Optional `identify`, then `verify` with login limits, each for the config and its [`fallbacks`](alternative-credentials). On an [optional route](optional-login) the handler runs without a principal too. | 401, 429 |
+| 16 | The other [`rate_limit`s](route-rate-limits) of the route | 429 |
+| 17 | `authorize`, if the route has `permissions` | 403, or what it raises |
+| 18 | The handler checks the query and reads the body | 400, 408, 413 |
+| 19 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
 
 Every response from step 4 on then gets, in this order, the changes of your
 [`on_response_prepare` hooks](response-hooks), the security headers it doesn't have
@@ -520,10 +528,10 @@ yet, and the CORS headers. So a script of an allowed origin can read the status 
 `error_headers`, but no CORS headers.
 
 - A policy in [`report_only`](report-only) refuses nothing. It is checked after step 9, for the requests that
-  the others let pass.
+  the others let pass, and a `rate_limit` in steps 13 and 16.
 - A ban doesn't stop preflights or refused paths: they are answered before the
   bans and the middlewares, and reach no code of yours but the hooks.
-- A login attempt in a handler is part of step 14. Like one in `verify`, it refuses a client whose ban
+- A login attempt in a handler is part of step 18. Like one in `verify`, it refuses a client whose ban
   began after step 6.
 - Choose the allowed networks based on your deployment. They belong to the application
   and its routes, not to the server configuration, and the profile sets none: a public
@@ -538,7 +546,7 @@ yet, and the CORS headers. So a script of an allowed origin can read the status 
 - Bodies up to `ServerLimits.inline_body_limit` (256 KiB) are received before step 4.
   Larger ones are held back until the handler reads them, so a client without
   credentials can't make the server take in more than the buffers. A route with
-  [`body=BodyDelivery.COMPLETE`](body-delivery) collects the body after step 13.
+  [`body=BodyDelivery.COMPLETE`](body-delivery) collects the body after step 17.
 - An allowed CORS origin is neither an allowed WebSocket origin nor one of the
   `trusted_origins` for [requests from other sites](cross-site-requests). List it in each.
 
