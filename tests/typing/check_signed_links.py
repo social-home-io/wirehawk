@@ -24,6 +24,18 @@ SignedLinks(bytes(32), clock=lambda: 1.0)
 app = Application()
 assert_type(links.sign("/a", 60), str)
 links.sign("/a", expires_in=0.5)
+links.sign("/a", 60, subject="session-7")
+
+
+def session_is_valid(request: Request, session: str) -> bool:
+    return request.is_websocket or session == "session-7"
+
+
+async def session_is_valid_async(request: Request, session: str) -> bool:
+    return True
+
+
+SignedLinks(bytes(32), check_subject=session_is_valid)
 
 
 @app.get("/async", auth_policy=AuthPolicy.PUBLIC)
@@ -39,6 +51,7 @@ def sync_handler(request: SyncRequest) -> Response:
 
 
 def either(request: Request) -> bool:
+    assert_type(links.subject(request), str | None)
     return assert_type(links.is_valid(request), bool)
 
 
@@ -82,3 +95,6 @@ app.websocket("/ws", signed=links)  # type: ignore[call-arg]
 SignedLinks("0" * 32)  # type: ignore[arg-type]
 links.sign("/a")  # type: ignore[call-arg]
 links.sign(b"/a", 60)  # type: ignore[arg-type]
+links.sign("/a", 60, "session-7")  # type: ignore[call-arg]
+links.sign("/a", 60, subject=7)  # type: ignore[arg-type]
+SignedLinks(bytes(32), check_subject=session_is_valid_async)  # type: ignore[arg-type]

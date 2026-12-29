@@ -88,9 +88,10 @@ To decide in your own code, for example because a link is only one way in, use t
 
 | | |
 | --- | --- |
-| `sign(target, expires_in)` | Returns `target` with `link_expires` and `link_signature` added to its query. The link expires in `expires_in` seconds. |
+| `sign(target, expires_in, *, subject=None)` | Returns `target` with `link_expires` and `link_signature` added to its query. The link expires in `expires_in` seconds. With a [`subject`](signed-link-subject), `link_subject` is added as well. |
 | `check(request)` | Raises `HTTPForbidden` unless the request has a valid link. The response doesn't tell why. |
 | `is_valid(request)` | The same as a `bool` |
+| `subject(request)` | The [subject](signed-link-subject) of a valid link, `None` if there is no valid link or it has none |
 
 The class works the same in `async def` and `def` handlers, in both execution
 modes. Its methods never block, and all handlers can share an instance.
@@ -107,11 +108,83 @@ python -c "import secrets; print(secrets.token_hex(32))"
 - Whoever has the key can make links. Use a key for this purpose only, and another
   one for each application: a link names no host, so it is valid wherever the
   path and the key are the same.
-- A link can't be revoked. A new key ends all links of the old one. To let these
+- A link can't be revoked, unless it [belongs to a session](signed-link-subject) or something else
+  that you can end. A new key ends all links of the old one. To let these
   run out instead, sign with the new key and accept either:
   `new.is_valid(request) or old.is_valid(request)`.
 
 Links are signed with HMAC-SHA256 from Python's standard library.
+
+(signed-link-subject)=
+## Links that end with a session
+
+By default a link works until it expires, also after the user who asked for it has logged
+out. To end it earlier, sign it with a `subject`, such as the id of the session, and tell
+with `check_subject` whether that is still valid:
+
+```python
+from wirehawk.web import ActiveRequests, Request, SignedLinks
+
+active = ActiveRequests()
+
+
+def session_is_valid(request: Request, session_id: str) -> bool:
+    active.add(request, session_id)  # optional: the logout also ends downloads under way
+    return session_id in sessions  # yours
+
+
+links = SignedLinks(key, check_subject=session_is_valid)
+link = links.sign("/files/report.pdf", 3600, subject=session.id)
+```
+
+`signed=links` on a route, `check()` and `is_valid()` then call `check_subject` for every link
+that has a subject, once its signature and expiry are right. `False` refuses the link as an
+expired one. [`ActiveRequests`](ending-sessions) ends what a link has running already.
+
+- **The subject is no secret.** Whoever has the link can read it, and changing it makes the
+  link invalid. Use an id that logs nobody in, never the value of a session cookie or a token.
+- It can be any text that isn't empty: a session, a user, a share that its owner can withdraw.
+- Without `check_subject`, a link with a subject is always refused, so forgetting the check lets nobody
+  in. A link without a subject is valid as before: `check_subject` isn't called. If a route
+  must have links with one only, compare `links.subject(request)` with `None` in the handler.
+- `check_subject` is a plain `def`, and must return a `bool`. Before an `async def` handler it runs on
+  the event loop, so it must not wait: look into memory, not into a database. Before a `def`
+  handler it may run on several worker threads at once, so what it uses has to be thread-safe.
+- To wait for the answer, leave `signed` out and use `subject()` in the handler or in `verify`. It doesn't call
+  `check_subject`, so the decision is yours:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+@app.get("/files/{name}")
+async def file(request: AsyncRequest) -> FileResponse:
+    session_id = links.subject(request)
+    if session_id is None or not await session_exists(session_id):  # yours
+        raise HTTPForbidden()
+    return FileResponse(find_file(request.match_info["name"]))
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+@app.get("/files/{name}")
+def file(request: SyncRequest) -> FileResponse:
+    session_id = links.subject(request)
+    if session_id is None or not session_exists(session_id):  # yours
+        raise HTTPForbidden()
+    return FileResponse(find_file(request.match_info["name"]))
+```
+
+:::
+::::
+
+An `HTTPForbidden` of your own isn't reported as a [security event](security-events.md). One from `check()` is.
 
 ## What a link allows
 
@@ -121,6 +194,7 @@ That includes parameters that mail and analytics services add to links.
 
 - `target` is a path with an optional query, not a whole URL. Add the
   [public origin](public-origin) in front of the result.
+- `target` can't have parameters named `link_subject`, `link_expires` or `link_signature` of its own.
 - Encode what you insert, with `quote(name, safe="")` in the path and `urlencode()` in the
   query. `sign()` raises a `ValueError` for a target that a browser would change, such as
   one with spaces, non-ASCII characters, a fragment or `..`.
@@ -147,7 +221,8 @@ A link is a credential until it expires, so Wirehawk keeps it out of its logs:
 
 - A refused link is one DEBUG line on `wirehawk.web`, with the route and the reason:
   `Refused signed link for GET /files/{name}: expired`. The other reasons are a wrong
-  signature, a malformed link, the method and a WebSocket handshake. A request without a
+  signature, a malformed link, the method, a WebSocket handshake and the [subject](signed-link-subject),
+  which isn't logged itself. A request without a
   `link_signature` logs nothing.
 - The built-in [access log](logging.md) leaves out the query. Do the same in a
   `formatter` of your own, and in the logs of a reverse proxy.
