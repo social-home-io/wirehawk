@@ -190,18 +190,16 @@ async def test_following_one_request_only(serve, kind: str, pretend) -> None:
                 await c.get(url, follow_redirects=True)
 
 
-async def test_a_connect_retry_is_checked_too(serve, kind: str, pretend) -> None:
+async def test_a_connect_retry_is_checked_too(serve, kind: str, pretend, refused_port: int) -> None:
     """The name has another address by then."""
     there = second_loopback()
     pretend({"127.0.0.1": PUBLIC, there: PRIVATE})
     answers = [["127.0.0.1"], ["127.0.0.1"], [there]]  # the first is for the redirecting host itself
-    with socket.socket() as closed:  # bound, but nobody listens
-        closed.bind(("127.0.0.1", 0))
-        with serve(make_app()) as srv:
-            retries = RetryConfig(connect_retries=3, backoff_factor=0)
-            async with driver(kind, redirects=ZONES, retries=retries, resolver=lambda h, p: answers.pop(0)) as c:
-                with pytest.raises(AddressBlockedError):
-                    await c.get(f"{srv.url()}/redirect?to=http://evil.test:{closed.getsockname()[1]}/")
+    with serve(make_app()) as srv:
+        retries = RetryConfig(connect_retries=3, backoff_factor=0)
+        async with driver(kind, redirects=ZONES, retries=retries, resolver=lambda h, p: answers.pop(0)) as c:
+            with pytest.raises(AddressBlockedError):
+                await c.get(f"{srv.url()}/redirect?to=http://evil.test:{refused_port}/")
     assert answers == []
 
 
