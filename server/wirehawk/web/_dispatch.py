@@ -98,7 +98,7 @@ class _DispatchBase:
         self.codec = self.config.json if self.config.json is not default_codec else None
         #: on_response_prepare hooks + compression, run by the responses right before their head
         #: is sent; None (no per-response cost) when there are neither.
-        self.prepare = ResponsePrepare.create(app, self.config, loop, self.tasks)
+        self.prepare = ResponsePrepare.install(app, self.config, loop, self.tasks)
         #: 404/405 without middlewares go through a task only when hooks may change them.
         self.hooked = self.prepare is not None and bool(self.prepare.hooks)
         #: Whether the application has a CORS config. Without one, only the routes of the request's
@@ -378,6 +378,10 @@ class _DispatchBase:
             self.prepare.stopping = True
         for task in list(self.tasks):
             task.cancel()
+
+    def close(self) -> None:
+        """The server stopped: forget its on_response_prepare snapshot."""
+        ResponsePrepare.uninstall(self.app, self.prepare)
 
     def log_access(self, request: Request, response: StreamResponse | None, start: float) -> None:
         """Log the finished exchange (and release its channel's response records, see :func:`_release`)."""

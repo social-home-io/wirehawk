@@ -880,6 +880,7 @@ class Server:
                     run.executor.shutdown(wait=False, cancel_futures=True)
                     # Let queued/in-flight sync handlers finish (they hold exchanges).
                     await asyncio.to_thread(run.workers.stop)
+                    run.dispatcher.close()
         finally:
             if not bridge.closed:
                 self._stop_requested = False
@@ -937,6 +938,7 @@ class Server:
         run.executor.shutdown(wait=False, cancel_futures=True)
         run.workers.stop()
         run.dispatcher.abandon()
+        run.dispatcher.close()
         self._retire_stream_loops()
         # What ended with the connections (a WebSocket's receive()) went to the closed queue. It holds
         # the handlers, which hold the queue: Python's garbage collector can't see that.
@@ -1021,6 +1023,8 @@ class Server:
                     # worker threads) get the grace period, then are cancelled.
                     hooks.call_later(grace, self._dispatcher.cancel_hook_tasks)
                 native.stop_sync(grace)
+                if self._dispatcher is not None:
+                    self._dispatcher.close()
         finally:
             self._stop_requested = False
             self._retire_stream_loops()

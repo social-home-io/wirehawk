@@ -59,9 +59,8 @@ class HookCancelled(asyncio.CancelledError):
 class ResponsePrepare:
     """What every response of a running application goes through right before its head is sent.
 
-    Built by the dispatcher when the server starts, which passes it on with
-    each request; ``None`` when there are neither hooks nor compression, so
-    plain applications pay nothing per response.
+    Built by the dispatcher when the server starts; ``None`` when there are neither hooks nor compression, so plain
+    applications pay nothing per response.
     """
 
     __slots__ = ("compressor", "hooks", "loop", "stopping", "tasks")
@@ -85,17 +84,28 @@ class ResponsePrepare:
         self.stopping = False
 
     @classmethod
-    def create(
+    def install(
         cls,
         app: Application,
         config: ServerConfig,
         loop: asyncio.AbstractEventLoop | None,
         tasks: set[asyncio.Task[None]],
     ) -> ResponsePrepare | None:
-        """A snapshot of ``app.on_response_prepare`` and the compression of ``config``, for the server being started."""
+        """Snapshot ``app.on_response_prepare`` and the compression of ``config``, for the server being started.
+
+        That server passes it on with each request. On ``app`` it is for
+        requests without a server (mocked ones), until :meth:`uninstall`.
+        """
         compressor = ResponseCompressor(config.compression) if config.compression.enabled else None
         hooks = tuple(app.on_response_prepare)
-        return cls(hooks, compressor, loop, tasks) if hooks or compressor is not None else None
+        prep = cls(hooks, compressor, loop, tasks) if hooks or compressor is not None else None
+        app._response_prepare = prep
+        return prep
+
+    @staticmethod
+    def uninstall(app: Application, prep: ResponsePrepare | None) -> None:
+        if app._response_prepare is prep:
+            app._response_prepare = None
 
     def _compress(self, request: Request, response: StreamResponse) -> None:
         if self.compressor is not None and type(response) is Response:

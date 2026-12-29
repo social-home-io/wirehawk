@@ -24,6 +24,7 @@ from .security import SecurityEvent, SecurityEvents
 from .throttle import BanList
 
 if TYPE_CHECKING:
+    from ._prepare import ResponsePrepare
     from .protection import ProtectionReport
     from .server import AsyncServer, SyncServer
 
@@ -105,6 +106,9 @@ class Application(RouteMethods):
         #: both execution modes. Read when the server starts, after the
         #: ``on_startup`` hooks ran.
         self.on_response_prepare: list[ResponsePrepareHook] = []
+        #: The hooks and compression of the server started last (cleared when it stops), for mocked
+        #: requests: those of a server have its own.
+        self._response_prepare: ResponsePrepare | None = None
         self._state: dict[Any, Any] = AppState()
         self._decoys: Decoys | None = None
         self._frozen = False

@@ -39,7 +39,6 @@ from .streams import AsyncBodyReader, BodyReader, SyncBodyReader
 from .websocket import WebSocketHandshake
 
 if TYPE_CHECKING:
-    from ._prepare import ResponsePrepare
     from .app import Application
     from .login import LoginAttempt
 
@@ -104,7 +103,7 @@ class Request:
         #: application may have another: that of the last server made for it.
         self._config = app.config
         #: What the server does to a response before its head is sent; None: nothing.
-        self._prepare: ResponsePrepare | None = None
+        self._prepare = app._response_prepare
         self.match_info = match_info
         #: Per-request storage (:attr:`state`), created on first write.
         self._state: dict[Any, Any] | None = None
