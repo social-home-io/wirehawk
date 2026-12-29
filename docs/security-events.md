@@ -165,7 +165,7 @@ With [`report_only`](report-only), `FOREIGN_ORIGIN` and `REQUEST_LIMIT` come wit
 - `OUTSIDE_NETWORKS` is the only event of its request: the 403 comes before
   the middlewares and authentication. `route` is `None` if no route matched. A client that
   passes the network check isn't reported for that.
-- `INVALID_LINK` is the only event of its request, too. The event doesn't say what was wrong with
+- `INVALID_LINK` is the only event of its request, too, apart from those with `REPORTED`. The event doesn't say what was wrong with
   the link; the `wirehawk.web` logger does at debug level. A valid link isn't reported, and
   neither is `links.is_valid(request)`, which refuses nothing.
 - A valid signed request isn't reported, and neither is `webhook.is_valid(request, body)`. If the route

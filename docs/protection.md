@@ -385,7 +385,7 @@ refuse, remove the policy from the list.
 | `MAX_REQUESTS_PER_CLIENT` | [`max_requests_per_client`](requests-per-client) | `THROTTLING`, `REQUEST_LIMIT` |
 
 - **A policy in the list protects nothing.** The server logs a warning at its start that names them.
-  Logins, permissions, bans, `networks` and signed links can't be listed: they are always enforced.
+  Logins, permissions, bans, `networks`, signed links, signed requests and decoys can't be listed: they are always enforced.
 - **What is reported:** requests that all policies up to `max_requests_per_client` in the
   [order](policy-order) let pass. What one of them refuses, or the server answers as a CORS preflight, causes no
   report. The steps after that go on as usual, so a reported request can still get a 401 or 404.
