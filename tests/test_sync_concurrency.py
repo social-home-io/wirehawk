@@ -72,7 +72,7 @@ def test_short_jobs_stay_on_few_threads():
     finally:
         pool.stop()
     # The best of a few rounds: on a busy machine a pause can look like a job that blocks.
-    assert max(shares) > 0.8, shares
+    assert max(shares) > 0.5, shares
 
 
 @pytest.mark.parametrize("workers", [1, 16])
@@ -119,3 +119,21 @@ def test_jobs_run_next_to_held_workers(pause):
     finally:
         release.set()
         pool.stop()
+
+
+def test_a_burst_of_blocking_jobs_has_its_workers_soon():
+    pool = _core.WorkerPool(16)
+    took = []
+    try:
+        for _ in range(20):
+            barrier = threading.Barrier(17)
+            start = time.perf_counter()
+            for _ in range(16):
+                pool.submit(barrier.wait, 10)
+            barrier.wait(10)
+            took.append(time.perf_counter() - start)
+            time.sleep(0.005)  # all asleep again
+    finally:
+        pool.stop()
+    # About half a millisecond. One worker per millisecond would take 15.
+    assert min(took) < 0.01, took

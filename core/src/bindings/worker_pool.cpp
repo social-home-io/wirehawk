@@ -64,26 +64,25 @@ bool WorkerPool::push(Job job) {
 #else
     const bool needed = draining_ == 0 || now - taken_ >= kStall;
 #endif
-    if (needed) wake(1);
+    if (needed) wake(/*stalled=*/draining_ > 0);
     watch = std::exchange(watcher_asleep_, false);
   }
   if (watch) sup_cv_.notify_one();
   return true;
 }
 
-size_t WorkerPool::wake(size_t n) {
+bool WorkerPool::wake(bool stalled) {
 #ifndef Py_GIL_DISABLED
-  if (waking_ + entering_ > 0) return 0;  // another one would only wait for the GIL as well
+  if (waking_ + entering_ > 0) return false;  // another one would only wait for the GIL as well
 #endif
-  n = std::min(n, asleep_.size());
-  for (size_t i = 0; i < n; ++i) {
-    Sleeper* s = asleep_.back();  // the last one that worked: its caches are warm
-    asleep_.pop_back();
-    s->woken = true;
-    ++waking_;
-    s->cv.notify_one();
-  }
-  return n;
+  if (asleep_.empty()) return false;
+  Sleeper* s = asleep_.back();  // the last one that worked: its caches are warm
+  asleep_.pop_back();
+  s->woken = true;
+  s->stalled = stalled;
+  ++waking_;
+  s->cv.notify_one();
+  return true;
 }
 
 void WorkerPool::stop() {
@@ -147,6 +146,7 @@ void WorkerPool::run() {
       // The others that are awake took their jobs earlier, and may be held by them for long.
       if (last_ == &me) taken_ = {};
       asleep_.push_back(&me);
+      me.stalled = false;
       me.cv.wait(lk, [&] { return stopped_ || me.woken; });
       if (std::exchange(me.woken, false)) {
         --waking_;
@@ -160,6 +160,7 @@ void WorkerPool::run() {
     }
     ++draining_;
     ++entering_;
+    const uint64_t done = done_;
     lk.unlock();
     // with_gil, not nb::gil_scoped_acquire: its noexcept constructor would
     // turn a forced unwind out of PyGILState_Ensure into std::terminate.
@@ -167,11 +168,14 @@ void WorkerPool::run() {
       {
         std::lock_guard l2(mu_);
         --entering_;
+        // Still nobody has finished a job, and this worker may be blocked next: the others are needed, too.
+        if (std::exchange(me.stalled, false) && done_ == done && q_.size() > 1) wake(/*stalled=*/true);
       }
-      for (;;) {
+      for (bool first = true;; first = false) {
         Job job;
         {
           std::lock_guard l2(mu_);
+          if (!first) ++done_;
           if (q_.empty()) break;
           job = std::move(q_.front().job);
           q_.pop_front();
@@ -194,17 +198,18 @@ void WorkerPool::run() {
     // The interpreter is finalizing: queued jobs can never run. They stay
     // queued; PyHandle leaks their references if they are destroyed
     // without the GIL while finalizing.
-    if (!ran) return;
+    if (!ran) {
+      --entering_;
+      return;
+    }
   }
 }
 
 void WorkerPool::supervise() {
   std::unique_lock lk(mu_);
-  size_t more = 1;
   Clock::time_point helped;
   while (!stopped_) {
     if (q_.empty()) {
-      more = 1;
       watcher_asleep_ = true;
       sup_cv_.wait(lk, [this] { return stopped_ || !watcher_asleep_; });
       // What was just queued gets its time first: most jobs are gone by then.
@@ -212,16 +217,11 @@ void WorkerPool::supervise() {
       continue;
     }
     const auto now = Clock::now();
-    size_t n = 0;
-    if (now - taken_ >= kStall) {
-      n = wake(std::min(more, q_.size()));
-      if (n) more = std::min(more * 2, threads_.size());
-    } else {
-      more = 1;
-      if (now - q_.front().queued >= kLate && now - helped >= kLate) n = wake(1);
-    }
-    if (n) helped = now;
-    sup_cv_.wait_for(lk, kStall, [this] { return stopped_; });
+    const bool stalled = now - taken_ >= kStall;
+    const bool late = now - q_.front().queued >= kLate && now - helped >= kLate;
+    if ((stalled || late) && wake(stalled)) helped = now;
+    // With every worker awake there is nothing to do but to look again.
+    sup_cv_.wait_for(lk, asleep_.empty() ? kLate : kStall, [this] { return stopped_; });
   }
 }
 

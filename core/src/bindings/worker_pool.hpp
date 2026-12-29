@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -17,10 +18,10 @@ namespace whpy {
 //  * by push(), when no worker is awake, or none of them has taken a job for
 //    `kStall`: they are probably blocked in I/O with the GIL released;
 //  * by a supervisor thread, when jobs are queued and none was taken for
-//    `kStall`. It wakes one worker, then two, four, ... while that goes on, so
-//    that a burst of blocking handlers has its threads soon. If jobs are taken
-//    but the oldest one has waited for `kLate`, it wakes one per `kLate`. It
-//    only ticks while jobs are queued.
+//    `kStall`, or the oldest one has waited for `kLate`. It only ticks while
+//    jobs are queued;
+//  * by a worker that was woken for a stall, if no job has ended by the time it
+//    has the GIL: so a burst of blocking handlers has its threads soon.
 // Never while a woken worker still waits for the GIL: another one would only
 // wait as well.
 // It is always the worker that slept for the shortest time: taking turns, each
@@ -67,12 +68,15 @@ class WorkerPool {
   // On the stack of a worker.
   struct Sleeper {
     std::condition_variable cv;
-    bool woken = false;  // taken from `asleep_` by wake()
+    bool woken = false;    // taken from `asleep_` by wake()
+    bool stalled = false;  // why: see wake()
   };
 
   // fork() child of the creating process: the workers do not exist here.
   bool inherited() const noexcept;
-  size_t wake(size_t n);  // mu_ held: up to `n` more workers. Returns how many
+  // mu_ held: one more worker, the one that slept for the shortest time. `stalled`: it wakes the next one
+  // itself if that goes on. False: none sleeps, or one is on its way.
+  bool wake(bool stalled);
   void run();
   void supervise();
   void spawn(void (WorkerPool::*fn)(), std::thread& slot);
@@ -88,6 +92,7 @@ class WorkerPool {
   size_t draining_ = 0;
   size_t waking_ = 0;              // notified, not yet awake
   size_t entering_ = 0;            // awake, waiting for the GIL
+  uint64_t done_ = 0;              // jobs that ended, of workers that looked for another one
   const Sleeper* last_ = nullptr;  // who took it
   Clock::time_point taken_{};      // when a worker last took a job
   size_t live_ = 0;                // started threads that have not returned yet
