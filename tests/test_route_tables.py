@@ -390,6 +390,10 @@ def test_a_table_is_as_strict_as_its_routes(tmp_path: Path) -> None:
             RouteTableDef(permissions={"admin"}).get("/", auth_policy=policy, permissions=())
         with pytest.raises(ValueError, match="a RouteTableDef with permissions needs"):
             RouteTableDef(permissions={"admin"}, auth_policy=policy)
+        with pytest.raises(TypeError, match="permissions must be a collection of strings, got str"):
+            RouteTableDef(permissions="admin", auth_policy=policy)
+    with pytest.raises(TypeError, match="auth_policy must be an AuthPolicy"):
+        RouteTableDef(permissions={"admin"}, auth_policy="public")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="signed links allow GET and HEAD only"):
         RouteTableDef(signed=links).post("/")
     with pytest.raises(ValueError, match="a table with signed= cannot have WebSocket routes"):

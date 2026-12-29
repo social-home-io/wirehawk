@@ -383,22 +383,148 @@ refuse, remove the policy from the list.
 | `ALLOWED_HOSTS` | [`allowed_hosts`](allowed-hosts) | `HOST`, `UNKNOWN_HOST` |
 | `CROSS_SITE` | [`cross_site`](cross-site-requests) of the application | `CROSS_SITE`, `FOREIGN_ORIGIN` |
 | `MAX_REQUESTS_PER_CLIENT` | [`max_requests_per_client`](requests-per-client) | `THROTTLING`, `REQUEST_LIMIT` |
+| `RATE_LIMIT` | Each [`rate_limit`](route-rate-limits) of the routes and the application | `THROTTLING`, `RATE_LIMIT` |
 
 - **A policy in the list protects nothing.** The server logs a warning at its start that names them.
   Logins, permissions, bans, `networks`, signed links, signed requests and decoys can't be listed: they are always enforced.
 - **What is reported:** requests that all policies up to `max_requests_per_client` in the
   [order](policy-order) let pass. What one of them refuses, or the server answers as a CORS preflight, causes no
   report. The steps after that go on as usual, so a reported request can still get a 401 or 404.
+  A `rate_limit` is reported where it would refuse the request: one by client before the login, the others between `verify` and `authorize`.
 - **Several policies:** a request that more than one listed policy would refuse causes a report for each.
 - **The value isn't in the event**, since the client chose it. The `wirehawk.web` logger names the
   host, or the other site, at debug level.
-- **Running requests** above the limit are reported and don't count, as if they had been refused. A
+- **Running requests** above the limit, and requests above a `rate_limit`, are reported and don't count, as if they had been refused. A
   request that another listed policy would refuse does count, since it runs.
 - **Refused at the start:** a policy in the list that isn't set, and a list without `on_security_event`, where
   nobody would hear of the reports.
 
+(route-rate-limits)=
+## Limiting how often routes are called
+
+`rate_limit` on a route is a `RateLimit(limit, window)`: at most `limit` requests per user in any `window` seconds.
+What is above gets a 429 with `Retry-After`, doesn't reach the handler and doesn't count:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import Application, AsyncRequest, RateLimit, RateLimitKey, Response, json_response
+
+
+async def too_many(request: AsyncRequest, retry_after: int) -> Response:
+    return json_response({"error": "too many requests", "retry_after": retry_after}, status=429)
+
+
+joins = RateLimit(20, 60)  # per user
+logins = RateLimit(300, 60, key=RateLimitKey.CLIENT)  # per client network, before the login is checked
+exports = [RateLimit(2, 3600), RateLimit(50, 3600, key=lambda request: "all")]  # per user and in total
+
+app = Application(auth=auth, rate_limit=RateLimit(600, 60, refusal=too_many))  # for all other routes
+
+
+@app.post("/api/spaces/{id}/join-requests", rate_limit=[logins, joins])
+async def join(request: AsyncRequest) -> Response: ...
+
+
+@app.get("/api/export", rate_limit=exports)
+async def export(request: AsyncRequest) -> Response: ...
+
+
+@app.get("/api/health", rate_limit=None)
+async def health(request: AsyncRequest) -> Response: ...
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import Application, SyncRequest, RateLimit, RateLimitKey, Response, json_response
+
+
+def too_many(request: SyncRequest, retry_after: int) -> Response:
+    return json_response({"error": "too many requests", "retry_after": retry_after}, status=429)
+
+
+joins = RateLimit(20, 60)  # per user
+logins = RateLimit(300, 60, key=RateLimitKey.CLIENT)  # per client network, before the login is checked
+exports = [RateLimit(2, 3600), RateLimit(50, 3600, key=lambda request: "all")]  # per user and in total
+
+app = Application(auth=auth, rate_limit=RateLimit(600, 60, refusal=too_many))  # for all other routes
+
+
+@app.post("/api/spaces/{id}/join-requests", rate_limit=[logins, joins])
+def join(request: SyncRequest) -> Response: ...
+
+
+@app.get("/api/export", rate_limit=exports)
+def export(request: SyncRequest) -> Response: ...
+
+
+@app.get("/api/health", rate_limit=None)
+def health(request: SyncRequest) -> Response: ...
+```
+
+:::
+
+::::
+
+`auth` is your [`AuthConfig`](authentication.md).
+
+- **Routes with the same object share one count**, others don't. So do all routes that take the limit of the application or
+  of a [`RouteTableDef`](route-groups): with the example, a user has 600 requests a minute for all of them together.
+- A route's `rate_limit` replaces that of its table, and that of the application. `None` means no limit.
+- It works for views, WebSockets and files, too. A WebSocket counts once, when it is opened.
+- Requests without a route (404, 405) don't count. A middleware that calls the handler twice counts twice.
+
+| `key` | Counts by | When |
+| --- | --- | --- |
+| `RateLimitKey.PRINCIPAL`, the default | The principal of the route's `AuthConfig`. On public routes, and on [optional](optional-login) ones without a principal, `request.client_network` | Between `verify` and `authorize` |
+| `RateLimitKey.CLIENT` | `request.client_network` | Before a [signed link](signed-routes) and the login are checked: it also limits how often they are |
+| A function | What it returns for the request, such as `lambda request: request.match_info["id"]`. `None`: `request.client_network`. One that is always the same makes one count for all requests | Between `verify` and `authorize` |
+
+- **What `authorize` refuses counts too.** A locked device that gets a 423, or a user who asks for spaces they have no seat
+  in, uses up the budget. Above the limit, `authorize` isn't called. A wrong login doesn't count for a principal: for
+  those, there is [`LoginProtection`](login-protection).
+- All limits come before the body is received and the signature of a [signed request](signed-requests.md) is checked.
+- **A principal or key has to compare by its value**, like a string, a number, a frozen dataclass or a tuple of those.
+  With an object that is a new one for each request, nothing would ever be limited, so that is an error (500), also inside
+  a tuple. The principals of most database libraries and ordinary classes are such objects. Return the id:
+  `key=lambda request: request[USER].id`. Of a dataclass, all fields count: one that changes, such as the time of the last
+  visit, starts a new count. They have to compare by their values as well, which isn't checked: with such an object in a
+  field, or in a `frozenset`, nothing is limited.
+- **Several limits** count together: a request that one of them refuses takes nothing from those counted at the same time.
+  `Retry-After` is the longest of their waits. One with `RateLimitKey.CLIENT` is counted first, and keeps the request if
+  the login or a later limit refuses it. If it refuses the request itself, the others aren't asked: after its wait, one of
+  them can still refuse the next request.
+- **A limit that changes:** `limit` can be a function without arguments, such as `lambda: max(1, 600 // live_nodes())`. It is
+  called for each request, and the requests counted before stay.
+- **The answer:** `refusal(request, retry_after)` returns another one, for example an HTML page on public pages. It is
+  `async def` next to `async def` handlers and plain `def` next to `def` ones; the threaded mode needs a plain one. It gets
+  the same kind of request as the handler, `AsyncRequest` or `SyncRequest`; for static files, it is an
+  `AsyncRequest` in the default mode and a `SyncRequest` in the threaded one. `Retry-After` is added if the response has
+  none. Make a new response for each call.
+- `key` and `limit` must not wait: they can run on the event loop. So does a plain `def` for `refusal` next to an `async def`
+  handler. An `async def` one next to a `def` handler gets an `AsyncRequest`.
+- **Behind a proxy** that isn't in [`trusted_proxies`](behind-a-reverse-proxy), all clients have one address, and share
+  the count of `RateLimitKey.CLIENT`.
+- **Each worker process counts for itself**, in its memory: with several, a client can get up to that many times the limit.
+  `max_keys` (50,000) is how many keys it remembers, as with [`RateLimiter`](rate-limits), which does the counting.
+- A refusal is a [security event](security-events.md) (`RATE_LIMIT`), and
+  [`protection_report()`](protection-report) lists the limits of each route. To find a limit that is too tight,
+  put `SecurityPolicy.RATE_LIMIT` into [`report_only`](report-only) first.
+
+For failed logins, use [`LoginProtection`](login-protection) instead: it counts by account and takes back what succeeded.
+`max_requests_per_client` [limits what runs at the same time](requests-per-client), not how often.
+
 (rate-limits)=
 ## Limiting attempts
+
+This is for limits in your own code. For a limit on routes, there is an [option](route-rate-limits).
 
 `RateLimiter(limit, window)` allows `limit` hits per key in any `window`
 seconds. The key is whatever you count by: the client, a user name, an API key.
@@ -1368,7 +1494,7 @@ def code(request: SyncRequest) -> Response:
 ### Several workers and restarts
 
 :::{note}
-`RateLimiter`, `BanList` and `LoginProtection` live in the memory of one process. With several
+`RateLimit`, `RateLimiter`, `BanList` and `LoginProtection` live in the memory of one process. With several
 [worker processes](server.md) each one counts for itself, and a restart
 forgets everything, unless the application [stores the bans](storing-bans). Their methods never block, and async and blocking handlers
 can share an instance.

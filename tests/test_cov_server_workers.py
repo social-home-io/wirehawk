@@ -25,6 +25,7 @@ from wirehawk.web import (
     BanList,
     ListenConfig,
     LoginProtection,
+    RateLimit,
     RateLimiter,
     Response,
     ServerConfig,
@@ -33,6 +34,7 @@ from wirehawk.web import (
     WorkersConfig,
 )
 from wirehawk.web import server as server_mod
+from wirehawk.web.rate_limit import check_rate_limit
 from wirehawk.web.server import WorkerSupervisor
 
 DEADLINE = 4.0
@@ -708,3 +710,23 @@ def test_supervisor_does_not_warn_without_login_protection(
     with caplog.at_level(logging.WARNING, logger="wirehawk.web"):
         WorkerSupervisor(make_server()).run()
     assert "login_protection" not in caplog.text
+    assert "rate_limit" not in caplog.text
+
+
+@main_thread_only
+@pytest.mark.parametrize("default", [False, True])
+def test_supervisor_warns_that_each_worker_counts_requests(
+    monkeypatch: pytest.MonkeyPatch, saved_signals: None, caplog: pytest.LogCaptureFixture, default: bool
+) -> None:
+    FakeOS(monkeypatch, [])
+    server = make_server(processes=3)
+    limit = RateLimit(20, 900)
+    if default:
+        server.app._limits = check_rate_limit(limit)
+    else:
+        server.app.add_route("GET", "/limited", lambda request: Response(), rate_limit=limit)
+    with caplog.at_level(logging.WARNING, logger="wirehawk.web"):
+        WorkerSupervisor(server).run()
+    warnings = [r.getMessage() for r in caplog.records if "rate_limit" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "each of the 3 worker processes" in warnings[0] and "up to 3 times each limit" in warnings[0]

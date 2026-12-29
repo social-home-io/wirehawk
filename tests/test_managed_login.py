@@ -620,7 +620,7 @@ async def test_a_cancelled_check_gives_the_attempt_back():
     for _ in range(3):
         started.clear()
         request = make_mocked_async_request("GET", "/", bearer("ada.wrong"), remote="127.0.0.1", app=app)
-        check = asyncio.create_task(auth._check_async(request, frozenset()))
+        check = asyncio.create_task(auth._authenticate_async(request, False))
         await started.wait()
         assert counted(protection) == (1, 1, 0)  # reserved while it is being verified
         check.cancel()
@@ -643,7 +643,7 @@ def test_a_blocking_check_settles_once_whatever_becomes_of_it():
     for n in range(1, 4):
         request = make_mocked_sync_request("GET", "/", bearer("ada.wrong"), remote="127.0.0.1", app=app)
         with pytest.raises(HTTPUnauthorized):
-            auth._check_sync(request, frozenset())
+            auth._authenticate_sync(request, False)
         assert counted(protection) == (n, n, n)
         assert USER not in request
     assert not protection._managed

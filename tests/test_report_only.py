@@ -26,6 +26,7 @@ from wirehawk.web import (
     ExecutionMode,
     HardenedServerConfig,
     ListenConfig,
+    RateLimit,
     Request,
     RequestKey,
     Response,
@@ -62,13 +63,14 @@ forms = pytest.mark.parametrize(
 def make_app(
     is_async: bool, events: list[SecurityEvent], report_only: Collection[SecurityPolicy], **options: Any
 ) -> Application:
-    """All three policies are set; those not in ``report_only`` are enforced."""
+    """All policies are set, with a rate limit that nothing here reaches; those not in ``report_only`` are enforced."""
     config = ServerConfig(
         allowed_hosts=["app.example"],
         public_origin=OWN,
         limits=ServerLimits(max_requests_per_client=2),
         report_only=report_only,
     )
+    options.setdefault("rate_limit", RateLimit(1000, 60))
     app = Application(config=config, cross_site=CrossSiteConfig(), on_security_event=events.append, **options)
 
     def run(request: Request) -> Response:
@@ -283,7 +285,7 @@ def test_everything_is_enforced_by_default(config) -> None:
 
 
 def test_the_members_are_the_names_of_the_options() -> None:
-    assert [str(p) for p in SecurityPolicy] == ["allowed_hosts", "cross_site", "max_requests_per_client"]
+    assert [str(p) for p in SecurityPolicy] == ["allowed_hosts", "cross_site", "max_requests_per_client", "rate_limit"]
 
 
 @pytest.mark.parametrize("mode", [AUTO, THREADED])

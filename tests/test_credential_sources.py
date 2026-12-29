@@ -374,7 +374,7 @@ def test_identity_is_a_typed_frozen_value():
         s.auth.identity(request)
     assert not hasattr(s.auth, "require")  # nothing blocking could await a function for the challenges
 
-    s.auth._check_sync(request, frozenset(), True)
+    s.auth._authenticate_sync(request, True)
     absent = s.auth.identity(request)
     assert absent == Identity(CredentialStatus.ABSENT) and absent.principal is None
     assert type(absent.status) is CredentialStatus and absent.status is CredentialStatus.ABSENT
@@ -383,7 +383,7 @@ def test_identity_is_a_typed_frozen_value():
         absent.principal = "ada"  # type: ignore[misc]
 
     request = make_mocked_sync_request("GET", "/", bearer("ada.right"), app=s.app)
-    s.auth._check_sync(request, frozenset())  # a required route has an identity as well
+    s.auth._authenticate_sync(request, False)  # a required route has an identity as well
     assert s.auth.identity(request) == Identity(CredentialStatus.ACCEPTED, "ada")
     assert request[USER] == "ada"
     assert [status.value for status in CredentialStatus] == ["absent", "rejected", "accepted"]
@@ -917,7 +917,7 @@ async def test_cancelling_the_challenges_keeps_the_failure_of_all_sources():
     )
     app = Application(auth=auth, login_protection=protection, on_security_event=events.append)
     request = make_mocked_async_request("GET", "/?key=bob.wrong", bearer("ada.wrong"), remote="127.0.0.1", app=app)
-    check = asyncio.create_task(auth._check_async(request, frozenset()))
+    check = asyncio.create_task(auth._authenticate_async(request, False))
     await started.wait()
     assert counted(protection, "ada") == counted(protection, "bob") == (1, 1, 1)
     check.cancel()
@@ -931,7 +931,7 @@ async def test_cancelling_the_challenges_keeps_the_failure_of_all_sources():
     # Optional: nothing is made, so there is nothing to wait for or to cancel.
     request = make_mocked_async_request("GET", "/?key=bob.wrong", bearer("ada.wrong"), remote="127.0.0.1", app=app)
     started.clear()
-    await auth._check_async(request, frozenset(), True)
+    await auth._authenticate_async(request, True)
     assert not started.is_set()
     assert auth.identity(request).status is CredentialStatus.REJECTED
     assert reasons(events) == [FAILED, ANONYMOUS]
@@ -983,7 +983,7 @@ async def test_a_cancelled_fallback_gives_the_attempt_back():
     for optional in (False, True, False):
         started.clear()
         request = make_mocked_async_request("GET", "/?key=bob.x", bearer("ada.wrong"), remote="127.0.0.1", app=app)
-        check = asyncio.create_task(auth._check_async(request, frozenset(), optional))
+        check = asyncio.create_task(auth._authenticate_async(request, optional))
         await started.wait()
         # Reserved for both accounts while the request is being verified.
         assert counted(protection, "ada") == counted(protection, "bob") == (1, 1, 0)
@@ -1022,7 +1022,7 @@ def test_an_interrupted_blocking_fallback_gives_the_attempt_back():
     for optional in (False, True, False):
         request = make_mocked_sync_request("GET", "/?key=bob.x", bearer("ada.wrong"), remote="127.0.0.1", app=app)
         with pytest.raises(Stop):
-            auth._check_sync(request, frozenset(), optional)
+            auth._authenticate_sync(request, optional)
         assert counted(protection, "ada") == counted(protection, "bob") == (0, 0, 0)
         assert USER not in request
     assert events == []
@@ -1066,7 +1066,7 @@ def test_events_name_no_source_account_or_principal():
     ):
         request = make_mocked_sync_request("GET", target, headers, remote="127.0.0.1", app=s.app)
         with contextlib.suppress(HTTPUnauthorized):
-            s.auth._check_sync(request, frozenset(), optional)
+            s.auth._authenticate_sync(request, optional)
     assert len(s.events) == 7
     assert {field.name for field in dataclasses.fields(SecurityEvent)} == {
         "kind",
@@ -1137,7 +1137,7 @@ def test_a_fallback_that_presents_no_credentials_fails_closed(result):
     app = Application(auth=auth, login_protection=protection)
     request = make_mocked_sync_request("GET", "/", bearer("ada.right"), remote="127.0.0.1", app=app)
     with pytest.raises(TypeError, match=r"AuthConfig\.identify returned .*, expected LoginCredentials or None"):
-        auth._check_sync(request, frozenset(), True)
+        auth._authenticate_sync(request, True)
     assert (bearer_source.calls, key.calls) == (0, 0) and counted(protection) == (0, 0, 0)
     assert USER not in request
 
@@ -1146,7 +1146,7 @@ def test_a_handler_may_count_a_resource_token_itself():
     """After the guard, the attempt of the request is over: the handler can open one for what it checks."""
     s = make(FORMS[4].values[0])
     request = make_mocked_sync_request("GET", "/camera?token=guess", remote="127.0.0.1", app=s.app)
-    s.auth._check_sync(request, frozenset(), True)
+    s.auth._authenticate_sync(request, True)
     for _ in range(2):
         with request.login_attempt(None) as attempt, pytest.raises(HTTPUnauthorized):
             attempt.failed()

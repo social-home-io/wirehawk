@@ -132,6 +132,7 @@ the moment of the decision, an `async def` a little later.
 | `THROTTLING` | `DENIED` | `NETWORK_LIMIT` | `LoginProtection` had no attempt left for the client network |
 | | `DENIED` | `ACCOUNT_LIMIT` | It had one for the network, but none for the account |
 | | `DENIED` | `REQUEST_LIMIT` | The client has as many running requests as [`max_requests_per_client`](requests-per-client) allows |
+| | `DENIED` | `RATE_LIMIT` | The request is above a [`rate_limit`](route-rate-limits) of its route |
 | `BAN` | `DENIED` | `BANNED` | The application's [ban policy](ban-scope), a ban middleware or a login attempt refused the client |
 | | `IMPOSED` | `TOO_MANY_FAILURES` | `attempt.failed()` or a decoy got the client banned. Follows its `LOGIN_FAILED` or `PROBED`. |
 | | `IMPOSED` | `MANY_BANS` | That ban was one of many in a larger network, which is now [banned whole](wider-bans). Follows its `TOO_MANY_FAILURES`; `client` is the larger network. |
@@ -146,7 +147,7 @@ the moment of the decision, an `async def` a little later.
 | | `DENIED` | `FROM_BROWSER` | The same, but a web page may have made a browser send it: it doesn't count towards a ban |
 | `HOST` | `REPORTED` | `UNKNOWN_HOST` | The host is not in [`allowed_hosts`](allowed-hosts), which is in `report_only`. If the policy is enforced, it is an [early refusal](early-refusals) and no event. |
 
-With [`report_only`](report-only), `FOREIGN_ORIGIN` and `REQUEST_LIMIT` come with the outcome `REPORTED` instead of `DENIED`.
+With [`report_only`](report-only), `FOREIGN_ORIGIN`, `REQUEST_LIMIT` and `RATE_LIMIT` come with the outcome `REPORTED` instead of `DENIED`.
 
 - One request can cause several events: `VERIFIED` comes before `PERMITTED` or
   `FORBIDDEN`. With `LoginProtection` inside `verify`, both report what they
@@ -162,6 +163,7 @@ With [`report_only`](report-only), `FOREIGN_ORIGIN` and `REQUEST_LIMIT` come wit
   [several credential sources](alternative-credentials) a request still produces one
   login event, and no event names the source.
 - `CHECK_FAILED` includes a client that disconnects while `verify` reads the body.
+- `RATE_LIMIT` comes after `VERIFIED` and before `PERMITTED`, or alone if the limit is one by client, which goes before the login.
 - `OUTSIDE_NETWORKS` is the only event of its request: the 403 comes before
   the middlewares and authentication. `route` is `None` if no route matched. A client that
   passes the network check isn't reported for that.

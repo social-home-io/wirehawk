@@ -78,6 +78,7 @@ class SecurityEventReason(StrEnum):
     OUTSIDE_NETWORKS = "outside_networks"
     PERMITTED = "permitted"
     PROBED = "probed"
+    RATE_LIMIT = "rate_limit"
     REFUSED = "refused"
     REPEATED = "repeated"
     REQUEST_LIMIT = "request_limit"

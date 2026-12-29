@@ -42,6 +42,7 @@ from .listener import (
 )
 from .login import BanScope
 from .middleware import _is_async_middleware
+from .rate_limit import Limits
 from .routing import BodyDelivery
 from .throttle import BanMiddleware
 
@@ -58,6 +59,7 @@ __all__ = ["AsyncServer", "BoundAddress", "Server", "SyncServer", "run_app"]
 log = logging.getLogger("wirehawk.web")
 
 _ASYNC_AUTH = "threaded mode needs an AuthConfig with plain def functions; async def needs ExecutionMode.AUTO"
+_ASYNC_REFUSAL = "threaded mode needs a RateLimit with a plain def refusal; async def needs ExecutionMode.AUTO"
 
 
 def _listen_addresses(host: str, *, ipv6_only: bool) -> list[str]:
@@ -432,6 +434,8 @@ class Server:
                 )
             if auth is not None and auth._is_async:
                 raise TypeError(_ASYNC_AUTH)
+            if self.app._limits is not None and self.app._limits.awaits:
+                raise TypeError(_ASYNC_REFUSAL)
         elif any(not _is_async_middleware(mw) for mw in self.app.middlewares):
             raise TypeError(
                 "async mode needs async middlewares (AsyncMiddleware or async def mw(request, handler)); "
@@ -446,6 +450,16 @@ class Server:
             raise ValueError(
                 "report_only lists CROSS_SITE, but the application has no such policy: "
                 "set Application(cross_site=...), or remove it"
+            )
+        if (
+            SecurityPolicy.RATE_LIMIT in policies
+            and not self.app.rate_limit
+            and not self.app.runtime_routes  # one with a limit may still come
+            and not any(isinstance(route._limits, Limits) for route in self.app.router)
+        ):
+            raise ValueError(
+                "report_only lists RATE_LIMIT, but neither the application nor a route has a rate_limit: "
+                "set one, or remove the policy"
             )
         if self.app._security_events is None:
             raise ValueError("report_only needs Application(on_security_event=...): nobody would hear of the reports")
@@ -512,6 +526,9 @@ class Server:
                     f"threaded mode needs SignedRequests with a plain def claim; async def: {', '.join(bad)} "
                     "(use ExecutionMode.AUTO for async def)"
                 )
+            bad = [f"{r.method} {r.path}" for r in routes if isinstance(r._limits, Limits) and r._limits.awaits]
+            if bad:
+                raise TypeError(f"{_ASYNC_REFUSAL}. Routes: {', '.join(bad)}")
             bad = [f"{r.method} {r.path}" for r in routes if r._awaited_links is not None]
             if bad:
                 raise TypeError(
@@ -2204,6 +2221,13 @@ class WorkerSupervisor:
                 processes,
                 processes,
                 " Workers count strikes and enforce bans independently." if protection.bans is not None else "",
+            )
+        if self.server.app.rate_limit or any(isinstance(r._limits, Limits) for r in self.server.app.router):
+            log.warning(
+                "rate_limit counts in the memory of each of the %d worker processes (WorkersConfig.processes). A "
+                "client can get up to %d times each limit. Nothing was adjusted. Size the limits accordingly.",
+                processes,
+                processes,
             )
         prev = {s: signal.signal(s, on_signal) for s in (signal.SIGINT, signal.SIGTERM)}
         try:
