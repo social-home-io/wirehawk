@@ -235,6 +235,30 @@ def test_changed_cookies_are_worth_nothing(clock) -> None:
     assert is_known(protection, "ada", {name: value})
 
 
+def failures(protection: LoginProtection, account: Hashable, cookies: dict[str, str]) -> int:
+    """How many wrong passwords are checked."""
+    count = 0
+    while count < 1000:
+        try:
+            with new(protection, account, cookies) as opened:
+                opened.failed()
+        except HTTPTooManyRequests:
+            break
+        count += 1
+    return count
+
+
+def test_all_devices_of_an_account_together_are_limited() -> None:
+    """Who knew the password once can have any number of cookies, and guess the next password with them."""
+    protection = protect(KnownDevices(KEY), accounts=2, networks=10_000)
+    many = [device_of(protection, "ada") for _ in range(50)]
+    bob = device_of(protection, "bob")
+    assert sum(failures(protection, "ada", cookies) for cookies in many) == 5 * 2
+    assert failures(protection, "ada", {}) == 2  # they use up nothing of the others
+    assert failures(protection, "bob", bob) == 2
+    assert failures(protection, "ada", many[-1]) == 0
+
+
 def test_accounts_of_every_kind(clock) -> None:
     """Each account's cookies are its own, however similar they look."""
     accounts: list[Hashable] = ["1", b"1", 1, ("1",), (("1",),), ("1", "2"), ("12",), ("1", 2), "", (), "ä", "\ud800"]
@@ -254,6 +278,22 @@ def test_accounts_of_every_kind(clock) -> None:
         opened.succeeded()
     with pytest.raises(RuntimeError, match="names no account"):
         opened.remember(Response())
+
+
+def test_two_with_one_key_keep_their_devices_apart() -> None:
+    first, second = (protect(KnownDevices(KEY, cookie=name)) for name in ("first", "second"))
+    (value,) = device_of(first, "ada").values()
+    (name,) = device_of(second, "ada")
+    assert not is_known(second, "ada", {name: value})
+
+
+def test_a_success_gives_the_attempt_back_to_the_device() -> None:
+    protection = protect(KnownDevices(KEY), accounts=1)
+    known = device_of(protection, "ada")
+    for _ in range(20):
+        with new(protection, "ada", known) as opened:
+            opened.succeeded()
+    assert failures(protection, "ada", known) == 1
 
 
 def test_only_a_successful_login_is_remembered() -> None:

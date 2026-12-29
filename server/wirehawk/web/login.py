@@ -21,8 +21,12 @@ if TYPE_CHECKING:
 
 __all__ = ["BanScope", "LoginAttempt", "LoginProtection"]
 
-#: In the keys of known devices, so that no account of the application equals one.
+#: In the keys of a known device and of all those of an account, so that no account of the application equals one.
 _DEVICE: Final = object()
+_DEVICES: Final = object()
+#: How many times the attempts of one device those of an account have together. Every login makes a new one, so
+#: whoever knew the password once may have many, and must not get to guess the next one with all of them.
+_ALL_DEVICES = 5
 
 
 class BanScope(StrEnum):
@@ -196,7 +200,7 @@ class LoginAttempt:
         """Make the client a known device of the account, with a cookie on ``response``: see :class:`KnownDevices`.
 
         After :meth:`succeeded`, also when the block has ended. If the login
-        has a second factor, call it once that was right, too.
+        has a second factor, call it on the attempt for that.
         """
         from .response import StreamResponse  # import cycle
 
@@ -213,9 +217,7 @@ class LoginAttempt:
             devices._remember(response, account)
 
     def __enter__(self) -> Self:
-        devices, keys = self._protection.known_devices, self._accounts
-        if devices is not None:
-            keys = tuple(self._key(devices, account) for account in keys)
+        keys = self._keys()
         with self._protection._lock:
             if self._state != "new":
                 raise RuntimeError("a LoginAttempt can be entered only once; call attempt() for each verification")
@@ -247,34 +249,41 @@ class LoginAttempt:
         if undecided:
             self._give_back()
 
-    def _key(self, devices: KnownDevices, account: Hashable) -> Hashable:
-        """What to count by: a known device has attempts of its own."""
-        device = devices._find(self._request, account)
-        return account if device is None else (_DEVICE, device)
+    def _keys(self) -> list[tuple[Hashable, int]]:
+        """What to count by in ``accounts``, and the limit of each. A known device has attempts of its own."""
+        hash(self._accounts)  # raises before anything is reserved
+        limit, devices = self._protection.accounts.limit, self._protection.known_devices
+        keys: list[tuple[Hashable, int]] = []
+        for account in self._accounts:
+            device = None if devices is None else devices._find(self._request, account)
+            if device is None:
+                keys.append((account, limit))
+            else:
+                keys += (((_DEVICE, device), limit), ((_DEVICES, account), limit * _ALL_DEVICES))
+        return keys
 
-    def _reserve(self, keys: tuple[Hashable, ...]) -> tuple[float, SecurityEventReason]:
+    def _reserve(self, keys: list[tuple[Hashable, int]]) -> tuple[float, SecurityEventReason]:
         """Count the attempt for both and return 0, or for none and return the seconds until both have one left.
 
         Also which of the limits was reached, the network's if both were.
         """
         networks, accounts = self._protection.networks, self._protection.accounts
-        hash(keys)  # raises before anything is reserved
         # The network first: one that is used up must not fill ``accounts`` with new keys.
         wait, hit = networks._reserve(self._network, networks.limit)
         if wait:
-            for account in keys:
-                wait = max(wait, accounts.retry_after(account))
+            for key, limit in keys:
+                wait = max(wait, accounts.retry_after(key, limit))
             return wait, SecurityEventReason.NETWORK_LIMIT
         self._reserved.append((networks, self._network, hit))
-        for account in keys:
-            wait, hit = accounts._reserve(account, accounts.limit)
+        for key, limit in keys:
+            wait, hit = accounts._reserve(key, limit)
             if wait:
                 self._give_back()
                 if len(keys) > 1:
-                    for remaining in keys:
-                        wait = max(wait, accounts.retry_after(remaining))
+                    for remaining, its_limit in keys:
+                        wait = max(wait, accounts.retry_after(remaining, its_limit))
                 return wait, SecurityEventReason.ACCOUNT_LIMIT
-            self._reserved.append((accounts, account, hit))
+            self._reserved.append((accounts, key, hit))
         return 0.0, SecurityEventReason.ACCOUNT_LIMIT
 
     def _settle(self) -> None:

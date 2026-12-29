@@ -1082,24 +1082,28 @@ It is off until you pass a `KnownDevices`. `attempt.remember(response)` sets a c
 
 - It gets as many as `accounts` allows, counted apart from everybody else's. When they are used up, that
   device waits, and others don't. The limit per network and the bans apply as before.
-- **The cookie is no login.** Whoever steals it can try as many passwords as `accounts` allows,
-  besides those that anybody can. So it needs no revoking when a password changes.
+- All known devices of an account together get five times as many. With `accounts=RateLimiter(5, 15 * 60)`,
+  that makes at most 25 wrong passwords in 15 minutes from known devices and 5 from all others.
+- **The cookie is no login**, but it stays valid until it expires, also after the next login, a logout or a new
+  password. Someone who knew the old password can have several, and use up the attempts of all known
+  devices with them. Only a new `key` ends that, for all accounts.
 - It is signed for one account and doesn't name it. Several people can use a browser: it has one cookie
-  for each. Every login replaces the cookie, and with it the attempts that belong to it.
+  for each.
 
 | `KnownDevices` | |
 | --- | --- |
 | `key` | A secret of at least 32 random bytes. Use the same in every worker process and after a restart. With a new one, all devices are unknown again. |
 | `max_age` | Seconds that a device stays known after a login: 90 days, at most 400 |
 | `cookie` | What the names of the cookies begin with: `"known_device"`. Choose another one for a second `KnownDevices` on the same host. |
-| `secure` | `True`: the cookies are `Secure` and have the `__Host-` prefix, so a browser takes them over HTTPS only (and from `localhost`). `False` is for a server without TLS. |
+| `secure` | `True`: the cookies are `Secure` and have the `__Host-` prefix, so a browser takes them over HTTPS only. Most make an exception for `http://localhost`, Safari doesn't. `False` is for a server without TLS; another host of the same domain can then replace the cookie. |
 
 - With [`identify`](limiting-guesses), the attempts around `verify` look for the cookie too. It takes a
   login handler of your own to set it.
 - To answer with a redirect, make it a response: `HTTPSeeOther("/").to_response()`.
-- With a [second factor](second-factor), call `remember()` on its attempt, or once it was right. A protection for
-  the codes can share the `KnownDevices`.
-- Accounts have to be a `str`, `bytes`, `int` or a tuple of these; others are a `TypeError`.
+- With a [second factor](second-factor), pass the same `KnownDevices` to both protections and call `remember()`
+  on the attempt for the code only.
+- Accounts have to be a `str`, `bytes`, `int` or a tuple of these; others are a `TypeError`. So make a value
+  from a JSON body a `str` first, or a client that sends `true` causes a 500.
 - Programs that keep no cookies, and first logins, count as before.
 - It is one more cookie that you store on people's devices. Mention it where you tell them about the others.
 

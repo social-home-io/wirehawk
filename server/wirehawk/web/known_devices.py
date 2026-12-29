@@ -47,11 +47,13 @@ class KnownDevices:
     ``key`` is a secret of at least 32 random bytes, such as from
     ``secrets.token_bytes(32)``. ``max_age`` is how many seconds a device
     stays known after a login, at most 400 days. ``cookie`` is what the names of
-    the cookies begin with. ``secure=False`` is for a server without TLS: other
-    than on ``localhost``, browsers take the cookies over HTTPS only.
+    the cookies begin with. ``secure=False`` is for a server without TLS:
+    browsers take the cookies over HTTPS only otherwise. ``clock`` returns the
+    seconds since the epoch.
 
     The cookie is no login: it only gives attempts, as many as
-    ``LoginProtection.accounts`` allows. It is signed for one account, which it
+    ``LoginProtection.accounts`` allows, and all known devices of an account
+    together have five times as many. It is signed for one account, which it
     doesn't name, and a device has one for each. Nothing is stored for it here.
     """
 
@@ -112,7 +114,7 @@ class KnownDevices:
         return self._prefix + self._digest(_NAME_CONTEXT, "", encoded)[:12]
 
     def _digest(self, context: bytes, signed: str, encoded: bytes) -> str:
-        message = b"%s%s\n%s" % (context, signed.encode(), encoded)
+        message = b"%s%s\n%s\n%s" % (context, self._prefix.encode(), signed.encode(), encoded)
         return urlsafe_b64encode(hmac.digest(self._key, message, "sha256")).rstrip(b"=").decode()
 
 
