@@ -25,11 +25,12 @@ from .active import ActiveRequests
 from .config import networks
 from .exceptions import HTTPForbidden
 from .middleware import AsyncHandler, AsyncMiddleware, Middleware, SyncHandler, SyncMiddleware
+from .request import Request
 from .response import StreamResponse
 from .security import SecurityEventKind, SecurityEventOutcome, SecurityEventReason, emit
 
 if TYPE_CHECKING:
-    from .request import AsyncRequest, Request, SyncRequest
+    from .request import AsyncRequest, SyncRequest
 
 __all__ = [
     "AsyncBanMiddleware",
@@ -590,6 +591,7 @@ class BanList:
 
         ``keep``: with ``end_requests``, the request that a ban doesn't end, so that it gets its answer.
         """
+        _check_keep(keep)
         network = _client(client)
         if self._exempts(network):
             return False
@@ -644,6 +646,7 @@ class BanList:
         ``None`` is the list's ``duration``. It replaces a ban of the same network.
         ``keep``: with ``end_requests``, the request that it doesn't end, such as the administrator's.
         """
+        _check_keep(keep)
         network = _client(client)
         if duration is None:
             duration = self.duration
@@ -801,6 +804,11 @@ def _client(value: str | _Address | _Network) -> _Network:
     return networks("client", (value,))[0]
 
 
+def _check_keep(keep: object) -> None:
+    if keep is not None and not isinstance(keep, Request):
+        raise TypeError(f"keep must be a Request or None, not {type(keep).__name__}")
+
+
 def _single(version: int, address: int) -> _Network:
     return IPv4Network((address, 32)) if version == 4 else IPv6Network((address, 128))
 
@@ -809,8 +817,9 @@ def _bars(bans: BanList, request: Request) -> bool:
     """The check of every request, once each: whether the client is banned."""
     if bans._running is not None:
         bans._note(request)
-    # No ban at all is the usual case: then the client's address isn't worked out.
-    return bool(bans._bans) and _is_refused(bans, request)
+    # No ban at all is the usual case: then the client's address isn't worked out. A subclass may know more.
+    asked = bool(bans._bans) or type(bans).is_banned is not BanList.is_banned
+    return asked and _is_refused(bans, request)
 
 
 def _is_refused(bans: BanList, request: Request) -> bool:

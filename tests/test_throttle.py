@@ -11,7 +11,7 @@ import time
 from collections import defaultdict
 from collections.abc import Iterator
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import pytest
 from wirehawk.client import AsyncClient, ClientConfig, SyncClient
@@ -25,8 +25,10 @@ from wirehawk.web import (
     ExecutionMode,
     HTTPTooManyRequests,
     HTTPUnauthorized,
+    LoginProtection,
     RateLimiter,
     Response,
+    ServerConfig,
     SyncBanMiddleware,
     SyncRequest,
     WhenFull,
@@ -1098,3 +1100,30 @@ def test_a_shared_gateway_in_a_trusted_network_is_never_refused(serve, mode: Exe
             assert client.post(srv.url() + "/login", content="wrong", headers=via("172.17.0.1")).status_code == 401
         assert bans.is_banned("172.17.0.1")
         assert client.get(srv.url() + "/", headers=via("172.17.0.1")).status_code == 200
+
+
+@pytest.mark.parametrize("by", ["async middleware", "sync middleware", "application"])
+def test_a_list_of_your_own_is_asked(serve, by):
+    """A subclass may know bans from elsewhere, so it is asked also while the list itself is empty."""
+
+    class Shared(BanList):
+        def is_banned(self, client: Any) -> bool:
+            return str(client) == "203.0.113.7" or super().is_banned(client)
+
+    options: dict[str, Any] = {
+        "async middleware": lambda: {"middlewares": [AsyncBanMiddleware(Shared())]},
+        "sync middleware": lambda: {"middlewares": [SyncBanMiddleware(Shared())]},
+        "application": lambda: {
+            "login_protection": LoginProtection(networks=RateLimiter(9, 60), accounts=RateLimiter(9, 60), bans=Shared())
+        },
+    }[by]()
+    app = Application(config=ServerConfig(trusted_proxies=["127.0.0.1"]), **options)
+
+    @app.get("/")
+    def index(request: SyncRequest) -> Response:
+        return Response()
+
+    mode = ExecutionMode.THREADED if by == "sync middleware" else ExecutionMode.AUTO
+    with serve(app, mode=mode) as srv, SyncClient(base_url=srv.url()) as c:
+        for client, status in (("203.0.113.7", 403), ("198.51.100.9", 200)):
+            assert c.get("/", headers={"X-Forwarded-For": client}).status_code == status

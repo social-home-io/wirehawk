@@ -262,6 +262,8 @@ def test_a_proxy_and_exempt_clients_stay(serve, probe, pool):
         ("203.0.113.7", "203.0.113.7", True),
         ("203.0.113.7", "203.0.113.6", False),
         ("0.0.0.5", "::5", False),
+        ("fe80::1%eth0", "fe80::1", True),
+        ("::", "::", True),  # what every client of a Unix domain socket has
     ],
 )
 def test_which_clients_are_in_the_network(client, banned, ends):
@@ -316,6 +318,76 @@ def test_the_change_is_told_all_the_same(monkeypatch, caplog):
         bans.ban(A)
     assert told == [True]
     assert bans.is_banned(A)
+
+
+def test_a_websocket_that_fails_a_login_is_kept(serve):
+    """Its handler answers the client that got banned, and then closes it: the ban doesn't."""
+    bans = BanList(strikes=1, end_requests=True)
+    protection = LoginProtection(networks=RateLimiter(100, 60), accounts=RateLimiter(100, 60), bans=bans)
+    app = Application(config=CONFIG, login_protection=protection)
+
+    @app.websocket("/ws")
+    async def ws(request: AsyncRequest) -> None:
+        ws = await request.websocket()
+        if await ws.receive_text() == "wrong":
+            with request.login_attempt("ann") as attempt:
+                await ws.send_text(f"banned: {attempt.failed()}")
+        await ws.receive()
+
+    with (
+        serve(app) as srv,
+        SyncClient(base_url=srv.url(), headers=by(A)) as c,
+        c.websocket("/ws") as guess,
+        c.websocket("/ws") as other,
+    ):
+        guess.send_text("wrong")
+        assert guess.receive_text() == "banned: True"
+        assert other.receive().close_code == 1008
+        with pytest.raises(TimeoutError):
+            guess.receive(timeout=0.2)
+
+
+def test_bans_of_logins_only_end_nothing(serve, probe, pool):
+    """Without a middleware, the list isn't asked about other requests, and so doesn't know them."""
+    bans = BanList(end_requests=True)
+    with serve(make_app(probe, "async", bans, "login")) as srv, SyncClient(base_url=srv.url()) as c:
+        running = poll(pool, c, probe, A)
+        bans.ban(A)
+        time.sleep(0.2)
+        assert not running.done()
+
+
+def test_the_hook_may_ban_too():
+    """``on_change`` is called without a lock, after the requests ended."""
+    ended: list[bool] = []
+
+    def hook() -> None:
+        ended.append(first.disconnected)
+        if not bans.is_banned(B):
+            bans.ban(B)
+
+    bans = BanList(end_requests=True, on_change=hook)
+    first, second = (make_mocked_sync_request("GET", "/", remote=client) for client in (A, B))
+    for request in (first, second):
+        SyncBanMiddleware(bans)(request, lambda r: Response())
+    bans.ban(A)
+    assert ended == [True, True]
+    assert second.disconnected
+
+
+@pytest.mark.parametrize("end_requests", [False, True])
+def test_keep_is_a_request(end_requests):
+    """Checked before anything is counted or banned, and also while the option is off."""
+    bans = BanList(strikes=1, end_requests=end_requests)
+    for wrong in (A, True, object()):
+        with pytest.raises(TypeError, match="keep must be a Request or None"):
+            bans.strike(A, keep=wrong)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="keep must be a Request or None"):
+            bans.ban(A, keep=wrong)  # type: ignore[arg-type]
+    assert not bans.active()
+    request = make_mocked_sync_request("GET", "/", remote=A)
+    assert bans.strike(A, keep=request)
+    assert not request.disconnected
 
 
 def test_the_option_is_checked():

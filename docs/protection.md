@@ -568,10 +568,14 @@ of the larger network.
 - **The request that causes the ban** ends too, without an answer, unless you name it:
   `bans.strike(request.client_network, keep=request)`. `ban()` takes `keep` as well.
   [Login protection](login-protection) does it by itself, so a failed login still gets its 401.
+  This ban never ends a request that is kept: if it is a WebSocket or a stream, end it in its handler.
 - **Which requests:** those that `AsyncBanMiddleware`, `SyncBanMiddleware` or
-  [`BanScope.APPLICATION`](ban-scopes) checked by this list. With `BanScope.LOGIN` and no
+  [`BanScope.APPLICATION`](ban-scope) checked by this list. With `BanScope.LOGIN` and no
   middleware there are none.
 - Clients in `exempt` and proxies in `trusted_proxies` keep theirs, as they are never refused.
+- All clients of a [Unix domain socket](unix-listeners) have the address `::`, unless a trusted
+  proxy names theirs. A ban of it ends the requests of all of them.
+- Each ban looks at every client that has a request running, which takes about half a millisecond for 10,000.
 - Bans and requests of other [worker processes](server.md) are not known here.
 
 (wider-bans)=
@@ -763,7 +767,6 @@ proxies in `trusted_proxies`, choose `strikes` well above honest mistakes, and
 remember that anyone can use up the attempts of an account.
 
 (ban-scope)=
-(ban-scopes)=
 ### Where bans apply
 
 With `bans`, `ban_scope` says where the application refuses a banned client:
