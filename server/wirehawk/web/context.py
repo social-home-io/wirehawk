@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextvars import ContextVar, Token
+from contextvars import Context, ContextVar, Token
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -52,6 +52,16 @@ def enter_request(request: Request) -> Token[RequestScope | None]:
     """Make ``request`` the current one of this context, until its exchange is over (``_dispatch._release``)."""
     scope = request._channel.scope = RequestScope(request)
     return request_scope.set(scope)
+
+
+_MISSING = object()
+
+
+def take_over(context: Context) -> None:
+    """Set here what code has set in ``context``, a copy of the caller's one that it ran in on another thread."""
+    for var, value in context.items():
+        if var is not request_scope and var.get(_MISSING) is not value:  # that one ended with the call
+            var.set(value)
 
 
 def call_with_request[R](function: Callable[[SyncRequest], R], request: SyncRequest) -> R:
