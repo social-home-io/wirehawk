@@ -386,12 +386,14 @@ refuse, remove the policy from the list.
 
 - **A policy in the list protects nothing.** The server logs a warning at its start that names them.
   Logins, permissions, bans, `networks` and signed links can't be listed: they are always enforced.
-- **Only served requests are reported.** What another policy refuses, or the server answers as a CORS
-  preflight, causes no report. A request that several listed policies would refuse causes one for each.
+- **What is reported:** requests that all policies up to `max_requests_per_client` in the
+  [order](policy-order) let pass. What one of them refuses, or the server answers as a CORS preflight, causes no
+  report. The steps after that go on as usual, so a reported request can still get a 401 or 404.
+- **Several policies:** a request that more than one listed policy would refuse causes a report for each.
 - **The value isn't in the event**, since the client chose it. The `wirehawk.web` logger names the
   host, or the other site, at debug level.
-- **Running requests** above the limit are reported and don't count, as if they had been refused. So
-  there are as many reports as there would be answers with a 429.
+- **Running requests** above the limit are reported and don't count, as if they had been refused. A
+  request that another listed policy would refuse does count, since it runs.
 - **Refused at the start:** a policy in the list that isn't set, and a list without `on_security_event`, where
   nobody would hear of the reports.
 

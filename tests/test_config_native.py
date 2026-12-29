@@ -168,6 +168,7 @@ SPECS: list[ConfigSpec] = [
             "forwarded_origin": "Request.public_origin (test_public_origin.py)",
             "strict_forwarded": "checked by the dispatcher before routing (test_strict_forwarded.py)",
             "strict_paths": "checked by the dispatcher before routing",
+            "report_only": "to_native() keeps allowed_hosts back; checked by the dispatcher (test_report_only.py)",
             "debug": "error pages in the dispatcher",
             "security_headers": "added to error_headers and each response head (test_security_headers.py)",
         },

@@ -807,7 +807,7 @@ class Server:
                 threads, thread_name_prefix="wirehawk-handler", initializer=self._mark_handler_thread
             )
             workers = self._workers = _core.WorkerPool(threads)
-            dispatcher = self._dispatcher = AsyncDispatcher(self.app, self._bridge, executor, workers)
+            dispatcher = self._dispatcher = AsyncDispatcher(self.app, self._bridge, executor, workers, self.config)
             reports = dispatcher.reports = self._new_reports(loop)
             native = _core.Server(
                 self._engine(),
@@ -966,7 +966,7 @@ class Server:
         try:
             hooks.run(startup, timeout)
             # Async on_response_prepare hooks run on the lifecycle hook loop.
-            self._dispatcher = ThreadedDispatcher(self.app, hooks.loop)
+            self._dispatcher = ThreadedDispatcher(self.app, hooks.loop, self.config)
             self._dispatcher.log_bridge = log_bridge
             reports = self._dispatcher.reports = self._new_reports(hooks.loop)
             native = _core.Server(
@@ -2156,6 +2156,7 @@ class WorkerSupervisor:
                 self.killer.daemon = True
                 self.killer.start()
 
+        self.server._check_report_only()  # here: a worker that fails is started again and again
         processes = self.server.config.workers.processes
         if (protection := self.server.app.login_protection) is not None:
             # Once, by the process that forks: each worker gets a copy of the counters.

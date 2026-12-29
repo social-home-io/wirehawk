@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import socket
 import threading
+import time
 from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -14,12 +17,17 @@ from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     Application,
     AsyncRequest,
+    AuthConfig,
+    BodyDelivery,
     CORSConfig,
     CrossSite,
     CrossSiteConfig,
+    ExecutionConfig,
     ExecutionMode,
     HardenedServerConfig,
+    ListenConfig,
     Request,
+    RequestKey,
     Response,
     SecurityEvent,
     SecurityEventKind,
@@ -29,7 +37,11 @@ from wirehawk.web import (
     ServerConfig,
     ServerLimits,
     SyncRequest,
+    SyncServer,
+    WebSocketConfig,
+    WorkersConfig,
 )
+from wirehawk.web.server import WorkerSupervisor
 
 AUTO, THREADED = ExecutionMode.AUTO, ExecutionMode.THREADED
 HOSTS, CROSS_SITE = SecurityPolicy.ALLOWED_HOSTS, SecurityPolicy.CROSS_SITE
@@ -272,3 +284,160 @@ def test_everything_is_enforced_by_default(config) -> None:
 
 def test_the_members_are_the_names_of_the_options() -> None:
     assert [str(p) for p in SecurityPolicy] == ["allowed_hosts", "cross_site", "max_requests_per_client"]
+
+
+@pytest.mark.parametrize("mode", [AUTO, THREADED])
+@pytest.mark.parametrize("reporting_first", [True, False])
+def test_each_server_of_an_application_has_its_own_list(serve, mode, reporting_first) -> None:
+    events: list[SecurityEvent] = []
+    app = make_app(False, events, list(SecurityPolicy))
+    config = replace(app.config, listen=(ListenConfig(port=0),), execution=ExecutionConfig(mode=mode))
+    enforcing = replace(config, report_only=(), strict_forwarded=True)
+    # Both before one of them starts: the application has the config of the last.
+    first, second = [
+        SyncServer(app, config if reporting else enforcing) for reporting in (reporting_first, not reporting_first)
+    ]
+    reporting, other = (first, second) if reporting_first else (second, first)
+    first.start()
+    second.start()
+    try:
+        assert ask(reporting.addresses[0].port, "POST", host="evil.example", more=FOREIGN) == 200
+        assert [e.outcome for e in events] == [SecurityEventOutcome.REPORTED] * 2
+        events.clear()
+        forwarded = "X-Forwarded-For: 203.0.113.7\r\n"
+        assert ask(reporting.addresses[0].port, more=forwarded) == 200
+        assert ask(other.addresses[0].port, more=forwarded) == 400  # the same goes for the other options
+        assert ask(other.addresses[0].port, host="evil.example") == 421
+        assert ask(other.addresses[0].port, "POST", more=FOREIGN) == 403
+        assert [e.outcome for e in events] == [SecurityEventOutcome.DENIED]
+    finally:
+        first.stop()
+        second.stop()
+
+
+@pytest.mark.parametrize("report_only", [(), (HOSTS, CROSS_SITE)])
+def test_a_websocket_handshake(serve, report_only) -> None:
+    events: list[SecurityEvent] = []
+    # The client below never answers the server's close: don't wait for it as long as its reads do.
+    websocket = WebSocketConfig(close_timeout=0.1)
+    config = ServerConfig(allowed_hosts=["app.example"], websocket=websocket, report_only=report_only)
+    app = Application(config=config, cross_site=CrossSiteConfig(), on_security_event=events.append)
+
+    @app.websocket("/ws")
+    async def ws(request: AsyncRequest) -> None:
+        await request.websocket()
+
+    upgrade = (
+        "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+    )
+    with serve(app) as srv, socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=5) as s:
+        s.sendall(f"GET /ws HTTP/1.1\r\nHost: evil.example\r\n{upgrade}\r\n".encode())
+        assert int(s.recv(65536).split(b" ", 2)[1]) == (101 if report_only else 421)
+    assert told(events) == ([(*HOST_REPORT, "GET", "/ws")] if report_only else [])
+
+
+@pytest.mark.parametrize(
+    ("head", "is_known"),
+    [
+        ("GET / HTTP/1.0\r\n", False),  # names no host
+        ("GET http://evil.example/ HTTP/1.1\r\nHost: app.example\r\n", False),  # the target counts
+        ("GET http://app.example/ HTTP/1.1\r\nHost: evil.example\r\n", True),
+    ],
+)
+def test_the_host_is_the_one_that_would_be_checked(serve, head, is_known) -> None:
+    for report_only in ((), (HOSTS,)):
+        events: list[SecurityEvent] = []
+        app = make_app(True, events, report_only)
+        app.get("/")(lambda request: Response(text="ok"))
+        with serve(app) as srv:
+            with socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=5) as s:
+                s.sendall(f"{head}Connection: close\r\n\r\n".encode())
+                status = int(s.recv(65536).split(b" ", 2)[1])
+        assert status == (200 if is_known or report_only else 421)
+        assert told(events) == ([(*HOST_REPORT, "GET", "/")] if report_only and not is_known else [])
+
+
+def test_an_async_callback_hears_the_reports(serve) -> None:
+    events: list[SecurityEvent] = []
+
+    async def hear(event: SecurityEvent) -> None:
+        events.append(event)
+
+    config = ServerConfig(allowed_hosts=["app.example"], report_only=[HOSTS])
+    app = Application(config=config, on_security_event=hear)
+    with serve(app) as srv:
+        assert ask(srv.server.addresses[0].port, host="evil.example") == 404
+    assert told(events) == [(*HOST_REPORT, "GET", None)]
+
+
+@pytest.mark.parametrize("mode", [AUTO, THREADED])
+def test_a_login_can_still_refuse_a_reported_request(serve, mode) -> None:
+    events: list[SecurityEvent] = []
+    app = make_app(
+        False,
+        events,
+        {HOSTS},
+        auth=AuthConfig(principal=RequestKey("user", str), verify=lambda request: None, challenges=["Bearer"]),
+    )
+    with serve(app, mode=mode) as srv:
+        assert ask(srv.server.addresses[0].port, host="evil.example") == 401
+    assert [e.reason for e in events] == [SecurityEventReason.UNKNOWN_HOST, SecurityEventReason.UNAUTHENTICATED]
+
+
+@pytest.mark.parametrize("mode", [AUTO, THREADED])
+def test_a_request_that_waits_for_its_body_is_reported_once(serve, mode) -> None:
+    events: list[SecurityEvent] = []
+    app = Application(
+        config=ServerConfig(allowed_hosts=["app.example"], report_only=[HOSTS]), on_security_event=events.append
+    )
+
+    @app.post("/body", body=BodyDelivery.COMPLETE)
+    def body(request: SyncRequest) -> Response:
+        return Response(body=request.read())
+
+    with serve(app, mode=mode) as srv:
+        with socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=5) as s:
+            head = "POST /body HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\nContent-Length: 4\r\n\r\n"
+            s.sendall(head.encode())
+            time.sleep(0.1)
+            s.sendall(b"body")
+            out = b""
+            while chunk := s.recv(65536):
+                out += chunk
+    assert out.startswith(b"HTTP/1.1 200") and out.endswith(b"body")
+    assert told(events) == [(*HOST_REPORT, "POST", "/body")]
+
+
+@pytest.mark.parametrize("version", [HTTPVersion.HTTP_2, HTTPVersion.HTTP_3])
+def test_a_cross_site_request_over_the_other_versions(serve, pki, version) -> None:
+    events: list[SecurityEvent] = []
+    config = ServerConfig(public_origin=OWN, report_only=[CROSS_SITE])
+    app = Application(config=config, cross_site=CrossSiteConfig(), on_security_event=events.append)
+    app.post("/")(lambda request: Response(text="ok"))
+    h3 = version is HTTPVersion.HTTP_3
+    client = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=h3, http_version=version)
+    with serve(app, tls=pki.server_tls(), http3=h3) as srv, SyncClient(config=client) as c:
+        assert c.post(srv.url(host="localhost"), headers={"Origin": "https://evil.example"}).status_code == 200
+    assert told(events) == [(*SITE_REPORT, "POST", "/")]
+
+
+def test_the_policy_has_to_stay_set() -> None:
+    config = ServerConfig(allowed_hosts=["app.example"], report_only=[HOSTS])
+    with pytest.raises(ValueError, match="report_only lists ALLOWED_HOSTS"):
+        replace(config, allowed_hosts=None)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_with_workers_the_supervisor_checks_the_list(monkeypatch) -> None:
+    """Otherwise each worker would fail, and be started again and again."""
+    config = ServerConfig(
+        listen=(ListenConfig(port=8123),),
+        workers=WorkersConfig(processes=2),
+        allowed_hosts=["app.example"],
+        report_only=[HOSTS],
+    )
+    supervisor = WorkerSupervisor(SyncServer(Application(config=config)))
+    monkeypatch.setattr(os, "fork", lambda: pytest.fail("started a worker"))
+    with pytest.raises(ValueError, match="report_only needs"):
+        supervisor.run()

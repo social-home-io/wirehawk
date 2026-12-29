@@ -53,6 +53,7 @@ from .view import AsyncView, SyncView, View, _serving_method
 if TYPE_CHECKING:
     from ._reports import Reports
     from .app import Application
+    from .config import ServerConfig
     from .signed_links import SignedLinks
 
 __all__ = ["AsyncDispatcher", "ThreadedDispatcher"]
@@ -78,11 +79,14 @@ def _consists_of(exc: BaseException, matches: Callable[[BaseException], bool]) -
 class _DispatchBase:
     """Shared error handling, compression and access logging."""
 
-    def __init__(self, app: Application, loop: asyncio.AbstractEventLoop | None) -> None:
+    def __init__(
+        self, app: Application, loop: asyncio.AbstractEventLoop | None, config: ServerConfig | None = None
+    ) -> None:
         #: Handler tasks (async mode) and async on_response_prepare hooks run for worker threads.
         self.tasks: set[asyncio.Task[None]] = set()
         self.app = app
-        self.config = app.config
+        #: That of the server. The application has the config of the last server made for it.
+        self.config = app.config if config is None else config
         self.router = app.router
         self.strict_paths = self.config.strict_paths
         self.strict_forwarded = self.config.strict_forwarded
@@ -436,14 +440,21 @@ class _DispatchBase:
 class AsyncDispatcher(_DispatchBase):
     """Runs on the event loop. ``async`` handlers run as eager tasks; plain handlers in a thread pool."""
 
-    def __init__(self, app: Application, bridge: LoopBridge, executor: Executor, workers: _core.WorkerPool) -> None:
-        super().__init__(app, bridge.loop)
+    def __init__(
+        self,
+        app: Application,
+        bridge: LoopBridge,
+        executor: Executor,
+        workers: _core.WorkerPool,
+        config: ServerConfig | None = None,
+    ) -> None:
+        super().__init__(app, bridge.loop, config)
         self.bridge = bridge
         self.loop = bridge.loop
         self.executor = executor  # sync handlers behind async middlewares (need a result future)
         self.workers = workers  # native pool: sync handlers that send their own response
         #: Finds static files. These threads never take the GIL, so they don't compete with the event loop.
-        self.files = _core.FileWorkers(app.config.execution.resolved_handler_threads)
+        self.files = _core.FileWorkers(self.config.execution.resolved_handler_threads)
         self.chain = self._build_chain()
         #: The tasks to cancel when their client goes away. Empty unless
         #: ``ServerConfig.client_disconnect`` is ``CANCEL``.
@@ -774,8 +785,10 @@ class AsyncDispatcher(_DispatchBase):
 class ThreadedDispatcher(_DispatchBase):
     """Runs on native worker threads; plain handlers and blocking middlewares only."""
 
-    def __init__(self, app: Application, loop: asyncio.AbstractEventLoop | None = None) -> None:
-        super().__init__(app, loop)
+    def __init__(
+        self, app: Application, loop: asyncio.AbstractEventLoop | None = None, config: ServerConfig | None = None
+    ) -> None:
+        super().__init__(app, loop, config)
         self.log_bridge: _core.Bridge | None = None
         self.workers: _core.WorkerPool | None = None  # the threads that call this (set by the server)
         handler: Callable[[SyncRequest], Any] = self._call_route
