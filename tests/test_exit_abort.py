@@ -50,7 +50,7 @@ def test_the_process_keeps_its_exit_code(call, tmp_path):
 
 
 CALLBACKS = """
-import os, socket, sys, threading, time
+import asyncio, os, socket, sys, threading, time
 from wirehawk import _core
 from wirehawk.client import SyncClient, ClientConfig
 
@@ -89,6 +89,19 @@ def unraisable():
 def upload():
     with socket.create_server(("127.0.0.1", 0)) as server, SyncClient(ClientConfig(trust_env=False)) as client:
         client.post(f"http://127.0.0.1:{server.getsockname()[1]}/", content=iter(stay, None))
+
+def handler():
+    from wirehawk.testing import AsyncTestServer
+    from wirehawk.web import Application, _dispatch
+
+    async def main():
+        async with AsyncTestServer(Application()) as server:
+            with socket.create_connection(("127.0.0.1", server.port)) as client:
+                client.sendall(b"GET / HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n")
+                await asyncio.sleep(60)
+
+    _dispatch.AsyncDispatcher.__call__ = stay  # what the core calls for a request
+    asyncio.run(main())
 
 threading.Thread(target={call}, daemon=True).start()
 assert inside.wait(20)
@@ -133,7 +146,7 @@ def run(script: str, *args: str) -> None:
         assert result.returncode == 3, result.stderr
 
 
-@pytest.mark.parametrize("call", ["completion", "unraisable", "upload"])
+@pytest.mark.parametrize("call", ["completion", "handler", "unraisable", "upload"])
 def test_python_code_called_by_the_core(call, tmp_path):
     """The thread ends inside a callback, below C++ frames that can't be unwound."""
     (tmp_path / "file").write_bytes(b"x")

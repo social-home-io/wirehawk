@@ -54,14 +54,16 @@ void fail_exchange(const ExPtr& ex) {
 void call_handler(const PyRef& handler, const ExPtr& ex, bool on_loop) {
   const char* const where = on_loop ? "wirehawk handler" : "wirehawk sync handler";
   try {
-    call_python([&] { handler->get()(nb::cast(ex)); });
+    nb::object arg = nb::cast(ex);  // not a temporary inside: that would be released without the GIL
+    call_python([&] { handler->get()(arg); });
   } catch (nb::python_error& e) {
+    fail_exchange(ex);
     // An event loop on a daemon thread serves on while the process exits. The worker pool is stopped then,
     // so every request fails: that is no news, and printing it at exit can make Python abort.
-    if (!on_loop || !quiesced()) write_unraisable(e, where);
-    fail_exchange(ex);
+    if (on_loop && quiesced() && e.matches(make_exception(wh::Error::make(wh::ErrorKind::closed, "")).type())) return;
+    write_unraisable(e, where);
   }
-  WH_RETHROW_FORCED_UNWIND  // the worker thread is being exited: let it unwind
+  WH_RETHROW_FORCED_UNWIND
   catch (...) {
     // A C++ exception (std::bad_alloc, a failed cast): report it; escaping
     // would terminate the process.
@@ -607,7 +609,8 @@ void init_server(nb::module_& m) {
         auto a = ref(args);
         bool queued = p.push([f, a] {
           try {
-            call_python([&] { f->get()(*nb::borrow<nb::tuple>(a->get())); });
+            auto call_args = nb::borrow<nb::tuple>(a->get());
+            call_python([&] { f->get()(*call_args); });
           } catch (nb::python_error& e) {
             write_unraisable(e, "wirehawk worker");
           }
