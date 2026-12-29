@@ -423,7 +423,7 @@ def test_an_aborted_session_and_one_kept_by_the_application(serve, client, seen,
         for _ in range(3):
             client.websocket(srv.url() + "/aborted").abort()
             eventually(lambda: places(srv) == (0, 0))
-        assert len(kept) == 3
+        eventually(lambda: len(kept) == 3)  # the session can end before the handler has its WebSocket
 
 
 def test_many_at_once_never_exceed_the_limit(serve, seen) -> None:
