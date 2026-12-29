@@ -22,6 +22,8 @@ __all__ = ["RateLimit", "RateLimitKey"]
 
 #: A principal's name up to this length is kept as it is. A digest, as of other text, takes longer than the counting.
 _SHORT = 64
+#: In front of such a name: an object with a hash of its own never equals plain text, as with a :class:`RateLimiter`.
+_NAME = object()
 
 
 class RateLimitKey(StrEnum):
@@ -114,8 +116,12 @@ class RateLimit:
                 return _stored(request.client_network)
             # With the kind of principal: a user and a device can have the same number.
             of = cast("AuthConfig[Any]", auth).principal
-            if isinstance(principal, str) and len(principal) <= _SHORT and type(principal).__hash__ is str.__hash__:
-                return of, str.__str__(principal)  # plain text also of a subclass, which equals it
+            if (
+                isinstance(principal, str)
+                and type(principal).__hash__ is str.__hash__
+                and str.__len__(principal) <= _SHORT  # not what a subclass says
+            ):
+                return of, _NAME, str.__str__(principal)  # plain text also of a subclass, which equals it
             return of, _stored(_checked(principal, "the principal"))
         if by is RateLimitKey.CLIENT:
             return _stored(request.client_network)

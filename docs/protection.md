@@ -500,7 +500,7 @@ def health(request: SyncRequest) -> Response: ...
 - **What it remembers:** a principal that is a `str` of up to 64 characters stays in memory as it is while it is counted.
   Of longer ones, of `bytes`, and of all text that a `key` function returns, it keeps only a digest, as
   [`RateLimiter`](rate-limits) does. If your `verify` returns a secret such as the token itself, use `key` to get the
-  digest: `key=lambda request: request[USER]`.
+  digest: `key=lambda request: request.get(USER)`.
 - **Several limits** count together: a request that one of them refuses takes nothing from those counted at the same time.
   `Retry-After` is the longest of their waits. One with `RateLimitKey.CLIENT` is counted first, and keeps the request if
   the login or a later limit refuses it. If it refuses the request itself, the others aren't asked: after its wait, one of
