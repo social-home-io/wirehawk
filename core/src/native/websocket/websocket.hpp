@@ -100,7 +100,8 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   // Close the session from outside of its reader. Messages that no receive() has taken are dropped, and so is
   // all that the peer still sends: a receive() gets `close` at once, with this code and reason (with the
   // peer's if it closed first). Once this returns, take() gives nothing any more. Nothing if a local close() runs, whose reader gets no messages either.
-  // An invalid code or reason (see close()) counts as 1008 without one.
+  // An invalid code or reason (see close()) counts as 1008 without one. If this throws (no memory), the
+  // session still gives no messages, and the next call goes on with its end.
   void end(uint16_t code, std::string reason);
   void abort();
 
@@ -258,7 +259,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   bool frag_compressed_ = false;
   std::string frag_;
 
-  std::mutex inbox_mu_;  // guards the fields below up to ended_, never held while a callback runs
+  std::mutex inbox_mu_;  // guards the fields below up to end_posted_, never held while a callback runs
   std::deque<WsMessage> inbox_;
   uint64_t inbox_bytes_ = 0;
   // The inbox was full: rbuf_ may hold whole frames, and nothing is read before resume() has parsed
@@ -269,6 +270,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   bool interrupted_ = false;  // interrupt_receive() was called
   // end() was called: messages are dropped. Written with the lock, read also without.
   std::atomic<bool> ended_{false};
+  bool end_posted_ = false;   // its step is on the way to the I/O thread
   bool full() const noexcept {
     return inbox_.size() >= opts_.max_queue || (opts_.max_queue_bytes && inbox_bytes_ >= opts_.max_queue_bytes);
   }

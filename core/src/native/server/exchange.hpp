@@ -240,7 +240,7 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // Drop the exchange as abort() does, but from outside of it: whoever still owes the response is
   // told as if the client had left (Loss::ended), so disconnected() turns true. Only the stream ends on
   // HTTP/2 and HTTP/3, and chunks that write_ahead() took are not waited for. Nothing if the exchange has left
-  // its connection or stream.
+  // its connection or stream, or became a WebSocket (one that is being accepted, if that succeeds): end that.
   void end();
   void accept_websocket(Headers headers, WsOptions opts, WsCb cb);
   // Call `lost` once (on the I/O thread) when the peer goes away: the
@@ -500,6 +500,9 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   void set_gone() noexcept;                 // I/O thread (or the last thread, once the engine is gone)
   std::atomic<bool> response_over_{false};  // written on the I/O thread
   bool gone_watched_ = false;              // I/O thread
+  // I/O thread: accept_websocket() is under way or has succeeded (`ended`: end() came in between).
+  enum class Upgrade : uint8_t { none, accepting, ended };
+  Upgrade websocket_ = Upgrade::none;
   GoneCb on_gone_;                         // I/O thread
   std::atomic<double> body_timeout_{0};
   std::atomic<double> body_total_{0};

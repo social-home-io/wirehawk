@@ -631,12 +631,9 @@ bool WebSocket::handle_frame(int opcode, bool fin, bool rsv1, std::string_view p
 }
 
 void WebSocket::deliver(WsMessage m) {
-  if (m.type == WsMessage::close) {
-    leave_place();
-  } else {
-    std::lock_guard lk(inbox_mu_);
-    if (ended_) return;
-  }
+  const bool closes = m.type == WsMessage::close;
+  if (closes) leave_place();
+  if (ended_ && !closes) return;
   if (waiter_) {
     auto cb = std::move(waiter_);
     waiter_ = nullptr;
@@ -651,6 +648,7 @@ void WebSocket::deliver(WsMessage m) {
     return;
   }
   std::lock_guard lk(inbox_mu_);
+  if (ended_ && !closes) return;  // just now: end() has emptied the inbox
   inbox_bytes_ += m.data.size();
   inbox_.push_back(std::move(m));
 }
@@ -736,7 +734,8 @@ uint64_t WebSocket::receive(RecvCb cb, bool drain) {
       self->resume();
       return;
     }
-    if (self->state_ == State::closed) {
+    // Also after end(): its CLOSE may have gone to a receive() that had just given up.
+    if (self->state_ == State::closed || (self->ended_ && self->close_sent_)) {
       WsMessage m;
       m.type = WsMessage::close;
       m.close_code = self->close_code_ ? self->close_code_.load() : 1006;
@@ -1110,7 +1109,7 @@ void WebSocket::end(uint16_t code, std::string reason) {
   std::deque<WsMessage> dropped;  // freed without the lock
   {
     std::lock_guard lk(inbox_mu_);
-    if (interrupted_ || ended_) return;
+    if (interrupted_ || end_posted_) return;
     ended_ = true;
     dropped.swap(inbox_);
     inbox_bytes_ = 0;
@@ -1126,12 +1125,9 @@ void WebSocket::end(uint16_t code, std::string reason) {
       if (self->state_ != State::closed) self->resume();  // read on for the peer's close frame
     });
   };
-  try {
-    on_io(std::move(close));
-  } catch (...) {  // no memory: the session goes on, and the caller can try again
-    ended_ = false;
-    throw;
-  }
+  on_io(std::move(close));  // twice does no harm, if two threads end the session
+  std::lock_guard lk(inbox_mu_);
+  end_posted_ = true;
 }
 
 void WebSocket::fail(uint16_t code, std::string reason) {

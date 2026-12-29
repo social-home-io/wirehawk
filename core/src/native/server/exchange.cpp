@@ -167,6 +167,8 @@ void Exchange::end() {
   on_io([self = shared_from_this()](bool live) {
     if (!live) return;
     self->lost_to(Loss::ended);
+    if (self->websocket_ == Upgrade::accepting) self->websocket_ = Upgrade::ended;
+    if (self->websocket_ != Upgrade::none) return;
     self->abort_now(self->abort_ == Abort::connection);  // one may wait for its chunks
   });
 }
@@ -198,6 +200,12 @@ void Exchange::abort_now(bool connection) {
 }
 
 void Exchange::accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
+  cb = [weak = weak_from_this(), cb = std::move(cb)](std::shared_ptr<WebSocket> ws, Error e) {
+    if (auto self = ws ? nullptr : weak.lock()) {  // refused: whatever still can be answered is a request again
+      if (std::exchange(self->websocket_, Upgrade::none) == Upgrade::ended) self->end();
+    }
+    cb(std::move(ws), std::move(e));
+  };
   Told* const told = tell_once(cb);
   on_io([self = shared_from_this(), headers = std::move(headers), opts, cb = std::move(cb)](bool live) mutable {
     if (!live || !self->attached()) {
@@ -205,6 +213,7 @@ void Exchange::accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
       return;
     }
     self->response_over();
+    self->websocket_ = Upgrade::accepting;
     self->do_accept_websocket(std::move(headers), opts, std::move(cb));
   }, told);
 }

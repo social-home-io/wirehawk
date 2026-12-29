@@ -656,26 +656,127 @@ def test_ended_before_the_accept(serve, caplog, probe, form):
     assert problems(caplog) == []
 
 
-def test_ended_while_it_is_accepted(serve, probe, monkeypatch):
-    """close() has seen a plain request, which is a WebSocket by the time that it is ended."""
-    app = make_app(probe, "async")
+@pytest.fixture
+def ends_the_accept(probe, monkeypatch) -> None:
+    """close() comes when the connection is a WebSocket already, but the handler's side doesn't know yet."""
     accepted = ActiveRequest.accepted
 
     def late(self: ActiveRequest, native: Any) -> None:
-        self._exchange = _Nothing()  # what end() does to an exchange that has handed its connection over
         assert probe.active.close("s", code=4000) == 1
+        time.sleep(0.05)  # whatever the I/O thread makes of it
         accepted(self, native)
 
     monkeypatch.setattr(ActiveRequest, "accepted", late)
-    with serve(app) as srv, SyncClient() as c, c.websocket(srv.url() + "/ws") as ws:
-        while (msg := ws.receive()).type is WSMsgType.TEXT:
-            pass
-        assert msg.close_code == 4000
 
 
-class _Nothing:
-    def end(self) -> None:
-        pass
+@pytest.mark.usefixtures("ends_the_accept")
+def test_ended_while_it_is_accepted(serve, caplog, probe, form):
+    with serve(make_quiet_app(probe, form), mode=mode_of(form)) as srv:
+        with SyncClient() as c, c.websocket(srv.url()) as ws:
+            assert ws.receive() == WSMessage(WSMsgType.CLOSE, None, 4000, "")
+        a = srv.server.addresses[0]
+        with socket.create_connection((a.host, a.port), timeout=5) as s:
+            s.sendall(_h2_open("websocket", "/"))
+            data = b""
+            for kind, stream, payload in _h2_frames(s):
+                assert kind != 3, "RST_STREAM"
+                if (kind, stream) == (0, 1):
+                    data += payload
+                    if len(data) >= 4:
+                        break
+            assert data == b"\x88\x02\x0f\xa0"
+        assert probe.forgotten()
+    assert [n.type for n in probe.notes] == [WSMsgType.CLOSE] * 2
+    assert problems(caplog) == []
+
+
+@pytest.mark.usefixtures("ends_the_accept")
+async def test_ended_while_it_is_accepted_over_http3(serve, pki, caplog, probe):
+    with h3_server(serve, make_quiet_app(probe, "async"), pki) as srv:
+        async with peer(h3_port(srv), str(pki.ca)) as p:
+            sid = await open_websocket(p, "/")
+            await asyncio.to_thread(probe.wait_left)
+            deadline = time.monotonic() + SOON
+            while not p._s(sid)["data"] and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert bytes(p._s(sid)["data"]) == b"\x88\x02\x0f\xa0"
+    assert problems(caplog) == []
+
+
+def make_quiet_app(probe: Probe, form: str) -> Application:
+    """A WebSocket whose handler only receives."""
+    app = Application()
+    if form == "behind":
+        app.middlewares.append(passing)
+    if form == "async":
+
+        @app.websocket("/")
+        async def handler(request: AsyncRequest) -> None:
+            probe.active.add(request, "s")
+            ws = await request.websocket(config=QUIET)
+            probe.notes.append(await ws.receive())
+            probe.left.release()
+
+    else:
+
+        @app.websocket("/")
+        def handler_sync(request: SyncRequest) -> None:
+            probe.active.add(request, "s")
+            ws = request.websocket(config=QUIET)
+            probe.notes.append(ws.receive())
+            probe.left.release()
+
+    return app
+
+
+@pytest.mark.parametrize("form", ["async", "sync"])
+def test_a_handler_that_polls_is_told_at_once(serve, probe, form):
+    """CLOSE isn't lost with a receive() that gives up just then, although the client never answers the close frame."""
+    app = Application()
+    config = WebSocketConfig(ping_interval=None, close_timeout=1)
+
+    if form == "async":
+
+        @app.websocket("/")
+        async def handler(request: AsyncRequest) -> None:
+            ws = await request.websocket(config=config)
+            probe.active.add(request, "s")
+            probe.entered.release()
+            while True:
+                with contextlib.suppress(TimeoutError):
+                    if (await ws.receive(timeout=0.002)).type is WSMsgType.CLOSE:
+                        break
+            probe.left.release()
+
+    else:
+
+        @app.websocket("/")
+        def handler_sync(request: SyncRequest) -> None:
+            ws = request.websocket(config=config)
+            probe.active.add(request, "s")
+            probe.entered.release()
+            while True:
+                with contextlib.suppress(TimeoutError):
+                    if ws.receive(timeout=0.002).type is WSMsgType.CLOSE:
+                        break
+            probe.left.release()
+
+    slowest = 0.0
+    with serve(app) as srv:
+        a = srv.server.addresses[0]
+        for n in range(400):
+            with socket.create_connection((a.host, a.port), timeout=5) as s:
+                s.sendall(
+                    b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                    b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                )
+                probe.wait_entered()
+                time.sleep(0.004 + n % 40 / 20_000)  # at any moment of a receive()
+                start = time.monotonic()
+                assert probe.active.close("s") == 1
+                probe.wait_left()
+                slowest = max(slowest, time.monotonic() - start)
+    assert slowest < 0.9
 
 
 def test_over_http2_only_the_stream_ends(serve, probe, form):

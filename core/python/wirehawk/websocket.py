@@ -574,7 +574,7 @@ class AsyncWebSocket(WebSocket):
             del fut
         self._pending = None
         if self._native.ended and raw[0] not in _TERMINAL:  # it was on its way, or kept, when the session was ended
-            return await self.receive()
+            return await self.receive(timeout)
         return self._note(WSMessage._from_native(raw))
 
     async def receive_text(self, timeout: float | None = None) -> str:
@@ -715,7 +715,7 @@ class SyncWebSocket(WebSocket):
         if raw is None:
             raise TimeoutError(f"no WebSocket message within {timeout} s")
         if self._native.ended and raw[0] not in _TERMINAL:  # it was on its way when the session was ended
-            return self.receive()
+            return self.receive(timeout)
         return self._note(WSMessage._from_native(raw))
 
     def receive_text(self, timeout: float | None = None) -> str:
