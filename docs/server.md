@@ -2353,8 +2353,9 @@ wait for two things at a time anyway.
 - When the server itself ends the connection or stream of an unanswered
   request (at the end of `shutdown_grace`, after a write timeout, when
   [its session ends](ending-sessions)), it is `True`
-  as well: nobody is left to answer. The property does not say why; the
-  failed read or write of the request does.
+  as well: nobody is left to answer. The property does not say why.
+  The error of a failed read or write names a write timeout; otherwise it may only say
+  that the connection closed.
 
 ### Cancelling: `ClientDisconnect.CANCEL`
 

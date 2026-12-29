@@ -148,6 +148,7 @@ void init_websocket(nb::module_& m) {
       .def_prop_ro("closed", &wh::WebSocket::closed)
       .def_prop_ro("close_code", &wh::WebSocket::close_code)
       .def_prop_ro("close_reason", &wh::WebSocket::close_reason)
+      .def_prop_ro("ended", &wh::WebSocket::ended, "end() was called: no message is for the handler any more.")
       .def_prop_ro("failure", &wh::WebSocket::failure)
       .def("receive", [](WsPtr ws, std::shared_ptr<Bridge> b, nb::handle fut, bool drain) {
         auto f = ref(fut);

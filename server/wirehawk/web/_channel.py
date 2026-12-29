@@ -162,6 +162,7 @@ class AsyncChannel:
         "response",
         "scope",
         "watched",
+        "websocket",
     )
 
     is_async = True
@@ -174,6 +175,8 @@ class AsyncChannel:
         self.leave: Callable[[], None] | None = None
         #: The request in the application's :class:`~wirehawk.web.ActiveRequests`; None: it is in none.
         self.active: ActiveRequest | None = None
+        #: The WebSocket that the exchange became.
+        self.websocket: _core.WebSocket | None = None
         self.log_bridge: _core.Bridge | None = None
         #: What the server reports to its application; None: nobody asked for it.
         self.reports: Reports | None = None
@@ -471,6 +474,7 @@ class SyncChannel:
         "_prepare_state",
         "_released",
         "_response",
+        "_websocket",
         "head_result",
         "log_bridge",
         "reports",
@@ -498,6 +502,7 @@ class SyncChannel:
         self._released = False
         self._leave: Callable[[], None] | None = None
         self._active: ActiveRequest | None = None
+        self._websocket: _core.WebSocket | None = None
         self._prepare_state: tuple[Any, int] | None = None
         self._response: Any = None
 
@@ -563,6 +568,18 @@ class SyncChannel:
             self._active = value
         else:
             self._parent.active = value
+
+    @property
+    def websocket(self) -> _core.WebSocket | None:
+        """(see AsyncChannel), shared with the async request."""
+        return self._websocket if self._parent is None else self._parent.websocket
+
+    @websocket.setter
+    def websocket(self, value: _core.WebSocket | None) -> None:
+        if self._parent is None:
+            self._websocket = value
+        else:
+            self._parent.websocket = value
 
     @property
     def response(self) -> Any:

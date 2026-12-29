@@ -1153,7 +1153,6 @@ from wirehawk.web import (
     Application,
     AsyncRequest,
     AuthConfig,
-    HTTPUnauthorized,
     RequestKey,
     Response,
 )
@@ -1192,7 +1191,6 @@ from wirehawk.web import (
     ActiveRequests,
     Application,
     AuthConfig,
-    HTTPUnauthorized,
     RequestKey,
     Response,
     SyncRequest,

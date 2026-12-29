@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import socket
@@ -432,6 +433,156 @@ def test_no_message_of_an_ended_session_is_handled(serve, probe, form):
                 data += chunk
     assert probe.notes == [WSMessage(WSMsgType.CLOSE, None, 1008, "")]
     assert data.endswith(b"\x81\x02hi\x88\x02\x03\xf0")
+
+
+@pytest.mark.parametrize("form", ["async", "sync"])
+def test_no_message_is_handed_out_once_close_has_returned(serve, probe, form):
+    """The client's flood keeps the I/O thread busy, and the handler takes messages that are there already."""
+    app = Application()
+    ended = threading.Event()
+    late: list[WSMessage] = []
+
+    def note(before: bool, msg: WSMessage) -> bool:
+        if before and msg.type is WSMsgType.TEXT:
+            late.append(msg)
+        return msg.type is WSMsgType.TEXT
+
+    if form == "async":
+
+        @app.websocket("/")
+        async def handler(request: AsyncRequest) -> None:
+            ws = await request.websocket(config=QUIET)
+            probe.active.add(request, "s")
+            probe.entered.release()
+            while True:
+                before = ended.is_set()
+                if not note(before, await ws.receive()):
+                    break
+            probe.left.release()
+
+    else:
+
+        @app.websocket("/")
+        def handler_sync(request: SyncRequest) -> None:
+            ws = request.websocket(config=QUIET)
+            probe.active.add(request, "s")
+            probe.entered.release()
+            while True:
+                before = ended.is_set()
+                if not note(before, ws.receive()):
+                    break
+            probe.left.release()
+
+    with serve(app) as srv:
+        a = srv.server.addresses[0]
+        for _ in range(60):
+            ended.clear()
+            with socket.create_connection((a.host, a.port), timeout=5) as s:
+                s.sendall(
+                    b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                    b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                )
+                probe.wait_entered()
+                s.settimeout(0.02)
+                flood = b"\x81\x81\0\0\0\0x" * 20_000
+                with contextlib.suppress(OSError):
+                    s.sendall(flood)
+                assert probe.active.close("s") == 1
+                ended.set()
+                with contextlib.suppress(OSError):
+                    s.sendall(flood)
+                probe.wait_left()
+    assert late == []
+
+
+@pytest.mark.parametrize("form", ["async", "sync"])
+def test_a_message_kept_from_a_receive_that_timed_out_is_dropped(serve, probe, form):
+    app = Application()
+
+    if form == "async":
+
+        @app.websocket("/")
+        async def handler(request: AsyncRequest) -> None:
+            ws = await request.websocket(config=QUIET)
+            probe.active.add(request, "s")
+            with contextlib.suppress(TimeoutError):
+                await ws.receive(timeout=0.05)
+            probe.entered.release()
+            await asyncio.to_thread(probe.go.wait, HOLD)
+            probe.notes.append((await ws.receive()).type)
+
+    else:
+
+        @app.websocket("/")
+        def handler_sync(request: SyncRequest) -> None:
+            ws = request.websocket(config=QUIET)
+            probe.active.add(request, "s")
+            with contextlib.suppress(TimeoutError):
+                ws.receive(timeout=0.05)
+            probe.entered.release()
+            probe.go.wait(HOLD)
+            probe.notes.append(ws.receive().type)
+
+    with serve(app) as srv, SyncClient() as c, c.websocket(srv.url()) as ws:
+        probe.wait_entered()
+        ws.send_text("delete everything")
+        time.sleep(0.1)
+        assert probe.active.close("s") == 1
+        probe.go.set()
+        assert probe.forgotten()
+    assert probe.notes == [WSMsgType.CLOSE]
+
+
+def test_added_with_the_request_of_a_middleware_after_the_accept(serve, probe):
+    """The handler's blocking view accepted; the async request that it belongs to is added."""
+    outer: list[AsyncRequest] = []
+
+    async def stash(request: AsyncRequest, handler: Any) -> Any:
+        outer.append(request)
+        try:
+            return await handler(request)
+        finally:
+            outer.clear()
+
+    app = Application(middlewares=[stash])
+
+    @app.websocket("/")
+    def handler(request: SyncRequest) -> None:
+        ws = request.websocket(config=QUIET)
+        probe.active.add(outer[0], ws.receive_text())
+        ws.send_text("welcome")
+        probe.notes.append(ws.receive().type)
+        probe.left.release()
+
+    with serve(app) as srv, SyncClient() as c, c.websocket(srv.url()) as ws:
+        ws.send_text("token")
+        assert ws.receive_text() == "welcome"
+        assert probe.active.close("token") == 1
+        assert ws.receive() == WSMessage(WSMsgType.CLOSE, None, 1008, "")
+        probe.wait_left()
+    assert probe.notes == [WSMsgType.CLOSE]
+
+
+def test_one_that_cannot_be_ended_keeps_nobody_else(monkeypatch):
+    active = ActiveRequests()
+    requests = [make_mocked_sync_request("GET", "/") for _ in range(3)]
+    for request in requests:
+        active.add(request, "s")
+    end = type(requests[0]._channel.exchange).end
+    failing = [requests[0]._channel.exchange]
+
+    def no_memory(self: Any) -> None:
+        if self in failing:
+            raise MemoryError
+        end(self)
+
+    monkeypatch.setattr(type(requests[0]._channel.exchange), "end", no_memory)
+    with pytest.raises(MemoryError):
+        active.close("s")
+    assert [r.disconnected for r in requests] == [False, True, True]
+    failing.clear()
+    assert active.close("s") == 1  # it can be tried again
+    assert requests[0].disconnected
 
 
 def test_a_full_inbox_does_not_hold_the_end_back(serve, probe):

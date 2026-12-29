@@ -121,6 +121,7 @@ class Request:
 
     def _accepted(self, ws: AsyncWebSocket | SyncWebSocket) -> None:
         self._websocket = ws
+        self._channel.websocket = ws._native
         if (active := self._channel.active) is not None:  # after the line above: see ActiveRequests.add()
             active.accepted(ws._native)
 

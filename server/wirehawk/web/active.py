@@ -105,8 +105,8 @@ class ActiveRequests:
             channel.active = active
             # Read after the line above, which is written after this in Request._accepted(): one of the two sees the
             # other's.
-            if active._native is None and request._websocket is not None:
-                active._native = request._websocket._native
+            if active._native is None:
+                active._native = channel.websocket
         if channel.released:  # the same with _release(), which marks the channel first
             channel.active = None
             active.over()
@@ -138,8 +138,15 @@ class ActiveRequests:
                     if active is not kept and active._ended is None:
                         active._ended = (int(code), reason)
                         ending.append(active)
+        failed: BaseException | None = None
         for active in ending:
-            active.end(int(code), reason)
+            try:
+                active.end(int(code), reason)
+            except MemoryError as exc:  # the others end all the same, and this one can be tried again
+                active._ended = None
+                failed = exc
+        if failed is not None:
+            raise failed
         return len(ending)
 
     def count(self, key: Hashable) -> int:

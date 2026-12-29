@@ -674,7 +674,7 @@ std::optional<WsMessage> WebSocket::take() {
   bool more;
   {
     std::lock_guard lk(inbox_mu_);
-    if (interrupted_ || putting_back_) return std::nullopt;
+    if (interrupted_ || putting_back_ || ended_) return std::nullopt;
     m = pop_locked();
     more = paused_ && !resuming_ && roomy();
     if (more) resuming_ = true;
@@ -1105,14 +1105,17 @@ void WebSocket::end(uint16_t code, std::string reason) {
     code = 1008;
     reason.clear();
   }
-  on_io([self = shared_from_this(), code, reason = std::move(reason)] {
-    {
-      std::lock_guard lk(self->inbox_mu_);
-      if (self->interrupted_ || self->ended_) return;
-      self->ended_ = true;
-      self->inbox_.clear();
-      self->inbox_bytes_ = 0;
-    }
+  // Here, not on the I/O thread: that may be busy with what the peer sends, and take() must give none of it
+  // once this has returned.
+  std::deque<WsMessage> dropped;  // freed without the lock
+  {
+    std::lock_guard lk(inbox_mu_);
+    if (interrupted_ || ended_) return;
+    ended_ = true;
+    dropped.swap(inbox_);
+    inbox_bytes_ = 0;
+  }
+  auto close = [self = shared_from_this(), code, reason = std::move(reason)] {
     self->step([&] {
       if (!self->close_sent_ && self->state_ != State::closed) self->begin_close(code, reason);
       WsMessage m;
@@ -1122,7 +1125,13 @@ void WebSocket::end(uint16_t code, std::string reason) {
       self->deliver(std::move(m));
       if (self->state_ != State::closed) self->resume();  // read on for the peer's close frame
     });
-  });
+  };
+  try {
+    on_io(std::move(close));
+  } catch (...) {  // no memory: the session goes on, and the caller can try again
+    ended_ = false;
+    throw;
+  }
 }
 
 void WebSocket::fail(uint16_t code, std::string reason) {

@@ -330,6 +330,10 @@ class WebSocket:
     def close_reason(self) -> str | None: ...
 
     @property
+    def ended(self) -> bool:
+        """end() was called: no message is for the handler any more."""
+
+    @property
     def failure(self) -> str | None: ...
 
     def receive(self, bridge: Bridge, future: asyncio.Future[tuple[int, str | bytes | None, int, str]], drain: bool = False) -> int: ...

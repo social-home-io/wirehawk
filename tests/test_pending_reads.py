@@ -20,6 +20,7 @@ class FakeNative:
     """Records the futures the wrapper hands to the native side."""
 
     closed = False
+    ended = False
     close_code = 0
 
     def __init__(self) -> None:

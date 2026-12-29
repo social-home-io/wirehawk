@@ -99,7 +99,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   void close(uint16_t code, std::string reason, DoneCb done);
   // Close the session from outside of its reader. Messages that no receive() has taken are dropped, and so is
   // all that the peer still sends: a receive() gets `close` at once, with this code and reason (with the
-  // peer's if it closed first). Nothing if a local close() runs, whose reader gets no messages either.
+  // peer's if it closed first). Once this returns, take() gives nothing any more. Nothing if a local close() runs, whose reader gets no messages either.
   // An invalid code or reason (see close()) counts as 1008 without one.
   void end(uint16_t code, std::string reason);
   void abort();
@@ -124,7 +124,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   void set_place(std::shared_ptr<WebSocketPlace> p) { place_ = std::move(p); }
   bool closed() const noexcept { return state_ == State::closed; }
   uint16_t close_code() const noexcept { return close_code_; }
-  // In the session's order: end() was called.
+  // Any thread: end() was called.
   bool ended() const noexcept { return ended_; }
   // In the session's order: the peer has sent its close frame.
   bool peer_closed() const noexcept { return close_received_; }
@@ -267,7 +267,8 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   bool resuming_ = false;     // take() has asked for resume()
   int putting_back_ = 0;      // messages that may come back to the front of inbox_: only receive() knows the order
   bool interrupted_ = false;  // interrupt_receive() was called
-  bool ended_ = false;        // end() was called: messages are dropped
+  // end() was called: messages are dropped. Written with the lock, read also without.
+  std::atomic<bool> ended_{false};
   bool full() const noexcept {
     return inbox_.size() >= opts_.max_queue || (opts_.max_queue_bytes && inbox_bytes_ >= opts_.max_queue_bytes);
   }
