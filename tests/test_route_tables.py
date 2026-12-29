@@ -388,6 +388,8 @@ def test_a_table_is_as_strict_as_its_routes(tmp_path: Path) -> None:
     for policy in (PUBLIC, OPTIONAL):  # () doesn't take the table's away
         with pytest.raises(ValueError, match=r"cannot have permissions.*outside the table"):
             RouteTableDef(permissions={"admin"}).get("/", auth_policy=policy, permissions=())
+        with pytest.raises(ValueError, match="a RouteTableDef with permissions needs"):
+            RouteTableDef(permissions={"admin"}, auth_policy=policy)
     with pytest.raises(ValueError, match="signed links allow GET and HEAD only"):
         RouteTableDef(signed=links).post("/")
     with pytest.raises(ValueError, match="a table with signed= cannot have WebSocket routes"):
@@ -455,13 +457,11 @@ def test_the_recipes_for_checks_that_need_the_user(serve, client, form) -> None:
         status = 423
 
     def authorize(request: Request, user: str, permissions: frozenset[str]) -> bool:
-        if "seat" in permissions and request.match_info["space"] != user:
-            return False
         if "unlocked" in permissions and "x-locked" in request.headers:
             if request.headers["x-locked"] == "page":
                 raise Locked(text="<h1>Locked</h1>", headers={"Content-Type": "text/html"})
             raise HTTPSeeOther("/unlock")
-        return True
+        return "seat" not in permissions or request.match_info["space"] == user
 
     def renew(request: Request, response: StreamResponse) -> None:
         if request.get(WHO) is not None and "session" not in response.cookies:
@@ -493,6 +493,7 @@ def test_the_recipes_for_checks_that_need_the_user(serve, client, form) -> None:
         assert ask("/own-cookie").headers["set-cookie"].startswith("session=own")
         locked = ask(mine, **{"X-Locked": "page"})
         assert (locked.status_code, locked.text) == (423, "<h1>Locked</h1>")
+        assert ask("/spaces/other", **{"X-Locked": "page"}).status_code == 423
         assert locked.headers["set-cookie"].startswith("session=renewed")
         assert locked.headers["content-type"] == "text/html"
         locked = ask(mine, **{"X-Locked": "yes"})

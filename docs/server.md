@@ -275,12 +275,15 @@ as they were, when
   name is taken,
 - a route to remove is not registered (removal goes by the `Route` object that
   `add_route()` returned, or by `app.router.named(name)`),
-- a route has `permissions` but the application has no `AuthConfig.authorize`,
-- a route has [`AuthPolicy.OPTIONAL`](optional-login) but the application has no
-  `AuthConfig.identify`, or
-- an `async def` handler or `AsyncView` is added to a server in threaded mode.
+- a route has `permissions` but its `AuthConfig` has no `authorize`,
+- a route has [`AuthPolicy.OPTIONAL`](optional-login) but its `AuthConfig` has no `identify`,
+- a route has an `AuthConfig` of its own with `identify`, but the application has no `login_protection`, or
+- an `async def` handler, an `AsyncView` or a route whose own `AuthConfig` has `async def` functions is added to a
+  server in threaded mode.
 
-The last three are the checks of a server start. The exception is the one the
+The `AuthConfig` of a route is [its own](route-groups) if it has one, or else that of the application.
+
+The last four are the checks of a server start. The exception is the one the
 start would raise, and it reaches the code that made the update: log it there.
 
 Removals are applied first, so one update can replace a route by another with the

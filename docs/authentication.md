@@ -251,7 +251,7 @@ app.add_routes(public)
 
 - A `RouteTableDef` takes every route option as a default: `permissions`, `networks`, `cross_site`, `cors`, `signed`, the
   limits and timeouts. A route's own value replaces it. `None` counts as a value, and stands for the application's or
-  the server's setting: `auth=None` asks the application's config.
+  the server's setting: `auth=None` asks the application's config. If the application has none, that route is public.
 - **Only `permissions` add up:** a route needs those of its group and its own. With `RouteTableDef(permissions={"member"})`,
   a route with `permissions={"admin"}` needs both. Register a route that needs less outside the group.
 - `auth_policy` stays `REQUIRED` in a group too. A route that should be open has to say so, or its group.
@@ -275,7 +275,7 @@ app.add_routes(public)
   def test_only_tokens_open_the_display_api():
       for route in app.protection_report():
           if route.path.startswith("/api/display/"):
-              assert route.auth.principal is DEVICE
+              assert route.auth is not None and route.auth.principal is DEVICE
   ```
 
 (group-permissions)=
@@ -299,10 +299,10 @@ class Locked(HTTPClientError):
 
 
 async def authorize(request: AsyncRequest, session: Session, permissions: frozenset[str]) -> bool:
-    if "seat" in permissions and not await has_seat(session.user, request.match_info["space"]):
-        return False  # 403
     if "unlocked" in permissions and session.locked:
         raise Locked(text=LOCK_PAGE, headers={"Content-Type": "text/html"})  # in place of the handler's answer
+    if "seat" in permissions and not await has_seat(session.user, request.match_info["space"]):
+        return False  # 403
     return True
 
 
@@ -346,10 +346,10 @@ class Locked(HTTPClientError):
 
 
 def authorize(request: SyncRequest, session: Session, permissions: frozenset[str]) -> bool:
-    if "seat" in permissions and not has_seat(session.user, request.match_info["space"]):
-        return False  # 403
     if "unlocked" in permissions and session.locked:
         raise Locked(text=LOCK_PAGE, headers={"Content-Type": "text/html"})  # in place of the handler's answer
+    if "seat" in permissions and not has_seat(session.user, request.match_info["space"]):
+        return False  # 403
     return True
 
 
@@ -397,17 +397,25 @@ app.add_routes(dashboard)
 
 To renew a session cookie, use a [response hook](response-hooks), not a middleware. It runs before the headers are sent,
 also those of a stream. It gets a response for refusals and raised errors too, so the session is renewed with the lock
-page as well:
+page as well. Let `verify` decide whether it is time for a new cookie, for example after half of the lifetime: it has the
+session, and may wait for a database. The hook only sets what `verify` left for it:
 
 ```python
 def renew_session(request: Request, response: StreamResponse) -> None:
     session = request.get(SESSION)
-    if session is not None and "session" not in response.cookies:  # not after a logout
-        response.set_cookie("session", session.renewed(), secure=True, httponly=True)
+    if session is None or session.new_cookie is None:  # nobody signed in, or not yet time
+        return
+    if "session" not in response.cookies:  # a logout or a new login sets its own
+        response.set_cookie("session", session.new_cookie, secure=True, httponly=True)
 
 
 app.on_response_prepare.append(renew_session)
 ```
+
+- **WebSockets:** the hook doesn't run for a handshake that is accepted, so a client that only holds a WebSocket gets no
+  new cookie.
+- **Caches:** the cookie also goes out with the files of a group. Don't give those a `Cache-Control` with `public`, or a
+  shared cache could store the cookie of one user and send it to others.
 
 (request-challenges)=
 ## Challenges that depend on the request

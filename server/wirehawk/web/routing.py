@@ -1081,12 +1081,14 @@ class RouteTableDef(RouteMethods):
 
     def __init__(self, routes: Iterable[RouteDef | Route] = (), **options: Unpack[RouteOptions]) -> None:
         _check_known(options)
-        #: In the order of their registration.
+        #: In the order of their registration. To read: a route put here directly gets no option of the table.
         self.routes: list[Route] = []
         self._defaults: RouteOptions = {}
         self.add_routes(routes)
         if self.routes and options:
             raise ValueError(_NO_DEFAULTS)
+        if options.get("permissions") and options.get("auth_policy") in (AuthPolicy.PUBLIC, AuthPolicy.OPTIONAL):
+            raise ValueError("a RouteTableDef with permissions needs AuthPolicy.REQUIRED: they apply to all its routes")
         # The method is not known yet: each route checks how the options fit it.
         _check_route_options(options, "GET")
         if "permissions" in options:
