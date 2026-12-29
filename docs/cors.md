@@ -270,9 +270,10 @@ something. Such a site can still read what a `GET` shows without a login. [`allo
   page itself over HTTPS, and let its forms point there.
 - **`Origin: null`** is never trusted: sandboxed frames of any site send it. Browsers also
   send it for forms of a page with `Referrer-Policy: no-referrer`, which the
-  [security headers](security-headers) preset sets. That does no harm where
+  [security headers](security-headers) preset sets by default. That does no harm where
   they send `Sec-Fetch-Site: same-origin`, too. If you serve plain HTTP or need older
-  browsers, set `Referrer-Policy: same-origin` on the pages with forms. The preset keeps it.
+  browsers, use `SecurityHeadersConfig(referrer_policy=ReferrerPolicy.SAME_ORIGIN)`, or set
+  `Referrer-Policy: same-origin` on the pages with forms. The preset keeps it.
 - **Another subdomain is another origin.** List it if its pages send requests. The pages of a
   trusted origin can do all that the user can.
 - **CORS is separate.** Requests of a page in `allowed_origins` get a 403 as well, unless
