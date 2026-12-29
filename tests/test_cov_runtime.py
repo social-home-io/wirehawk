@@ -8,6 +8,7 @@ import http.client
 import os
 import select
 import threading
+import time
 import weakref
 from collections.abc import Callable
 from types import FunctionType
@@ -520,3 +521,37 @@ async def test_clients_rebuild_pools_after_fork(monkeypatch: pytest.MonkeyPatch)
                 assert client._pool_for(url) is not pool
             bridge.close()
             LoopBridge.current().close()
+
+
+def test_a_closed_bridge_has_delivered_all_that_waited(tmp_path) -> None:
+    """Also what is queued while it delivers, for longer than one drain() takes."""
+    (tmp_path / "file").write_bytes(b"x")
+    loop = asyncio.new_event_loop()
+    workers = _core.FileWorkers(1)
+    bridge = LoopBridge(loop)
+    delivered: list[int] = []
+
+    class Slow:
+        """A future whose result starts the next operation, which is over before it returns."""
+
+        def done(self) -> bool:
+            return False
+
+        def set_result(self, result: object) -> None:
+            delivered.append(len(delivered))
+            if len(delivered) < 4:
+                find()
+                assert select.select([bridge_fd], [], [], DEADLINE)[0]
+                time.sleep(0.001)
+
+    def find() -> None:
+        workers.find_file(bytes(tmp_path), b"file", None, 0, native, Slow())
+
+    native, bridge_fd = bridge.native, bridge.native.fd
+    try:
+        find()
+        assert select.select([bridge_fd], [], [], DEADLINE)[0]
+        bridge.close()
+        assert delivered == [0, 1, 2, 3]
+    finally:
+        loop.close()

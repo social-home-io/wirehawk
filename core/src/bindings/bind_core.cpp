@@ -30,7 +30,7 @@ void init_core(nb::module_& m) {
   nb::class_<Bridge>(m, "Bridge")
       .def(nb::init<>())
       .def_prop_ro("fd", &Bridge::fd)
-      .def("drain", &Bridge::drain)
+      .def("drain", &Bridge::drain, "True if its time was over: more may wait.")
       .def("set_signal", &Bridge::set_signal, nb::arg("fn").none(),
            nb::sig("def set_signal(self, fn: collections.abc.Callable[[], object] | None) -> None"))
       .def("close", &Bridge::close)

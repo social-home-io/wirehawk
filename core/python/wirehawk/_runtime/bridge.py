@@ -231,7 +231,8 @@ class LoopBridge:
                 if self._reader:
                     with contextlib.suppress(RuntimeError, ValueError):
                         loop.remove_reader(native.fd)
-                native.drain()
+                while native.drain():  # one call leaves what comes after its time to the loop
+                    pass
         finally:
             with contextlib.suppress(Exception):
                 native.close()

@@ -34,7 +34,8 @@ class Bridge:
     @property
     def fd(self) -> int: ...
 
-    def drain(self) -> None: ...
+    def drain(self) -> bool:
+        """True if its time was over: more may wait."""
 
     def set_signal(self, fn: Callable[[], object] | None) -> None: ...
 

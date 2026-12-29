@@ -62,14 +62,14 @@ void Bridge::set_signal(nb::object fn) {
   });
 }
 
-void Bridge::drain() { drain_into(batch_); }
+bool Bridge::drain() { return drain_into(batch_); }
 
-void Bridge::drain_into(std::vector<wh::CompletionQueue::Fn>& batch) {
+bool Bridge::drain_into(std::vector<wh::CompletionQueue::Fn>& batch) {
   const auto until = wh::Clock::now() + kDrainFor;
   for (;;) {
     batch.clear();
     q_->take(batch);
-    if (batch.empty()) return;
+    if (batch.empty()) return false;
     for (auto& fn : batch) {
       try {
         call_python(fn);
@@ -83,7 +83,7 @@ void Bridge::drain_into(std::vector<wh::CompletionQueue::Fn>& batch) {
     // Destroy captured Python references while we still hold the GIL.
     batch.clear();
     // The loop's turn. take() cleared the signal, so whatever was queued since has woken the loop again.
-    if (wh::Clock::now() >= until) return;
+    if (wh::Clock::now() >= until) return true;
   }
 }
 
