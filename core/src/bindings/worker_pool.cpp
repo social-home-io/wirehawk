@@ -142,8 +142,10 @@ void WorkerPool::run() {
   Sleeper me;
   std::unique_lock lk(mu_);
   for (;;) {
-    // The last one that is awake goes on if a job came after its look at the queue: push() counted on it.
-    if (!stopped_ && (q_.empty() || draining_ > 0)) {
+    // With a job that came after the last look at the queue it goes on: push() counted on this worker.
+    if (!stopped_ && q_.empty()) {
+      // The others that are awake took their jobs earlier, and may be held by them for long.
+      if (last_ == &me) taken_ = {};
       asleep_.push_back(&me);
       me.cv.wait(lk, [&] { return stopped_ || me.woken; });
       if (std::exchange(me.woken, false)) {
@@ -161,7 +163,7 @@ void WorkerPool::run() {
     lk.unlock();
     // with_gil, not nb::gil_scoped_acquire: its noexcept constructor would
     // turn a forced unwind out of PyGILState_Ensure into std::terminate.
-    bool ran = with_gil([this] {
+    bool ran = with_gil([&] {
       {
         std::lock_guard l2(mu_);
         --entering_;
@@ -174,6 +176,7 @@ void WorkerPool::run() {
           job = std::move(q_.front().job);
           q_.pop_front();
           taken_ = Clock::now();
+          last_ = &me;
         }
         try {
           job();  // destroyed under the GIL at the end of this scope
@@ -212,7 +215,7 @@ void WorkerPool::supervise() {
     size_t n = 0;
     if (now - taken_ >= kStall) {
       n = wake(std::min(more, q_.size()));
-      if (n) more *= 2;
+      if (n) more = std::min(more * 2, threads_.size());
     } else {
       more = 1;
       if (now - q_.front().queued >= kLate && now - helped >= kLate) n = wake(1);

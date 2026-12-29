@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
+import time
 from collections import Counter
 
 import pytest
@@ -98,4 +99,23 @@ def test_no_job_is_left_behind(workers):
             pool.submit(done.set)
             assert done.wait(5)
     finally:
+        pool.stop()
+
+
+@pytest.mark.parametrize("pause", [0, 0.0003])
+def test_jobs_run_next_to_held_workers(pause):
+    """Workers that are held for long, as by a WebSocket in a ``def`` handler, don't hide that others are needed."""
+    pool = _core.WorkerPool(4)
+    release = threading.Event()
+    try:
+        for _ in range(2):
+            pool.submit(release.wait)
+        for i in range(1000):
+            done = threading.Event()
+            pool.submit(done.set)
+            assert done.wait(5), f"job {i} never ran"
+            if pause:
+                time.sleep(pause)
+    finally:
+        release.set()
         pool.stop()

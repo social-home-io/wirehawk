@@ -86,10 +86,11 @@ class WorkerPool {
   std::mutex join_mu_;            // serializes joining/detaching the threads
   std::vector<Sleeper*> asleep_;  // the last one that went to sleep is at the back
   size_t draining_ = 0;
-  size_t waking_ = 0;          // notified, not yet awake
-  size_t entering_ = 0;        // awake, waiting for the GIL
-  Clock::time_point taken_{};  // when a worker last took a job
-  size_t live_ = 0;            // started threads that have not returned yet
+  size_t waking_ = 0;              // notified, not yet awake
+  size_t entering_ = 0;            // awake, waiting for the GIL
+  const Sleeper* last_ = nullptr;  // who took it
+  Clock::time_point taken_{};      // when a worker last took a job
+  size_t live_ = 0;                // started threads that have not returned yet
   bool stopped_ = false;
   bool watcher_asleep_ = false;  // the supervisor waits for the next push()
   const long pid_;
