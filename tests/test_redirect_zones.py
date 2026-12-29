@@ -375,8 +375,9 @@ async def test_a_proxy_that_resolves_names_itself_is_refused(kind: str) -> None:
             await c.get("http://public.test/")
 
 
-async def test_a_client_for_a_unix_socket(serve, kind: str, tmp_path) -> None:
-    async with driver(kind, unix_path=str(tmp_path / "none.sock"), redirects=ZONES) as c:
+async def test_a_client_for_a_unix_socket(serve, kind: str) -> None:
+    # Nothing connects to it. Not in tmp_path, which is too long for a socket on macOS.
+    async with driver(kind, unix_path="/tmp/wirehawk-none.sock", redirects=ZONES) as c:
         assert c.client._begin_send(c.client.build_request("GET", "http://x/"), None, True).zones is None
 
 
