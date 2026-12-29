@@ -429,6 +429,8 @@ class Server:
 
     def _check_routes(self, routes: Iterable[Route]) -> None:
         """Refuse routes this server cannot serve: at the start, and for each update while it runs."""
+        if self.app._decoys is not None:
+            self.app._decoys.check(routes)
         auth = self.app.auth
         if auth is None or auth.authorize is None:  # nobody would check them
             unchecked = [f"{r.method} {r.path}" for r in routes if r.permissions]

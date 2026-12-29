@@ -42,6 +42,7 @@ class SecurityEventKind(StrEnum):
     SIGNED_LINK = "signed_link"
     CROSS_SITE = "cross_site"
     SIGNED_REQUEST = "signed_request"
+    DECOY = "decoy"
 
 
 class SecurityEventOutcome(StrEnum):
@@ -64,6 +65,7 @@ class SecurityEventReason(StrEnum):
     CHECK_FAILED = "check_failed"
     FORBIDDEN = "forbidden"
     FOREIGN_ORIGIN = "foreign_origin"
+    FROM_BROWSER = "from_browser"
     INVALID_LINK = "invalid_link"
     INVALID_SIGNATURE = "invalid_signature"
     LOGIN_FAILED = "login_failed"
@@ -72,6 +74,7 @@ class SecurityEventReason(StrEnum):
     NETWORK_LIMIT = "network_limit"
     OUTSIDE_NETWORKS = "outside_networks"
     PERMITTED = "permitted"
+    PROBED = "probed"
     REFUSED = "refused"
     REPEATED = "repeated"
     REQUEST_LIMIT = "request_limit"
@@ -97,7 +100,7 @@ class SecurityEvent:
     reason: SecurityEventReason
     #: The request method; ``"_OTHER"`` for one that is neither a standard method nor that of the route.
     method: str
-    #: The pattern of the route as registered, such as ``/join/{token}``; ``None``: no route matched.
+    #: The pattern of the route as registered, such as ``/join/{token}``, or the decoy; ``None``: no route matched.
     route: str | None
     #: ``request.client_network``: the client's address, or its network for IPv6.
     #: For ``MANY_BANS`` the larger network that is banned now.
@@ -123,6 +126,8 @@ class SecurityEvents:
         outcome: SecurityEventOutcome,
         reason: SecurityEventReason,
         client: IPv4Network | IPv6Network | None = None,
+        *,
+        decoy: str | None = None,
     ) -> None:
         handled = sys.exception()
         try:
@@ -135,7 +140,7 @@ class SecurityEvents:
                 outcome=outcome,
                 reason=reason,
                 method=method,
-                route=None if route is None else route._label,
+                route=decoy if route is None else route._label,
                 client=request.client_network if client is None else client,
             )
             if self.is_async:
@@ -237,11 +242,13 @@ def emit(
     outcome: SecurityEventOutcome,
     reason: SecurityEventReason,
     client: IPv4Network | IPv6Network | None = None,
+    *,
+    decoy: str | None = None,
 ) -> None:
     """Report a decision that has taken effect. Not under a lock: the callback is the application's code."""
     events = request.app._security_events
     if events is not None:
-        events.emit(request, kind, outcome, reason, client)
+        events.emit(request, kind, outcome, reason, client, decoy=decoy)
 
 
 def _detach(exc: BaseException, handled: BaseException | None) -> None:

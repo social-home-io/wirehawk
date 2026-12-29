@@ -64,6 +64,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Login limits and bans](login-protection) | **Guesses are not limited** | `Application(login_protection=LoginProtection(...))` with [`identify`](limiting-guesses) or `request.login_attempt()` |
 | [Ending what a banned client has running](bans-end-requests) | WebSockets, streams and downloads under way go on after a ban | `BanList(end_requests=True)` |
 | [Bans of larger networks](wider-bans) | A client with many IPv6 networks goes on from the next after a ban | `BanList(widen=True)` |
+| [Decoys](decoys) for scanners | A client can ask for any number of paths that don't exist | `app.add_decoys([...], bans=...)`; the profile can't know which paths your application doesn't have |
 | [Cancelling on disconnect](client-disconnects) | A handler runs to its end after its client left | `client_disconnect=ClientDisconnect.CANCEL`, once the handlers shield the steps they must finish |
 | [WebSockets passed on](client-websocket-limit) by a [`ProxyResponse`](proxying.md) | **Visitors can open any number to the upstream** that the server's connection limits allow | `Limits(max_websockets=...)` of the client that sends to the upstream |
 | [Logins and cookies passed on](proxy-credentials) by a [`ProxyResponse`](proxying.md) | **The upstream gets those of your application, and can replace its cookies** | `ProxyResponse(..., credentials=ProxyCredentials(...))` for each upstream you don't trust with them |
@@ -432,7 +433,7 @@ and the later ones don't run.
 | 8 | [Requests from other sites](cross-site-requests), with `cross_site`, also if no route matches | 403 |
 | 9 | [`max_requests_per_client`](requests-per-client), also if no route matches | 429 |
 | 10 | Middlewares, in the order of the list: put a ban middleware of your own first | 403 for a banned client |
-| 11 | A route for the path and method | 404, 405 |
+| 11 | A route for the path and method. A request for a [decoy](decoys) was counted before step 10. | 404, 405 |
 | 12 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
 | 13 | Optional `identify`, then `verify` with login limits, each for the config and its [`fallbacks`](alternative-credentials), then `authorize`. On an [optional route](optional-login) the handler runs without a principal too. | 401, 429, 403 |
 | 14 | The handler checks the query and reads the body | 400, 408, 413 |
