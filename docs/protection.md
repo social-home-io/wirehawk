@@ -676,7 +676,8 @@ An application has none by default. Each request for a decoy, with any method:
 
 - is a strike in `bans`. The list only counts: something has to refuse the banned clients, here
   the middleware. With the list of your [`login_protection`](ban-scope), probes and wrong
-  passwords add up, and no middleware is needed;
+  passwords add up. It needs no middleware, but with `BanScope.LOGIN` it refuses banned clients
+  at the login only;
 - gets the same 404 as any unknown path, so a scanner can't tell which paths are decoys;
 - is a [security event](security-events.md) of the kind `DECOY`.
 
@@ -686,8 +687,18 @@ request with an `Accept-Language`, `Origin`, `Referer` or `Sec-Fetch-Site` heade
 send the first. A scanner that copies a browser's headers isn't counted either, so decoys
 thin out the noise and replace no other protection.
 
+:::{warning}
+Programs that follow links for others don't send these headers: search engines, link previews in
+chats, mail services that fetch images, a partner's server that loads an address it was given.
+Someone who puts links to your decoys where such a program finds them can get it banned. If you depend
+on one, add its networks to `BanList(exempt=...)`, together with the default `"127.0.0.0/8"` and `"::1"`,
+which your list replaces. Listing the decoys in `robots.txt` keeps well-behaved crawlers away, but also
+tells scanners which paths to avoid.
+:::
+
 Write the paths as `request.path` has them: decoded, without a query, and exactly as they are asked for,
-since `/.env` and `/.env/` are two paths. There are no patterns. The server doesn't start with
+since `/.env` and `/.env/` are two paths. As for routes, a slash that the client encoded (`/.git%2Fconfig`)
+doesn't separate segments, so that isn't the decoy `/.git/config`. There are no patterns. The server doesn't start with
 a decoy that a route answers, whatever the method, and
 [routes added while it runs](runtime-routes) must not answer one. So a route for every path,
 such as `/{path:.*}` or static files at `/`, rules out decoys.

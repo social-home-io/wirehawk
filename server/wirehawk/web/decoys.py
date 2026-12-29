@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
+from ._error_log import ERROR_INTERVAL, _ErrorRateLimit
 from .routing import _PARAM, Route
 from .security import SecurityEventKind, SecurityEventOutcome, SecurityEventReason, emit
 from .throttle import BanList, _is_proxy, _strike
@@ -19,10 +20,11 @@ _OF_BROWSERS = ("Sec-Fetch-Site", "Origin", "Referer", "Accept-Language")
 class Decoys:
     """The decoys of an application and where each counts. Only asked where no route matches."""
 
-    __slots__ = ("bans",)
+    __slots__ = ("bans", "errors")
 
     def __init__(self) -> None:
         self.bans: dict[str, BanList] = {}
+        self.errors = _ErrorRateLimit(ERROR_INTERVAL, source="the BanList of a decoy, request not counted")
 
     def add(self, paths: Iterable[str], bans: BanList) -> None:
         if isinstance(paths, (str, bytes)):
@@ -67,4 +69,8 @@ class Decoys:
         elif _is_proxy(request.client_ip, request):  # it stands for everybody it doesn't name
             emit(request, kind, denied, SecurityEventReason.PROBED, decoy=path)
         else:
-            _strike(bans, request, request.client_network, kind, SecurityEventReason.PROBED, decoy=path)
+            try:
+                _strike(bans, request, request.client_network, kind, SecurityEventReason.PROBED, decoy=path)
+            except Exception as exc:  # a subclass of BanList: a 500 would tell the client that this is a decoy
+                self.errors.report(exc)
+                emit(request, kind, denied, SecurityEventReason.PROBED, decoy=path)

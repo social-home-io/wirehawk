@@ -136,6 +136,27 @@ def test_the_probe_that_gets_banned_is_answered(serve, handler, mode, middleware
     assert list(bans.active()) == [ME]
 
 
+@FORMS
+def test_a_ban_list_that_fails_changes_no_answer(serve, caplog, handler, mode, middleware) -> None:
+    """Or its error would tell a decoy from an unknown path."""
+
+    class Broken(BanList):
+        def strike(self, client: Any, *, keep: Any = None) -> bool:
+            raise RuntimeError("no database")
+
+    events: list[SecurityEvent] = []
+    app = Application(on_security_event=events.append)
+    app.get("/")(handler)
+    app.add_decoys(PATHS, bans=Broken())
+    with serve(app, mode=mode) as srv, client(srv) as c:
+        for path in ("/.env", "/.env", "/other"):
+            response = c.get(path)
+            assert (response.status_code, response.text) == (404, "404: Not Found")
+    assert short(events) == [DENIED, DENIED]
+    (record,) = [r for r in caplog.records if r.name == "wirehawk.web" and r.levelname == "ERROR"]  # not one each
+    assert "BanList of a decoy" in record.getMessage() and record.exc_info is not None
+
+
 def test_a_refusal_comes_first(serve) -> None:
     """Whatever refuses the request would do so for any path."""
     events: list[SecurityEvent] = []
