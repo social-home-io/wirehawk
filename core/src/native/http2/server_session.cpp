@@ -81,6 +81,19 @@ int cb_stream_close(nghttp2_session*, int32_t id, uint32_t code, void* ud) {
   return 0;
 }
 
+// An error of the stream or of the connection. A refused stream is none: the
+// client may not know the limit on concurrent streams yet.
+int cb_invalid_frame(nghttp2_session*, const nghttp2_frame* f, int code, void* ud) {
+  if (code == NGHTTP2_ERR_REFUSED_STREAM) return 0;
+  // While nghttp2 decodes the header block of a request, this code stands for
+  // max_header_list_size only (invalid fields: NGHTTP2_ERR_HTTP_HEADER).
+  const bool request = f->hd.type == NGHTTP2_HEADERS && f->headers.cat == NGHTTP2_HCAT_REQUEST;
+  const SStream* s = request && code == NGHTTP2_ERR_PROTO ? I(ud)->find(f->hd.stream_id) : nullptr;
+  I(ud)->fault_counted = true;
+  I(ud)->refused(s && !s->headers_done ? RefusalReason::head_too_large : RefusalReason::malformed);
+  return 0;
+}
+
 int cb_frame_not_send(nghttp2_session* ng, const nghttp2_frame* f, int, void* ud) {
   // nghttp2 handles DATA failures separately and never reports them here.
   if (f->hd.type != NGHTTP2_HEADERS) return 0;
@@ -95,6 +108,7 @@ int cb_frame_not_send(nghttp2_session* ng, const nghttp2_frame* f, int, void* ud
 
 int cb_frame_send(nghttp2_session*, const nghttp2_frame* f, void* ud) {
   auto* impl = I(ud);
+  if (f->hd.type == NGHTTP2_GOAWAY) impl->on_goaway_sent(f->goaway.error_code);
   if (f->hd.type != NGHTTP2_HEADERS && f->hd.type != NGHTTP2_DATA) return 0;
   SStream* s = impl->find(f->hd.stream_id);
   if (!s) return 0;
@@ -146,6 +160,7 @@ nghttp2_session_callbacks* Impl::callbacks() {
     nghttp2_session_callbacks_set_on_frame_recv_callback(c, cb_frame_recv);
     nghttp2_session_callbacks_set_on_data_chunk_recv_callback(c, cb_data_chunk);
     nghttp2_session_callbacks_set_on_stream_close_callback(c, cb_stream_close);
+    nghttp2_session_callbacks_set_on_invalid_frame_recv_callback(c, cb_invalid_frame);
     nghttp2_session_callbacks_set_on_frame_send_callback(c, cb_frame_send);
     nghttp2_session_callbacks_set_on_frame_not_send_callback(c, cb_frame_not_send);
     nghttp2_session_callbacks_set_send_data_callback(c, cb_send_data);
@@ -280,6 +295,10 @@ void Impl::feed(const uint8_t* data, size_t n) {
   if (rv < 0) {
     // Protocol violation (bad preface, flood, ...): nghttp2 queued a GOAWAY
     // where possible. Flush it and close.
+    if (rv != NGHTTP2_ERR_NOMEM && rv != NGHTTP2_ERR_CALLBACK_FAILURE) {
+      fault_counted = true;
+      refused(RefusalReason::malformed);
+    }
     terminate(NGHTTP2_PROTOCOL_ERROR);
     terminating = true;
   }
@@ -620,6 +639,7 @@ void Impl::on_timer() {
     if (!s->headers_done) {
       if (cfg.timeouts.request_header > 0 && since(s->begin_at, now) > cfg.timeouts.request_header) {
         // A header block left open blocks the whole connection.
+        refused(RefusalReason::slow_head);
         close_now(Error::make(ErrorKind::timeout, "request header timeout"));
         return;
       }
@@ -696,7 +716,9 @@ int Impl::on_header(SStream* s, const nghttp2_frame* frame, std::string_view nam
   bool request = frame->headers.cat == NGHTTP2_HCAT_REQUEST && s->ex;
   bool ok = request ? s->fields.add(s->ex->head, cfg.limits, name, value)
                     : s->fields.add_trailer(cfg.limits, name, value);  // trailers are ignored
-  return ok ? 0 : NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;  // far past the limit: reset the stream
+  if (ok) return 0;
+  if (request) refused(RefusalReason::head_too_large);
+  return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;  // far past the limit: reset the stream
 }
 
 void Impl::on_request_headers(SStream* s, bool end_stream) {
@@ -710,6 +732,7 @@ void Impl::on_request_headers(SStream* s, bool end_stream) {
   }
   s->reject = s->fields.finish(h, tls != nullptr, cfg.allowed_hosts);
   if (s->reject) {
+    refused(refusal_of_status(s->reject.status));
     direct_response(s, s->reject.status, s->reject.reason);
     return;
   }
@@ -810,13 +833,25 @@ void Impl::on_end_stream(SStream* s) {
   if (s->dispatched) defer_pump(s->ex);
 }
 
+// nghttp2 reports only some of the errors for which it closes the connection.
+void Impl::on_goaway_sent(uint32_t code) {
+  if (fault_counted || code == NGHTTP2_NO_ERROR || code == NGHTTP2_INTERNAL_ERROR) return;
+  refused(code == NGHTTP2_ENHANCE_YOUR_CALM ? RefusalReason::too_many_resets : RefusalReason::malformed);
+}
+
 void Impl::on_rst_received() {
   auto now = Clock::now();
   if (now - rst_window >= std::chrono::seconds(1)) {
     rst_window = now;
     rst_count = 0;
   }
-  if (++rst_count > cfg.http2.max_rst_per_second) terminate(NGHTTP2_ENHANCE_YOUR_CALM);
+  if (++rst_count <= cfg.http2.max_rst_per_second) return;
+  // Once: more of them may have been read already.
+  if (rst_count - 1 == cfg.http2.max_rst_per_second) {
+    fault_counted = true;
+    refused(RefusalReason::too_many_resets);
+  }
+  terminate(NGHTTP2_ENHANCE_YOUR_CALM);
 }
 
 void Impl::on_stream_close(int32_t id, uint32_t code) {

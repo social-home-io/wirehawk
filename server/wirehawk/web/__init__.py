@@ -57,6 +57,7 @@ from .multipart import (
     parse_content_disposition,
 )
 from .proxy import ProxyResponse
+from .refusals import RefusalConfig, RefusalReason, Refusals
 from .request import AsyncRequest, Request, SyncRequest
 from .response import (
     AsyncStreamResponse,
@@ -140,6 +141,9 @@ __all__ = [
     "NetworkList",
     "ProxyResponse",
     "RateLimiter",
+    "RefusalConfig",
+    "RefusalReason",
+    "Refusals",
     "Request",
     "RequestKey",
     "Response",

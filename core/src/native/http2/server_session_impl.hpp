@@ -178,6 +178,7 @@ struct H2ServerSession::Impl {
   double batch_write_timeout = 0;
   Clock::time_point rst_window{};
   uint32_t rst_count = 0;
+  bool fault_counted = false;  // an error that may be why the connection closes
 
   std::shared_ptr<H2ServerSession> self() { return owner->shared_from_this(); }
   SStream* find(int32_t id) {
@@ -270,6 +271,10 @@ struct H2ServerSession::Impl {
   void on_end_stream(SStream* s);
   void on_stream_close(int32_t id, uint32_t code);
   void on_rst_received();
+  void on_goaway_sent(uint32_t code);
+  void refused(RefusalReason reason) {
+    if (cfg.refusals) cfg.refusals->count(reason, peer_addr);
+  }
   void schedule_dispatch(SStream* s);
   void dispatch(int32_t id);
   void settle(SStream* s);

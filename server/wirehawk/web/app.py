@@ -17,6 +17,7 @@ from .cross_site import CrossSiteConfig, check_cross_site
 from .keys import AppKey, AppState
 from .login import LoginProtection
 from .middleware import MiddlewareFunc
+from .refusals import RefusalConfig, check_refusals
 from .routing import Route, RouteMethods, Router, RouteUpdate
 from .security import SecurityEvent, SecurityEvents
 
@@ -65,10 +66,12 @@ class Application(RouteMethods):
         request_context: bool = False,
         runtime_routes: bool = False,
         cross_site: CrossSiteConfig | None = None,
+        refusals: RefusalConfig | None = None,
     ) -> None:
         check_cors(cors)
         check_cross_site(cross_site)
         check_auth(auth)
+        check_refusals(refusals)
         if login_protection is not None and not isinstance(login_protection, LoginProtection):
             raise TypeError(
                 f"login_protection must be a LoginProtection or None, not {type(login_protection).__name__}"
@@ -86,6 +89,7 @@ class Application(RouteMethods):
         self._networks = check_networks(networks)
         self._login_protection = login_protection
         self._security_events = None if on_security_event is None else SecurityEvents(on_security_event)
+        self._refusals = refusals
         self._request_context = request_context
         self.config = config or ServerConfig()
         self.router = Router(runtime_routes=runtime_routes)
@@ -151,6 +155,11 @@ class Application(RouteMethods):
         logged and changes nothing about the request.
         """
         return None if self._security_events is None else self._security_events.callback
+
+    @property
+    def refusals(self) -> RefusalConfig | None:
+        """Reports what the server refuses before a handler runs (``None``: nothing is counted)."""
+        return self._refusals
 
     @property
     def request_context(self) -> bool:

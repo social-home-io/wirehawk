@@ -25,6 +25,8 @@ from wirehawk.web import (
     ExecutionConfig,
     ExecutionMode,
     ListenConfig,
+    RefusalConfig,
+    Refusals,
     Response,
     ServerConfig,
     ServerTimeouts,
@@ -571,3 +573,52 @@ def test_one_that_cannot_end_does_not_hinder_the_new_loop(caplog: pytest.LogCapt
     loop.close()
     asyncio.run(uses_a_bridge())
     assert [r.message for r in caplog.records if "cannot end" in r.message]
+
+
+def test_a_report_of_refusals_that_waits() -> None:
+    """The loop is closed while the stop waits for ``on_refusals``: no hook runs after that, and nothing is reported."""
+    called: list[int] = []
+    hooks: list[str] = []
+
+    async def on_refusals(refusals: tuple[Refusals, ...]) -> None:
+        called.append(sum(r.count for r in refusals))
+        if len(called) == 1:
+            await asyncio.Event().wait()
+
+    async def cleanup(app: Application) -> None:
+        hooks.append("cleanup")
+
+    app = Application(refusals=RefusalConfig(on_refusals=on_refusals, interval=3600))
+    app.on_cleanup.append(cleanup)
+    server = AsyncServer(app, ServerConfig(listen=[ListenConfig(host="127.0.0.1", port=0)]))
+
+    def refused() -> None:
+        with socket.create_connection(("127.0.0.1", server.addresses[0].port), 5) as peer:
+            peer.sendall(b"nonsense\r\n\r\n")
+            assert peer.recv(100).startswith(b"HTTP/1.1 400 ")
+
+    async def first() -> weakref.ref[asyncio.Task[None]]:
+        await server.start()
+        await asyncio.to_thread(refused)
+        stop = asyncio.create_task(server.stop())
+        while not called:
+            await asyncio.sleep(0.01)
+        return weakref.ref(stop)
+
+    loop = asyncio.new_event_loop()
+    loop.set_exception_handler(lambda *_: None)
+    left = loop.run_until_complete(first())
+    loop.run_until_complete(loop.shutdown_default_executor())
+    loop.close()
+    del loop
+
+    async def second() -> None:
+        await server.start()
+        gc.collect()
+        assert left() is None  # what the closed loop left of the first stop ran its last steps
+        assert hooks == []
+        await asyncio.to_thread(refused)
+        await server.stop()
+
+    asyncio.run(second())
+    assert called == [1, 1] and hooks == ["cleanup"]

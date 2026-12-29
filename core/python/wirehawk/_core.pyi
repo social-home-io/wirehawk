@@ -649,6 +649,21 @@ class Http3Settings:
     @enable_connect_protocol.setter
     def enable_connect_protocol(self, arg: bool, /) -> None: ...
 
+class RefusalCounter:
+    """
+    Counts per reason and client what the server refuses before a handler runs. The reasons are the values of wirehawk.web.RefusalReason.
+    """
+
+    def __init__(self, max_groups: int, client_ipv6_prefix: int, trusted_proxies: Sequence[str]) -> None: ...
+
+    def count(self, reason: str, client: str) -> None:
+        """Count one refusal of `client`, an IP address."""
+
+    def take(self) -> list[tuple[str, bytes | None, int]]:
+        """
+        (reason, client, count) of what was counted since the last call. The client is the packed address, of an IPv6 network the first one. None: unknown, a trusted proxy, or past `max_groups`.
+        """
+
 class ServerConfig:
     def __init__(self) -> None: ...
 
@@ -717,6 +732,12 @@ class ServerConfig:
 
     @error_headers.setter
     def error_headers(self, arg: Sequence[tuple[str, str]], /) -> None: ...
+
+    @property
+    def refusals(self, /) -> RefusalCounter | None: ...
+
+    @refusals.setter
+    def refusals(self, arg: RefusalCounter | None, /) -> None: ...
 
 def kernel_tls_available() -> bool:
     """

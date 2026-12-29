@@ -296,6 +296,9 @@ class H3ServerConn final : public QuicConnBase,
   bool idle_bound_ = false;
   Clock::time_point rst_window_{};
   uint32_t rst_count_ = 0;
+  void refused(RefusalReason reason) const {
+    if (cfg_.refusals) cfg_.refusals->count(reason, remote_.ip());
+  }
   bool shutting_down_ = false;
   bool shutdown_sent_ = false;
   bool removed_ = false;

@@ -474,6 +474,28 @@ void init_server(nb::module_& m) {
       .def_rw("alt_svc_max_age", &wh::Http3Settings::alt_svc_max_age)
       .def_rw("alt_svc_port", &wh::Http3Settings::alt_svc_port)
       .def_rw("enable_connect_protocol", &wh::Http3Settings::enable_connect_protocol);
+  nb::class_<wh::RefusalCounter>(m, "RefusalCounter",
+                                 "Counts per reason and client what the server refuses before a handler runs. The "
+                                 "reasons are the values of wirehawk.web.RefusalReason.")
+      .def(nb::init<size_t, unsigned, std::vector<std::string>>(), nb::arg("max_groups"),
+           nb::arg("client_ipv6_prefix"), nb::arg("trusted_proxies"))
+      .def("count", [](wh::RefusalCounter& c, const std::string& reason, const std::string& client) {
+        const auto r = wh::refusal_of(reason);
+        if (!r) throw nb::value_error("unknown refusal reason");
+        c.count(*r, client);
+      }, nb::arg("reason"), nb::arg("client"), "Count one refusal of `client`, an IP address.")
+      .def("take", [](wh::RefusalCounter& c) {
+        nb::list out;
+        for (const auto& g : c.take()) {
+          nb::object client = nb::none();
+          if (g.client)
+            client = nb::bytes(reinterpret_cast<const char*>(g.client->bytes.data()), g.client->v4 ? 4 : 16);
+          out.append(nb::make_tuple(nb::str(wh::kRefusalNames[static_cast<size_t>(g.reason)].data()), client, g.count));
+        }
+        return out;
+      }, nb::sig("def take(self) -> list[tuple[str, bytes | None, int]]"),
+         "(reason, client, count) of what was counted since the last call. The client is the packed address, of an "
+         "IPv6 network the first one. None: unknown, a trusted proxy, or past `max_groups`.");
   nb::class_<wh::ServerConfig>(m, "ServerConfig")
       .def(nb::init<>())
       .def_rw("limits", &wh::ServerConfig::limits)
@@ -488,7 +510,9 @@ void init_server(nb::module_& m) {
           "allowed_hosts", [](const wh::ServerConfig& c) { return c.allowed_hosts.hosts(); },
           [](wh::ServerConfig& c, std::vector<std::string> hosts) { c.allowed_hosts = wh::HostList(std::move(hosts)); })
       .def_rw("kernel_tls_min_file", &wh::ServerConfig::kernel_tls_min_file)
-      .def_rw("error_headers", &wh::ServerConfig::error_headers);
+      .def_rw("error_headers", &wh::ServerConfig::error_headers)
+      .def_rw("refusals", &wh::ServerConfig::refusals, nb::arg().none(),
+              nb::for_getter(nb::sig("def refusals(self, /) -> RefusalCounter | None")));
 
   m.def("kernel_tls_available", &wh::kernel_tls_available,
         "Whether this system has kernel TLS: Linux with its `tls` module loaded.");

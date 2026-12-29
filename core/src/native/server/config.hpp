@@ -5,11 +5,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "base/common.hpp"
 #include "server/host_list.hpp"
+#include "server/refusals.hpp"
 
 namespace wh {
 
@@ -88,6 +90,8 @@ struct ServerConfig {
   // 501, 505 (HTTP/1), 400/421/431/500 (HTTP/2, HTTP/3). Validated by the
   // Python side (token names, no CR/LF/NUL, no framing fields).
   Headers error_headers;
+  // Counts what the server refuses by itself. Null: nothing is counted.
+  std::shared_ptr<RefusalCounter> refusals;
 };
 
 }  // namespace wh

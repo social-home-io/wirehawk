@@ -144,6 +144,9 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   const std::shared_ptr<FileWorkers> file_workers;
   const std::shared_ptr<ConnectionLimiter> connections;
   const std::shared_ptr<ClientLimiter> clients;
+  void refused(RefusalReason reason, const asio::ip::address& peer) const {
+    if (config.refusals) config.refusals->count(reason, peer);
+  }
   // Set when the server's stop begins, and never cleared.
   std::atomic<bool> draining{false};
 
