@@ -290,7 +290,15 @@ def test_the_members_are_the_names_of_the_options() -> None:
 @pytest.mark.parametrize("reporting_first", [True, False])
 def test_each_server_of_an_application_has_its_own_list(serve, mode, reporting_first) -> None:
     events: list[SecurityEvent] = []
+    entered, gate = threading.Semaphore(0), threading.Event()
     app = make_app(False, events, list(SecurityPolicy))
+
+    @app.get("/slow")
+    def slow(request: SyncRequest) -> Response:
+        entered.release()
+        assert gate.wait(20)
+        return Response(text="slow")
+
     config = replace(app.config, listen=(ListenConfig(port=0),), execution=ExecutionConfig(mode=mode))
     enforcing = replace(config, report_only=(), strict_forwarded=True)
     # Both before one of them starts: the application has the config of the last.
@@ -310,6 +318,21 @@ def test_each_server_of_an_application_has_its_own_list(serve, mode, reporting_f
         assert ask(other.addresses[0].port, host="evil.example") == 421
         assert ask(other.addresses[0].port, "POST", more=FOREIGN) == 403
         assert [e.outcome for e in events] == [SecurityEventOutcome.DENIED]
+        events.clear()
+        with ThreadPoolExecutor(5) as pool:
+            try:
+                running = [
+                    pool.submit(ask, server.addresses[0].port, path="/slow") for server in [reporting, other] * 2
+                ]
+                assert all(entered.acquire(timeout=20) for _ in running)
+                assert ask(other.addresses[0].port, path="/slow") == 429
+                assert told(events) == [(LIMIT_REPORT[0], SecurityEventOutcome.DENIED, LIMIT_REPORT[2], "GET", "/slow")]
+                running.append(pool.submit(ask, reporting.addresses[0].port, path="/slow"))
+                assert entered.acquire(timeout=20)
+                assert told(events) == [(*LIMIT_REPORT, "GET", "/slow")]
+            finally:
+                gate.set()
+            assert [r.result() for r in running] == [200] * 5
     finally:
         first.stop()
         second.stop()
