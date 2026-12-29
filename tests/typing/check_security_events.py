@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from ipaddress import IPv4Network, IPv6Network
 from typing import assert_never, assert_type
 
@@ -41,10 +41,10 @@ def takes_a_string(event: str) -> None: ...
 
 
 app = Application(on_security_event=callback)
-assert_type(app.on_security_event, Callable[[SecurityEvent], None] | None)
+assert_type(app.on_security_event, Callable[[SecurityEvent], Awaitable[None] | None] | None)
 events: list[SecurityEvent] = []
 Application(on_security_event=events.append)
-Application(on_security_event=async_callback)  # type: ignore[arg-type]
+Application(on_security_event=async_callback)
 Application(on_security_event=takes_a_string)  # type: ignore[arg-type]
 
 SecurityEvent(

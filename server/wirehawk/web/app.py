@@ -62,7 +62,7 @@ class Application(RouteMethods):
         auth: AuthConfig[Any] | None = None,
         networks: NetworksOption = None,
         login_protection: LoginProtection | None = None,
-        on_security_event: Callable[[SecurityEvent], None] | None = None,
+        on_security_event: Callable[[SecurityEvent], Awaitable[None] | None] | None = None,
         request_context: bool = False,
         runtime_routes: bool = False,
         cross_site: CrossSiteConfig | None = None,
@@ -147,12 +147,14 @@ class Application(RouteMethods):
         return self._login_protection
 
     @property
-    def on_security_event(self) -> Callable[[SecurityEvent], None] | None:
+    def on_security_event(self) -> Callable[[SecurityEvent], Awaitable[None] | None] | None:
         """Called with each :class:`SecurityEvent` (``None``: nothing is reported).
 
-        A plain ``def``, called where the decision is made: on the event loop or
-        a worker thread, so it must not block. An ``Exception`` it raises is
-        logged and changes nothing about the request.
+        A plain ``def`` is called where the decision is made: on the event loop
+        or a worker thread, so it must not block. An ``async def`` runs on the
+        server's event loop, or on that of the lifecycle hooks in ``THREADED``
+        mode, one call at a time, and no request waits for it. An ``Exception``
+        is logged and changes nothing about the request.
         """
         return None if self._security_events is None else self._security_events.callback
 

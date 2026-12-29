@@ -519,7 +519,7 @@ def wrong_password(request: SyncRequest) -> None:
 | `is_banned(client)` | Also true for a part of a banned network |
 | `active()` | The bans with the seconds left of each |
 | `widen` | Off by default. [Bans larger networks](wider-bans) when many clients inside are banned. |
-| `on_change` | A function to call after each change, to [store the bans](storing-bans) |
+| `on_change` | A function to call after changes, `async def` or plain `def`, to [store the bans](storing-bans) |
 
 A ban hits everyone behind the address, such as a household or a company. A rate limit
 on logins stops guessing just as well and only affects logins, so prefer it, and
@@ -1062,10 +1062,16 @@ def restore() -> None:
 With a database, replace all rows in one transaction instead. Bans without an end
 are `math.inf`, which Python's `json` can read back but other programs may not.
 
-`on_change` runs in the thread that made the change, before `strike()`, `ban()`
-or `unban()` returns. That is the event loop for `async def` handlers and a worker
-thread for `def` handlers, and several threads may call it at once. So don't save
-in it, but wake up a task or a thread that does:
+`on_change` is an `async def` or a plain `def`:
+
+- **An `async def`** runs on the event loop on which it was set, whichever thread changes the
+  bans. So set it in an `on_startup` hook: without a running loop, it is a `RuntimeError`. There is
+  one call at a time, and all changes made while it runs are one more call. It works with
+  `def` handlers and in `THREADED` mode as well.
+- **A plain `def`** runs in the thread that made the change, before `strike()`, `ban()`
+  or `unban()` returns. That is the event loop for `async def` handlers and a worker
+  thread for `def` handlers, and several threads may call it at once. So don't save
+  in it, but wake up a thread that does.
 
 ::::{tab-set}
 
@@ -1076,36 +1082,29 @@ in it, but wake up a task or a thread that does:
 import asyncio
 import logging
 
-from wirehawk.web import Application, AppKey, AsyncBanMiddleware
-
-SAVER: AppKey[asyncio.Task[None]] = AppKey("saver")
+from wirehawk.web import Application, AsyncBanMiddleware
 
 
-async def save_changes(changed: asyncio.Event) -> None:
-    while True:
-        await changed.wait()
-        changed.clear()  # before saving: a change made meanwhile is saved next
+async def save_changes() -> None:
+    saved = False
+    while not saved and bans.on_change is save_changes:
         try:
             await asyncio.to_thread(save)
+            saved = True
         except Exception:
             logging.exception("the bans were not saved")
-            changed.set()
         await asyncio.sleep(1)  # at most one write a second
 
 
 async def start_saving(app: Application) -> None:
     await asyncio.to_thread(restore)
-    loop, changed = asyncio.get_running_loop(), asyncio.Event()
-    bans.on_change = lambda: loop.call_soon_threadsafe(changed.set)
-    app[SAVER] = asyncio.create_task(save_changes(changed))
+    bans.on_change = save_changes
 
 
 async def stop_saving(app: Application) -> None:
-    bans.on_change = None  # the loop is about to close
-    if SAVER not in app:
+    if bans.on_change is None:  # restore() failed: keep what is stored
         return
-    app[SAVER].cancel()
-    del app[SAVER]
+    bans.on_change = None  # a call that runs goes on, but there is no new one
     await asyncio.to_thread(save)
 
 
@@ -1114,7 +1113,7 @@ app.on_startup.append(start_saving)
 app.on_cleanup.append(stop_saving)
 ```
 
-An `asyncio.Event` isn't thread-safe, hence `call_soon_threadsafe()`.
+The server's stop doesn't wait for `on_change`, hence the last `save()`.
 
 :::
 
@@ -1173,8 +1172,7 @@ app.on_cleanup.append(stop_saving)
 - A killed process loses the changes since the last save. Leave the cleanup
   [enough time](shutdown-in-containers).
 - An exception in `on_change` is logged, and the ban applies all the same. The
-  callback may use the list, but a change it makes calls it again. An `async
-  def` function raises a `TypeError`.
+  callback may use the list, but a change it makes calls it again.
 - `on_change` isn't called when a ban expires. A saved ban that is over does no
   harm: `restore()` skips it.
 - Each [worker process](server.md) has its own list, and a snapshot only has the

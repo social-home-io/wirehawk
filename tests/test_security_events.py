@@ -3,36 +3,43 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import dataclasses
 import enum
 import functools
 import json
 import logging
 import threading
+import time
 from collections.abc import Callable
 from ipaddress import ip_network
 from typing import Any
 
 import pytest
-from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.exceptions import TransportError, WebSocketHandshakeError
 from wirehawk.web import (
     Application,
     AsyncBanMiddleware,
     AsyncRequest,
+    AsyncServer,
     AsyncView,
     AuthConfig,
     AuthPolicy,
     BanList,
     CORSConfig,
+    ExecutionConfig,
     ExecutionMode,
     HTTPForbidden,
     HTTPFound,
     HTTPServiceUnavailable,
     HTTPTooManyRequests,
     HTTPUnauthorized,
+    ListenConfig,
     LoginProtection,
     RateLimiter,
+    RefusalConfig,
+    Refusals,
     Request,
     RequestKey,
     Response,
@@ -40,10 +47,14 @@ from wirehawk.web import (
     SecurityEventKind,
     SecurityEventOutcome,
     SecurityEventReason,
+    ServerConfig,
+    ServerTimeouts,
     SyncBanMiddleware,
     SyncRequest,
+    SyncServer,
     SyncView,
 )
+from wirehawk.web.security import SecurityEventQueue, SecurityEvents
 
 AUTO, THREADED = ExecutionMode.AUTO, ExecutionMode.THREADED
 Kind, Outcome, Reason = SecurityEventKind, SecurityEventOutcome, SecurityEventReason
@@ -579,13 +590,327 @@ async def _async_callback(event: SecurityEvent) -> None: ...
 
 
 class _AsyncCallable:
-    async def __call__(self, event: SecurityEvent) -> None: ...
+    def __init__(self, function: Callable[[SecurityEvent], Any]) -> None:
+        self.function = function
+
+    async def __call__(self, event: SecurityEvent) -> None:
+        await self.function(event)
 
 
-@pytest.mark.parametrize("callback", [_async_callback, _AsyncCallable(), functools.partial(_async_callback)])
-def test_async_callbacks_are_refused(callback):
-    with pytest.raises(TypeError, match=r"on_security_event must be a plain def.*queue"):
-        Application(on_security_event=callback)
+# ------------------------------------------------------------------ async def callbacks
+def _exchange(srv: Any, path: str = "/", user: str = "") -> int:
+    with SyncClient(config=CFG) as c:
+        return c.get(srv.url() + path, headers={"X-User": user} if user else {}).status_code
+
+
+def _wait_until(condition: Callable[[], object]) -> None:
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+
+
+@forms
+@pytest.mark.parametrize("wrap", [lambda f: f, _AsyncCallable, functools.partial], ids=["def", "object", "partial"])
+def test_async_callback(serve, form, wrap):
+    """On the loop of the lifecycle hooks, one call at a time and in order; the stop waits, then comes the cleanup."""
+    seen: list[Any] = []
+    hooks: list[int] = []
+    running = 0
+
+    async def callback(event: SecurityEvent) -> None:
+        nonlocal running
+        running += 1
+        assert running == 1
+        await asyncio.sleep(0.01)
+        running -= 1
+        seen.append(short([event])[0])
+        hooks.append(threading.get_ident())
+
+    async def lifecycle(app: Application) -> None:
+        hooks.append(threading.get_ident())
+        seen.append("hook")
+
+    app = make_app(form, wrap(callback))
+    app.on_startup.append(lifecycle)
+    app.on_cleanup.append(lifecycle)
+    add(app, form, "GET", "/", permissions=["ann"])
+    with serve(app, mode=form[0]) as srv:
+        assert [_exchange(srv, user=user) for user in ("ann", "bob", "")] == [200, 403, 401]
+    verified = (Kind.AUTHENTICATION, Outcome.ALLOWED, Reason.VERIFIED)
+    assert seen == [
+        "hook",
+        verified,
+        (Kind.AUTHORIZATION, Outcome.ALLOWED, Reason.PERMITTED),
+        verified,
+        (Kind.AUTHORIZATION, Outcome.DENIED, Reason.FORBIDDEN),
+        (Kind.AUTHENTICATION, Outcome.DENIED, Reason.UNAUTHENTICATED),
+        "hook",
+    ]
+    assert len(set(hooks)) == 1
+
+
+@both
+def test_async_callback_holds_up_no_request(serve, form):
+    go_on = threading.Event()
+    seen: list[SecurityEvent] = []
+
+    async def callback(event: SecurityEvent) -> None:
+        while not go_on.is_set():
+            await asyncio.sleep(0.005)
+        seen.append(event)
+
+    app = make_app(form, callback)
+    add(app, form, "GET", "/")
+    with serve(app, mode=form[0]) as srv:
+        assert [_exchange(srv) for _ in range(3)] == [401] * 3
+        assert seen == []
+        go_on.set()
+        _wait_until(lambda: len(seen) == 3)
+
+
+@both
+def test_failing_async_callback(serve, caplog, form):
+    """An error or a cancelled wait loses that event only."""
+    calls: list[SecurityEvent] = []
+
+    async def callback(event: SecurityEvent) -> None:
+        calls.append(event)
+        if len(calls) == 1:
+            raise asyncio.CancelledError
+        raise LookupError("broken")
+
+    app = make_app(form, callback)
+    add(app, form, "GET", "/")
+    with serve(app, mode=form[0]) as srv:
+        assert [_exchange(srv) for _ in range(3)] == [401] * 3
+        _wait_until(lambda: len(calls) == 3)
+    errors = [r for r in caplog.records if "on_security_event" in r.getMessage()]
+    assert len(errors) == 1 and "cancelled" in str(errors[0].exc_info)  # at most one a minute
+
+
+@both
+def test_async_callback_full_queue(serve, caplog, monkeypatch, form):
+    monkeypatch.setattr("wirehawk.web.security.MAX_WAITING", 2)
+    go_on = threading.Event()
+    calls: list[SecurityEvent] = []
+
+    async def callback(event: SecurityEvent) -> None:
+        calls.append(event)
+        while not go_on.is_set():
+            await asyncio.sleep(0.005)
+
+    app = make_app(form, callback)
+    add(app, form, "GET", "/")
+    with serve(app, mode=form[0]) as srv:
+        assert _exchange(srv) == 401
+        _wait_until(lambda: len(calls) == 1)
+        assert [_exchange(srv) for _ in range(5)] == [401] * 5
+        go_on.set()
+    assert len(calls) == 3
+    assert caplog.text.count("events wait for on_security_event") == 1
+
+
+@both
+def test_stop_waits_for_the_async_callback_only_so_long(serve, caplog, form):
+    seen: list[str] = []
+
+    async def callback(event: SecurityEvent) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            seen.append("cancelled")
+
+    app = make_app(form, callback)
+    app.on_cleanup.append(lambda app: seen.append("cleanup"))
+    add(app, form, "GET", "/")
+    config = ServerConfig(
+        listen=(ListenConfig(host="127.0.0.1", port=0),),
+        execution=ExecutionConfig(mode=form[0]),
+        timeouts=ServerTimeouts(shutdown_grace=0.3),
+    )
+    server = SyncServer(app, config)
+    server.start()
+    with SyncClient(config=CFG) as c:
+        for _ in range(3):
+            assert c.get(f"http://127.0.0.1:{server.addresses[0].port}/").status_code == 401
+    server.stop()
+    assert seen == ["cancelled", "cleanup"]
+    assert "3 security event(s) lost" in caplog.text
+
+
+@both
+def test_async_callback_of_two_servers_and_a_restart(serve, form):
+    seen: list[SecurityEvent] = []
+
+    async def callback(event: SecurityEvent) -> None:
+        await asyncio.sleep(0)
+        seen.append(event)
+
+    app = make_app(form, callback)
+    add(app, form, "GET", "/")
+    with serve(app, mode=form[0]) as first:
+        with serve(app, mode=form[0]) as second:
+            assert _exchange(first) == _exchange(second) == 401
+        assert _exchange(first) == 401
+    assert len(seen) == 3
+    with serve(app, mode=form[0]) as srv:
+        assert _exchange(srv) == 401
+    assert len(seen) == 4
+
+
+async def test_cancelled_stop_leaves_no_events_for_the_next_run(caplog):
+    """What waits is lost with the stop: it must not reach the callback after ``on_cleanup``."""
+    seen: list[str] = []
+
+    async def callback(event: SecurityEvent) -> None:
+        seen.append("call")
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            seen.append("cancelled")
+            raise
+
+    refused: list[Refusals] = []
+    app = Application(
+        networks=["192.0.2.0/24"],
+        on_security_event=callback,
+        refusals=RefusalConfig(on_refusals=refused.extend, interval=3600),
+    )
+    app.on_cleanup.append(lambda app: seen.append("cleanup"))
+    server = AsyncServer(app, ServerConfig(listen=(ListenConfig(host="127.0.0.1", port=0),)))
+    async with asyncio.timeout(20):
+        await server.start()
+        async with AsyncClient(config=CFG) as c:
+            for _ in range(3):
+                assert (await c.get(f"http://127.0.0.1:{server.addresses[0].port}/")).status_code == 403
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.addresses[0].port)
+        writer.write(b"nonsense\r\n\r\n")
+        await reader.read()
+        writer.close()
+        while not seen:
+            await asyncio.sleep(0.001)
+        reports = server._reports
+        assert reports is not None and reports.events is not None
+        stop = asyncio.create_task(server.stop())
+        while reports.events.runner.idle is None:  # the stop waits for the calls
+            await asyncio.sleep(0.001)
+        stop.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stop
+        assert seen == ["call", "cancelled", "cleanup"]
+        assert "3 security event(s) lost" in caplog.text
+        assert [r.count for r in refused] == [1]
+        await server.start()
+        await asyncio.sleep(0.05)
+        await server.stop()
+    assert seen == ["call", "cancelled", "cleanup", "cleanup"]
+
+
+async def test_async_callback_cannot_stop_the_server():
+    """The stop would wait for the call, and the call for the stop."""
+    seen: list[str] = []
+
+    async def callback(event: SecurityEvent) -> None:
+        try:
+            await server.stop()
+        except RuntimeError as exc:
+            seen.append(str(exc))
+
+    form = (AUTO, True, True)
+    app = make_app(form, callback)
+    add(app, form, "GET", "/")
+    server = AsyncServer(app, ServerConfig(listen=(ListenConfig(host="127.0.0.1", port=0),)))
+    async with asyncio.timeout(8):
+        await server.start()
+        async with AsyncClient(config=CFG) as c:
+            assert (await c.get(f"http://127.0.0.1:{server.addresses[0].port}/")).status_code == 401
+        while not seen:
+            await asyncio.sleep(0.01)
+        await server.stop()
+    assert len(seen) == 1 and "request_stop()" in seen[0]
+
+
+def test_async_callback_sees_no_context_of_a_request(serve):
+    """Its context is that of the server's start: what a request set must not show up in the events of others."""
+    var: contextvars.ContextVar[str] = contextvars.ContextVar("var", default="server")
+    seen: list[str] = []
+
+    def verify(request: Request) -> None:
+        var.set("request")
+
+    async def callback(event: SecurityEvent) -> None:
+        seen.append(var.get())
+        var.set("callback")
+
+    form = (AUTO, True, True)
+    app = make_app(form, callback, verify=verify)
+    add(app, form, "GET", "/")
+    with serve(app, mode=AUTO) as srv:
+        assert [_exchange(srv) for _ in range(2)] == [401, 401]
+    assert seen == ["server", "server"]
+
+
+async def test_async_callback_gets_every_event_of_many_threads():
+    seen: list[SecurityEvent] = []
+
+    async def callback(event: SecurityEvent) -> None:
+        seen.append(event)
+
+    queue = SecurityEventQueue(SecurityEvents(callback), asyncio.get_running_loop())
+    client = ip_network("192.0.2.1")
+    start = threading.Barrier(8)
+
+    def decide(n: int) -> None:
+        start.wait()
+        for i in range(300):
+            queue.put(
+                SecurityEvent(
+                    kind=Kind.NETWORK,
+                    outcome=Outcome.DENIED,
+                    reason=Reason.OUTSIDE_NETWORKS,
+                    method=str(i),
+                    route=str(n),
+                    client=client,
+                )
+            )
+
+    async with asyncio.timeout(30):
+        await asyncio.gather(*(asyncio.to_thread(decide, n) for n in range(8)))
+        await queue.stop(20, 1)
+    for n in range(8):
+        assert [event.method for event in seen if event.route == str(n)] == [str(i) for i in range(300)]
+    with pytest.raises(RuntimeError, match="stopped"):
+        queue.put(seen[0])
+
+
+async def test_async_callback_of_mocked_async_requests():
+    from wirehawk.testing import make_mocked_async_request
+
+    seen: list[SecurityEvent] = []
+
+    async def callback(event: SecurityEvent) -> None:
+        seen.append(event)
+
+    request = make_mocked_async_request("POST", "/login", app=Application(on_security_event=callback))
+    with make_protection().attempt(request, "ann") as attempt:
+        attempt.failed()
+    await asyncio.sleep(0.01)
+    assert [e.reason for e in seen] == [Reason.LOGIN_FAILED]
+
+
+def test_async_callback_of_mocked_sync_requests():
+    from wirehawk.testing import make_mocked_sync_request
+
+    seen: list[SecurityEvent] = []
+
+    async def callback(event: SecurityEvent) -> None:
+        seen.append(event)
+
+    request = make_mocked_sync_request("POST", "/login", app=Application(on_security_event=callback))
+    with make_protection().attempt(request, "ann") as attempt:
+        attempt.failed()
+        assert [e.reason for e in seen] == [Reason.LOGIN_FAILED]
 
 
 def test_the_option_is_checked():
@@ -593,3 +918,4 @@ def test_the_option_is_checked():
         Application(on_security_event="log")  # type: ignore[arg-type]
     assert Application().on_security_event is None
     assert Application(on_security_event=_raises).on_security_event is _raises
+    assert Application(on_security_event=_async_callback).on_security_event is _async_callback

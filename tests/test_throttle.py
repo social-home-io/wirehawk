@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import math
 import random
 import threading
@@ -728,21 +729,116 @@ def test_on_change_can_be_set_and_removed() -> None:
     assert len(calls) == 1
 
 
-def test_on_change_must_be_a_plain_function() -> None:
+def test_async_on_change_needs_a_loop() -> None:
     async def changed() -> None: ...
 
     class Changed:
         async def __call__(self) -> None: ...
 
     bans = BanList()
-    for hook in (changed, Changed()):
-        with pytest.raises(TypeError, match=r"on_change.*call_soon_threadsafe"):
+    for hook in (changed, Changed(), functools.partial(changed)):
+        with pytest.raises(RuntimeError, match=r"on_change.*on_startup"):
             BanList(on_change=hook)
-        with pytest.raises(TypeError, match=r"on_change.*call_soon_threadsafe"):
+        with pytest.raises(RuntimeError, match=r"on_change.*on_startup"):
             bans.on_change = hook
     with pytest.raises(TypeError, match="on_change must be callable"):
         BanList(on_change=7)  # type: ignore[arg-type]
     assert bans.on_change is None
+
+
+async def test_async_on_change() -> None:
+    """On the loop it was set on, from any thread, one call at a time; changes meanwhile are one more call."""
+    seen: list[int] = []
+    go_on = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    async def changed() -> None:
+        assert asyncio.get_running_loop() is loop
+        seen.append(len(bans.active()))
+        await go_on.wait()
+
+    bans = BanList(on_change=changed)
+    assert bans.on_change is changed
+    await asyncio.to_thread(bans.ban, "198.51.100.1")
+    async with asyncio.timeout(10):
+        while not seen:
+            await asyncio.sleep(0.001)
+        for i in range(2, 6):
+            await asyncio.to_thread(bans.ban, f"198.51.100.{i}")
+        bans.ban("198.51.100.6")
+        assert seen == [1]
+        go_on.set()
+        while len(seen) < 2:
+            await asyncio.sleep(0.001)
+        await asyncio.sleep(0.01)
+        assert seen == [1, 6]
+        bans.unban("198.51.100.6")
+        while len(seen) < 3:
+            await asyncio.sleep(0.001)
+    assert seen == [1, 6, 5]
+
+
+async def test_removed_async_on_change_is_not_called_again() -> None:
+    calls: list[str] = []
+
+    async def first() -> None:
+        calls.append("first")
+
+    async def second() -> None:
+        calls.append("second")
+
+    bans = BanList(on_change=first)
+    bans.ban(CLIENT)
+    bans.on_change = second
+    bans.ban(CLIENT)
+    await asyncio.sleep(0.01)
+    assert calls == ["second"]
+    bans.ban(CLIENT)
+    bans.on_change = None
+    await asyncio.sleep(0.01)
+    assert calls == ["second"]
+
+
+async def test_failing_async_on_change(caplog: pytest.LogCaptureFixture) -> None:
+    calls: list[None] = []
+
+    async def broken() -> None:
+        calls.append(None)
+        if len(calls) == 2:
+            raise asyncio.CancelledError
+        raise OSError("disk full")
+
+    bans = BanList(on_change=broken)
+    for n in (1, 2, 3):
+        bans.ban(CLIENT)
+        await asyncio.sleep(0.01)
+        assert len(calls) == n
+    assert [r.levelname for r in caplog.records if "BanList.on_change" in r.getMessage()] == ["ERROR"] * 3
+    assert bans.is_banned(CLIENT)
+
+
+@pytest.mark.parametrize("during", [False, True], ids=["idle", "during a call"])
+def test_async_on_change_after_its_loop_closed(caplog: pytest.LogCaptureFixture, during: bool) -> None:
+    async def changed() -> None:
+        await asyncio.sleep(30)
+
+    async def main() -> BanList:
+        return BanList(on_change=changed)
+
+    loop = asyncio.new_event_loop()
+    loop.set_exception_handler(lambda *_: None)
+    bans = loop.run_until_complete(main())
+    if during:
+        bans.ban(CLIENT)
+        loop.run_until_complete(asyncio.sleep(0.01))
+        tasks = asyncio.all_tasks(loop)
+        assert len(tasks) == 1
+    loop.close()
+    for _ in range(2):
+        bans.ban(CLIENT)
+    assert bans.is_banned(CLIENT)
+    errors = [r for r in caplog.records if r.name == "wirehawk.web"]
+    assert len(errors) == 2 and all("BanList.on_change" in r.getMessage() for r in errors)
 
 
 def test_the_last_save_has_every_change() -> None:
@@ -773,8 +869,9 @@ def test_the_last_save_has_every_change() -> None:
     assert stored == set(map(str, bans.active())) and len(stored) == 400
 
 
+@pytest.mark.parametrize("hook", ["async", "def"])
 @pytest.mark.parametrize("handler", ["async", "def", "threaded"])
-def test_bans_kept_by_the_application(serve, handler: str) -> None:
+def test_bans_kept_by_the_application(serve, handler: str, hook: str) -> None:
     """Strikes on the loop and on worker threads reach the application's writer; a new server starts with the bans."""
     mode = ExecutionMode.THREADED if handler == "threaded" else ExecutionMode.AUTO
     stored: dict[str, float] = {}  # -> the time of day it ends
@@ -799,7 +896,10 @@ def test_bans_kept_by_the_application(serve, handler: str) -> None:
                 assert asyncio.get_running_loop() is loop
                 save()
 
-            bans.on_change = lambda: loop.call_soon_threadsafe(on_loop)
+            async def changed() -> None:
+                on_loop()
+
+            bans.on_change = changed if hook == "async" else lambda: loop.call_soon_threadsafe(on_loop)
 
         def sync_startup(app: Application) -> None:
             for network, end in stored.items():
@@ -809,7 +909,7 @@ def test_bans_kept_by_the_application(serve, handler: str) -> None:
         app = Application(
             middlewares=[SyncBanMiddleware(bans) if mode is ExecutionMode.THREADED else AsyncBanMiddleware(bans)]
         )
-        app.on_startup.append(sync_startup if mode is ExecutionMode.THREADED else async_startup)
+        app.on_startup.append(sync_startup if handler == "threaded" and hook == "def" else async_startup)
 
         async def async_strike(request: AsyncRequest) -> Response:
             return Response(text=str(bans.strike(request.client_network)))

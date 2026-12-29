@@ -41,7 +41,7 @@ from .exceptions import (
     HTTPTooManyRequests,
 )
 from .login import BanScope
-from .refusals import RefusalReason, RefusalReporter
+from .refusals import RefusalReason
 from .request import AsyncRequest, Request, SyncRequest
 from .response import Response, StreamResponse, request_json_codec
 from .routing import AsyncRouteHandler, BodyDelivery, MatchInfo, Route, RouteMatch, SyncRouteHandler, _RouteTable
@@ -50,6 +50,7 @@ from .throttle import _is_refused
 from .view import AsyncView, SyncView, View, _serving_method
 
 if TYPE_CHECKING:
+    from ._reports import Reports
     from .app import Application
 
 __all__ = ["AsyncDispatcher", "ThreadedDispatcher"]
@@ -111,8 +112,8 @@ class _DispatchBase:
         #: any request. Without, only the networks of a route can (``_RouteTable.networks``).
         self.bars = any(x is not None for x in (self.bans, self.networks, self.cross_site, self.running))
         self.request_context = app.request_context
-        #: Of this server, if ``Application(refusals=...)`` is set. Set by the server.
-        self.refusals: RefusalReporter | None = None
+        #: Of this server, if the application asked for any. Set by the server.
+        self.reports: Reports | None = None
         access = self.config.access_log
         #: None when the access log is disabled: log_access() is then a single check.
         self.access_log = logging.getLogger(access.logger) if access.enabled else None
@@ -126,13 +127,13 @@ class _DispatchBase:
         ``ServerConfig.strict_forwarded`` (400) and ``ServerConfig.strict_paths`` (404).
         """
         if self.strict_forwarded and (reason := self.forwarding_error(request)) is not None:
-            if self.refusals is not None:
+            if self.reports is not None and self.reports.refusals is not None:
                 # The peer: what the headers say about the client is what was refused.
-                self.refusals.count(RefusalReason.FORWARDING_HEADERS, request._channel.exchange.remote[0])
+                self.reports.refusals.count(RefusalReason.FORWARDING_HEADERS, request._channel.exchange.remote[0])
             return Response(status=400, text=f"400: {reason}")
         if self.strict_paths and _AMBIGUOUS_PATH.search(request.raw_path) is not None:
-            if self.refusals is not None:
-                self.refusals.count(RefusalReason.AMBIGUOUS_PATH, str(request.client_ip))
+            if self.reports is not None and self.reports.refusals is not None:
+                self.reports.refusals.count(RefusalReason.AMBIGUOUS_PATH, str(request.client_ip))
             return self.no_route(request, frozenset())
         return None
 
@@ -508,7 +509,7 @@ class AsyncDispatcher(_DispatchBase):
         request = AsyncRequest(AsyncChannel(ex, self.bridge), self.app, MatchInfo())
         if self.access_log is not None and ex.version == "2":
             request._channel.log_bridge = self.bridge.native
-        request._channel.refusals = self.refusals
+        request._channel.reports = self.reports
         if self.strict and (refusal := self.refusal(request)) is not None:
             self._answer(request, refusal)
             return
@@ -716,11 +717,11 @@ class AsyncDispatcher(_DispatchBase):
 
         Those that can be cancelled hold this dispatcher, and it holds them through
         the native hook, which Python's garbage collector can't see through. So does
-        a call of ``RefusalConfig.on_refusals`` for which a ``stop()`` waited.
+        a call of the application's callbacks for which a ``stop()`` waited.
         """
-        if self.refusals is not None:
-            self.refusals.task = None
-            self.refusals = None
+        if self.reports is not None:
+            self.reports.abandon()
+            self.reports = None
         self.cancellable.stopping = True
         self.cancellable.tasks.clear()
         self.cancellable.ended.clear()
@@ -784,7 +785,7 @@ class ThreadedDispatcher(_DispatchBase):
             request = SyncRequest(SyncChannel(ex), self.app, MatchInfo())
             if self.log_bridge is not None and ex.version == "2":
                 request._channel.log_bridge = self.log_bridge
-            request._channel.refusals = self.refusals
+            request._channel.reports = self.reports
             start = time.perf_counter()
         else:
             request, _, start = admitted
