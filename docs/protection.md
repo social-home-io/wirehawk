@@ -837,7 +837,8 @@ What the attempt counts as depends on how it ends:
 
 The advice on [limits](rate-limits) and [bans](bans) applies here too: list your
 proxies in `trusted_proxies`, choose `strikes` well above honest mistakes, and
-remember that anyone can use up the attempts of an account.
+remember that anyone can use up the attempts of an account, unless its owner's
+browser is a [known device](known-devices).
 
 (ban-scope)=
 ### Where bans apply
@@ -983,6 +984,129 @@ wirehawk doesn't wrap `verify` in an attempt by itself: only your code knows
 which requests carry credentials and what names the account. The limit per
 network also bounds how many tokens of one network are checked at the same time,
 since each check reserves an attempt until it is done. Set it above that.
+
+(known-devices)=
+### Known devices
+
+A limit per account stops guesses from many addresses, but it also lets anyone lock somebody else
+out: five wrong passwords, and the owner has to wait as well. With `known_devices`, a browser that
+logged in to an account before has attempts of its own there, which strangers can't use up:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+import os
+
+from wirehawk.web import (
+    Application,
+    AsyncRequest,
+    HTTPUnauthorized,
+    KnownDevices,
+    LoginProtection,
+    RateLimiter,
+    Response,
+)
+
+app = Application(
+    login_protection=LoginProtection(
+        networks=RateLimiter(20, 15 * 60),
+        accounts=RateLimiter(5, 15 * 60),
+        known_devices=KnownDevices(bytes.fromhex(os.environ["DEVICE_KEY"])),  # secrets.token_hex(32)
+    ),
+)
+
+
+@app.post("/login")
+async def login(request: AsyncRequest) -> Response:
+    form = await request.post()
+    user = str(form.get("user", ""))[:200].casefold()
+    with request.login_attempt(user) as attempt:
+        if not await check_password(user, form.get("password")):
+            attempt.failed()
+            raise HTTPUnauthorized()
+        attempt.succeeded()
+    response = Response(text="welcome")
+    attempt.remember(response)
+    return response
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+import os
+
+from wirehawk.web import (
+    Application,
+    HTTPUnauthorized,
+    KnownDevices,
+    LoginProtection,
+    RateLimiter,
+    Response,
+    SyncRequest,
+)
+
+app = Application(
+    login_protection=LoginProtection(
+        networks=RateLimiter(20, 15 * 60),
+        accounts=RateLimiter(5, 15 * 60),
+        known_devices=KnownDevices(bytes.fromhex(os.environ["DEVICE_KEY"])),  # secrets.token_hex(32)
+    ),
+)
+
+
+@app.post("/login")
+def login(request: SyncRequest) -> Response:
+    form = request.post()
+    user = str(form.get("user", ""))[:200].casefold()
+    with request.login_attempt(user) as attempt:
+        if not check_password(user, form.get("password")):
+            attempt.failed()
+            raise HTTPUnauthorized()
+        attempt.succeeded()
+    response = Response(text="welcome")
+    attempt.remember(response)
+    return response
+```
+
+:::
+::::
+
+It is off until you pass a `KnownDevices`. `attempt.remember(response)` sets a cookie, after
+`succeeded()` only. Later attempts for the same account that come with it count for the device:
+
+- It gets as many as `accounts` allows, counted apart from everybody else's. When they are used up, that
+  device waits, and others don't. The limit per network and the bans apply as before.
+- All known devices of an account together get five times as many. With `accounts=RateLimiter(5, 15 * 60)`,
+  that makes at most 25 wrong passwords in 15 minutes from known devices and 5 from all others.
+- **The cookie is no login**, but it stays valid until it expires, also after the next login, a logout or a new
+  password. Someone who knew the old password can have several, and use up the attempts of all known
+  devices with them. Only a new `key` ends that, for all accounts.
+- It is signed for one account and doesn't name it. Several people can use a browser: it has one cookie
+  for each.
+
+| `KnownDevices` | |
+| --- | --- |
+| `key` | A secret of at least 32 random bytes. Use the same in every worker process and after a restart. With a new one, all devices are unknown again. |
+| `max_age` | Seconds that a device stays known after a login: 90 days, at most 400. A cookie keeps the time it was made with. |
+| `cookie` | What the names of the cookies begin with: `"known_device"`. Choose another one for a second `KnownDevices` on the same host. |
+| `secure` | `True`: the cookies are `Secure` and have the `__Host-` prefix, so a browser takes them over HTTPS only. Most make an exception for `http://localhost`, Safari doesn't. `False` is for a server without TLS; another host of the same domain can then replace the cookie. |
+
+- With [`identify`](limiting-guesses), the attempts around `verify` look for the cookie too. It takes a
+  login handler of your own to set it.
+- An attempt from a known device takes two of the `max_keys` of the `accounts` limiter, one from another device takes one.
+- To answer with a redirect, make it a response: `HTTPSeeOther("/").to_response()`.
+- With a [second factor](second-factor), pass the same `KnownDevices` to both protections and call `remember()`
+  on the attempt for the code only.
+- Accounts have to be a `str`, `bytes`, `int` or a tuple of these; others are a `TypeError`. So make a value
+  from a JSON body a `str` first, or a client that sends `true` causes a 500.
+- Programs that keep no cookies, and first logins, count as before.
+- It is one more cookie that you store on people's devices. Mention it where you tell them about the others.
 
 (second-factor)=
 ### A second factor

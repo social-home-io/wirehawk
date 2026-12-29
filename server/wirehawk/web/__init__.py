@@ -36,6 +36,7 @@ from .exceptions import *  # noqa: F403
 from .exceptions import __all__ as _exceptions_all
 from .forms import FormData, UploadedFile
 from .keys import AppKey, RequestKey
+from .known_devices import KnownDevices
 from .listener import (
     AdoptedListenConfig,
     AdoptedStream,
@@ -135,6 +136,7 @@ __all__ = [
     "ListenConfig",
     "Listener",
     "ListenerKind",
+    "KnownDevices",
     "LoginAttempt",
     "LoginCredentials",
     "LoginProtection",

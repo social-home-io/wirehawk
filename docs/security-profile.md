@@ -63,6 +63,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Unix domain sockets](unix-listeners) | None is opened; one you start is owner-only (`0o600`) | `start_unix_listener()`, `request.listener` |
 | [Adopted connections](adopted-listeners) and [streams](adopted-streams) | None is taken; the address you declare for one is believed | `start_adopted_listener()`, `adopt_connection(..., remote_address=...)`, `adopt_stream(..., remote_address=...)` |
 | [Login limits and bans](login-protection) | **Guesses are not limited** | `Application(login_protection=LoginProtection(...))` with [`identify`](limiting-guesses) or `request.login_attempt()` |
+| [Known devices](known-devices) | **Strangers can use up the login attempts of an account**, once there is a limit | `LoginProtection(known_devices=KnownDevices(...))`, with a key of yours |
 | [Ending what a banned client has running](bans-end-requests) | WebSockets, streams and downloads under way go on after a ban | `BanList(end_requests=True)` |
 | [Bans of larger networks](wider-bans) | A client with many IPv6 networks goes on from the next after a ban | `BanList(widen=True)` |
 | [Decoys](decoys) for scanners | A client can ask for any number of paths that don't exist | `app.add_decoys([...], bans=...)`; the profile can't know which paths your application doesn't have |
