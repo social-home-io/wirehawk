@@ -36,6 +36,12 @@ class Engine:
         they are the limit, the engine adds no I/O threads.
         """
 
+    @property
+    def python_threads(self) -> int:
+        """
+        How many threads count_python() and Server.count_this_thread() have named; 0 if all serve always.
+        """
+
     def stop(self) -> None: ...
 
 def can_scale() -> bool:
@@ -902,6 +908,11 @@ class Server:
     @property
     def io_threads(self) -> tuple[int, int, int]:
         """Engine.serving of its engine."""
+
+    def count_this_thread(self) -> None:
+        """
+        The calling thread runs handlers from now on: one more for Engine.count_python().
+        """
 
     @property
     def websockets(self) -> WebSocketLimit:

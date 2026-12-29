@@ -21,11 +21,13 @@ from wirehawk.web import (
     ListenConfig,
     Response,
     ServerConfig,
+    StreamResponse,
     SyncRequest,
     SyncServer,
     WorkersConfig,
     config,
 )
+from wirehawk.web.middleware import AsyncHandler
 
 ADAPTIVE, FIXED = IoThreadScaling.ADAPTIVE, IoThreadScaling.FIXED
 needs_scaling = pytest.mark.skipif(not _core.can_scale(), reason="I/O threads scale on Linux only")
@@ -141,6 +143,31 @@ async def test_an_async_server(many_cpus: None, scaling: IoThreadScaling, active
         assert server.io_threads == IoThreadStats()
 
 
+@needs_scaling
+async def test_the_threads_of_plain_handlers_behind_async_middlewares_count(
+    many_cpus: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engines: list[_core.Engine] = []
+    make = EngineProvider.dedicated
+    monkeypatch.setattr(EngineProvider, "dedicated", lambda *args: engines.append(make(*args)) or engines[-1])
+
+    async def through(request: AsyncRequest, handler: AsyncHandler) -> StreamResponse:
+        return await handler(request)
+
+    app = make_app()
+    app.middlewares.append(through)
+    server = AsyncServer(app, server_config(io_threads=4, handler_threads=3))
+    await server.start()
+    try:
+        assert engines[0].python_threads == 4  # the pool, and the loop's
+        async with AsyncClient(config=ClientConfig(trust_env=False)) as client:
+            for path, threads in (("async", 4), ("sync", 5), ("sync", 5)):  # one more, once
+                await client.get(f"http://127.0.0.1:{server.addresses[0].port}/{path}")
+                assert engines[0].python_threads == threads
+    finally:
+        await server.stop()
+
+
 def test_the_worker_processes_share_the_cpus(monkeypatch: pytest.MonkeyPatch) -> None:
     asked: list[tuple[int, tuple[int, int] | None]] = []
     monkeypatch.setattr(EngineProvider, "dedicated", lambda threads, scale=None: asked.append((threads, scale)))
@@ -156,6 +183,7 @@ def test_an_engine() -> None:
     fixed = EngineProvider.dedicated(3)
     assert (fixed.threads, fixed.serving) == (3, (3, 0, 0))
     fixed.count_python(None, this_thread=True)  # nothing to it
+    assert fixed.python_threads == 0
     scaled = EngineProvider.dedicated(4, (1, 3))
     assert (scaled.threads, scaled.serving) == (4, (1 if _core.can_scale() else 4, 0, 0))
     pool = _core.WorkerPool(2)

@@ -241,13 +241,22 @@ void engine_follows_the_load() {
   CHECK_EQ(e->serving().shrunk, 2U);
 }
 
-void engine_leaves_it_behind_a_busy_python() {
+void engine_leaves_it_behind_a_busy_python(bool later) {
   auto e = Engine::create(4, IoRange{.least = 2, .most = 4});
   std::atomic<bool> stop{false};
   std::thread python([&] {
     while (!stop) spin(1ms);
   });
-  e->count_python({PythonThreads{.clocks = {CpuClock(python.native_handle())}, .at_once = 1}});
+  const CpuClock clock(python.native_handle());
+  e->add_python(clock);  // no group yet: ignored
+  CHECK_EQ(e->python_threads(), 0U);
+  if (later) {
+    e->count_python({PythonThreads{}});
+    e->add_python(clock);
+  } else {
+    e->count_python({PythonThreads{.clocks = {clock}, .at_once = 1}});
+  }
+  CHECK_EQ(e->python_threads(), 1U);
   std::vector<std::function<void()>> work(4);
   std::atomic<int> running{4};
   for (size_t i = 0; i < 4; ++i) {
@@ -348,7 +357,8 @@ int main() {
       {"moves", moves_under_load},
       {"end", ends_during_a_move},
       {"engine", engine_follows_the_load},
-      {"python", engine_leaves_it_behind_a_busy_python},
+      {"python", [] { engine_leaves_it_behind_a_busy_python(false); }},
+      {"python, later", [] { engine_leaves_it_behind_a_busy_python(true); }},
       {"engine end", engine_ends},
       {"fork", engine_in_a_fork},
   };

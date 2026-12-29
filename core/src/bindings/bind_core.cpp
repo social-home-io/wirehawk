@@ -15,6 +15,8 @@ void count_python(wh::Engine& e, const WorkerPool* workers, bool this_thread) {
 #ifdef Py_GIL_DISABLED
   if (workers) threads.back().at_once = threads.back().clocks.size();
   if (this_thread) threads.push_back({.clocks = {wh::CpuClock::mine()}, .at_once = 1});
+  // For PyServer::count_this_thread(): an executor with as many threads as the pool.
+  threads.push_back({.clocks = {}, .at_once = workers ? std::max<size_t>(1, workers->clocks().size()) : 1});
 #else
   // One at a time, whoever it is.
   if (!workers) threads.emplace_back();
@@ -43,6 +45,8 @@ void init_core(nb::module_& m) {
       .def("count_python", &count_python, nb::arg("workers").none(), nb::arg("this_thread"),
            "The threads that run Python code for what the engine serves: `workers`, and the calling one. While\n"
            "they are the limit, the engine adds no I/O threads.")
+      .def_prop_ro("python_threads", &wh::Engine::python_threads,
+                   "How many threads count_python() and Server.count_this_thread() have named; 0 if all serve always.")
       .def("stop", [](wh::Engine& e) {
         GilRelease r;
         e.stop();
