@@ -440,8 +440,8 @@ def test_a_replaced_file_of_another_group(tmp_path, monkeypatch, old, new):
     assert stat.S_IMODE(target.stat().st_mode) == new
 
 
-@pytest.mark.parametrize("mode", [0o600, 0o666])
-def test_a_file_system_that_refuses_chmod(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize(("mode", "new"), [(0o600, 0o600), (0o660, 0o600), (0o666, 0o644)], ids=oct)
+def test_a_file_system_that_refuses_chmod(tmp_path, monkeypatch, mode, new):
     """Such as a network share with one owner for all files: the save succeeds, and opens the file to nobody."""
     target = tmp_path / "saved"
     target.write_bytes(b"old")
@@ -451,11 +451,15 @@ def test_a_file_system_that_refuses_chmod(tmp_path, monkeypatch, mode):
         raise PermissionError(errno.EPERM, "refused")
 
     request = make_mocked_sync_request("POST", "/", body=b"new")
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "fchmod", refused)
-        request.save_body(target, replace=True)
+    umask = os.umask(0o022)  # takes bits of 0o666 away, which fchmod would give back
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fchmod", refused)
+            request.save_body(target, replace=True)
+    finally:
+        os.umask(umask)
     assert target.read_bytes() == b"new"
-    assert stat.S_IMODE(target.stat().st_mode) & ~mode == 0
+    assert stat.S_IMODE(target.stat().st_mode) == new
 
 
 async def test_a_file_that_took_the_place_of_the_new_one_stays(tmp_path, monkeypatch):

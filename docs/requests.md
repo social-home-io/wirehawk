@@ -248,10 +248,13 @@ Both return the number of bytes.
   large, you can go on with the next one. `max_body_size` limits the whole request as always, so
   raise it on routes for large files.
 - **An existing file** is a `FileExistsError`, usually before the upload is read. With
-  `replace=True` the new file takes its place in one step and keeps its permission bits. Owner and group are those of
-  the server process, and ACLs are not copied. If the group changes, it gets no more access than everyone had. On
-  Linux and macOS, whoever has the old one open can go on reading it. A symlink is replaced itself, not the file it
-  points to. If the handler is cancelled during that very last step, the complete new file can be in place already.
+  `replace=True` the new file takes its place in one step. On Linux and macOS, whoever has the old one open can go on
+  reading it. If the handler is cancelled during that very last step, the complete new file can be in place already.
+- **Permissions of a replaced file** stay as they were for its owner, its group and everyone else. Other bits (setuid,
+  setgid, sticky) and ACLs are not copied. Owner and group are those that any new file gets in that directory. If that
+  is another group, its members and everyone else get only the access that the old group and everyone else both had.
+  The same goes for a file system that refuses to set permissions, less what the umask takes away. A symlink is
+  replaced itself, not the file it points to, and the new file gets the permissions of any new file.
 - **A full disk**, a missing directory or missing permissions are an `OSError` with the usual
   `errno` and your path as its `filename`. If nothing catches it, the client gets a 500.
 - **Memory** stays small: if the disk is slower than the client, the client has to wait. In an
