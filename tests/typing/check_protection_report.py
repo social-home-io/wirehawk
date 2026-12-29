@@ -20,6 +20,7 @@ app = Application()
 report = assert_type(app.protection_report(), ProtectionReport)
 app.protection_report(HardenedServerConfig())
 assert_type(report.routes, tuple[RouteProtection, ...])
+assert_type(report.cross_site_trusted_origins, tuple[str, ...] | None)
 assert_type(report.websocket_origins, tuple[str, ...] | None)
 assert_type(report.to_json(), str)
 for route in report:

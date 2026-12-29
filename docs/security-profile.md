@@ -202,7 +202,7 @@ def test_protection_is_as_approved():
 
 | `RouteProtection` | |
 | --- | --- |
-| `path`, `method` | As registered. `"*"` is every method. A view has an entry for each method it implements, unless the path has a route of its own for it. |
+| `path`, `method` | As registered. `"*"` is every method for which the path has no route of its own. A view has an entry for each method it implements, unless the path has a route of its own for it. |
 | `auth_policy` | An [`AuthPolicy`](authentication.md). `PUBLIC` for all routes if the application has no `AuthConfig` |
 | `permissions` | What the caller must have |
 | `networks` | [Those](route-networks) of the route or else of the application. `None`: every client. For a `NetworkList`, what it holds now |
@@ -211,13 +211,23 @@ def test_protection_is_as_approved():
 | `cors` | The [`CORSConfig`](cors.md) of the route or else of the application, or `None` |
 | `max_body_size` | [The limit](request-body-limits) of the route or else of the server, in bytes. `None`: no limit |
 
-The report itself has `routes`, `websocket_origins` (whose pages [may open WebSockets](websocket-origins); `None`:
-those of every site) and `websocket_require_origin`. Routes are sorted by path and method, so the order
-of their registration doesn't matter.
+Besides `routes`, the report has what applies to the whole server:
+
+| `ProtectionReport` | |
+| --- | --- |
+| `cross_site_trusted_origins` | Whose pages may [send any request](cross-site-requests) to routes with `CrossSite.CHECK`. `None`: the application has no `CrossSiteConfig` |
+| `websocket_origins` | Whose pages [may open WebSockets](websocket-origins). `None`: those of every site |
+| `websocket_require_origin` | Whether a handshake needs an `Origin` header |
+
+Routes are sorted by path and method. If several have the same pattern and method, only the first one ever
+answers, so the others are left out.
 
 - **It can't see checks that your middlewares and handlers make**, a `WebSocketConfig` passed to
   `request.websocket()`, or what `verify` and `authorize` decide. A route listed as public may be protected there.
-- It doesn't tell which route answers a path that several patterns match: the one registered first does.
+- It doesn't tell which route answers a path that several match, such as `/users/me` and `/users/{id}`. A route
+  for exactly that path goes first. Patterns are then tried in the order of their registration, which the
+  report doesn't show.
+- An application whose routes need an `AuthConfig` that is missing is reported as public, but its server doesn't start.
 - `GET` routes also answer `HEAD`. `app.websocket()` makes two, `GET` and `CONNECT`.
 - It lists the routes registered so far. If the server gets a config of its own, pass that:
   `app.protection_report(config)`.

@@ -229,6 +229,60 @@ def test_a_view_has_an_entry_for_each_method(serve, handler, view, path):
         assert c.post(url).text == "view"
 
 
+@pytest.mark.parametrize("path", ["/d/{x}", "/files"])
+def test_routes_that_never_answer_are_left_out(serve, handler, tmp_path: Path, path):
+    """Several routes may have the same pattern and method: the first one answers."""
+    (tmp_path / "a").write_text("a")
+    policies = [AuthPolicy.PUBLIC, AuthPolicy.REQUIRED]
+    for order in (policies, policies[::-1]):
+        app = Application(auth=AUTH)
+        for policy in order:
+            if path == "/files":
+                app.add_static(path, tmp_path, auth_policy=policy)
+            else:
+                app.get(path, auth_policy=policy)(handler)
+        assert only(app).auth_policy is order[0]
+        with serve(app) as srv, SyncClient(trust_env=False, base_url=srv.url()) as c:
+            status = c.get(path.format(x="a") if "{" in path else "/files/a").status_code
+            assert status == (200 if order[0] is AuthPolicy.PUBLIC else 401)
+
+
+@pytest.mark.parametrize("view", [AView, SView])
+def test_a_second_view_on_the_same_pattern_never_answers(view):
+    app = Application(auth=AUTH)
+    app.add_view("/w/{x}", view, auth_policy=AuthPolicy.PUBLIC)
+    app.add_view("/w/{x}", view)
+    assert [(r.method, r.auth_policy) for r in app.protection_report()] == [
+        (method, AuthPolicy.PUBLIC) for method in ("GET", "HEAD", "POST")
+    ]
+
+
+def test_the_defaults_and_options_are_those_that_the_server_applies(serve, handler):
+    """For the two that the report works out itself."""
+    here, elsewhere = ["127.0.0.0/8"], ["10.0.0.0/8"]
+    app = Application(networks=elsewhere, cross_site=CrossSiteConfig())
+    app.post("/closed")(handler)
+    app.post("/open", networks=here)(handler)
+    app.post("/any-site", networks=here, cross_site=CrossSite.ALLOW)(handler)
+    foreign = {"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}
+    with serve(app) as srv, SyncClient(trust_env=False, base_url=srv.url()) as c:
+        for route in app.protection_report():
+            assert route.networks is not None
+            inside = route.networks == (ip_network("127.0.0.0/8"),)
+            assert c.post(route.path).status_code == (200 if inside else 403)
+            allowed = inside and route.cross_site is CrossSite.ALLOW
+            assert c.post(route.path, headers=foreign).status_code == (200 if allowed else 403)
+
+
+def test_trusted_origins():
+    assert Application().protection_report().cross_site_trusted_origins is None
+    assert Application(cross_site=CrossSiteConfig()).protection_report().cross_site_trusted_origins == ()
+    origins = ["https://b.example", "https://a.example"]
+    report = Application(cross_site=CrossSiteConfig(trusted_origins=origins)).protection_report()
+    assert report.cross_site_trusted_origins == ("https://a.example", "https://b.example")
+    assert json.loads(report.to_json())["cross_site_trusted_origins"] == sorted(origins)
+
+
 def test_a_view_that_decides_itself():
     class Any_(SyncView):
         def dispatch(self) -> Response:
@@ -271,6 +325,7 @@ def test_json(handler):
     text = app.protection_report().to_json()
     assert text.endswith("}\n")
     assert json.loads(text) == {
+        "cross_site_trusted_origins": None,
         "websocket_origins": None,
         "websocket_require_origin": False,
         "routes": [

@@ -62,10 +62,13 @@ class ProtectionReport:
     """The routes of an application with what protects them, sorted by path and method.
 
     It can't see checks that middlewares and handlers make themselves, and doesn't
-    tell which of several routes matches a path.
+    tell which of several patterns answers a path.
     """
 
     routes: tuple[RouteProtection, ...]
+    #: Whose pages may send any request to the routes with ``CrossSite.CHECK``, besides the server's own, sorted.
+    #: ``None``: the application has no ``cross_site`` config.
+    cross_site_trusted_origins: tuple[str, ...] | None
     #: Whose pages may open WebSockets, sorted. ``None``: those of every site. A handler can pass a config of its own.
     websocket_origins: tuple[str, ...] | None
     #: Whether a WebSocket handshake needs an ``Origin`` header.
@@ -80,6 +83,7 @@ class ProtectionReport:
     def to_json(self) -> str:
         """The report as indented JSON with a final newline: the same text for the same protection."""
         data = {
+            "cross_site_trusted_origins": self.cross_site_trusted_origins,
             "websocket_origins": self.websocket_origins,
             "websocket_require_origin": self.websocket_require_origin,
             "routes": [_route_data(route) for route in self.routes],
@@ -90,10 +94,14 @@ class ProtectionReport:
 def make_report(app: Application, config: ServerConfig) -> ProtectionReport:
     origins = config.websocket.allowed_origins
     table = app.router._table  # one state, also if the routes change meanwhile
-    routes = [entry for route in table for entry in _entries(app, config, route, table.siblings)]
+    answering: dict[tuple[str, str, bool], Route] = {}
+    for route in table:  # in the order in which they are tried: of the same pattern and method, the first answers
+        answering.setdefault((route._label, route.method, route.prefix), route)
+    routes = [entry for route in answering.values() for entry in _entries(app, config, route, table.siblings)]
     routes.sort(key=lambda entry: (entry.path, entry.method))
     return ProtectionReport(
         routes=tuple(routes),
+        cross_site_trusted_origins=None if app.cross_site is None else tuple(sorted(app.cross_site.trusted_origins)),
         websocket_origins=None if origins is None or "*" in origins else tuple(sorted(origins)),
         websocket_require_origin=bool(config.websocket.require_origin),
     )
