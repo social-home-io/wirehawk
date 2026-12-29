@@ -34,7 +34,7 @@ from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
 
-from ._fields import is_token, valid_field_value
+from ._fields import is_async_callable, is_token, valid_field_value
 from ._forwarded import pack_networks, parse_origin
 from .access_log import AccessLogFormatter
 
@@ -574,9 +574,10 @@ class AccessLogConfig:
     ``formatter(request, response, duration)`` replaces the built-in line
     (:func:`~wirehawk.web.format_access_log`): ``response`` is ``None`` for a
     WebSocket session or an aborted request (check ``request.aborted``).
-    Duration is in seconds. A ``None`` result skips the
-    line. It runs on the thread that finished the exchange (event loop or
-    handler thread), so it must be quick and thread-safe. It must escape
+    Duration is in seconds. A ``None`` result skips the line. It is always a
+    plain ``def``, as it only makes the line. It runs on the thread that
+    finished the exchange (event loop or handler thread), so it must be
+    quick and thread-safe. It must escape
     client-controlled text itself (:func:`~wirehawk.web.log_safe`). If it
     raises (or returns something other than ``str``/``None``), the line is
     dropped and the error is logged on ``wirehawk.web`` with its traceback,
@@ -591,6 +592,8 @@ class AccessLogConfig:
     def __post_init__(self) -> None:
         if self.formatter is not None and not callable(self.formatter):
             raise TypeError(f"formatter must be callable, got {type(self.formatter).__name__}")
+        if self.formatter is not None and is_async_callable(self.formatter):
+            raise TypeError("formatter must be a plain def: it only makes the line, and nothing awaits it")
 
 
 class FrameOptions(StrEnum):

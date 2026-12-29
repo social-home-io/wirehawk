@@ -126,21 +126,25 @@ def identify_name(request: Request) -> str | None:
     return None
 
 
+async def identify_name_async(request: AsyncRequest) -> str | None:
+    return None
+
+
 # One plain def for both forms of verify.
 protection = LoginProtection(networks=RateLimiter(20, 900), accounts=RateLimiter(5, 900), bans=BanList())
 managed_async = AuthConfig(principal=USER, verify=verify_async, challenges=["Bearer"], identify=identify)
 managed_sync = AuthConfig(principal=USER, verify=verify_sync, challenges=["Bearer"], identify=identify_key)
 assert_type(managed_async, AuthConfig[User])
 assert_type(managed_sync, AuthConfig[User])
-assert_type(managed_sync.identify, Callable[[Request], LoginCredentials | None] | None)
-assert_type(async_auth.identify, Callable[[Request], LoginCredentials | None] | None)
+AuthConfig(principal=USER, verify=verify_async, challenges=["Bearer"], identify=identify_async)
+CredentialSource(verify=verify_async, identify=identify_async)
 Application(auth=managed_async, login_protection=protection)
 Application(auth=managed_sync, login_protection=protection)
 assert_type(LoginCredentials().account, Hashable | None)
 assert_type(LoginCredentials(account=("tenant", "ann")), LoginCredentials)
 LoginCredentials(account="ann").account = "bob"  # type: ignore[misc]
 LoginCredentials(account=["ann"])  # type: ignore[arg-type]
-AuthConfig(principal=USER, verify=verify_async, challenges=["Bearer"], identify=identify_async)  # type: ignore[arg-type]
+AuthConfig(principal=USER, verify=verify_async, challenges=["Bearer"], identify=identify_name_async)  # type: ignore[arg-type]
 AuthConfig(principal=USER, verify=verify_sync, challenges=["Bearer"], identify=identify_name)  # type: ignore[arg-type]
 
 
@@ -210,7 +214,6 @@ AuthConfig(principal=USER, verify=verify_sync, challenges=[1])  # type: ignore[l
 key_async = CredentialSource(verify=verify_async, identify=identify_key)
 key_sync = CredentialSource(verify=verify_sync, identify=identify_key)
 assert_type(key_async, CredentialSource[User])
-assert_type(key_sync.identify, Callable[[Request], LoginCredentials | None] | None)
 either_async = AuthConfig(
     principal=USER, verify=verify_async, challenges=["Bearer"], identify=identify, fallbacks=[key_async]
 )
@@ -221,7 +224,6 @@ assert_type(either_async, AuthConfig[User])
 assert_type(either_sync, AuthConfig[User])
 AuthConfig(principal=USER, verify=verify_any, challenges=["Bearer"], fallbacks=[CredentialSource(verify=verify_any)])
 Application(auth=either_async, login_protection=protection)
-CredentialSource(verify=verify_sync, identify=identify_async)  # type: ignore[arg-type]
 CredentialSource(verify=verify_sync, identify=identify_name)  # type: ignore[arg-type]
 CredentialSource(verify_sync)  # type: ignore[call-arg]
 key_sync.verify = verify_sync  # type: ignore[misc]

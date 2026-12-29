@@ -588,3 +588,24 @@ async def test_streamed_request_matchers(mock: MockRouter, client: SyncClient) -
     assert client.post(f"{API}/upload", content=iter([b"ra", b"w"])).text == "ok"
     async with AsyncClient(trust_env=False) as ac:
         assert (await ac.post(f"{API}/upload", content=chunks())).text == "ok"
+
+
+def test_match_is_a_plain_function():
+    """The coroutine of an ``async def`` is true: the route would answer every request."""
+
+    async def later(request: Request) -> bool:
+        raise AssertionError("asked")
+
+    with pytest.raises(TypeError, match="match must be a plain def"):
+        MockRouter().add("GET", "https://api.example/", match=later)
+
+
+@pytest.mark.filterwarnings("error")
+def test_match_that_returns_a_coroutine():
+    async def later() -> bool:
+        raise AssertionError("awaited")
+
+    router = MockRouter(assert_all_called=False)
+    router.add("GET", "https://api.example/", match=lambda request: later())
+    with router, SyncClient(trust_env=False) as c, pytest.raises(TypeError, match="returned an awaitable"):
+        c.get("https://api.example/")

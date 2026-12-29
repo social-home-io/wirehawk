@@ -261,9 +261,11 @@ class _DispatchBase:
         """Whether ``route`` needs a login. A link alone is checked where the handler runs."""
         return self.auth is not None and route.auth_policy is not AuthPolicy.PUBLIC
 
-    def guard(self, request: Request, route: Route) -> AuthConfig[Any] | None:
+    def guard(self, request: Request, route: Route, *, awaits: bool = False) -> AuthConfig[Any] | None:
         """Check the route's signed link, or what the head tells of a signed request.
 
+        ``awaits``: the caller awaits the check of a link that needs it, before
+        the login. Without that, such a link is an error.
         Returns the login that must follow (``None``: none).
 
         A method that a view does not implement is a 405 before that, as one
@@ -277,7 +279,7 @@ class _DispatchBase:
             cast("type[View]", route.handler)._handler_name(request)
         if route._signature is not None:  # the body comes last: strangers don't fill the memory
             route._signature._check_head(request)
-        elif route.signed is not None:
+        elif route.signed is not None and not (awaits and route._awaited_links is not None):
             cast("SignedLinks", route.signed).check(request)
         return self.auth if guards else None
 
@@ -463,7 +465,9 @@ class AsyncDispatcher(_DispatchBase):
         route = request.match_info.route
         if route is None:
             _raise_unmatched(request)
-        auth = self.guard(request, route)
+        auth = self.guard(request, route, awaits=True)
+        if route._awaited_links is not None:
+            await route._awaited_links._check_with_await(request)
         permissions = cast("frozenset[str]", route.permissions)
         optional = route.auth_policy is AuthPolicy.OPTIONAL
         if auth is not None and auth._is_async:
@@ -550,7 +554,7 @@ class AsyncDispatcher(_DispatchBase):
                 or (route.body is _COMPLETE and (route._signature is not None or _waits_for_body(request, route)))
             ):
                 handler = self._call_route
-            elif not route.is_async:
+            elif not route.is_async and route._awaited_links is None:
                 self.workers.submit(self._run_sync, request, route)
                 return
             elif route.signed is not None:

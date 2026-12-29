@@ -8,8 +8,9 @@ import os
 import re
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Generator
+from collections.abc import Awaitable, Callable, Generator
 from dataclasses import dataclass, field
+from typing import cast
 
 from .models import Request, Response
 
@@ -69,12 +70,16 @@ class BearerAuth(Auth):
 
 @dataclass(frozen=True, slots=True)
 class FunctionAuth(Auth):
-    """Wrap a ``callable(request) -> request`` (e.g. request signing)."""
+    """Wrap a ``callable(request) -> request`` (e.g. request signing).
 
-    func: Callable[[Request], Request]
+    An ``async def`` one, for example to fetch a token, needs
+    :class:`~wirehawk.client.AsyncClient`.
+    """
+
+    func: Callable[[Request], Request] | Callable[[Request], Awaitable[Request]]
 
     def auth_flow(self, request: Request) -> AuthFlow:
-        yield self.func(request)
+        yield cast(Request, self.func(request))  # the client awaits it if it has to
 
 
 _TOKEN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"

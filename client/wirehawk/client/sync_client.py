@@ -14,9 +14,20 @@ from wirehawk.exceptions import AddressBlockedError, ConnectError, ConnectTimeou
 from wirehawk.http import URL, HeadersInput, QueryParams
 from wirehawk.websocket import SyncWebSocket, WebSocketConfig
 
-from ._base import USE_CLIENT_DEFAULT, AuthArg, Client, FollowArg, RequestKwargs, TimeoutArg, WebSocketOpen, ZoneGuard
+from ._base import (
+    USE_CLIENT_DEFAULT,
+    AuthArg,
+    Client,
+    FollowArg,
+    RequestKwargs,
+    TimeoutArg,
+    WebSocketOpen,
+    ZoneGuard,
+    check_signed,
+)
 from ._dns import system_resolver
 from ._upload import Content, UploadBody
+from .addresses import check_resolver_result, vet
 from .config import HTTPVersion
 from .encoding import FilesInput
 from .interceptor import _state
@@ -41,7 +52,6 @@ class SyncClient(Client):
     ...     users = r.json()
     """
 
-    _awaits_resolver = False
     _is_async = False
 
     @staticmethod
@@ -66,9 +76,11 @@ class SyncClient(Client):
         """Send a prepared request, following redirects and auth challenges."""
         deadline = self._deadline(request)
         flow = self._begin_send(request, auth, follow_redirects)
-        while (response := flow.advance(self._send_single(flow.outgoing, stream, deadline, flow.zones))) is None:
-            pass
-        return cast(SyncResponse, response)  # the flow returns what _send_single produced
+        while True:
+            outgoing = check_signed(flow.outgoing) if flow.signed else flow.outgoing
+            response = flow.advance(self._send_single(outgoing, stream, deadline, flow.zones))
+            if response is not None:
+                return cast(SyncResponse, response)  # the flow returns what _send_single produced
 
     def _send_single(
         self, request: Request, stream: bool, deadline: float | None = None, zones: ZoneGuard | None = None
@@ -180,13 +192,15 @@ class SyncClient(Client):
         Returns them with ``options`` charged for the lookup time. Mirrors
         ``AsyncClient._connect_to``; only the waiting differs.
         """
-        pinned = self._pin_literal(url)
-        if pinned is not None:
-            return pinned, options
+        literal = self._literal(url)
         resolver = self.config.resolver
         started = time.monotonic()
         connect_deadline = started + options.connect_timeout
         end = connect_deadline if deadline is None else min(deadline, connect_deadline)
+        if literal is not None:
+            pin = vet(url.host, url.effective_port, literal, self.config.address_filter)
+            self._check_lookup_deadline(url, deadline, connect_deadline)
+            return pin, self._charge_lookup(url, options, time.monotonic() - started)
         try:
             if isinstance(resolver, NativeResolver):
                 # Natively, bounded by the same deadline (queued for a lookup
@@ -220,7 +234,8 @@ class SyncClient(Client):
             raise ConnectTimeout(f"timed out resolving {url.host}") from exc
         except OSError as exc:
             raise self._resolver_error(url, exc) from exc
-        pin = self._pin_vet(url, answer)
+        candidates = check_resolver_result(url.host, answer)
+        pin = vet(url.host, url.effective_port, candidates, self.config.address_filter)
         self._check_lookup_deadline(url, deadline, connect_deadline)
         return pin, self._charge_lookup(url, options, time.monotonic() - started)
 

@@ -29,6 +29,7 @@ from typing import Any, Final, Self, TypedDict, Unpack
 from urllib.parse import parse_qsl
 
 from wirehawk.client import Request
+from wirehawk.client._base import is_async_callable
 from wirehawk.client.interceptor import install_interceptor
 from wirehawk.http import URL, QueryParams
 from wirehawk.json import dumps as _json_dumps
@@ -247,6 +248,8 @@ class MockRoute:
             self.times = len(self.responses)
         if self.times is not None and self.times < 1:
             raise ValueError("times must be >= 1")
+        if self.match is not None and is_async_callable(self.match):  # its coroutine is true: every request would match
+            raise TypeError("match must be a plain def: it only looks at the request, and nothing awaits it")
         if isinstance(self.url, str):
             parsed = URL.parse(self.url)
             if not parsed.is_absolute:
@@ -337,7 +340,14 @@ class MockRoute:
                 return False
             if body != self.match_json:
                 return False
-        return self.match is None or bool(self.match(request))
+        if self.match is None:
+            return True
+        result: object = self.match(request)
+        if inspect.isawaitable(result):  # true, whatever it would answer
+            if inspect.iscoroutine(result):
+                result.close()
+            raise TypeError(f"match of {self.describe()} returned an awaitable, and nothing awaits it")
+        return bool(result)
 
     def _take_response(self) -> Any:
         spec = self.responses[min(self._served, len(self.responses) - 1)]

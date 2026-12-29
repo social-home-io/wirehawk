@@ -200,6 +200,8 @@ class Route:
     _static: StaticFiles | None = field(default=None, init=False, repr=False, compare=False)
     #: ``signed``, if it needs the body.
     _signature: SignedRequests | None = field(default=None, init=False, repr=False, compare=False)
+    #: ``signed``, if it is links whose check has to be awaited.
+    _awaited_links: SignedLinks | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.method = _route_method(self.method)
@@ -208,6 +210,8 @@ class Route:
         self._signature = _check_signed(self.signed, self.method, self.max_body_size, self.handler)
         if self._signature is not None:
             self.body = BodyDelivery.COMPLETE
+        elif self.signed is not None and (links := cast("SignedLinks", self.signed))._check_async:
+            self._awaited_links = links
         _check_options(
             self.max_body_size, self.body_read_timeout, self.body_total_timeout, self.write_timeout, self.cors
         )

@@ -599,10 +599,14 @@ when credentials are absent. Otherwise, the two functions determine the outcome.
 - Name an account in one spelling, for those that don't exist as well, and keep it
   short. Anyone can use up the attempts of an account, so the account limit locks
   out its owner too until it runs out: see [Protecting a login](login-protection).
-- `identify` is always a plain `def`, also next to an `async def verify`, and is
-  refused otherwise. It runs where `verify` runs, on the event loop or a worker
-  thread, before anything is reserved. So it must only read the request: no body,
-  no database, no hashing. If it raises, `verify` is skipped and the usual HTTP
+- `identify` runs where `verify` runs, on the event loop or a worker thread, before
+  anything is reserved. No limit protects it yet, so it should only read the
+  request: no database, no hashing. If the account is in the body, as with a login
+  form, read that with `await request.post()` in an `async def`, or `request.post()` in a
+  `def`, and set a small [`max_body_size`](request-body-limits) on the route.
+- Write `identify` like `verify`. An `async def` next to a plain `def` `verify` is refused.
+  A plain `def` that only looks at the headers, as above, also fits an `async def` `verify`.
+- If `identify` raises, `verify` is skipped and the usual HTTP
   error handling applies. An invalid return value produces a 500.
 - `verify` must not open an attempt of its own for the request, with
   `request.login_attempt()` or `attempt()` of the same `LoginProtection`: the failure
@@ -1297,10 +1301,9 @@ the signed link and the login, runs after all of them, right before the handler:
 | `AUTO` mode | On the event loop, for all handlers | On a worker thread, for all handlers |
 | `THREADED` mode | Refused when the server starts | On the thread of the handler |
 
-They get an `AsyncRequest` or a `SyncRequest` accordingly. A
-[`challenges` function](request-challenges) is written like them and runs in the same
-place, and so does a plain `def` one next to `async def` functions. `identify` is always
-a plain `def` and runs there, too. To check a signature
+They get an `AsyncRequest` or a `SyncRequest` accordingly. `identify` and a
+[`challenges` function](request-challenges) are written like them and run in the same
+place, and so does a plain `def` one next to `async def` functions. To check a signature
 over the body, use `request.read()`. The handler can then read the body again.
 
 Compare secrets with `hmac.compare_digest()`, and

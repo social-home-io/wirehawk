@@ -17,6 +17,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 import pytest
@@ -393,6 +394,124 @@ def test_sync_client_refuses_awaitable_from_plain_function() -> None:
 
     with SyncClient(config=cfg(resolver=lambda h, p: inner())) as c, pytest.raises(TypeError, match="AsyncClient"):
         c.get("http://svc.test:1/")
+
+
+# ---------------------------------------------------------------- async filters
+async def test_async_filter(serve) -> None:
+    """It is awaited for names and literals, one address after the other, and only ``True`` counts."""
+    rec, answers = Recorder(lambda h, a, p: a == ip("127.0.0.1")), {}
+
+    async def vetted(host: str, address: IP, port: int) -> bool:
+        await asyncio.sleep(0)
+        return answers.get(host, rec(host, address, port))
+
+    resolver = static_resolver({"svc.test": ["192.0.2.10", "127.0.0.1"], "no.test": ["127.0.0.1"]})
+    with serve(make_app()) as srv:
+        port = port_of(srv.url())
+        async with AsyncClient(config=cfg(address_filter=vetted, resolver=resolver)) as c:
+            assert (await c.get(f"http://svc.test:{port}/")).remote_address.host == "127.0.0.1"
+            assert [call[1] for call in rec.calls] == [ip("192.0.2.10"), ip("127.0.0.1")]
+            assert (await c.get(f"http://127.0.0.1:{port}/")).status_code == 200
+            for answer in (False, None, 1, "yes"):
+                answers["no.test"] = answers["127.0.0.1"] = answer
+                for host in ("no.test", "127.0.0.1"):
+                    with pytest.raises(AddressBlockedError) as info:
+                        await c.get(f"http://{host}:{port}/")
+                    assert info.value.addresses == (ip("127.0.0.1"),)
+
+
+async def test_async_filter_for_a_websocket(serve) -> None:
+    allowed = True
+
+    async def vetted(host: str, address: IP, port: int) -> bool:
+        return allowed and address == ip("127.0.0.1")
+
+    app = Application()
+
+    @app.websocket("/echo")
+    async def echo(request: AsyncRequest) -> None:
+        ws = await request.websocket()
+        await ws.send_text("hi")
+
+    resolver = static_resolver({"svc.test": ["192.0.2.10", "127.0.0.1"]})
+    with serve(app) as srv:
+        async with AsyncClient(config=cfg(address_filter=vetted, resolver=resolver)) as c:
+            url = f"ws://svc.test:{port_of(srv.url())}/echo"
+            async with await c.websocket(url) as ws:
+                assert await ws.receive_text() == "hi"
+            allowed = False
+            with pytest.raises(AddressBlockedError):
+                await c.websocket(url)
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "svc.test"])
+async def test_a_plain_filter_counts_against_the_connect_timeout(kind: str, host: str) -> None:
+    """The same for names and literals, in both clients."""
+
+    def slow(host: str, address: IP, port: int) -> bool:
+        time.sleep(0.1)
+        return True
+
+    resolver = static_resolver({"svc.test": ["127.0.0.1"]})
+    for timeout, error in ((Timeout(connect=0.05), ConnectTimeout), (Timeout(connect=5, total=0.05), TotalTimeout)):
+        async with driver(kind, address_filter=slow, resolver=resolver, timeout=timeout) as c:
+            with pytest.raises(error):
+                await c.get(f"http://{host}:1/")
+
+
+@pytest.mark.parametrize("error", [RuntimeError("db"), TimeoutError("db")])
+async def test_async_filter_that_fails_rejects(error: Exception) -> None:
+    async def boom(host: str, address: IP, port: int) -> bool:
+        raise error
+
+    async with AsyncClient(config=cfg(address_filter=boom)) as c:
+        with pytest.raises(AddressBlockedError) as info:
+            await c.get("http://127.0.0.1:1/")
+        assert info.value.__cause__ is error
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "svc.test"])
+@pytest.mark.parametrize(
+    ("timeout", "error"), [(Timeout(connect=0.1), ConnectTimeout), (Timeout(connect=5, total=0.1), TotalTimeout)]
+)
+async def test_async_filter_bounded_by_the_timeouts(host: str, timeout: Timeout, error: type[Exception]) -> None:
+    cancelled: list[str] = []
+
+    async def slow(host: str, address: IP, port: int) -> bool:
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled.append(host)
+            raise
+        return True
+
+    resolver = static_resolver({"svc.test": ["127.0.0.1"]})
+    async with AsyncClient(config=cfg(address_filter=slow, resolver=resolver, timeout=timeout)) as c:
+        with pytest.raises(error):
+            await c.get(f"http://{host}:1/")
+    assert cancelled == [host]
+
+
+def test_sync_client_refuses_an_async_filter() -> None:
+    async def vetted(host: str, address: IP, port: int) -> bool:
+        raise AssertionError("asked")
+
+    for function in (vetted, partial(vetted)):
+        with pytest.raises(TypeError, match="async address_filter needs AsyncClient"):
+            SyncClient(config=cfg(address_filter=function))
+
+
+@pytest.mark.filterwarnings("error")
+def test_sync_client_refuses_an_awaitable_answer() -> None:
+    async def inner() -> bool:
+        raise AssertionError("awaited")
+
+    with (
+        SyncClient(config=cfg(address_filter=lambda h, a, p: inner())) as c,
+        pytest.raises(AddressBlockedError) as info,
+    ):
+        c.get("http://127.0.0.1:1/")
+    assert "needs AsyncClient" in str(info.value.__cause__)
 
 
 # ---------------------------------------------------------------- filter / resolver misbehaviour

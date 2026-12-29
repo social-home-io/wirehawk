@@ -775,6 +775,52 @@ async with AsyncClient(config=ClientConfig(http3=True)) as c:
 :::
 ::::
 
+`auth=` also takes a function that signs the request, or adds a token. It gets the request and
+returns it. `AsyncClient` awaits an `async def` one, and `Timeout.total` includes the wait. `SyncClient` needs a
+plain `def` and refuses an `async def` with a `TypeError`. Write it like your code, and
+[don't mix the two](callback-forms):
+
+::::{tab-set}
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.client import Request, SyncClient
+
+
+def with_token(request: Request) -> Request:
+    request.headers["Authorization"] = f"Bearer {tokens.current()}"  # yours
+    return request
+
+
+with SyncClient(auth=with_token) as c:
+    r = c.get("https://api.example.com/items")
+```
+
+:::
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.client import AsyncClient, Request
+
+
+async def with_token(request: Request) -> Request:
+    request.headers["Authorization"] = f"Bearer {await tokens.current()}"  # yours
+    return request
+
+
+async with AsyncClient(auth=with_token) as c:
+    r = await c.get("https://api.example.com/items")
+```
+
+:::
+::::
+
+It is called again for a redirect within the origin. A redirect to another origin is sent without it.
+
 Custom `Auth` subclasses serve both forms: `auth_flow()` is a plain
 generator that receives a `SyncResponse` or an `AsyncResponse` (typed as
 `Response`) and only looks at its status and headers.

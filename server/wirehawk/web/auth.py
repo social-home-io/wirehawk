@@ -125,7 +125,10 @@ _IDENTITY: RequestKey[Identity[Any]] = RequestKey("wirehawk.identity")
 
 _AsyncVerify: TypeAlias = "Callable[[AsyncRequest], Awaitable[Any]]"
 _SyncVerify: TypeAlias = "Callable[[SyncRequest], Any]"
-_Identify: TypeAlias = "Callable[[Request], LoginCredentials | None]"
+_Identify: TypeAlias = (
+    "Callable[[AsyncRequest], Awaitable[LoginCredentials | None]] | Callable[[AsyncRequest], LoginCredentials | None]"
+    " | Callable[[SyncRequest], LoginCredentials | None]"
+)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -139,7 +142,7 @@ class CredentialSource[P]:
     verify: Callable[[AsyncRequest], Awaitable[P | None]] | Callable[[SyncRequest], P | None]
     #: As :attr:`AuthConfig.identify`: whether the request presents credentials of this kind.
     #: All sources of a config have it, or none.
-    identify: Callable[[Request], LoginCredentials | None] | None = None
+    identify: _Identify | None = None
 
     def __post_init__(self) -> None:
         _check_source("CredentialSource", self.verify, self.identify)
@@ -151,10 +154,10 @@ def _check_source(owner: str, verify: object, identify: object) -> None:
     if identify is not None:
         if not callable(identify):
             raise TypeError(f"{owner}.identify must be callable, got {type(identify).__name__}")
-        if is_async_callable(identify):
+        if is_async_callable(identify) and not is_async_callable(verify):
             raise TypeError(
-                f"{owner}.identify must be a plain def, also next to an async def verify: it only reads what "
-                "the request presents, and whatever needs await belongs in verify"
+                f"{owner}.identify must be a plain def next to a plain def verify: "
+                "an async def needs an async def verify"
             )
 
 
@@ -166,9 +169,8 @@ class AuthConfig[P]:
     so after the middlewares, a 404 or 405, and the answers to CORS
     preflights. :attr:`verify` and :attr:`authorize` are both ``async def``
     or both plain ``def``. Plain functions run on worker threads. The
-    threaded execution mode needs plain ones. A function for
-    :attr:`challenges` is written like them, or as a plain ``def`` that
-    doesn't wait next to ``async def`` ones.
+    threaded execution mode needs plain ones. :attr:`identify` and a function
+    for :attr:`challenges` are written like them, or as a plain ``def`` that doesn't wait next to ``async def`` ones.
     """
 
     #: Where handlers find what :attr:`verify` returned: ``request[principal]``.
@@ -200,9 +202,11 @@ class AuthConfig[P]:
     #: With it, wirehawk runs ``request.login_attempt(credentials.account)`` around :attr:`verify`
     #: and reports the outcome: ``None`` from :attr:`verify` is a failed login, a principal a
     #: successful one, and anything else (an exception, a cancellation) counts as neither. It needs
-    #: ``Application(login_protection=...)``. Always a plain ``def`` that only reads the request:
-    #: it runs before the attempt is reserved, on the event loop if :attr:`verify` is ``async def``.
-    identify: Callable[[Request], LoginCredentials | None] | None = None
+    #: ``Application(login_protection=...)``. It is ``async def`` next to an ``async def``
+    #: :attr:`verify`, for example to read an account from the body, and plain ``def`` next to a
+    #: plain one. A plain ``def`` that doesn't wait also fits an ``async def`` :attr:`verify`, and
+    #: runs on the event loop then. No limit applies before it returns: it only reads the request.
+    identify: _Identify | None = None
     #: Other credentials a request may present instead, tried in this order after :attr:`verify`.
     #: The first principal that one of them returns is the principal of the request. The request
     #: is one login attempt, whatever the number of sources: it failed if all that were asked
@@ -216,8 +220,9 @@ class AuthConfig[P]:
     _challenges_async: bool = field(init=False, repr=False, compare=False)
     #: ``verify`` of every source, in order.
     _verifiers: tuple[Any, ...] = field(init=False, repr=False, compare=False)
-    #: ``identify`` and ``verify`` of every source, if they have ``identify``. Otherwise empty.
-    _managed: tuple[tuple[_Identify, Any], ...] = field(init=False, repr=False, compare=False)
+    #: ``identify``, whether that is ``async def``, and ``verify`` of every source, if they have
+    #: ``identify``. Otherwise empty.
+    _managed: tuple[tuple[Callable[[Any], Any], bool, Any], ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.principal, RequestKey):
@@ -240,11 +245,8 @@ class AuthConfig[P]:
                 )
         object.__setattr__(self, "fallbacks", fallbacks)
         object.__setattr__(self, "_verifiers", (self.verify, *(source.verify for source in fallbacks)))
-        managed = (
-            ()
-            if self.identify is None
-            else ((self.identify, self.verify), *((s.identify, s.verify) for s in fallbacks))
-        )
+        sources = ((self.identify, self.verify), *((source.identify, source.verify) for source in fallbacks))
+        managed = tuple((i, is_async_callable(i), verify) for i, verify in sources if i is not None)
         object.__setattr__(self, "_managed", managed)
         if self.authorize is not None:
             if not callable(self.authorize):
@@ -342,7 +344,12 @@ class AuthConfig[P]:
                 if (result := await verify(request)) is not None:
                     return self._accept(request, result)
             return _ABSENT  # or rejected: nothing tells them apart without identify
-        verifiers, attempt = self._attempt(request)
+        # Every identify is asked before anything is reserved, see _attempt().
+        presented = [
+            (await identify(request) if is_async else identify(request), verify)
+            for identify, is_async, verify in self._managed
+        ]
+        verifiers, attempt = self._attempt(request, presented)
         if attempt is None:
             return _ABSENT
         with attempt:
@@ -362,7 +369,7 @@ class AuthConfig[P]:
                 if (result := verify(request)) is not None:
                     return self._accept(request, result)
             return _ABSENT
-        verifiers, attempt = self._attempt(request)
+        verifiers, attempt = self._attempt(request, [(i(request), verify) for i, _, verify in self._managed])
         if attempt is None:
             return _ABSENT
         with attempt:
@@ -374,17 +381,16 @@ class AuthConfig[P]:
             attempt.failed()
         return _REJECTED
 
-    def _attempt(self, request: Request) -> tuple[list[Any], LoginAttempt | None]:
+    def _attempt(self, request: Request, presented: list[tuple[Any, Any]]) -> tuple[list[Any], LoginAttempt | None]:
         """Whom to ask about what ``request`` presents, and the attempt to do it in (``None``: it presents nothing).
 
-        Every ``identify`` is asked before anything is reserved: the attempt
-        counts for each account they name, so that credentials of one source
-        don't keep the guesses at another from being counted.
+        ``presented``: what each ``identify`` returned, and the ``verify`` next to it. All are asked
+        before anything is reserved: the attempt counts for each account they name, so that
+        credentials of one source don't keep the guesses at another from being counted.
         """
         verifiers: list[Any] = []
         accounts: list[Hashable] = []
-        for identify, verify in self._managed:
-            credentials = identify(request)
+        for credentials, verify in presented:
             if credentials is None:
                 continue
             if not isinstance(credentials, LoginCredentials):

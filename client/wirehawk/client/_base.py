@@ -8,12 +8,13 @@ The sync and async clients only differ in how they wait for the native pool.
 
 from __future__ import annotations
 
+import functools
 import inspect
 import threading
 import time
 import warnings
 import weakref
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Self, TypeAlias, TypedDict, Unpack
 from urllib.parse import urlsplit
@@ -42,10 +43,8 @@ from .addresses import (
     AddressZone,
     IPAddress,
     address_zone,
-    check_resolver_result,
     literal_address,
     normalize_address,
-    vet,
 )
 from .auth import Auth, BasicAuth, FunctionAuth, NoAuth
 from .config import (
@@ -101,8 +100,9 @@ class UseClientDefault:
 USE_CLIENT_DEFAULT: Final = UseClientDefault()
 
 #: ``auth=``: an :class:`Auth`, a ``(username, password)`` pair (Basic) or a
-#: ``callable(request) -> request`` (wrapped in :class:`FunctionAuth`).
-AuthInput = Auth | tuple[str, str] | Callable[[Request], Request] | None
+#: ``callable(request) -> request`` (wrapped in :class:`FunctionAuth`), which
+#: may be ``async def`` for :class:`~wirehawk.client.AsyncClient`.
+AuthInput = Auth | tuple[str, str] | Callable[[Request], Request] | Callable[[Request], Awaitable[Request]] | None
 AuthArg = AuthInput | UseClientDefault
 TimeoutArg = Timeout | float | None | UseClientDefault
 FollowArg = bool | UseClientDefault
@@ -166,9 +166,21 @@ def _shown_unix_path(path: object) -> str:
     return "@" + text[1:] if text.startswith("\0") else text
 
 
-def _is_async_callable(fn: object) -> bool:
+def is_async_callable(fn: object) -> bool:
+    """Whether ``fn`` is a coroutine function, or an object with such a ``__call__``."""
+    while isinstance(fn, functools.partial):
+        fn = fn.func
     call = type(fn).__call__ if callable(fn) and not inspect.isfunction(fn) else None
     return inspect.iscoroutinefunction(fn) or (call is not None and inspect.iscoroutinefunction(call))
+
+
+def check_signed(request: object) -> Request:
+    """What an auth flow sends: from an ``auth=`` function, awaited already if the client can."""
+    if not isinstance(request, Request):
+        if inspect.iscoroutine(request):
+            request.close()
+        raise TypeError(f"auth must provide a Request, not {type(request).__name__}")
+    return request
 
 
 def _coerce_auth(auth: AuthInput) -> Auth:
@@ -283,6 +295,11 @@ class SendFlow:
         self.outgoing = next(flow)
         return flow
 
+    @property
+    def signed(self) -> bool:
+        """Whether :attr:`outgoing` may come from an ``auth=`` function, which can return anything."""
+        return self._flow is not None and type(self._auth) is not NoAuth
+
     def advance(self, response: Response) -> Response | None:
         """Feed the response to :attr:`outgoing`; the final response, or ``None`` to send :attr:`outgoing` next."""
         flow = self._flow
@@ -371,8 +388,6 @@ class Client:
     instantiated itself.
     """
 
-    #: Whether ``ClientConfig.resolver`` may be a coroutine function (only the async client awaits it).
-    _awaits_resolver: ClassVar[bool] = True
     #: For how many origins the proxy of the environment is remembered.
     _MAX_ENV_PROXIES: ClassVar[int] = 4096
     #: Which form sends requests; for code that takes either one.
@@ -397,9 +412,11 @@ class Client:
         if pool is not None:
             pool._validate(self.config)
         cfg = self.config
-        if cfg.resolver is not None and not self._awaits_resolver and _is_async_callable(cfg.resolver):
-            raise TypeError(f"an async resolver needs AsyncClient; {type(self).__name__} calls it synchronously")
-        self.auth: Auth = _coerce_auth(auth)
+        if not self._is_async:
+            for name, function in (("resolver", cfg.resolver), ("address_filter", cfg.address_filter)):
+                if function is not None and is_async_callable(function):
+                    raise TypeError(f"an async {name} needs AsyncClient; {type(self).__name__} calls it synchronously")
+        self.auth: Auth = self._check_auth(_coerce_auth(auth))
         if isinstance(cookies, bool):
             raise TypeError("cookies= takes the initial cookies (a mapping); use cookie_jar=False to disable the jar")
         if cookies and not cfg.cookie_jar:
@@ -670,11 +687,11 @@ class Client:
         """
         self._dns_cache.clear(host)
 
-    def _pin_literal(self, url: URL) -> list[str] | None:
-        """The vetted pin of an IP-literal host (no lookup); ``None`` when the host is a name to resolve."""
+    def _literal(self, url: URL) -> list[IPAddress] | None:
+        """The address of an IP-literal host (no lookup); ``None`` when the host is a name to resolve."""
         literal = literal_address(url.host)
         if literal is not None:
-            return vet(url.host, url.effective_port, [literal], self.config.address_filter)
+            return [literal]
         proxy = self._proxy_for(url)
         if proxy is not None and urlsplit(proxy.normalized_url).scheme.lower() == "socks5h":
             # The proxy would resolve the name itself: nothing local could vet
@@ -685,10 +702,6 @@ class Client:
                 "use socks5:// (resolved and pinned locally)"
             )
         return None
-
-    def _pin_vet(self, url: URL, result: object) -> list[str]:
-        """Vet resolver output for ``url``: the addresses to pin the connect to."""
-        return vet(url.host, url.effective_port, check_resolver_result(url.host, result), self.config.address_filter)
 
     def _native_answer(self, url: URL, addresses: list[str], started_ns: int) -> tuple[IPAddress, ...]:
         """An :class:`NativeResolver` answer for ``url``'s host, stored in this client's DNS cache.
@@ -704,7 +717,7 @@ class Client:
     def _check_lookup_deadline(url: URL, deadline: float | None, connect_deadline: float) -> None:
         """A blocking resolver may return after both deadlines. The earlier one wins."""
         if deadline is not None and deadline < connect_deadline and time.monotonic() >= deadline:
-            raise TotalTimeout("total timeout") from ConnectTimeout(f"timed out resolving {url.host}")
+            raise TotalTimeout("total timeout") from ConnectTimeout(f"timed out resolving or checking {url.host}")
 
     @staticmethod
     def _charge_lookup(url: URL, options: _core.RequestOptions, elapsed: float) -> _core.RequestOptions:
@@ -713,7 +726,7 @@ class Client:
             return options  # cached answer or IP literal: keep the shared options object
         remaining = options.connect_timeout - elapsed
         if remaining <= 0:
-            raise ConnectTimeout(f"timed out resolving {url.host}")
+            raise ConnectTimeout(f"timed out resolving or checking {url.host}")
         charged = options.copy()
         charged.connect_timeout = remaining
         return charged
@@ -840,7 +853,12 @@ class Client:
                 )
 
     def _effective_auth(self, auth: AuthInput | UseClientDefault) -> Auth:
-        return self.auth if isinstance(auth, UseClientDefault) else _coerce_auth(auth)
+        return self.auth if isinstance(auth, UseClientDefault) else self._check_auth(_coerce_auth(auth))
+
+    def _check_auth(self, auth: Auth) -> Auth:
+        if not self._is_async and isinstance(auth, FunctionAuth) and is_async_callable(auth.func):
+            raise TypeError(f"an async auth function needs AsyncClient; {type(self).__name__} calls it synchronously")
+        return auth
 
     # ---------------------------------------------------------------- sending
     def _build_from(self, method: str, url: str | URL, options: RequestKwargs) -> Request:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from typing import Any
 import pytest
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.exceptions import WebSocketHandshakeError
+from wirehawk.testing import make_mocked_sync_request
 from wirehawk.web import (
     Application,
     AsyncRequest,
@@ -25,11 +27,15 @@ from wirehawk.web import (
     Response,
     Route,
     RouteTableDef,
+    SecurityEventKind,
+    SecurityEventOutcome,
+    SecurityEventReason,
     SignedLinks,
     StreamResponse,
     SyncRequest,
     SyncView,
 )
+from wirehawk.web._dispatch import _DispatchBase
 
 AUTO, THREADED = ExecutionMode.AUTO, ExecutionMode.THREADED
 #: A synthetic key, for these tests only.
@@ -426,3 +432,155 @@ def test_websocket_routes_do_not_take_the_option(links):
     for register in (Application().websocket, RouteTableDef().websocket):
         with pytest.raises(TypeError, match="signed"):
             register("/ws", signed=links)
+
+
+# ------------------------------------------------------------------ an async check_subject
+auto_forms = pytest.mark.parametrize("form", [form for form in FORMS if form.values[0].mode is AUTO])
+
+
+class Sessions:
+    """Knows which sessions are valid, and what it was asked."""
+
+    def __init__(self, *valid: str) -> None:
+        self.valid = set(valid)
+        self.asked: list[tuple[type[Request], str]] = []
+        self.answer: Callable[[str], Any] = lambda session: session in self.valid
+
+    async def check(self, request: AsyncRequest, session: str) -> bool:
+        self.asked.append((type(request), session))
+        await asyncio.sleep(0)  # it can wait
+        answer: bool = self.answer(session)
+        return answer
+
+
+@auto_forms
+@pytest.mark.parametrize("cfg", [CFG, H2], ids=["h1", "h2"])
+def test_an_async_check_subject(serve, form, cfg, clock):
+    sessions, events = Sessions("s1"), []
+    links = SignedLinks(KEY, clock=clock, check_subject=sessions.check)
+    app, handler = make_app(form, on_security_event=events.append), Handler(form)
+    app.get("/a", signed=links)(handler.call)
+    with serve(app, mode=form.mode) as srv, SyncClient(config=cfg, base_url=srv.url()) as c:
+        link = links.sign("/a", 60, subject="s1")
+        assert c.get(link).status_code == 200
+        assert c.head(link).status_code == 200
+        assert sessions.asked == [(AsyncRequest, "s1")] * 2
+        assert handler.calls == ["GET /a", "HEAD /a"]
+        assert events == []
+        handler.calls.clear()
+        sessions.asked.clear()
+
+        sessions.valid.clear()  # a logout
+        assert c.get(link).status_code == 403
+        assert sessions.asked == [(AsyncRequest, "s1")]
+        assert [(e.kind, e.outcome, e.reason) for e in events] == [
+            (SecurityEventKind.SIGNED_LINK, SecurityEventOutcome.DENIED, SecurityEventReason.INVALID_LINK)
+        ]
+        # Not asked about a link that is wrong anyway, or has no subject.
+        sessions.asked.clear()
+        assert c.get("/a").status_code == 403
+        assert c.get(link.replace("s1", "s2")).status_code == 403
+        assert handler.calls == []
+        assert c.get(links.sign("/a", 60)).status_code == 200
+        clock.now += 60
+        assert c.get(link).status_code == 403
+        assert sessions.asked == []
+        assert len(events) == 4
+
+
+@auto_forms
+@pytest.mark.filterwarnings("error")
+def test_an_async_check_subject_that_fails_lets_nobody_in(serve, form, clock):
+    def broken(session: str) -> bool:
+        raise RuntimeError("the session store is broken")
+
+    async def coroutine() -> bool:
+        raise AssertionError("awaited")
+
+    sessions = Sessions()
+    links = SignedLinks(KEY, clock=clock, check_subject=sessions.check)
+    app, handler = make_app(form), Handler(form)
+    app.get("/a", signed=links)(handler.call)
+    with serve(app, mode=form.mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        for answer in (broken, lambda s: None, lambda s: 1, lambda s: s, lambda s: coroutine()):
+            sessions.answer = answer
+            assert c.get(links.sign("/a", 60, subject="s1")).status_code == 500
+    assert len(sessions.asked) == 5
+    assert handler.calls == []
+
+
+@auto_forms
+@pytest.mark.parametrize("async_login", [True, False])
+def test_an_async_check_subject_comes_before_the_login(serve, form, async_login, clock):
+    sessions, calls = Sessions("s1"), []
+    links = SignedLinks(KEY, clock=clock, check_subject=sessions.check)
+    app, handler = make_app(form, auth=login(calls, is_async=async_login)), Handler(form)
+    app.get("/a", signed=links, permissions=["read"])(handler.call)
+    with serve(app, mode=form.mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        assert c.get(links.sign("/a", 60, subject="s2"), headers=ANN).status_code == 403
+        assert calls == []
+        link = links.sign("/a", 60, subject="s1")
+        assert c.get(link).status_code == 401
+        assert c.get(link, headers=BOB).status_code == 403
+        assert handler.calls == []
+        assert c.get(link, headers=ANN).text == "ann"
+
+
+@pytest.mark.parametrize("middleware", [False, True])
+def test_an_async_check_subject_for_views_and_files(serve, middleware, clock, tmp_path: Path):
+    (tmp_path / "a.txt").write_text("a file")
+    sessions = Sessions("s1")
+    links = SignedLinks(KEY, clock=clock, check_subject=sessions.check)
+    app = make_app(Form(AUTO, True, middleware))
+
+    class Async(AsyncView):
+        async def get(self) -> Response:
+            return Response(text="async")
+
+    class Sync(SyncView):
+        def get(self) -> Response:
+            return Response(text="sync")
+
+    app.add_view("/async", Async, signed=links)
+    app.add_view("/sync", Sync, signed=links)
+    app.add_static("/files", tmp_path, signed=links)
+    with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        for path, text in {"/async": "async", "/sync": "sync", "/files/a.txt": "a file"}.items():
+            assert c.get(links.sign(path, 60, subject="s1")).text == text
+            assert c.get(links.sign(path, 60, subject="s2")).status_code == 403
+            sessions.asked.clear()
+            assert c.post(links.sign(path, 60, subject="s2")).status_code == 405
+            assert sessions.asked == []
+
+
+def test_threaded_mode_needs_a_plain_check_subject(serve, clock):
+    class Later:
+        async def __call__(self, request: AsyncRequest, session: str) -> bool:
+            raise AssertionError("asked")
+
+    def handler(request: SyncRequest) -> Response:
+        return Response()
+
+    for check in (Sessions().check, functools.partial(Sessions().check), Later()):
+        links = SignedLinks(KEY, clock=clock, check_subject=check)
+        app = Application()
+        app.get("/a", signed=links)(handler)
+        with pytest.raises(TypeError, match=r"threaded mode.*check_subject.*GET /a"), serve(app, mode=THREADED):
+            pytest.fail("started")
+
+    app = Application(runtime_routes=True)
+    app.get("/open")(handler)
+    with serve(app, mode=THREADED):
+        with pytest.raises(TypeError, match=r"threaded mode.*check_subject.*GET /a"):
+            app.router.add_route("GET", "/a", handler, signed=links)
+        assert len(app.router) == 1
+
+
+def test_a_guard_that_cannot_await_lets_nobody_in(clock):
+    """The server refuses such routes at the start. This is for a path that misses that."""
+    links = SignedLinks(KEY, clock=clock, check_subject=Sessions("s1").check)
+    app = Application()
+    route = app.add_route("GET", "/a", lambda request: Response(), signed=links)
+    request = make_mocked_sync_request("GET", links.sign("/a", 60, subject="s1"))
+    with pytest.raises(TypeError, match="check_subject is an async def"):
+        _DispatchBase(app, None).guard(request, route)

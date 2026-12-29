@@ -393,19 +393,55 @@ def test_known_signature_with_a_subject(links: SignedLinks) -> None:
     )
 
 
-def test_check_subject_is_a_plain_function() -> None:
-    async def later(request: Request, subject: str) -> bool:
-        return False
+class Later:
+    async def __call__(self, request: AsyncRequest, subject: str) -> bool:
+        raise AssertionError("asked")
 
-    class Later:
-        async def __call__(self, request: Request, subject: str) -> bool:
-            return False
 
-    for wrong in (later, functools.partial(later), Later(), Later().__call__):
-        with pytest.raises(TypeError, match="check_subject must be a plain def"):
-            SignedLinks(KEY, check_subject=wrong)  # type: ignore[arg-type]
+#: What counts as an ``async def``.
+ASYNC_CHECKS = [Later(), Later().__call__, functools.partial(Later().__call__)]
+
+
+def test_check_subject_must_be_callable() -> None:
     with pytest.raises(TypeError, match="check_subject must be callable"):
         SignedLinks(KEY, check_subject="ann")  # type: ignore[arg-type]
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("check", ASYNC_CHECKS)
+@pytest.mark.parametrize("target", ["with", "without", "none"])
+def test_plain_methods_cannot_ask_an_async_check(
+    clock: Clock, make: Callable[..., Request], check: Any, target: str
+) -> None:
+    """The error comes with every link, so that it shows in the first test of a handler."""
+    links = SignedLinks(KEY, clock=clock, check_subject=check)
+    with_subject = links.sign("/a", 60, subject="ann")
+    request = make("GET", {"with": with_subject, "without": links.sign("/a", 60), "none": "/a"}[target])
+    for method in (links.is_valid, links.check):
+        with pytest.raises(TypeError, match=r"check_subject is an async def.*signed=.*subject\(\)"):
+            method(request)
+    assert links.subject(request) == ("ann" if target == "with" else None)  # doesn't ask
+
+
+def test_overrides_need_a_plain_check() -> None:
+    """A route awaits an async one past ``check()`` and ``is_valid()``: what an override adds would not count."""
+
+    class OnlyTLS(SignedLinks):
+        def is_valid(self, request: Request) -> bool:
+            return request.secure and super().is_valid(request)
+
+    class Counted(SignedLinks):
+        def check(self, request: Request) -> None:
+            super().check(request)
+
+    class Named(SignedLinks):
+        name = "files"
+
+    for cls in (OnlyTLS, Counted):
+        cls(KEY, check_subject=lambda request, subject: True)
+        with pytest.raises(TypeError, match=rf"{cls.__name__} overrides.*plain def"):
+            cls(KEY, check_subject=Later())
+    Named(KEY, check_subject=Later())
 
 
 @pytest.mark.parametrize("answer", [None, "ann", 1, object()])
