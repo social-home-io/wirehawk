@@ -34,7 +34,8 @@ class WorkerPool;
 // Releases the GIL for a scope that blocks. Use this, never nb::gil_scoped_release: CPython 3.12 and 3.13
 // pthread_exit() a thread that takes the GIL back once the interpreter shuts down (base/unwind.hpp). That
 // would unwind through a destructor, which aborts the process. Such a thread stops here instead, as 3.14
-// does it by itself: the process is about to exit, and nothing waits for a daemon thread.
+// does it by itself: the process is about to exit, and nothing waits for a daemon thread. It keeps what it
+// took inside the scope, so release locks before the scope ends where that is possible.
 class GilRelease {
  public:
   GilRelease() noexcept : state_(PyEval_SaveThread()) {}
