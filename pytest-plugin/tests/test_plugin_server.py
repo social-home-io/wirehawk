@@ -121,12 +121,26 @@ def test_port_closed_keeps_nothing_open(monkeypatch: pytest.MonkeyPatch) -> None
     def refuse(**kwargs: object) -> None:
         raise OSError(errno.EINVAL, "refused")
 
-    with socket.create_server(("127.0.0.1", 0)) as server:
-        before = len(os.listdir("/dev/fd"))
-        with monkeypatch.context() as patch:
-            patch.setattr(socket, "socket", refuse)
-            assert port_closed(server.getsockname()[1])
-        assert len(os.listdir("/dev/fd")) == before
+    # Not how many descriptors are open: what an earlier test left behind may be closed meanwhile.
+    copies: list[int] = []
+    closed: list[int] = []
+    dup, close = os.dup, os.close
+
+    def note_dup(fd: int) -> int:
+        copies.append(dup(fd))
+        return copies[-1]
+
+    def note_close(fd: int) -> None:
+        closed.append(fd)
+        close(fd)
+
+    with socket.create_server(("127.0.0.1", 0)) as server, monkeypatch.context() as patch:
+        patch.setattr(socket, "socket", refuse)
+        patch.setattr(os, "dup", note_dup)
+        patch.setattr(os, "close", note_close)
+        assert port_closed(server.getsockname()[1])
+    assert copies
+    assert closed == copies
 
 
 def test_port_closed_ignores_other_processes() -> None:

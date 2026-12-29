@@ -12,6 +12,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from ipaddress import ip_network
 from typing import Any
 
@@ -875,9 +876,12 @@ async def test_async_callback_gets_every_event_of_many_threads():
                 )
             )
 
-    async with asyncio.timeout(30):
-        await asyncio.gather(*(asyncio.to_thread(decide, n) for n in range(8)))
-        await queue.stop(20, 1)
+    # A pool of its own: to_thread() has fewer threads on a small machine, and they wait for each other.
+    with ThreadPoolExecutor(8) as pool:
+        async with asyncio.timeout(30):
+            loop = asyncio.get_running_loop()
+            await asyncio.gather(*(loop.run_in_executor(pool, decide, n) for n in range(8)))
+            await queue.stop(20, 1)
     for n in range(8):
         assert [event.method for event in seen if event.route == str(n)] == [str(i) for i in range(300)]
     with pytest.raises(RuntimeError, match="stopped"):
