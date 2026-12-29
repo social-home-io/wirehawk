@@ -519,6 +519,7 @@ def wrong_password(request: SyncRequest) -> None:
 | `is_banned(client)` | Also true for a part of a banned network |
 | `active()` | The bans with the seconds left of each |
 | `widen` | Off by default. [Bans larger networks](wider-bans) when many clients inside are banned. |
+| `end_requests` | Off by default. A ban [also ends the client's running requests](bans-end-requests). |
 | `on_change` | A function to call after changes, `async def` or plain `def`, to [store the bans](storing-bans) |
 
 A ban hits everyone behind the address, such as a household or a company. A rate limit
@@ -544,8 +545,34 @@ A proxy on another host or in another container has to be in
 address, and a few wrong passwords from one of them ban everybody.
 :::
 
-A ban refuses new requests; WebSockets and responses under way continue. Errors
-the server answers itself never reach the middleware.
+A ban refuses new requests; WebSockets and responses under way continue, unless you
+[end them too](bans-end-requests). Errors the server answers itself never reach the middleware.
+
+(bans-end-requests)=
+### Ending what a banned client has running
+
+With `end_requests=True`, a ban also ends the WebSockets, streams, downloads and other
+requests that the client has running:
+
+```python
+bans = BanList(strikes=30, window=3600, duration=6 * 3600, end_requests=True)
+```
+
+They end as with [`ActiveRequests.close()`](ending-sessions): a WebSocket is closed with code
+1008, and any other request loses its connection, on HTTP/2 and HTTP/3 only its stream.
+A ban of a network ends the requests of every client in it, and a [wider ban](wider-bans) those
+of the larger network.
+
+- **It is off by default,** since everybody behind one address is hit at once: people who are
+  logged in and did nothing lose what they have open, not only their next request.
+- **The request that causes the ban** ends too, without an answer, unless you name it:
+  `bans.strike(request.client_network, keep=request)`. `ban()` takes `keep` as well.
+  [Login protection](login-protection) does it by itself, so a failed login still gets its 401.
+- **Which requests:** those that `AsyncBanMiddleware`, `SyncBanMiddleware` or
+  [`BanScope.APPLICATION`](ban-scopes) checked by this list. With `BanScope.LOGIN` and no
+  middleware there are none.
+- Clients in `exempt` and proxies in `trusted_proxies` keep theirs, as they are never refused.
+- Bans and requests of other [worker processes](server.md) are not known here.
 
 (wider-bans)=
 ### Banning larger networks
@@ -736,6 +763,7 @@ proxies in `trusted_proxies`, choose `strikes` well above honest mistakes, and
 remember that anyone can use up the attempts of an account.
 
 (ban-scope)=
+(ban-scopes)=
 ### Where bans apply
 
 With `bans`, `ban_scope` says where the application refuses a banned client:
@@ -778,7 +806,8 @@ protection = LoginProtection(
 - While no client is banned, the check of every request is one comparison.
   Otherwise it costs about what the middleware does.
 - As with the middleware, a client in `exempt` or a proxy in `trusted_proxies`
-  is never refused, and WebSockets and responses under way continue.
+  is never refused, and WebSockets and responses under way continue unless the
+  list has [`end_requests=True`](bans-end-requests).
 - The bans stay yours: [store them](storing-bans) through
   `app.login_protection.bans`, and lift one with its `unban()`.
 

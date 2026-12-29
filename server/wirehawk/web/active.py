@@ -149,6 +149,10 @@ class ActiveRequests:
             raise failed
         return len(ending)
 
+    def _keys(self) -> list[Hashable]:
+        with _lock:
+            return list(self._requests)
+
     def count(self, key: Hashable) -> int:
         """How many requests of ``key`` are running."""
         with _lock:

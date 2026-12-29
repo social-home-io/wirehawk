@@ -62,6 +62,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Unix domain sockets](unix-listeners) | None is opened; one you start is owner-only (`0o600`) | `start_unix_listener()`, `request.listener` |
 | [Adopted connections](adopted-listeners) and [streams](adopted-streams) | None is taken; the address you declare for one is believed | `start_adopted_listener()`, `adopt_connection(..., remote_address=...)`, `adopt_stream(..., remote_address=...)` |
 | [Login limits and bans](login-protection) | **Guesses are not limited** | `Application(login_protection=LoginProtection(...))` with [`identify`](limiting-guesses) or `request.login_attempt()` |
+| [Ending what a banned client has running](bans-end-requests) | WebSockets, streams and downloads under way go on after a ban | `BanList(end_requests=True)` |
 | [Bans of larger networks](wider-bans) | A client with many IPv6 networks goes on from the next after a ban | `BanList(widen=True)` |
 | [Cancelling on disconnect](client-disconnects) | A handler runs to its end after its client left | `client_disconnect=ClientDisconnect.CANCEL`, once the handlers shield the steps they must finish |
 | [WebSockets passed on](client-websocket-limit) by a [`ProxyResponse`](proxying.md) | **Visitors can open any number to the upstream** that the server's connection limits allow | `Limits(max_websockets=...)` of the client that sends to the upstream |

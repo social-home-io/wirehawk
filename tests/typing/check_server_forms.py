@@ -175,6 +175,10 @@ def throttled(
     assert_type(limiter.hit("ada", limit=3) + limiter.retry_after("ada", 3), float)
     assert_type(RateLimiter(1, 1, when_full=WhenFull.REFUSE), RateLimiter)
     assert_type(bans.strike(request.client_network), bool)
+    assert_type(bans.strike(request.client_network, keep=request), bool)
+    bans.ban(request.client_network, 60, keep=request)
+    assert_type(BanList(end_requests=True).end_requests, bool)
+    bans.ban("10.0.0.1", 60, request)  # type: ignore[call-arg]
     bans.ban("198.51.100.0/24", 60)
     bans.ban(request.client_ip)
     assert_type(bans.active(), dict[IPv4Network | IPv6Network, float])
