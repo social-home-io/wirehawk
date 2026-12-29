@@ -6,6 +6,7 @@ import asyncio
 import base64
 import os
 import socket
+import threading
 import time
 from typing import Any
 
@@ -126,6 +127,7 @@ async def test_failed_session_closes_although_peer_stopped_reading(serve):
 def test_an_accept_cancelled_as_it_completes_leaves_no_open_connection(serve):
     """The handler never gets the WebSocket, so nobody else would close it."""
     app = Application()
+    cancelled = threading.Event()
 
     class Loop:
         """Cancels the handler in the same step in which its accept is done."""
@@ -144,7 +146,11 @@ def test_an_accept_cancelled_as_it_completes_leaves_no_open_connection(serve):
     async def handler(request: AsyncRequest) -> None:
         channel: Any = request._channel
         channel._loop = Loop(channel._loop)
-        await request.websocket()
+        try:
+            await request.websocket()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
 
     with serve(app) as srv:
         a = srv.server.addresses[0]
@@ -157,3 +163,4 @@ def test_an_accept_cancelled_as_it_completes_leaves_no_open_connection(serve):
             while chunk := s.recv(65536):  # the end, or a timeout
                 data += chunk
     assert data.startswith(b"HTTP/1.1 101 ")
+    assert cancelled.is_set()
