@@ -83,6 +83,7 @@ def test_an_open_route(handler):
         method="GET",
         file_tree=False,
         auth_policy=AuthPolicy.PUBLIC,  # nobody checks a login
+        auth=None,
         permissions=(),
         networks=None,
         signed=None,
@@ -423,6 +424,7 @@ def test_json(handler):
                 "method": "GET",
                 "file_tree": False,
                 "auth_policy": "required",
+                "auth": [f"{__name__}.verify"],
                 "permissions": ["read"],
                 "networks": ["10.0.0.0/8", "::1/128"],
                 "signed": "link",
@@ -441,6 +443,7 @@ def test_json(handler):
                 "method": "GET",
                 "file_tree": False,
                 "auth_policy": "public",
+                "auth": None,
                 "permissions": [],
                 "networks": None,
                 "signed": None,

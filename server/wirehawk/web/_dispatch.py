@@ -275,7 +275,7 @@ class _DispatchBase:
 
     def guards(self, route: Route) -> bool:
         """Whether ``route`` needs a login. A link alone is checked where the handler runs."""
-        return self.auth is not None and route.auth_policy is not AuthPolicy.PUBLIC
+        return (route.auth is not None or self.auth is not None) and route.auth_policy is not AuthPolicy.PUBLIC
 
     def guard(self, request: Request, route: Route, *, awaits: bool = False) -> AuthConfig[Any] | None:
         """Check the route's signed link, or what the head tells of a signed request.
@@ -297,7 +297,9 @@ class _DispatchBase:
             route._signature._check_head(request)
         elif route.signed is not None and not (awaits and route._awaited_links is not None):
             cast("SignedLinks", route.signed).check(request)
-        return self.auth if guards else None
+        if not guards:
+            return None
+        return self.auth if route.auth is None else route.auth
 
     def in_networks(self, request: Request, networks: CheckedNetworks) -> bool:
         """Whether the client is in one of ``networks``; warns if one passes that may be an unlisted proxy."""

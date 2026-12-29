@@ -158,7 +158,256 @@ Every route decorator, `app.websocket()`, `add_route()`, `add_view()` and
   `Route.public` tells whether it is `PUBLIC`.
 
 A server doesn't start if a route has `permissions` that nobody would check, because
-the application has no `AuthConfig` or it has no `authorize`.
+neither the route nor the application has an `AuthConfig`, or the one that is asked has no `authorize`.
+
+(route-groups)=
+### Groups of routes with their own login
+
+A route can have an `auth` config of its own, and a `RouteTableDef` gives one to all routes that are registered with it. It
+**replaces** the application's: its `verify`, `fallbacks`, `authorize` and `challenges` are the only ones asked, so
+two kinds of credentials never mix. An application without `auth` can have such a group, and its other
+routes stay public:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import Application, AsyncRequest, AuthConfig, AuthPolicy, RequestKey, Response, RouteTableDef
+
+USER = RequestKey("user", str)
+DEVICE = RequestKey("device", str)
+
+app = Application(
+    auth=AuthConfig(principal=USER, verify=user_of_the_cookie, challenges=['Cookie realm="app"']),
+)
+display = RouteTableDef(
+    auth=AuthConfig(principal=DEVICE, verify=device_of_the_token, challenges=['Bearer realm="display"']),
+)
+public = RouteTableDef(auth_policy=AuthPolicy.PUBLIC)
+
+
+@app.get("/settings")  # the cookie; a token doesn't open it
+async def settings(request: AsyncRequest) -> Response:
+    return Response(text=request[USER])
+
+
+@display.get("/api/display/v1/state")  # the token; the cookie isn't looked at
+async def state(request: AsyncRequest) -> Response:
+    return Response(text=request[DEVICE])
+
+
+@public.get("/health")
+async def health(request: AsyncRequest) -> Response:
+    return Response()
+
+
+app.add_routes(display)
+app.add_routes(public)
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import Application, AuthConfig, AuthPolicy, RequestKey, Response, RouteTableDef, SyncRequest
+
+USER = RequestKey("user", str)
+DEVICE = RequestKey("device", str)
+
+app = Application(
+    auth=AuthConfig(principal=USER, verify=user_of_the_cookie, challenges=['Cookie realm="app"']),
+)
+display = RouteTableDef(
+    auth=AuthConfig(principal=DEVICE, verify=device_of_the_token, challenges=['Bearer realm="display"']),
+)
+public = RouteTableDef(auth_policy=AuthPolicy.PUBLIC)
+
+
+@app.get("/settings")  # the cookie; a token doesn't open it
+def settings(request: SyncRequest) -> Response:
+    return Response(text=request[USER])
+
+
+@display.get("/api/display/v1/state")  # the token; the cookie isn't looked at
+def state(request: SyncRequest) -> Response:
+    return Response(text=request[DEVICE])
+
+
+@public.get("/health")
+def health(request: SyncRequest) -> Response:
+    return Response()
+
+
+app.add_routes(display)
+app.add_routes(public)
+```
+
+:::
+::::
+
+- A `RouteTableDef` takes every route option as a default: `permissions`, `networks`, `cross_site`, `cors`, `signed`, the
+  limits and timeouts. A route's own value replaces it. `None` counts as a value, and stands for the application's or
+  the server's setting: `auth=None` asks the application's config.
+- **Only `permissions` add up:** a route needs those of its group and its own. With `RouteTableDef(permissions={"member"})`,
+  a route with `permissions={"admin"}` needs both. Register a route that needs less outside the group.
+- `auth_policy` stays `REQUIRED` in a group too. A route that should be open has to say so, or its group.
+- A public or optional route can't be in a group with `permissions`: this is an error at its registration. Register it
+  outside the group.
+- Besides the decorators, a table has `add_route()`, `add_view()` and `add_static()`. For WebSocket routes and files, the
+  defaults that make no sense there are left out, such as the limits for bodies. A table with `signed` takes no WebSocket
+  routes, since they would be open without a signature. Its `cross_site` changes nothing for WebSockets: browsers open
+  them from any site unless [`allowed_origins`](websocket-origins) says otherwise.
+- Its options are for the routes registered with it. Routes of another table can only be added to a table without
+  options: they would not get them.
+- `add_routes()` copies what the table has at that time.
+- Put different principals under different keys, as above, or handlers can't tell a device from a user.
+- On an [optional route](optional-login), call `identity(request)` of the config that the route has, not of the application's.
+- With [`identify`](limiting-guesses), all configs count in the application's `login_protection`. If the same name can
+  exist in two of them, make the account a tuple such as `("display", name)`.
+- [`protection_report()`](protection-report) has the config of each route, so a test can assert which credentials open
+  what:
+
+  ```python
+  def test_only_tokens_open_the_display_api():
+      for route in app.protection_report():
+          if route.path.startswith("/api/display/"):
+              assert route.auth.principal is DEVICE
+  ```
+
+(group-permissions)=
+### Checks that need the user
+
+A check that has to know who is signed in, and applies to a group of routes, is a permission of the group. `authorize`
+gets the request, the principal and the permissions, so it can look at the path, and it decides before the body is
+received. Whatever HTTP exception it raises is the answer, such as a page of your own, JSON or a redirect:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import Application, AsyncRequest, AuthConfig, HTTPClientError, RequestKey, Response, RouteTableDef
+
+
+class Locked(HTTPClientError):
+    status = 423
+
+
+async def authorize(request: AsyncRequest, session: Session, permissions: frozenset[str]) -> bool:
+    if "seat" in permissions and not await has_seat(session.user, request.match_info["space"]):
+        return False  # 403
+    if "unlocked" in permissions and session.locked:
+        raise Locked(text=LOCK_PAGE, headers={"Content-Type": "text/html"})  # in place of the handler's answer
+    return True
+
+
+SESSION = RequestKey("session", Session)
+app = Application(
+    auth=AuthConfig(
+        principal=SESSION, verify=session_of_the_cookie, authorize=authorize, challenges=['Cookie realm="app"']
+    )
+)
+spaces = RouteTableDef(permissions={"seat", "unlocked"})
+dashboard = RouteTableDef(permissions={"unlocked"})
+
+
+@spaces.get("/api/spaces/{space}/members")
+async def members(request: AsyncRequest) -> Response: ...
+
+
+@dashboard.get("/dashboard")
+async def show_dashboard(request: AsyncRequest) -> Response: ...
+
+
+@app.get("/unlock")  # not in the group: a locked session has to get here
+async def unlock(request: AsyncRequest) -> Response: ...
+
+
+app.add_routes(spaces)
+app.add_routes(dashboard)
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import Application, AuthConfig, HTTPClientError, RequestKey, Response, RouteTableDef, SyncRequest
+
+
+class Locked(HTTPClientError):
+    status = 423
+
+
+def authorize(request: SyncRequest, session: Session, permissions: frozenset[str]) -> bool:
+    if "seat" in permissions and not has_seat(session.user, request.match_info["space"]):
+        return False  # 403
+    if "unlocked" in permissions and session.locked:
+        raise Locked(text=LOCK_PAGE, headers={"Content-Type": "text/html"})  # in place of the handler's answer
+    return True
+
+
+SESSION = RequestKey("session", Session)
+app = Application(
+    auth=AuthConfig(
+        principal=SESSION, verify=session_of_the_cookie, authorize=authorize, challenges=['Cookie realm="app"']
+    )
+)
+spaces = RouteTableDef(permissions={"seat", "unlocked"})
+dashboard = RouteTableDef(permissions={"unlocked"})
+
+
+@spaces.get("/api/spaces/{space}/members")
+def members(request: SyncRequest) -> Response: ...
+
+
+@dashboard.get("/dashboard")
+def show_dashboard(request: SyncRequest) -> Response: ...
+
+
+@app.get("/unlock")  # not in the group: a locked session has to get here
+def unlock(request: SyncRequest) -> Response: ...
+
+
+app.add_routes(spaces)
+app.add_routes(dashboard)
+```
+
+:::
+::::
+
+- A route can add permissions of its own, and keeps those of the group. A route outside the group has none of them. So
+  write a test that no route was forgotten:
+
+  ```python
+  def test_every_space_route_needs_a_seat():
+      for route in app.protection_report():
+          if route.path.startswith("/api/spaces/"):
+              assert {"seat", "unlocked"} <= set(route.permissions), route.path
+  ```
+
+- For a redirect to the lock screen, `raise HTTPSeeOther("/unlock")`.
+- For a WebSocket, the refusal answers the handshake.
+
+To renew a session cookie, use a [response hook](response-hooks), not a middleware. It runs before the headers are sent,
+also those of a stream. It gets a response for refusals and raised errors too, so the session is renewed with the lock
+page as well:
+
+```python
+def renew_session(request: Request, response: StreamResponse) -> None:
+    session = request.get(SESSION)
+    if session is not None and "session" not in response.cookies:  # not after a logout
+        response.set_cookie("session", session.renewed(), secure=True, httponly=True)
+
+
+app.on_response_prepare.append(renew_session)
+```
 
 (request-challenges)=
 ## Challenges that depend on the request

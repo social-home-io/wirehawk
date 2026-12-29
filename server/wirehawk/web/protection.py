@@ -10,7 +10,7 @@ from ipaddress import IPv4Network, IPv6Network
 from typing import TYPE_CHECKING, Any, cast
 
 from ._dispatch import _view_methods
-from .auth import AuthPolicy, CheckedNetworks, NetworkList
+from .auth import AuthConfig, AuthPolicy, CheckedNetworks, NetworkList
 from .config import SecurityPolicy
 from .cors import CORSConfig
 from .cross_site import CrossSite, CrossSiteConfig
@@ -45,8 +45,12 @@ class RouteProtection:
     #: Whether these are the files of ``add_static()``. They also answer ``HEAD``, and don't share
     #: their path with other routes: the one registered first answers.
     file_tree: bool
-    #: ``PUBLIC`` also where the application has no ``auth`` config, as nobody then checks a login.
+    #: ``PUBLIC`` also where neither the route nor the application has an ``auth`` config, as nobody then
+    #: checks a login.
     auth_policy: AuthPolicy
+    #: The config that is asked who makes the request: the route's, or else the application's. ``None`` on
+    #: public routes.
+    auth: AuthConfig[Any] | None
     #: Sorted.
     permissions: tuple[str, ...]
     #: Of the route, or else of the application. ``None``: every client. A :class:`NetworkList`
@@ -137,13 +141,15 @@ def _entries(app: Application, config: ServerConfig, route: Route, others: Set[s
         # The routes for one method go before the view, and that for GET also answers HEAD.
         methods = implemented - others - ({"HEAD"} if "GET" in others else set())
     networks = route.networks if route.networks is not None else app.networks
+    auth = None if route.auth_policy is AuthPolicy.PUBLIC else route.auth or app.auth
     limit = config.limits.max_body_size if route.max_body_size is None else route.max_body_size
     for method in methods:
         yield RouteProtection(
             path=route._label,
             method=method,
             file_tree=route.prefix,
-            auth_policy=AuthPolicy.PUBLIC if app.auth is None else route.auth_policy,
+            auth_policy=AuthPolicy.PUBLIC if auth is None else route.auth_policy,
+            auth=auth,
             permissions=tuple(sorted(route.permissions)),
             networks=None if networks is None else _networks(cast("CheckedNetworks", networks)),
             signed=_signature(route),
@@ -172,6 +178,7 @@ def _route_data(route: RouteProtection) -> dict[str, Any]:
         "method": route.method,
         "file_tree": route.file_tree,
         "auth_policy": route.auth_policy,
+        "auth": None if route.auth is None else [_function_name(verify) for verify in route.auth._verifiers],
         "permissions": route.permissions,
         "networks": None if route.networks is None else [str(network) for network in route.networks],
         "signed": route.signed,
@@ -179,6 +186,12 @@ def _route_data(route: RouteProtection) -> dict[str, Any]:
         "cors": None if cors is None else _cors_data(cors),
         "max_body_size": route.max_body_size,
     }
+
+
+def _function_name(function: Any) -> str:
+    """``module.name`` of a function: the same text each time. For any other callable, that of its class."""
+    named = function if hasattr(function, "__qualname__") else type(function)
+    return f"{named.__module__}.{named.__qualname__}"
 
 
 def _cors_data(cors: CORSConfig) -> dict[str, Any]:
