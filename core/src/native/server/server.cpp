@@ -39,6 +39,12 @@ ServerCore::Group* ServerCore::find(uint32_t which) {
   return it == groups_.end() ? nullptr : &it->second;
 }
 
+ServerCore::Group* ServerCore::taking(uint32_t which) {
+  // The server's own drain is gone once it is complete, and `draining` is not.
+  Group* g = draining.load() ? nullptr : find(which);
+  return g && !g->drain ? g : nullptr;
+}
+
 bool ServerCore::add(const std::shared_ptr<ServerConnection>& c, ConnectionSlots slots, bool always) {
   // Let go of only after the lock, and after `c` counts for its listener: the
   // listener is never idle in between.
@@ -64,8 +70,8 @@ bool ServerCore::add(const std::shared_ptr<ServerConnection>& c, ConnectionSlots
   // (start_h1() and start_h2() with the bytes of the sniff). Under the lock that drain() looks
   // under, so it sees the transport or the connection, never both.
   if (hold) {
-    if (auto g = groups_.find(hold->listener); g != groups_.end())
-      if (auto p = g->second.pending.find(hold->key); p != g->second.pending.end()) p->second.transport.reset();
+    if (Group* g = find(hold->listener))
+      if (auto p = g->pending.find(hold->key); p != g->pending.end()) p->second.transport.reset();
   }
   if (group) {
     ++group->count;
@@ -181,9 +187,9 @@ void ServerCore::keep(Group& group, const ListenerHold& hold, std::shared_ptr<co
 std::shared_ptr<ListenerHold> ServerCore::hold(uint32_t listener) {
   auto h = new_hold(listener);
   std::lock_guard lk(mu_);
-  auto it = groups_.find(listener);
-  if (it == groups_.end() || it->second.drain) return nullptr;
-  keep(it->second, *h, nullptr);
+  Group* g = taking(listener);
+  if (!g) return nullptr;
+  keep(*g, *h, nullptr);
   return h;
 }
 
@@ -227,10 +233,10 @@ Owned ServerCore::own(uint32_t listener, ListenerOwner owner, std::shared_ptr<Li
 
 bool ServerCore::watch(const ListenerHold& hold, const std::shared_ptr<Transport>& t) {
   std::lock_guard lk(mu_);
-  auto it = groups_.find(hold.listener);
-  if (it == groups_.end() || it->second.drain) return false;
-  auto p = it->second.pending.find(hold.key);
-  if (p == it->second.pending.end()) return false;
+  Group* g = taking(hold.listener);
+  if (!g) return false;
+  auto p = g->pending.find(hold.key);
+  if (p == g->pending.end()) return false;
   p->second.transport = t;
   return true;
 }
@@ -504,7 +510,7 @@ bool ServerCore::drain(uint32_t listener, Clock::time_point deadline, std::funct
   // is no memory for it, the deadline ends what would have ended sooner.
   // The pending read ends with an error, and with it the sniff and its hold.
   // A connection whose I/O thread has not come to it yet has no transport:
-  // serve_fd() closes it.
+  // serve_tcp() or serve_fd() closes it.
   for (auto& t : sniffing) {
     try {
       IoThread& io = t->io();
@@ -691,16 +697,26 @@ void ServerCore::broadcast(bool force, uint32_t listener) {
 void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, const tcp::endpoint& peer,
                            std::shared_ptr<TlsContext> tls, ConnectionSlots slots) {
   asio::error_code ec;
-  if (draining.load()) {  // stop() ran since the accept
+  if (draining.load() || !slots.pending) {  // stop() ran since the accept; admit() always sets a hold
     sock.close(ec);
     return;
   }
   sock.set_option(tcp::no_delay(true), ec);
+  // stop() closes the connection from here on, also in the handshake and the
+  // sniff, which would wait for their timeouts otherwise.
   if (!tls) {
-    serve_plain(std::make_shared<TcpTransport>(io, std::move(sock), peer), std::move(slots));
+    auto t = std::make_shared<TcpTransport>(io, std::move(sock), peer);
+    if (watch(*slots.pending, t))
+      serve_plain(std::move(t), std::move(slots));
+    else
+      t->close();
     return;
   }
-  serve_tls(std::make_shared<TlsTransport>(io, std::move(sock), std::move(tls), peer), std::move(slots));
+  auto t = std::make_shared<TlsTransport>(io, std::move(sock), std::move(tls), peer);
+  if (watch(*slots.pending, t))
+    serve_tls(std::move(t), std::move(slots));
+  else
+    t->close();
 }
 
 template <class T>
@@ -727,7 +743,7 @@ void ServerCore::serve_tls(std::shared_ptr<T> t, ConnectionSlots slots) {
     auto self = shared_from_this();
     t->handshake(asio::ssl::stream_base::server, [self, t, timer, slots, lost](const asio::error_code& e) {
       timer->cancel();
-      // stop() may have run during the handshake: it never saw this socket.
+      // stop() may have run during the handshake: its close of `t` may still be on the way.
       if (e || self->draining.load()) {
         t->close();
         return;
@@ -762,7 +778,7 @@ void ServerCore::serve_fd(IoThread& io, int fd, ListenerRef listener, std::optio
     ::close(fd);
     return;
   }
-  if (draining.load() || !slots.pending) {  // stop() ran since the accept
+  if (draining.load() || !slots.pending) {  // stop() ran since the accept; the callers always set a hold
     sock.close(ec);
     return;
   }
@@ -831,7 +847,7 @@ void ServerCore::serve_plain(std::shared_ptr<Transport> t, ConnectionSlots slots
       t->read_some(asio::buffer(tmp), [self](const asio::error_code& ec, size_t n) { self->on_read(ec, n); });
     }
     void on_read(const asio::error_code& ec, size_t n) {
-      // stop() may have run during the sniff: it never saw this socket.
+      // stop() may have run during the sniff: its close of `t` may still be on the way.
       if (ec || core->draining.load()) {
         timer->cancel();
         t->close();
@@ -957,6 +973,11 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
     }
     if (!core->connections->acquire(slots.total)) {
       core->refused(RefusalReason::connections, peer.address());
+      s.close(ec);
+      return;
+    }
+    slots.pending = core->hold(0);
+    if (!slots.pending) {  // stop() ran since the accept
       s.close(ec);
       return;
     }
@@ -1499,8 +1520,8 @@ void Server::stop(double grace, std::function<void()> done) {
     }
 #endif
   }
-  // The connections of Unix and adopted listeners in the handshake or the sniff close now, not at
-  // their timeout: every listener drains with the server. A later call joins: with the first
+  // The connections in the handshake or the sniff close now, not at their timeout, also those of
+  // Unix and adopted listeners: each of these drains with the server. A later call joins: with the first
   // one, if it still runs.
   core_->drain(0, deadline, std::move(done));
 }

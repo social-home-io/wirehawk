@@ -95,6 +95,12 @@ struct Client {
     connected = ::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0;
   }
   ~Client() { close(); }
+  uint16_t local_port() const {
+    sockaddr_in a{};
+    socklen_t n = sizeof(a);
+    CHECK(::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &n) == 0);
+    return ntohs(a.sin_port);
+  }
   Client(const Client&) = delete;
   Client& operator=(const Client&) = delete;
   void close() {
@@ -792,6 +798,117 @@ void test_server_stop_ends_the_sniffing_unix_connections() {
   CHECK(half.closed(2000));
 }
 
+// The same for TCP, also for a connection that its I/O thread has not come to yet.
+void test_server_stop_ends_the_sniffing_tcp_connections() {
+  auto engine = Engine::create(2);
+  auto cfg = slow_header_config();
+  cfg.limits.max_connections = 5;
+  TestServer srv(engine, cfg, who);
+  auto& core = *srv.server->core();
+  Client silent(srv.port), half(srv.port), used(srv.port);
+  half.send("PRI * HTTP/2.0\r\n");
+  CHECK_EQ(used.get(), std::string("0 127.0.0.1 ") + std::to_string(used.local_port()));
+  CHECK_EQ(core.connection_count(), size_t{1});
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  CHECK(core.hold(0) != nullptr);  // let go of at once
+
+  std::promise<void> release, blocked, done;
+  auto released = release.get_future().share();
+  engine->at(1).submit([released, &blocked] {
+    blocked.set_value();
+    released.wait();
+  });
+  blocked.get_future().wait();
+  Client one(srv.port), two(srv.port);  // one of them for the thread that is busy
+  CHECK(wait_for([&] { return core.connections->full(); }));
+  auto finished = done.get_future();
+  srv.server->stop(5.0, [&done] { done.set_value(); });
+  CHECK(finished.wait_for(std::chrono::milliseconds(300)) == std::future_status::timeout);
+  release.set_value();
+  CHECK(finished.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  // Closed when the stop says so, not some time later.
+  for (const Client* c : {&silent, &half, &used, &one, &two}) CHECK(c->closed(0));
+  CHECK_EQ(core.connection_count(), size_t{0});
+  // Every one of them has given its place back.
+  std::vector<ConnectionLimiter::SlotPtr> places(5);
+  for (auto& place : places) CHECK(wait_for([&] { return core.connections->acquire(place); }));
+  // The server's drain is over, and nothing is taken any more.
+  CHECK(core.hold(0) == nullptr);
+  srv.stop();
+}
+
+// The deadline ends the stop also while a connection waits for a thread that is stuck. That one is
+// closed, and gives its place back, once its thread comes to it.
+void test_server_stop_does_not_wait_for_a_stuck_thread_beyond_the_grace() {
+  auto engine = Engine::create(2);
+  auto cfg = slow_header_config();
+  cfg.limits.max_connections = 2;
+  TestServer srv(engine, cfg, who);
+  auto& core = *srv.server->core();
+  std::promise<void> release, blocked;
+  auto released = release.get_future().share();
+  engine->at(1).submit([released, &blocked] {
+    blocked.set_value();
+    released.wait();
+  });
+  blocked.get_future().wait();
+  Client one(srv.port), two(srv.port);  // one of them for the thread that is busy
+  CHECK(wait_for([&] { return core.connections->full(); }));
+  std::promise<void> done;
+  auto finished = done.get_future();
+  const auto started = std::chrono::steady_clock::now();
+  srv.server->stop(0.3, [&done] { done.set_value(); });
+  const bool ended = finished.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  CHECK(ended);
+  CHECK(std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(250));
+  CHECK(core.hold(0) == nullptr);
+  release.set_value();
+  if (!ended) finished.wait();
+  CHECK(one.closed(2000));
+  CHECK(two.closed(2000));
+  std::vector<ConnectionLimiter::SlotPtr> places(2);
+  for (auto& place : places) CHECK(wait_for([&] { return core.connections->acquire(place); }));
+}
+
+// The sockets of this process that a listener on `port` accepted.
+size_t accepted_on(uint16_t port) {
+  size_t n = 0;
+  for (int fd = 0; fd < 4096; ++fd) {
+    sockaddr_in here{}, there{};
+    socklen_t h = sizeof(here), p = sizeof(there);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&here), &h) != 0 || here.sin_family != AF_INET) continue;
+    if (ntohs(here.sin_port) == port && ::getpeername(fd, reinterpret_cast<sockaddr*>(&there), &p) == 0) ++n;
+  }
+  return n;
+}
+
+// Clients come while the server stops: it keeps none of them, wherever the stop meets them. Asked
+// on the server's side, because a client may believe that it is connected when nobody accepted it:
+// Linux may drop a handshake that ends while the listening socket closes without telling the peer.
+void test_tcp_connections_that_race_with_the_stop() {
+  for (int round = 0; round < 40; ++round) {
+    auto engine = Engine::create(3);
+    TestServer srv(engine, slow_header_config(), who);
+    std::atomic<int> connected{0};
+    std::vector<std::vector<std::unique_ptr<Client>>> clients(4);
+    std::vector<std::thread> threads;
+    for (auto& mine : clients)
+      threads.emplace_back([&] {
+        while (mine.size() < 50) {
+          mine.push_back(std::make_unique<Client>(srv.port));
+          if (!mine.back()->connected) break;
+          connected.fetch_add(1);
+        }
+      });
+    // Only varies when the stop comes, so not a check: on a busy machine the kernel may lose a SYN,
+    // and that client waits for seconds.
+    (void)wait_for([&] { return connected.load() >= 5 * (round % 5); }, 500);
+    srv.stop(20.0);
+    for (auto& t : threads) t.join();
+    CHECK(wait_for([&] { return accepted_on(srv.port) == 0; }, 1000));
+  }
+}
+
 // Listeners come and go for as long as the server runs: nothing may be left
 // of one that is closed, however its connections ended.
 void test_nothing_is_kept_of_a_closed_listener() {
@@ -906,6 +1023,12 @@ int main() {
   test_close_ends_a_connection_that_waits_for_its_thread();
   std::fprintf(stderr, "[server stop ends the sniffing unix connections]\n");
   test_server_stop_ends_the_sniffing_unix_connections();
+  std::fprintf(stderr, "[server stop ends the sniffing tcp connections]\n");
+  test_server_stop_ends_the_sniffing_tcp_connections();
+  std::fprintf(stderr, "[server stop does not wait for a stuck thread beyond the grace]\n");
+  test_server_stop_does_not_wait_for_a_stuck_thread_beyond_the_grace();
+  std::fprintf(stderr, "[tcp connections that race with the stop]\n");
+  test_tcp_connections_that_race_with_the_stop();
   std::fprintf(stderr, "[nothing is kept of a closed listener]\n");
   test_nothing_is_kept_of_a_closed_listener();
   std::fprintf(stderr, "[dropped with an accept that waits]\n");

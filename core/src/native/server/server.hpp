@@ -35,10 +35,11 @@ class ServerConnection {
 
 class ServerCore;
 
-// A connection that a Unix listener accepted, or an adopted listener was
-// given, and that is not registered yet: it waits for its I/O thread or is in
-// the TLS handshake or the h2c preface sniff. The listener's
-// close waits for these as well (ServerCore::hold). Gone with its last copy.
+// A connection that a TCP (listener 0) or Unix listener accepted, or an
+// adopted listener was given, and that is not registered yet: it waits for its
+// I/O thread or is in the TLS handshake or the h2c preface sniff. The close of
+// a Unix or adopted listener and the server's stop close these and wait for
+// them as well (ServerCore::hold). Gone with its last copy.
 // Also what an owner of the listener without a connection keeps (ServerCore::own).
 struct ListenerHold {
   ListenerHold(std::shared_ptr<ServerCore> c, uint32_t l, uint64_t k) : core(std::move(c)), listener(l), key(k) {}
@@ -56,8 +57,8 @@ struct ListenerHold {
 struct ConnectionSlots {
   ConnectionLimiter::SlotPtr total;  // null without a limit
   ClientLimiter::SlotPtr client;     // null without a limit for this client
-  // Unix and adopted listeners only: until the connection is registered or
-  // closed, see ListenerHold. ServerCore::add() lets go of it.
+  // Not for QUIC: until the connection is registered or closed, see
+  // ListenerHold. ServerCore::add() lets go of it.
   std::shared_ptr<ListenerHold> pending;
 };
 
@@ -253,8 +254,8 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   static constexpr std::chrono::milliseconds kForcedWait{50};
   // The Unix and adopted listeners that are open or drain.
   size_t listener_count();
-  // For a connection that `listener` just accepted or was given. Null: the
-  // listener is closed, close the socket.
+  // For a connection that `listener` (0: a TCP one) just accepted or was given.
+  // Null: the listener is closed or the server stops, close the socket.
   [[nodiscard]] std::shared_ptr<ListenerHold> hold(uint32_t listener);
   // For a listening socket of `listener` (0: one of the server's own) that is
   // about to be closed: the drain is complete only when the result is let go
@@ -270,7 +271,7 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   // open_listener() answer as for a stopped server. Drains that run go on.
   void forsake_owners();
   // `t` is the transport of the held connection, to close with the listener.
-  // False: the listener is closed, close `t`.
+  // False: the listener is closed or the server stops, close `t`.
   [[nodiscard]] bool watch(const ListenerHold& hold, const std::shared_ptr<Transport>& t);
 
   // Start serving an accepted socket (runs on the socket's I/O thread).
@@ -333,8 +334,8 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
     std::unique_ptr<Drain> next;  // in Ended
   };
   // What a Unix or adopted listener has, from open_listener() until its drain
-  // is complete. The server has one as well (server_), for all connections
-  // and its own listening sockets.
+  // is complete. The server has one as well (server_), for all connections,
+  // its own listening sockets and what these accepted (pending).
   struct Group {
     ListenerKind kind = ListenerKind::unix_socket;
     std::shared_ptr<TlsSlot> tls;     // adopted; holds null for plaintext
@@ -371,6 +372,8 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   std::shared_ptr<ListenerHold> new_hold(uint32_t listener);
   // With mu_ held.
   Group* find(uint32_t which);  // 0: the server's
+  // The same, null also once it takes no connections any more: it drains, or the server stops.
+  Group* taking(uint32_t which);
   bool refuses() const { return forsaken_ || draining.load(); }  // as a stopped server does
   // No thread will ever say that it has stopped, and no owner is called: a fork() child has none of
   // the threads, and its owners are the parent's; an engine that is halted, or is being halted, is
