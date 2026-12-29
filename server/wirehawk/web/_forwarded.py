@@ -43,6 +43,16 @@ def peer_ip(peer: str) -> IPv4Address | IPv6Address:
     return ip.ipv4_mapped or (IPv6Address(int(ip)) if ip.scope_id else ip)
 
 
+@functools.lru_cache(maxsize=1024)
+def client_network(ip: IPv4Address | IPv6Address, ipv6_prefix: int) -> IPv4Network | IPv6Network:
+    """What a client counts by: its IPv4 address, or the IPv6 network of that size around it."""
+    if isinstance(ip, IPv4Address):
+        return IPv4Network(int(ip))
+    # From numbers: ipaddress would write addresses out as text and parse them again.
+    host_bits = 128 - ipv6_prefix
+    return IPv6Network((int(ip) >> host_bits << host_bits, ipv6_prefix))
+
+
 def pack_networks(networks: Iterable[IPv4Network | IPv6Network]) -> bytes:
     """``networks`` as ``_core.scan_forwarded`` takes them."""
     return b"".join(bytes((n.version, n.prefixlen)) + n.network_address.packed.ljust(16, b"\0") for n in networks)

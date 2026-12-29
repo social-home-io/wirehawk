@@ -582,7 +582,7 @@ def test_replaced_and_lifted_bans_use_no_memory(clock: Clock) -> None:
         bans.ban("203.0.113.8", math.inf)
         bans.unban("203.0.113.8")
     assert len(bans._expiry) < 100 and list(bans.active()) == [CLIENT]
-    assert bans._sizes == {(4, 32): 1}
+    assert {size: len(ends) for size, ends in bans._sizes.items()} == {(4, 32): 1}
 
 
 def test_bans_against_a_plain_model(clock: Clock) -> None:

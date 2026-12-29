@@ -504,7 +504,8 @@ def login(request: SyncRequest) -> Response:
 - A limit per user name stops guesses from many addresses. It also lets anyone
   lock that user out for the window, so keep it short.
 - The limiter stores up to `limit` timestamps (8 bytes each) for each of up to `max_keys` keys
-  (50,000). Beyond that it forgets the key hit longest ago; keys that have
+  (50,000). With a `limit` above 256, up to a third more can stay for a while after they left the
+  window. Beyond `max_keys` it forgets the key hit longest ago; keys that have
   reached their limit go only when no others are left. Set `max_keys` above the
   number of keys an attacker can create in a window: with more, the hits of a
   key below its limit can be pushed out. In the example, the limit per client

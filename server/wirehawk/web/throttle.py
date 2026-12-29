@@ -63,6 +63,9 @@ def _count(name: str, value: int) -> None:
 #: Of this process: nobody who sees a digest can try names against it.
 _DIGEST_KEY = secrets.token_bytes(32)
 
+#: In front of the numbers of a network, so that no key of an application equals them.
+_IPV4, _IPV6 = object(), object()
+
 
 def _stored(key: Hashable) -> Hashable:
     """What a table keeps for ``key``: a digest in place of text and bytes, also inside tuples.
@@ -73,6 +76,11 @@ def _stored(key: Hashable) -> Hashable:
     # A subclass with a hash of its own, such as one that ignores case, has its own idea of equal keys.
     # Others, such as a named tuple, equal the plain value.
     kind = type(key)
+    if isinstance(key, IPv4Network) and kind.__hash__ is IPv4Network.__hash__:  # its own hash is slow
+        return _IPV4, int(key.network_address), key.prefixlen
+    if isinstance(key, IPv6Network) and kind.__hash__ is IPv6Network.__hash__:
+        address = key.network_address
+        return _IPV6, int(address), key.prefixlen, address.scope_id
     if isinstance(key, tuple) and kind.__hash__ is tuple.__hash__:
         return tuple(map(_stored, tuple.__iter__(key)))  # not what a subclass iterates
     if isinstance(key, str) and kind.__hash__ is str.__hash__:
@@ -82,20 +90,33 @@ def _stored(key: Hashable) -> Hashable:
     return key
 
 
+#: So many hits of a key are moved at no cost worth mentioning.
+_FEW_HITS = 256
+
+
 class _Hits:
     """The hits of a key, oldest first, and the limit it was last held to."""
 
-    __slots__ = ("limit", "times")
+    __slots__ = ("first", "limit", "times")
 
     def __init__(self) -> None:
         self.times = array("d")
+        #: Where those in the window begin: the ones before are only taken out in large pieces.
+        self.first = 0
         self.limit = 0
 
     @property
     def frees(self) -> float | None:
         """The hit that has to leave the window before the next one passes, ``None`` if the key isn't used up."""
         over = len(self.times) - self.limit
-        return self.times[over] if over >= 0 else None
+        return self.times[over] if over >= self.first else None
+
+    def expire(self, first: int) -> None:
+        """Those before ``first`` left the window. If there are many, moving the others for each one takes long."""
+        if len(self.times) <= _FEW_HITS or 4 * first >= len(self.times):
+            del self.times[:first]
+            first = 0
+        self.first = first
 
 
 class WhenFull(StrEnum):
@@ -119,9 +140,9 @@ class RateLimiter:
     >>> if wait := attempts.hit(request.client_network):
     ...     raise HTTPTooManyRequests(headers={"Retry-After": str(math.ceil(wait))})
 
-    It keeps up to ``limit`` timestamps (the largest one used) for each of up to ``max_keys`` keys, in
-    the memory of this process. Of keys that are text or bytes, also inside a tuple, it keeps a
-    digest only, so they take the same memory however long they are. Beyond ``max_keys`` it
+    It keeps up to ``limit`` timestamps (the largest one used), and for a while up to a third more, for
+    each of up to ``max_keys`` keys, in the memory of this process. Of keys that are text or bytes, also inside a tuple,
+    it keeps a digest only, so they take the same memory however long they are. Beyond ``max_keys`` it
     forgets the key hit longest ago that isn't used up. If all are, ``when_full`` decides:
     :attr:`WhenFull.FORGET` the one hit longest ago, or :attr:`WhenFull.REFUSE`
     new keys until one isn't, so that no key is let go before its time. A key is used up by the
@@ -242,9 +263,9 @@ class RateLimiter:
                 return
             if hit is None:
                 hits.times.pop()
-            elif hit in hits.times:
+            elif hit >= hits.times[hits.first] and hit in hits.times:
                 hits.times.remove(hit)
-            if not hits.times:
+            if len(hits.times) == hits.first:
                 self._forget(key)
             elif key in self._used_up:
                 self._file(key, hits)
@@ -263,7 +284,7 @@ class RateLimiter:
     def _over(self, key: Hashable, hits: _Hits, limit: int, now: float) -> float:
         """The seconds until a key has fewer hits than ``limit``, 0 if it has. If not, it is held to that limit."""
         over = len(hits.times) - limit
-        if over < 0:
+        if over < hits.first:
             return 0.0
         if hits.limit != limit:
             hits.limit = limit
@@ -280,8 +301,11 @@ class RateLimiter:
 
     def _file(self, key: Hashable, hits: _Hits) -> None:
         """Put a key into the table it belongs to, as the one hit last."""
-        self._forget(key)
         frees = hits.frees
+        if frees is None and key in self._free:  # as most are
+            self._free.move_to_end(key)
+            return
+        self._forget(key)
         if frees is None:
             self._free[key] = hits
             return
@@ -304,15 +328,14 @@ class RateLimiter:
         hits = self._free.get(key) or self._used_up.get(key)
         if hits is None:
             return None
-        times = hits.times
-        expired = 0
-        while expired < len(times) and now - times[expired] >= self.window:
-            expired += 1
-        if expired:
-            del times[:expired]
-            if not times:
+        times, first = hits.times, hits.first
+        while first < len(times) and now - times[first] >= self.window:
+            first += 1
+        if first != hits.first:
+            if first == len(times):
                 self._forget(key)
                 return None
+            hits.expire(first)
             if hits.frees is None and key in self._used_up:
                 self._file(key, hits)
         return hits
@@ -538,8 +561,8 @@ class BanList:
         self._clock = clock
         self._lock = threading.Lock()
         self._bans: dict[_Network, float] = {}  # -> when it ends
-        #: How many bans there are per (IP version, prefix length): the networks an address may be found in.
-        self._sizes: dict[tuple[int, int], int] = {}
+        #: The bans again, to find an address in: (IP version, prefix length) -> the first bits -> when it ends.
+        self._sizes: dict[tuple[int, int], dict[int, float]] = {}
         # The bans by their end. Entries whose end isn't the one in _bans are stale.
         self._expiry: list[tuple[float, int, _Network]] = []
         self._order = 0  # breaks ties: IPv4 and IPv6 networks don't compare
@@ -688,8 +711,15 @@ class BanList:
 
     def is_banned(self, client: str | _Address | _Network) -> bool:
         """Whether a client is banned, itself or as part of a banned network."""
-        if not self._bans and isinstance(client, (IPv4Address, IPv6Address)):
-            return False  # the middlewares ask for every request
+        if isinstance(client, (IPv4Address, IPv6Address)):  # the middlewares ask for every request
+            if not self._bans:
+                return False
+            version, number, length = client.version, int(client), client.max_prefixlen
+            if version == 6 and number >> 32 == 0xFFFF:  # an IPv4-mapped one
+                version, number, length = 4, number & 0xFFFFFFFF, 32
+            with self._lock:
+                banned = self._find(version, number, length, self._clock()) is not None
+            return banned and not self._exempts(_client(client))
         network = _client(client)
         with self._lock:
             banned = self._end(network, self._clock()) is not None
@@ -746,10 +776,15 @@ class BanList:
 
     def _end(self, network: _Network, now: float) -> float | None:
         """When the ban of ``network`` or of one around it ends, ``None`` if there is none."""
+        (version, length), bits = _place(network)
+        return self._find(version, bits, length, now)
+
+    def _find(self, version: int, bits: int, length: int, now: float) -> float | None:
+        """:meth:`_end` of the network with the first ``length`` bits ``bits``."""
         self._purge(now)
-        for version, prefix in self._sizes:
-            if version == network.version and prefix <= network.prefixlen:
-                end = self._bans.get(network.supernet(new_prefix=prefix))
+        for (banned_version, prefix), ends in self._sizes.items():
+            if banned_version == version and prefix <= length:
+                end = ends.get(bits >> (length - prefix))
                 if end is not None:
                     return end
         return None
@@ -762,8 +797,8 @@ class BanList:
             if self._bans.get(first) == first_end:
                 self._remove(first)
         self._bans[network] = end
-        size = (network.version, network.prefixlen)
-        self._sizes[size] = self._sizes.get(size, 0) + 1
+        size, bits = _place(network)
+        self._sizes.setdefault(size, {})[bits] = end
         if len(self._expiry) > 2 * len(self._bans) + 64:  # mostly stale: bans that were replaced or lifted
             self._expiry = [entry for entry in self._expiry if self._bans.get(entry[2]) == entry[0]]
             heapq.heapify(self._expiry)
@@ -773,8 +808,8 @@ class BanList:
     def _remove(self, network: _Network) -> bool:
         if self._bans.pop(network, None) is None:
             return False
-        size = (network.version, network.prefixlen)
-        self._sizes[size] -= 1
+        size, bits = _place(network)
+        del self._sizes[size][bits]
         if not self._sizes[size]:
             del self._sizes[size]
         if self._widen:
@@ -792,6 +827,12 @@ class BanList:
             end, _, network = heapq.heappop(self._expiry)
             if self._bans.get(network) == end:
                 self._remove(network)
+
+
+def _place(network: _Network) -> tuple[tuple[int, int], int]:
+    """Where a ban of ``network`` is in ``BanList._sizes``."""
+    bits = int(network.network_address) >> (network.max_prefixlen - network.prefixlen)
+    return (network.version, network.prefixlen), bits
 
 
 def _within(network: _Network, other: _Network) -> bool:
