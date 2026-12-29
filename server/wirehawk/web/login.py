@@ -65,6 +65,11 @@ class LoginProtection:
     attempts of their own there, so that strangers can't use them up: see
     :class:`KnownDevices`.
 
+    ``clear_account_on_success=True`` lets a success clear the failures that the
+    same person made before it: those of the account, or of the known device
+    that the attempt came from. Those of the network stay. :meth:`clear_account`
+    clears an account with all its devices, such as after a password reset.
+
     Without an application, :meth:`attempt` does the same as
     ``request.login_attempt()``, and a ban applies to the attempts: for other
     routes, add an :class:`AsyncBanMiddleware` or :class:`SyncBanMiddleware`
@@ -72,7 +77,16 @@ class LoginProtection:
     may use it. Everything is counted in the memory of this process.
     """
 
-    __slots__ = ("_ban_scope", "_bans", "_known_devices", "_lock", "_managed", "accounts", "networks")
+    __slots__ = (
+        "_ban_scope",
+        "_bans",
+        "_clear_account_on_success",
+        "_known_devices",
+        "_lock",
+        "_managed",
+        "accounts",
+        "networks",
+    )
 
     def __init__(
         self,
@@ -82,6 +96,7 @@ class LoginProtection:
         bans: BanList | None = None,
         ban_scope: BanScope | None = None,
         known_devices: KnownDevices | None = None,
+        clear_account_on_success: bool = False,
     ) -> None:
         for name, limiter in (("networks", networks), ("accounts", accounts)):
             if not isinstance(limiter, RateLimiter):
@@ -96,9 +111,12 @@ class LoginProtection:
             raise ValueError("ban_scope needs bans: pass bans=BanList(...), or leave ban_scope out to only limit")
         if known_devices is not None and not isinstance(known_devices, KnownDevices):
             raise TypeError(f"known_devices must be a KnownDevices or None, not {type(known_devices).__name__}")
+        if not isinstance(clear_account_on_success, bool):
+            raise TypeError(f"clear_account_on_success must be a bool, not {type(clear_account_on_success).__name__}")
         self.networks = networks
         self.accounts = accounts
         self._known_devices = known_devices
+        self._clear_account_on_success = clear_account_on_success
         self._bans = bans
         self._ban_scope = BanScope.APPLICATION if bans is not None and ban_scope is None else ban_scope
         self._lock = threading.Lock()
@@ -119,6 +137,24 @@ class LoginProtection:
     def known_devices(self) -> KnownDevices | None:
         """What marks the devices that have attempts of their own; ``None``: none have."""
         return self._known_devices
+
+    @property
+    def clear_account_on_success(self) -> bool:
+        """Whether a success clears the failures of the account, or of the known device, before it."""
+        return self._clear_account_on_success
+
+    def clear_account(self, account: Hashable) -> None:
+        """Forget the failures of ``account``, also those of all its known devices: it has all attempts again.
+
+        For a password reset, or an administrator who lets somebody in. The
+        limit per network and the bans stay, and so do the cookies of the
+        devices. It looks at every key of ``accounts``, so it isn't for each login.
+        """
+        if account is None:
+            raise TypeError("clear_account() needs the account that the attempts were opened with, not None")
+        self.accounts.reset(account)
+        self.accounts.reset((_DEVICES, account))
+        self.accounts._reset_group(_DEVICE, account)
 
     def attempt(self, request: Request, account: Hashable | None) -> LoginAttempt:
         """One verification of credentials, as a context manager.
@@ -142,7 +178,9 @@ class LoginAttempt:
     Entering the block reserves an attempt for the network and the account. It
     raises :class:`HTTPTooManyRequests` with ``Retry-After`` if one of them has
     none left, and :class:`HTTPForbidden` if the protection has bans and the
-    client is banned. Then nothing is counted.
+    client is banned. Then nothing is counted. With
+    ``KnownDevices(network_limit=False)``, an attempt from a known device
+    reserves none for the network.
 
     Only :meth:`failed` counts. A block that ends without an outcome, also by an
     exception or a cancellation, gives the attempt back.
@@ -150,6 +188,7 @@ class LoginAttempt:
 
     __slots__ = (
         "_accounts",
+        "_clears",
         "_managed",
         "_network",
         "_protection",
@@ -167,6 +206,8 @@ class LoginAttempt:
         self._accounts: tuple[Hashable, ...] = () if account is None else (account,)
         #: Set by ``AuthConfig``: no other attempt for the request may begin inside the block.
         self._managed = False
+        #: The key in ``accounts`` that a success clears.
+        self._clears: Hashable | None = None
         self._state = "new"  # -> "open" -> "settled"
         self._succeeded = False
         self._reserved: list[tuple[RateLimiter, Hashable, float]] = []
@@ -185,10 +226,16 @@ class LoginAttempt:
         return _strike(bans, self._request, self._network, kind, reason)
 
     def succeeded(self) -> None:
-        """The credentials are right: give this attempt back. Failures before it stay."""
+        """The credentials are right: give this attempt back.
+
+        Failures before it stay, or with ``LoginProtection(clear_account_on_success=True)``
+        only those of the network.
+        """
         self._settle()
         self._succeeded = True
         self._give_back()
+        if self._clears is not None:
+            self._protection.accounts.reset(self._clears)
         emit(
             self._request,
             SecurityEventKind.AUTHENTICATION,
@@ -214,10 +261,10 @@ class LoginAttempt:
         if not isinstance(response, StreamResponse):
             raise TypeError(f"remember() needs the response, not {type(response).__name__}")
         for account in self._accounts:
-            devices._remember(response, account)
+            devices._remember(self._request, response, account)
 
     def __enter__(self) -> Self:
-        keys = self._keys()
+        keys, network = self._keys()
         with self._protection._lock:
             if self._state != "new":
                 raise RuntimeError("a LoginAttempt can be entered only once; call attempt() for each verification")
@@ -225,7 +272,7 @@ class LoginAttempt:
             # Also after the application refused banned clients: the ban may have begun since.
             banned = bans is not None and _is_refused(bans, self._request)
             if not banned:
-                wait, limit = self._reserve(keys)
+                wait, limit = self._reserve(keys, network)
                 if not wait:
                     self._state = "open"
                     if self._managed:
@@ -249,32 +296,42 @@ class LoginAttempt:
         if undecided:
             self._give_back()
 
-    def _keys(self) -> list[tuple[Hashable, int]]:
-        """What to count by in ``accounts``, and the limit of each. A known device has attempts of its own."""
+    def _keys(self) -> tuple[list[tuple[Hashable, int]], bool]:
+        """What to count by in ``accounts``, and the limit of each. A known device has attempts of its own.
+
+        Also whether to count for the network: ``KnownDevices.network_limit``, for a device that all accounts know.
+        """
         hash(self._accounts)  # raises before anything is reserved
         limit, devices = self._protection.accounts.limit, self._protection.known_devices
         keys: list[tuple[Hashable, int]] = []
+        network = devices is None or devices.network_limit or not self._accounts
         for account in self._accounts:
             device = None if devices is None else devices._find(self._request, account)
             if device is None:
                 keys.append((account, limit))
+                network = True
             else:
-                keys += (((_DEVICE, device), limit), ((_DEVICES, account), limit * _ALL_DEVICES))
-        return keys
+                keys += (((_DEVICE, account, device), limit), ((_DEVICES, account), limit * _ALL_DEVICES))
+        # Not for a guard: it checks the credentials of every request, so a client that polls would keep clearing the
+        # guesses of others. It may also name several accounts, and doesn't tell whose credentials were right.
+        if self._protection.clear_account_on_success and not self._managed and keys:
+            self._clears = keys[0][0]
+        return keys, network
 
-    def _reserve(self, keys: list[tuple[Hashable, int]]) -> tuple[float, SecurityEventReason]:
+    def _reserve(self, keys: list[tuple[Hashable, int]], network: bool) -> tuple[float, SecurityEventReason]:
         """Count the attempt for both and return 0, or for none and return the seconds until both have one left.
 
-        Also which of the limits was reached, the network's if both were.
+        Also which of the limits was reached, the network's if both were. ``network=False`` leaves that one out.
         """
         networks, accounts = self._protection.networks, self._protection.accounts
         # The network first: one that is used up must not fill ``accounts`` with new keys.
-        wait, hit = networks._reserve(self._network, networks.limit)
-        if wait:
-            for key, limit in keys:
-                wait = max(wait, accounts.retry_after(key, limit))
-            return wait, SecurityEventReason.NETWORK_LIMIT
-        self._reserved.append((networks, self._network, hit))
+        if network:
+            wait, hit = networks._reserve(self._network, networks.limit)
+            if wait:
+                for key, limit in keys:
+                    wait = max(wait, accounts.retry_after(key, limit))
+                return wait, SecurityEventReason.NETWORK_LIMIT
+            self._reserved.append((networks, self._network, hit))
         for key, limit in keys:
             wait, hit = accounts._reserve(key, limit)
             if wait:

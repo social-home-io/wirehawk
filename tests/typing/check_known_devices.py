@@ -19,6 +19,16 @@ protection = LoginProtection(
 )
 assert_type(protection.known_devices, KnownDevices | None)
 
+household = LoginProtection(
+    networks=RateLimiter(10, 900),
+    accounts=RateLimiter(5, 900),
+    known_devices=KnownDevices(bytes(32), secure=None, network_limit=False),
+    clear_account_on_success=True,
+)
+assert_type(household.clear_account_on_success, bool)
+assert_type(household.clear_account("ada"), None)
+assert_type(KnownDevices(bytes(32)).network_limit, bool)
+
 
 async def ahandler(request: AsyncRequest) -> Response:
     with request.login_attempt("ada") as attempt:

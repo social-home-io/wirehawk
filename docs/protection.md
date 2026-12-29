@@ -875,7 +875,7 @@ What the attempt counts as depends on how it ends:
 | | |
 | --- | --- |
 | `attempt.failed()` | The credentials were checked and are wrong. The attempt stays counted, and with `bans` the network gets a strike. Returns `True` if that banned it: the moment to log or notify. |
-| `attempt.succeeded()` | The credentials are right. This attempt is taken back at once; earlier failures and strikes stay. |
+| `attempt.succeeded()` | The credentials are right. This attempt is taken back at once; earlier failures and strikes stay, unless you [clear them](clear-account). |
 | No outcome | The same, at the end of the block. This is for a challenge to a request without credentials, a directory that can't be reached, a cancellation or any other exception. |
 
 - For routes behind an [`AuthConfig`](authentication.md), its
@@ -1145,7 +1145,8 @@ It is off until you pass a `KnownDevices`. `attempt.remember(response)` sets a c
 `succeeded()` only. Later attempts for the same account that come with it count for the device:
 
 - It gets as many as `accounts` allows, counted apart from everybody else's. When they are used up, that
-  device waits, and others don't. The limit per network and the bans apply as before.
+  device waits, and others don't. The bans apply as before, and so does the limit per network unless you
+  [leave it out](shared-address).
 - All known devices of an account together get five times as many. With `accounts=RateLimiter(5, 15 * 60)`,
   that makes at most 25 wrong passwords in 15 minutes from known devices and 5 from all others.
 - **The cookie is no login**, but it stays valid until it expires, also after the next login, a logout or a new
@@ -1159,7 +1160,8 @@ It is off until you pass a `KnownDevices`. `attempt.remember(response)` sets a c
 | `key` | A secret of at least 32 random bytes. Use the same in every worker process and after a restart. With a new one, all devices are unknown again. |
 | `max_age` | Seconds that a device stays known after a login: 90 days, at most 400. A cookie keeps the time it was made with. |
 | `cookie` | What the names of the cookies begin with: `"known_device"`. Choose another one for a second `KnownDevices` on the same host. |
-| `secure` | `True`: the cookies are `Secure` and have the `__Host-` prefix, so a browser takes them over HTTPS only. Most make an exception for `http://localhost`, Safari doesn't. `False` is for a server without TLS; another host of the same domain can then replace the cookie. |
+| `secure` | `True`: the cookies are `Secure` and have the `__Host-` prefix, so a browser takes them over HTTPS only. Most make an exception for `http://localhost`, Safari doesn't. `False` is for a server without TLS; another host of the same domain can then replace the cookie. `None` is for a server reached [over both](http-and-https). |
+| `network_limit` | `True`: the limit per network applies to known devices too. `False` [leaves it out](shared-address) for them. |
 
 - With [`identify`](limiting-guesses), the attempts around `verify` look for the cookie too. It takes a
   login handler of your own to set it.
@@ -1171,6 +1173,87 @@ It is off until you pass a `KnownDevices`. `attempt.remember(response)` sets a c
   from a JSON body a `str` first, or a client that sends `true` causes a 500.
 - Programs that keep no cookies, and first logins, count as before.
 - It is one more cookie that you store on people's devices. Mention it where you tell them about the others.
+
+(shared-address)=
+#### People who share an address
+
+Behind NAT, a tunnel or a proxy that the server isn't told about, all people have one `client_network`. Ten wrong
+passwords from any of them then use up the limit per network for everybody, known device or not. If the
+server is behind a proxy, set [`trusted_proxies`](behind-a-reverse-proxy) first: then each client has its own address again.
+For the other cases, leave the limit out for known devices:
+
+```python
+protection = LoginProtection(
+    networks=RateLimiter(10, 15 * 60),
+    accounts=RateLimiter(5, 15 * 60),
+    known_devices=KnownDevices(key, network_limit=False),
+)
+```
+
+- An attempt from a known device then takes none of the network's, and is not refused when the network has none left.
+  Its failures don't lock out others at the same address either.
+- It stays limited: by `accounts` for the device, and five times that for all known devices of the account.
+- It goes for the account that the device is known for. Its attempts for others count for the network, and so
+  does a [guard's](limiting-guesses) attempt that names several accounts unless the device is known for all.
+- Someone who knew an old password can still have valid cookies. They get up to five times `accounts` guesses per window
+  with them, from any network and without its limit, until the cookies expire or the `key` changes.
+- Bans are the same for known devices: each failure is a strike for the network, and a banned network is refused.
+  With `bans`, somebody behind the shared address can still get all of it banned. Leave them out there, or
+  put the address into `exempt`.
+
+(http-and-https)=
+#### Over HTTP and HTTPS
+
+A server at home is often reached over plain HTTP inside and over HTTPS from outside. `secure=None` makes each
+cookie for the request that it answers: if the scheme of [`request.public_origin`](public-origin) is `https`, it is
+`Secure` and has the `__Host-` prefix, else neither.
+
+- The two are separate: a device that logged in over HTTP isn't known over HTTPS until it logs in there, and the
+  other way round. A cookie that went over plain HTTP, where others can read it, is worth nothing over HTTPS.
+- Over plain HTTP, whoever reads the cookie has the attempts of that device, and the password as well.
+- **Behind a proxy that ends TLS, the server has to be told.** Otherwise it sees plain HTTP only, and every cookie is made
+  for that, also those that go over HTTPS. Set [`forwarded_origin=True`](public-origin) with `trusted_proxies` and let the
+  proxy set `X-Forwarded-Proto`. A fixed `public_origin="https://..."` makes all cookies `Secure`, so over
+  plain HTTP no device is known.
+
+(clear-account)=
+### Clearing failures
+
+Failures stay counted after a success, until they are older than the window of the limiter. Somebody who mistypes four
+times out of five, gets in and then sets up a second phone has one attempt left for it. With
+`clear_account_on_success=True`, a success clears them:
+
+```python
+protection = LoginProtection(
+    networks=RateLimiter(20, 15 * 60),
+    accounts=RateLimiter(5, 15 * 60),
+    clear_account_on_success=True,
+)
+```
+
+- It clears what the attempt was counted for: the account, or the [known device](known-devices) alone. The limit for
+  all known devices of the account together stays used, and so do that of the network and the strikes.
+- It clears attempts under way too: a wrong guess that is still being checked then doesn't count for the account.
+- It is off by default because strangers gain by it: each login of the owner without a known device also clears their
+  guesses, so they get `accounts` attempts more. The limit per network still holds them.
+- With a [second factor](second-factor), a right password clears the failures of the password only. Leave it off for
+  the protection of the codes, unless `succeeded()` there means that the whole login is done.
+- It is for attempts that you open yourself. Those of [`identify`](limiting-guesses) never clear anything: a guard
+  checks the credentials of every request, so a program that polls with the right password would keep clearing the
+  guesses of others.
+
+After a password reset, or when an administrator lets somebody in, clear the account yourself. It works in `async def`
+and `def` handlers alike, and without `clear_account_on_success`:
+
+```python
+request.app.login_protection.clear_account(user)
+```
+
+`clear_account()` takes the account as you pass it to `login_attempt()`, and also clears all its known devices. The
+cookies of the devices stay valid. The limit per network and the bans stay too: `networks.reset(request.client_network)`
+and `bans.unban(...)` are for those. Call it on each `LoginProtection` that counts the account. It looks at every key of
+the `accounts` limiter, a few milliseconds with 50,000 of them, so don't call it for each login. With several
+[worker processes](login-protection-workers), it clears the account in the one that runs it.
 
 (second-factor)=
 ### A second factor

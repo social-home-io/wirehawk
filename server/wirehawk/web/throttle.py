@@ -206,6 +206,14 @@ class RateLimiter:
         with self._lock:
             self._forget(key)
 
+    def _reset_group(self, *first: Hashable) -> None:
+        """Forget all hits of the keys that are tuples with ``first`` in front. It looks at every key."""
+        group = _stored(first)
+        with self._lock:
+            for table in (self._free, self._used_up):
+                for key in [key for key in table if type(key) is tuple and key[: len(first)] == group]:
+                    del table[key]
+
     def _reserve(self, key: Hashable, limit: int) -> tuple[float, float]:
         """:meth:`hit`, and the time of the hit for :meth:`_take_back`."""
         key = _stored(key)
