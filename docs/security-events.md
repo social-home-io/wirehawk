@@ -142,7 +142,7 @@ the moment of the decision, an `async def` a little later.
 | | `DENIED` | `REPEATED` | Its `claim` returned `False`: the same request came before |
 | | `DENIED` | `REFUSED` | `claim` or `message` raised an HTTP exception below 500 |
 | | `ERROR` | `CHECK_FAILED` | `claim` raised anything else, `message` raised something other than a `LookupError` or `ValueError`, or one of them returned something wrong |
-| `DECOY` | `DENIED` | `PROBED` | A client asked for one of the application's [decoys](decoys), and nothing says that a browser did. It counts towards a ban, unless a trusted proxy stands for an unknown client |
+| `DECOY` | `DENIED` | `PROBED` | A client asked for one of the application's [decoys](decoys), and nothing says that a browser did. It counts towards a ban, unless the client is in the list's `exempt` or a trusted proxy stands for an unknown client |
 | | `DENIED` | `FROM_BROWSER` | The same, but a web page may have made a browser send it: it doesn't count towards a ban |
 
 - One request can cause several events: `VERIFIED` comes before `PERMITTED` or

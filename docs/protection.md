@@ -688,7 +688,7 @@ send the first. A scanner that copies a browser's headers isn't counted either, 
 thin out the noise and replace no other protection.
 
 :::{warning}
-Programs that follow links for others don't send these headers: search engines, link previews in
+Programs that follow links for others usually don't send these headers: search engines, link previews in
 chats, mail services that fetch images, a partner's server that loads an address it was given.
 Someone who puts links to your decoys where such a program finds them can get it banned. If you depend
 on one, add its networks to `BanList(exempt=...)`, together with the default `"127.0.0.0/8"` and `"::1"`,
