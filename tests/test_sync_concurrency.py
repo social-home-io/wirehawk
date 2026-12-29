@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import statistics
 import threading
+import time
+from collections import Counter
 
 import pytest
+from wirehawk import _core
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion
 from wirehawk.web import Application, ExecutionMode, Response, SyncRequest
 
@@ -37,8 +42,6 @@ async def test_blocking_handlers_overlap(serve, mode):
 
 
 def test_worker_pool_submit():
-    from wirehawk import _core
-
     pool = _core.WorkerPool(2)
     done = threading.Event()
     got = []
@@ -46,3 +49,127 @@ def test_worker_pool_submit():
     assert done.wait(5)
     pool.stop()
     assert got == [3]
+
+
+def test_short_jobs_stay_on_few_threads():
+    """A burst of short jobs doesn't wake threads that would only fight for the GIL."""
+    pool = _core.WorkerPool(16)
+    shares = []
+    try:
+        for _ in range(5):
+            ran: list[int] = []
+            done = threading.Event()
+
+            def job(last: bool, ran: list[int] = ran, done: threading.Event = done) -> None:
+                os.stat("/")  # gives up the GIL for a moment, as many handlers do: whoever waits for it gets it
+                ran.append(threading.get_ident())
+                if last:
+                    done.set()
+
+            for i in range(400):
+                pool.submit(job, i == 399)
+            assert done.wait(10)
+            shares.append(max(Counter(ran).values()) / len(ran))
+    finally:
+        pool.stop()
+    # The best of a few rounds: on a busy machine a pause can look like a job that blocks.
+    assert max(shares) > 0.5, shares
+
+
+@pytest.mark.parametrize("workers", [1, 16])
+def test_blocking_jobs_get_their_threads(workers):
+    """Each round needs every worker at once, also right after the round before."""
+    pool = _core.WorkerPool(workers)
+    try:
+        for _ in range(50):
+            barrier = threading.Barrier(workers + 1)
+            for _ in range(workers):
+                pool.submit(barrier.wait, 10)
+            barrier.wait(10)
+    finally:
+        pool.stop()
+
+
+@pytest.mark.parametrize("workers", [1, 2, 8])
+def test_no_job_is_left_behind(workers):
+    """Jobs that come just as the workers go to sleep: each one runs, without another one to wake them."""
+    pool = _core.WorkerPool(workers)
+    try:
+        for _ in range(3000):
+            done = threading.Event()
+            pool.submit(done.set)
+            assert done.wait(5)
+    finally:
+        pool.stop()
+
+
+@pytest.mark.parametrize("pause", [0, 0.0003])
+def test_jobs_run_next_to_held_workers(pause):
+    """Workers that are held for long, as by a WebSocket in a ``def`` handler, don't hide that others are needed."""
+    pool = _core.WorkerPool(4)
+    release = threading.Event()
+    try:
+        for _ in range(2):
+            pool.submit(release.wait)
+        for i in range(1000):
+            done = threading.Event()
+            pool.submit(done.set)
+            assert done.wait(5), f"job {i} never ran"
+            if pause:
+                time.sleep(pause)
+    finally:
+        release.set()
+        pool.stop()
+
+
+def test_a_burst_of_blocking_jobs_has_its_workers_soon():
+    pool = _core.WorkerPool(16)
+    took = []
+    try:
+        for _ in range(20):
+            barrier = threading.Barrier(17)
+            start = time.perf_counter()
+            for _ in range(16):
+                pool.submit(barrier.wait, 10)
+            barrier.wait(10)
+            took.append(time.perf_counter() - start)
+            time.sleep(0.005)  # all asleep again
+    finally:
+        pool.stop()
+    # About half a millisecond. One worker per millisecond would take 15.
+    assert min(took) < 0.01, took
+
+
+def test_short_jobs_in_a_burst_do_not_delay_its_blocking_ones():
+    pool = _core.WorkerPool(20)
+
+    def burst(short: int) -> float:
+        """When the last of 20 blocking jobs starts, with ``short`` jobs before each one."""
+        started: list[float] = []
+        ended = threading.Semaphore(0)
+
+        def blocking() -> None:
+            started.append(time.perf_counter())
+            time.sleep(0.02)
+            ended.release()
+
+        start = time.perf_counter()
+        for _ in range(20):
+            for _ in range(short):
+                pool.submit(lambda: None)
+            pool.submit(blocking)
+        for _ in range(20):
+            assert ended.acquire(timeout=10)
+        time.sleep(0.003)  # all asleep again
+        return max(started) - start
+
+    ratios = []
+    try:
+        for _ in range(4):  # on a busy machine one of them may be off
+            pairs = [(burst(1), burst(0)) for _ in range(30)]
+            ratios.append(statistics.median(a for a, _ in pairs) / statistics.median(b for _, b in pairs))
+            if ratios[-1] < 1.5:
+                return
+    finally:
+        pool.stop()
+    pytest.fail(f"short jobs broke the chain that wakes the workers: {ratios}")
