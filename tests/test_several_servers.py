@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from typing import Any
 
 import pytest
+from wirehawk.client import AsyncClient, SyncClient
 from wirehawk.json import JSONCodec
 from wirehawk.web import (
     AccessLogConfig,
@@ -22,6 +23,7 @@ from wirehawk.web import (
     ExecutionMode,
     ListenConfig,
     LoginProtection,
+    ProxyResponse,
     RateLimiter,
     Request,
     Response,
@@ -130,6 +132,50 @@ def test_bans_are_for_the_client_and_not_for_the_proxy(mode, is_async) -> None:
         assert ask(behind_proxy, more=CLIENT)[0] == 200
         assert ask(behind_proxy, more=CLIENT)[0] == 403
         assert ask(behind_proxy, more="X-Forwarded-For: 203.0.113.8\r\n")[0] == 200
+
+
+@forms
+def test_bans_of_direct_clients(mode, is_async) -> None:
+    """The other server's proxy is a client like any other here, although that server was made last."""
+    bans = BanList(strikes=1, exempt=())
+    protection = LoginProtection(
+        networks=RateLimiter(100, 900), accounts=RateLimiter(100, 900), bans=bans, ban_scope=BanScope.APPLICATION
+    )
+    app = Application(login_protection=protection)
+
+    def login(request: Request, body: bytes) -> Response:
+        with request.login_attempt("ada") as attempt:
+            attempt.failed()
+        return Response(text="wrong")
+
+    add(app, "/", login, is_async)
+    with started(app, config(mode), config(mode, trusted_proxies=["127.0.0.1"])) as (direct, _):
+        assert ask(direct)[0] == 200
+        assert ask(direct)[0] == 403
+
+
+@forms
+def test_what_a_proxy_response_believes(mode, is_async) -> None:
+    """Forwarding headers go on to the upstream only from the proxy of the server the request came in on."""
+    upstream, app = Application(), Application()
+    add(upstream, "/", lambda request, body: Response(text=request.headers["x-forwarded-for"]), False)
+    with started(upstream, config(AUTO)) as (port,):
+        url = f"http://127.0.0.1:{port}/"
+        client = AsyncClient(trust_env=False) if is_async else SyncClient(trust_env=False)
+
+        async def aforward(request: AsyncRequest) -> StreamResponse:
+            return ProxyResponse(client, url)
+
+        def forward(request: SyncRequest) -> StreamResponse:
+            return ProxyResponse(client, url)
+
+        app.add_route("*", "/", aforward if is_async else forward)
+        proxied = config(mode, trusted_proxies=["127.0.0.1"])
+        for configs in ((proxied, config(mode)), (config(mode), proxied)):
+            with started(app, *configs) as ports:
+                for c, own in zip(configs, ports, strict=True):
+                    expected = "203.0.113.7, 127.0.0.1" if c is proxied else "127.0.0.1"
+                    assert ask(own, more=CLIENT)[2] == expected
 
 
 @forms
