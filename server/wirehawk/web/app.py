@@ -14,12 +14,14 @@ from .auth import AuthConfig, NetworkList, NetworksOption, check_auth, check_net
 from .config import ServerConfig
 from .cors import CORSConfig, check_cors
 from .cross_site import CrossSiteConfig, check_cross_site
+from .decoys import Decoys
 from .keys import AppKey, AppState
 from .login import LoginProtection
 from .middleware import MiddlewareFunc
 from .refusals import RefusalConfig, check_refusals
 from .routing import Route, RouteMethods, Router, RouteUpdate
 from .security import SecurityEvent, SecurityEvents
+from .throttle import BanList
 
 if TYPE_CHECKING:
     from ._prepare import ResponsePrepare
@@ -108,6 +110,7 @@ class Application(RouteMethods):
         #: compression applied before each head.
         self._response_prepare: ResponsePrepare | None = None
         self._state: dict[Any, Any] = AppState()
+        self._decoys: Decoys | None = None
         self._frozen = False
 
     @property
@@ -218,6 +221,27 @@ class Application(RouteMethods):
     # ------------------------------------------------------------ routes
     def _add(self, route: Route) -> Route:
         return self.router.add(route)
+
+    def add_decoys(self, paths: Iterable[str], *, bans: BanList) -> None:
+        """Count requests for ``paths``, which only scanners ask for, towards a ban of the client.
+
+        >>> bans = BanList(strikes=3)
+        >>> app = Application(middlewares=[AsyncBanMiddleware(bans)])
+        >>> app.add_decoys(["/.env", "/wp-login.php"], bans=bans)
+
+        Each request with any method is a strike in ``bans``, a security event, and
+        gets the ordinary 404 of an unknown path. What a web page may have
+        made a browser send is reported, but no strike: a request with
+        ``Accept-Language``, ``Origin``, ``Referer`` or ``Sec-Fetch-Site``.
+
+        The paths are written as in ``request.path``, without patterns. The server
+        doesn't start with a decoy that a route answers. Add them before that.
+        """
+        if self._frozen:
+            raise RuntimeError("add_decoys() was called after the server started")
+        decoys = self._decoys or Decoys()
+        decoys.add(paths, bans)
+        self._decoys = decoys
 
     def update_routes(self) -> RouteUpdate:
         """Add and remove routes in one step: ``with app.update_routes() as update:`` (see :class:`RouteUpdate`).

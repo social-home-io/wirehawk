@@ -634,6 +634,79 @@ with `widen` a few of them take a whole network along.
   That also ends the bans inside it, except for those by `ban()`. Lifting the ban of one client inside doesn't help it.
   A wider ban that you restored after a restart is one by `ban()`: lift those inside it one by one.
 
+(decoys)=
+### Banning scanners with decoys
+
+Scanners try addresses that your application doesn't have, such as `/.env` or
+`/wp-login.php`. Name some, and requests for them count towards a ban:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import Application, AsyncBanMiddleware, BanList
+
+probes = BanList(strikes=3, window=3600, duration=24 * 3600)
+app = Application(middlewares=[AsyncBanMiddleware(probes)])
+app.add_decoys(["/.env", "/.git/config", "/wp-login.php", "/phpmyadmin/"], bans=probes)
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import Application, BanList, ExecutionConfig, ExecutionMode, ServerConfig, SyncBanMiddleware
+
+probes = BanList(strikes=3, window=3600, duration=24 * 3600)
+app = Application(
+    config=ServerConfig(execution=ExecutionConfig(mode=ExecutionMode.THREADED)),
+    middlewares=[SyncBanMiddleware(probes)],
+)
+app.add_decoys(["/.env", "/.git/config", "/wp-login.php", "/phpmyadmin/"], bans=probes)
+```
+
+:::
+::::
+
+An application has none by default. Each request for a decoy, with any method:
+
+- is a strike in `bans`. The list only counts: something has to refuse the banned clients, here
+  the middleware. With the list of your [`login_protection`](ban-scope), probes and wrong
+  passwords add up. It needs no middleware, but with `BanScope.LOGIN` it refuses banned clients
+  at the login only;
+- gets the same 404 as any unknown path, so a scanner can't tell which paths are decoys;
+- is a [security event](security-events.md) of the kind `DECOY`.
+
+A request that a web page may have caused is reported, but it is no strike. Otherwise anyone could
+put `<img src="https://app.example/.env">` on a page and get its readers banned. That goes for every
+request with an `Accept-Language`, `Origin`, `Referer` or `Sec-Fetch-Site` header; browsers always
+send the first. A scanner that copies a browser's headers isn't counted either, so decoys
+thin out the noise and replace no other protection.
+
+:::{warning}
+Programs that follow links for others usually don't send these headers: search engines, link previews in
+chats, mail services that fetch images, a partner's server that loads an address it was given.
+Someone who puts links to your decoys where such a program finds them can get it banned. If you depend
+on one, add its networks to `BanList(exempt=...)`, together with the default `"127.0.0.0/8"` and `"::1"`,
+which your list replaces. Listing the decoys in `robots.txt` keeps well-behaved crawlers away, but also
+tells scanners which paths to avoid.
+:::
+
+Write the paths as `request.path` has them: decoded, without a query, and exactly as they are asked for,
+since `/.env` and `/.env/` are two paths. As for routes, a slash that the client encoded (`/.git%2Fconfig`)
+doesn't separate segments, so that isn't the decoy `/.git/config`. There are no patterns. The server doesn't start with
+a decoy that a route answers, whatever the method, and
+[routes added while it runs](runtime-routes) must not answer one. So a route for every path,
+such as `/{path:.*}` or static files at `/`, rules out decoys.
+
+Choose paths that nobody asks for without bad intent: no `/robots.txt`, `/favicon.ico` or
+anything below `/.well-known/`, and no page that your application had once. What this chapter
+says about [bans](bans), such as `trusted_proxies` and people who share an address, goes for these too.
+
 (login-protection)=
 ## Protecting a login
 

@@ -88,11 +88,11 @@ same for `async def` and `def` handlers.
 
 | `SecurityEvent` | |
 | --- | --- |
-| `kind` | A `SecurityEventKind`: `AUTHENTICATION`, `AUTHORIZATION`, `THROTTLING`, `BAN`, `NETWORK`, `SIGNED_LINK`, `CROSS_SITE` or `SIGNED_REQUEST` |
+| `kind` | A `SecurityEventKind`: `AUTHENTICATION`, `AUTHORIZATION`, `THROTTLING`, `BAN`, `NETWORK`, `SIGNED_LINK`, `CROSS_SITE`, `SIGNED_REQUEST` or `DECOY` |
 | `outcome` | A `SecurityEventOutcome`: `ALLOWED`; `DENIED`; `ERROR`: the check gave no verdict, and the request was refused; `IMPOSED`: a ban began |
 | `reason` | A `SecurityEventReason`, see below |
 | `method` | The request method. `"_OTHER"` stands for one that is neither a standard method nor the one the route is registered for. |
-| `route` | The pattern of the route as you registered it, such as `"/join/{token}"`, or `"/files/{tail}"` for a static directory. `None` if no route matched. |
+| `route` | The pattern of the route as you registered it, such as `"/join/{token}"`, or `"/files/{tail}"` for a static directory. For `DECOY`, the decoy as you named it. `None` if no route matched. |
 | `client` | [`request.client_network`](behind-a-reverse-proxy): an `IPv4Network` or `IPv6Network`. For `MANY_BANS`, the larger network |
 
 `kind`, `outcome` and `reason` are members of string enums (`enum.StrEnum`), which
@@ -133,7 +133,7 @@ the moment of the decision, an `async def` a little later.
 | | `DENIED` | `ACCOUNT_LIMIT` | It had one for the network, but none for the account |
 | | `DENIED` | `REQUEST_LIMIT` | The client has as many running requests as [`max_requests_per_client`](requests-per-client) allows |
 | `BAN` | `DENIED` | `BANNED` | The application's [ban policy](ban-scope), a ban middleware or a login attempt refused the client |
-| | `IMPOSED` | `TOO_MANY_FAILURES` | `attempt.failed()` got the client banned. Follows its `LOGIN_FAILED`. |
+| | `IMPOSED` | `TOO_MANY_FAILURES` | `attempt.failed()` or a decoy got the client banned. Follows its `LOGIN_FAILED` or `PROBED`. |
 | | `IMPOSED` | `MANY_BANS` | That ban was one of many in a larger network, which is now [banned whole](wider-bans). Follows its `TOO_MANY_FAILURES`; `client` is the larger network. |
 | `NETWORK` | `DENIED` | `OUTSIDE_NETWORKS` | The client is in none of the [`networks`](route-networks) of the route or the application |
 | `SIGNED_LINK` | `DENIED` | `INVALID_LINK` | A route with [`signed=links`](signed-routes) or a call of `links.check(request)` refused the request: it has no link, or one that is changed or expired |
@@ -142,6 +142,8 @@ the moment of the decision, an `async def` a little later.
 | | `DENIED` | `REPEATED` | Its `claim` returned `False`: the same request came before |
 | | `DENIED` | `REFUSED` | `claim` or `message` raised an HTTP exception below 500 |
 | | `ERROR` | `CHECK_FAILED` | `claim` raised anything else, `message` raised something other than a `LookupError` or `ValueError`, or one of them returned something wrong |
+| `DECOY` | `DENIED` | `PROBED` | A client asked for one of the application's [decoys](decoys), and nothing says that a browser did. It counts towards a ban, unless the client is in the list's `exempt` or a trusted proxy stands for an unknown client |
+| | `DENIED` | `FROM_BROWSER` | The same, but a web page may have made a browser send it: it doesn't count towards a ban |
 
 - One request can cause several events: `VERIFIED` comes before `PERMITTED` or
   `FORBIDDEN`. With `LoginProtection` inside `verify`, both report what they
@@ -168,7 +170,9 @@ the moment of the decision, an `async def` a little later.
 - `FOREIGN_ORIGIN` is the only event of its request as well, and `route` is `None` if no route matched.
   The event doesn't name the other site. `client` is the visitor whose browser was made to send
   the request, not an attacker: don't ban it for that.
-- What decides nothing is not reported: public routes without a refusal by `networks`, `cross_site`, a signed link or a signed request, a 404 or 405, CORS
+- `FROM_BROWSER` doesn't make `client` an attacker either: anyone can put a link to a decoy, or an
+  image with its address, on a page.
+- What decides nothing is not reported: public routes without a refusal by `networks`, `cross_site`, a signed link or a signed request, a 404 that is no decoy, a 405, CORS
   preflights, a refused WebSocket `Origin`, a login attempt that ends without an outcome, a cancelled async check.
   A blocking verifier can finish on its worker thread and report a decision even
   after the request is cancelled.

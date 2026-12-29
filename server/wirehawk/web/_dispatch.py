@@ -112,6 +112,8 @@ class _DispatchBase:
         #: Whether bans, networks, the cross-site check or the limit of running requests can refuse
         #: any request. Without, only the networks of a route can (``_RouteTable.networks``).
         self.bars = any(x is not None for x in (self.bans, self.networks, self.cross_site, self.running))
+        #: Paths that count towards a ban where no route matches; None: nothing to look up.
+        self.decoys = app._decoys
         self.request_context = app.request_context
         #: Of this server, if the application asked for any. Set by the server.
         self.reports: Reports | None = None
@@ -535,6 +537,8 @@ class AsyncDispatcher(_DispatchBase):
         route = match.route
         if route is not None:
             _apply_options(ex, route)  # before middlewares, which may change them again
+        elif self.decoys is not None:
+            self.decoys.note(request, request._routing_path())
         request.match_info._set(match)
         if handler is None:  # no middlewares: answer unmatched requests and sync handlers right here
             if route is None:
@@ -823,7 +827,10 @@ class ThreadedDispatcher(_DispatchBase):
                     result = refusal
                 else:
                     request.match_info._set(match)
-                    if (route := match.route) is not None:
+                    if (route := match.route) is None:
+                        if self.decoys is not None:
+                            self.decoys.note(request, request._routing_path())
+                    else:
                         _apply_options(ex, route)
                         if (
                             route.body is _COMPLETE

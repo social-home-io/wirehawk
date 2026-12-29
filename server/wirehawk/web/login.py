@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Self
 
 from .exceptions import HTTPForbidden, HTTPTooManyRequests
 from .security import SecurityEventKind, SecurityEventOutcome, SecurityEventReason, emit
-from .throttle import BanList, RateLimiter, _is_refused
+from .throttle import BanList, RateLimiter, _is_refused, _strike
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -145,36 +145,12 @@ class LoginAttempt:
         True if that got the network banned: the moment to log or notify.
         """
         self._settle()
+        kind, reason = SecurityEventKind.AUTHENTICATION, SecurityEventReason.LOGIN_FAILED
         bans = self._protection.bans
         if bans is None:
-            banned = False
-        elif bans.end_requests:  # this request still gets its answer
-            banned = bans.strike(self._network, keep=self._request)
-        else:
-            banned = bans.strike(self._network)
-        emit(
-            self._request,
-            SecurityEventKind.AUTHENTICATION,
-            SecurityEventOutcome.DENIED,
-            SecurityEventReason.LOGIN_FAILED,
-        )
-        if banned:
-            emit(
-                self._request,
-                SecurityEventKind.BAN,
-                SecurityEventOutcome.IMPOSED,
-                SecurityEventReason.TOO_MANY_FAILURES,
-            )
-            wider = bans._widened_by(self._network) if bans is not None else None
-            if wider is not None:
-                emit(
-                    self._request,
-                    SecurityEventKind.BAN,
-                    SecurityEventOutcome.IMPOSED,
-                    SecurityEventReason.MANY_BANS,
-                    wider,
-                )
-        return banned
+            emit(self._request, kind, SecurityEventOutcome.DENIED, reason)
+            return False
+        return _strike(bans, self._request, self._network, kind, reason)
 
     def succeeded(self) -> None:
         """The credentials are right: give this attempt back. Failures before it stay."""

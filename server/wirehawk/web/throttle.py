@@ -834,6 +834,27 @@ def _refuse_banned(bans: BanList, request: Request) -> None:
         raise HTTPForbidden()
 
 
+def _strike(
+    bans: BanList,
+    request: Request,
+    network: _Network,
+    kind: SecurityEventKind,
+    reason: SecurityEventReason,
+    *,
+    decoy: str | None = None,
+) -> bool:
+    """Strike the client of ``request``, which still gets its answer, and report that and the ban it may cause."""
+    # A subclass from before end_requests may have a strike() without keep.
+    banned = bans.strike(network, keep=request) if bans.end_requests else bans.strike(network)
+    emit(request, kind, SecurityEventOutcome.DENIED, reason, decoy=decoy)
+    if banned:
+        imposed = SecurityEventOutcome.IMPOSED
+        emit(request, SecurityEventKind.BAN, imposed, SecurityEventReason.TOO_MANY_FAILURES)
+        if (wider := bans._widened_by(network)) is not None:
+            emit(request, SecurityEventKind.BAN, imposed, SecurityEventReason.MANY_BANS, wider)
+    return banned
+
+
 def _is_proxy(ip: _Address, request: Request) -> bool:
     """The client is unknown and a trusted proxy stands for it, and for everybody else in the same case."""
     return any(ip in network for network in cast("Sequence[_Network]", request.app.config.trusted_proxies))
