@@ -612,8 +612,8 @@ def test_hooks_are_snapshotted_at_startup_and_free_without_hooks(serve):
     async def index(request: AsyncRequest) -> Response:
         return Response(text="ok")
 
-    with serve(app):
-        assert app._response_prepare is None  # no hooks, no compression: nothing runs per response
+    with serve(app) as srv:
+        assert srv.server._dispatcher.prepare is None  # no hooks, no compression: nothing runs per response
 
     app2 = Application()
     app2.get("/")(index)
@@ -907,7 +907,7 @@ def test_shutdown_cancels_a_hanging_async_hook_after_the_grace_period(serve, mod
     assert cancelled.is_set()
 
 
-def test_compression_only_keeps_the_unmatched_fast_path_and_stop_clears_the_snapshot(serve):
+def test_compression_only_keeps_the_unmatched_fast_path(serve):
     app = Application()
 
     @app.get("/")
@@ -916,9 +916,8 @@ def test_compression_only_keeps_the_unmatched_fast_path_and_stop_clears_the_snap
 
     with serve(app, compression=CompressionConfig(enabled=True)) as srv, SyncClient(config=CFG) as c:
         dispatcher = srv.server._dispatcher
-        assert dispatcher is not None and not dispatcher.hooked and app._response_prepare is not None
+        assert dispatcher is not None and not dispatcher.hooked and dispatcher.prepare is not None
         assert c.get(srv.url() + "/missing").status_code == 404
-    assert app._response_prepare is None  # cleared when the server stopped
 
 
 @pytest.mark.parametrize(
@@ -1224,6 +1223,7 @@ async def test_prepare_after_release_does_not_retain_stream(sync):
 
     request.app.on_response_prepare.append(hook)
     dispatcher = AsyncDispatcher(request.app, LoopBridge.current(), Mock(), Mock())
+    request._prepare = dispatcher.prepare
     worker = _sync_view(request)
 
     class SyncProbe(SyncStreamResponse):
@@ -1261,7 +1261,6 @@ async def test_prepare_after_release_does_not_retain_stream(sync):
     finally:
         if enabled:
             gc.enable()
-        dispatcher.close()
 
 
 @pytest.mark.parametrize(
@@ -1309,12 +1308,10 @@ async def test_release_during_prepare_does_not_restore_hook_state(sync):
 
     request.app.on_response_prepare.append(hook)
     dispatcher = AsyncDispatcher(request.app, LoopBridge.current(), Mock(), Mock())
-    try:
-        with pytest.raises(ConnectionClosedError):
-            if sync:
-                SyncStreamResponse().prepare(_sync_view(request))
-            else:
-                await AsyncStreamResponse().prepare(request)
-        assert request._channel.prepare_state is request._channel.response is None
-    finally:
-        dispatcher.close()
+    request._prepare = dispatcher.prepare
+    with pytest.raises(ConnectionClosedError):
+        if sync:
+            SyncStreamResponse().prepare(_sync_view(request))
+        else:
+            await AsyncStreamResponse().prepare(request)
+    assert request._channel.prepare_state is request._channel.response is None

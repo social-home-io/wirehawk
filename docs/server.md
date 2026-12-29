@@ -1529,6 +1529,11 @@ Where the code runs:
   the calling loop keeps running; a cancelled `start()` waits for the step
   to finish and then stops the server again.
 
+An application can have several servers at a time, for example one for a reverse proxy and one for direct
+clients: `SyncServer(app, config)` for each. A request goes by the config of the server it came in on.
+`app.config` is that of the server made last. Each server runs the lifecycle hooks when it starts and
+stops. With `Application(runtime_routes=True)`, only one can run at a time.
+
 (shutdown-in-containers)=
 ### Shutdown in containers and services
 
@@ -1990,9 +1995,8 @@ In `THREADED` mode, prefer plain hooks because all async hooks share the
 single lifecycle event loop. Shutdown waits up to `shutdown_grace` for
 worker threads' async hooks, then cancels them.
 
-The server reads the hook list after `on_startup` and releases it when it
-stops. Run only one server per application at a time. If hooks and
-compression are both disabled, the server skips this step entirely.
+The server reads the hook list after `on_startup`. If hooks and
+compression are both disabled, it skips this step entirely.
 
 ### Response changes and failures
 

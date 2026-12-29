@@ -39,6 +39,7 @@ from .streams import AsyncBodyReader, BodyReader, SyncBodyReader
 from .websocket import WebSocketHandshake
 
 if TYPE_CHECKING:
+    from ._prepare import ResponsePrepare
     from .app import Application
     from .login import LoginAttempt
 
@@ -75,10 +76,12 @@ class Request:
     __slots__ = (
         "_body",
         "_channel",
+        "_config",
         "_content",
         "_cookies",
         "_headers",
         "_path",
+        "_prepare",
         "_query",
         "_query_string",
         "_raw_path",
@@ -97,6 +100,11 @@ class Request:
             )
         self._channel = channel
         self.app = app
+        #: The config of the server that the request came in on, which sets this and the next one. The
+        #: application may have another: that of the last server made for it.
+        self._config = app.config
+        #: What the server does to a response before its head is sent; None: nothing.
+        self._prepare: ResponsePrepare | None = None
         self.match_info = match_info
         #: Per-request storage (:attr:`state`), created on first write.
         self._state: dict[Any, Any] | None = None
@@ -289,11 +297,11 @@ class Request:
         host. Unless ``ServerConfig.public_origin`` is set, a client that
         reaches the server directly chooses the host.
         """
-        return self.app.config.public_origin or origin_of(self.public_url)
+        return self._config.public_origin or origin_of(self.public_url)
 
     def _public_authority(self) -> tuple[str, str]:
         """The scheme and host of :attr:`public_origin`; the host may still be an invalid ``Host``."""
-        config = self.app.config
+        config = self._config
         if config.public_origin is not None:
             scheme, _, authority = config.public_origin.partition("://")
             return scheme, authority
@@ -459,7 +467,7 @@ class Request:
         ``ServerConfig.proxy_hops`` entries from its end. IPv4-mapped IPv6
         addresses are IPv4 here, and a zone (``%eth0``) is left out.
         """
-        config = self.app.config
+        config = self._config
         peer = self._channel.exchange.remote[0]
         if not config._trusted:
             return peer_ip(peer)
@@ -477,7 +485,7 @@ class Request:
         if isinstance(ip, IPv4Address):
             return IPv4Network(int(ip))
         # From numbers: ipaddress would write addresses out as text and parse them again.
-        prefix = self.app.config.limits.client_ipv6_prefix
+        prefix = self._config.limits.client_ipv6_prefix
         host_bits = 128 - prefix
         return IPv6Network((int(ip) >> host_bits << host_bits, prefix))
 
@@ -656,7 +664,7 @@ class Request:
 
     def _json(self, body: bytes) -> Any:
         try:
-            return self.app.config.json.loads(body)
+            return self._config.json.loads(body)
         except ValueError as exc:
             raise HTTPBadRequest(text="invalid JSON body") from exc
 
@@ -785,7 +793,7 @@ class AsyncRequest(Request):
             self._channel._bridge,
             subprotocol=hs.subprotocol,
             extensions=hs.extensions,
-            codec=self.app.config.json,
+            codec=self._config.json,
         )
         self._accepted(ws)
         return ws
@@ -805,6 +813,7 @@ class SyncRequest(Request):
         #: The async request that this is the blocking view of. They share the body.
         self._origin = origin
         if origin is not None:
+            self._config, self._prepare = origin._config, origin._prepare
             self._state = origin.state  # created here so both share one dict
             self._body = origin._body
 
@@ -882,6 +891,6 @@ class SyncRequest(Request):
     ) -> SyncWebSocket:
         hs = WebSocketHandshake.negotiate(self, subprotocols, config, headers)
         native = self._channel.accept_websocket(hs.response_headers, hs.options)
-        ws = SyncWebSocket(native, subprotocol=hs.subprotocol, extensions=hs.extensions, codec=self.app.config.json)
+        ws = SyncWebSocket(native, subprotocol=hs.subprotocol, extensions=hs.extensions, codec=self._config.json)
         self._accepted(ws)
         return ws

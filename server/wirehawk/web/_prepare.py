@@ -15,6 +15,7 @@ from .response import Response
 
 if TYPE_CHECKING:
     from .app import Application
+    from .config import ServerConfig
     from .request import AsyncRequest, Request, SyncRequest
     from .response import StreamResponse
 
@@ -58,9 +59,9 @@ class HookCancelled(asyncio.CancelledError):
 class ResponsePrepare:
     """What every response of a running application goes through right before its head is sent.
 
-    Built by the dispatcher when the server starts; ``None`` on the
-    application when there are neither hooks nor compression, so plain
-    applications pay nothing per response.
+    Built by the dispatcher when the server starts, which passes it on with
+    each request; ``None`` when there are neither hooks nor compression, so
+    plain applications pay nothing per response.
     """
 
     __slots__ = ("compressor", "hooks", "loop", "stopping", "tasks")
@@ -84,25 +85,17 @@ class ResponsePrepare:
         self.stopping = False
 
     @classmethod
-    def install(
-        cls, app: Application, loop: asyncio.AbstractEventLoop | None, tasks: set[asyncio.Task[None]]
+    def create(
+        cls,
+        app: Application,
+        config: ServerConfig,
+        loop: asyncio.AbstractEventLoop | None,
+        tasks: set[asyncio.Task[None]],
     ) -> ResponsePrepare | None:
-        """Snapshot ``app.on_response_prepare`` (and the compression config) onto ``app``.
-
-        The snapshot belongs to the server being started; :meth:`uninstall`
-        removes it when that server stopped (one running server per application).
-        """
-        config = app.config.compression
-        compressor = ResponseCompressor(config) if config.enabled else None
+        """A snapshot of ``app.on_response_prepare`` and the compression of ``config``, for the server being started."""
+        compressor = ResponseCompressor(config.compression) if config.compression.enabled else None
         hooks = tuple(app.on_response_prepare)
-        prep = cls(hooks, compressor, loop, tasks) if hooks or compressor is not None else None
-        app._response_prepare = prep
-        return prep
-
-    @staticmethod
-    def uninstall(app: Application, prep: ResponsePrepare | None) -> None:
-        if app._response_prepare is prep:
-            app._response_prepare = None
+        return cls(hooks, compressor, loop, tasks) if hooks or compressor is not None else None
 
     def _compress(self, request: Request, response: StreamResponse) -> None:
         if self.compressor is not None and type(response) is Response:

@@ -99,7 +99,9 @@ async def test_cancel_during_file_operation_closes_after_it(big_file, monkeypatc
         headers=Headers(),
         method="GET",
         _channel=FakeChannel(),
-        app=SimpleNamespace(_response_prepare=None, config=ServerConfig(), cors=None),
+        app=SimpleNamespace(cors=None),
+        _config=ServerConfig(),
+        _prepare=None,
         match_info=MatchInfo(),
     )
     task = asyncio.ensure_future(FileResponse(big_file)._send_async(request))  # type: ignore[arg-type]

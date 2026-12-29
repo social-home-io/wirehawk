@@ -46,7 +46,7 @@ class WebSocketHandshake:
 
         ``config``: that of this WebSocket, if it isn't the application's.
         """
-        default = request.app.config.websocket
+        default = request._config.websocket
         config = config or default
         # A config that says nothing about origins, but raises a limit, must not open the server to every site.
         # Each setting is taken over on its own.
