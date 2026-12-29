@@ -168,6 +168,7 @@ def test_every_http_version(serve, form, up, heads, pki, version):
         (b"Cookie: Addon=1; addon2=1; xaddon=1; addon; =addon; =addon=1; ; login\r\n", None),
         (b"Cookie: addon,login=1; addon\x0b=1\r\n", None),
         (b"cOOkie: login=1\r\nCOOKIE: addon=2\r\n", ["addon=2"]),
+        (b"Cookie: addon\xa0=1; \xa0addon=1\r\n", None),  # a blank only to Unicode
         (b"Authorization: a\r\naUTHORIZATION: b\r\n", None),
         (b"Cookie: \r\n", None),
     ],
@@ -199,6 +200,8 @@ def test_response_spellings(serve, form, browser):
         "Set-Cookie: Addon=1",
         "Set-Cookie: x; addon=1",  # an attribute, not a name
         "Set-Cookie: addon,login=1",
+        "Set-Cookie: \xa0addon=1",
+        "Set-Cookie: addon\xa0=1",
         "Set-Cookie:",
         "Set_Cookie: login=1",
         "clear-site-data: *",
@@ -210,7 +213,7 @@ def test_response_spellings(serve, form, browser):
 
     def answer(conn: socket.socket) -> None:
         read_head(conn)
-        conn.sendall("\r\n".join(["HTTP/1.1 200 OK", *lines, "Content-Length: 0", "", ""]).encode())
+        conn.sendall("\r\n".join(["HTTP/1.1 200 OK", *lines, "Content-Length: 0", "", ""]).encode("latin-1"))
 
     with raw_upstream(answer) as url, proxied(serve, form, url, keeping(url, ADDON)) as srv:
         r = browser.get(srv.url() + "/")

@@ -228,13 +228,16 @@ handshakes as well, whether the upstream accepts or refuses them.
 
 - Cookie names are compared exactly, case included. An upstream doesn't work if it needs a cookie
   that isn't listed, so look up which ones it uses. Don't list a name that your application uses, too.
-- `Clear-Site-Data` of the upstream is dropped, as it would delete your application's cookies.
+- `Clear-Site-Data` of the upstream is dropped, whatever it names: it would apply to your application, too.
+- A cookie in `response_cookies` may have any `Path`, `Domain` and lifetime. Browsers keep a limited
+  number of cookies per site, so an upstream that sets a listed name for very many paths can push
+  your application's cookies out. List none for an upstream you don't trust that far.
 - `set_headers` and `remove_headers` come on top. With `set_headers={"Authorization": ...}` your
   server logs in to the upstream itself. Cookies and headers you set on the `ProxyResponse` are
   sent to the browser as always.
 - Only `Authorization` and cookies are looked at. If your application also accepts logins in
-  [another header](alternative-credentials), list that in `remove_headers`. A token in the query is
-  passed on with the query.
+  [another header](alternative-credentials), such as `X-Api-Key` or `Sec-WebSocket-Protocol`, list
+  that in `remove_headers`. A token in the query is passed on with the query.
 
 ```{warning}
 This keeps cookies apart, not pages. A page of the upstream comes from the same origin
