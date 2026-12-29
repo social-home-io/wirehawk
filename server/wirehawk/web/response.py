@@ -264,7 +264,7 @@ class StreamResponse:
         items = self._wire_headers()
         preset = request._config.security_headers
         if preset is not None:
-            items += preset._missing(items)
+            items += preset._missing(items, tls=preset.hsts is not None and request.secure)
         cors = cors_policy(request)
         return items if cors is None else cors._apply(request, items)
 

@@ -1960,8 +1960,39 @@ app = Application(config=ServerConfig(security_headers=SecurityHeadersConfig()))
 | Header | Value |
 | --- | --- |
 | `X-Content-Type-Options` | `nosniff` |
-| `Referrer-Policy` | `no-referrer` |
+| `Referrer-Policy` | `referrer_policy`: `ReferrerPolicy.NO_REFERRER` (default), another `ReferrerPolicy` or `None` to leave the header out |
 | `X-Frame-Options` | `frame_options`: `FrameOptions.DENY` (default), `FrameOptions.SAMEORIGIN` or `None` to leave the header out |
+| `Permissions-Policy` | `permissions_policy`: a string. Not sent by default. |
+| `Content-Security-Policy` | `content_security_policy`: a string, for the responses that set none. Not sent by default. |
+| `Strict-Transport-Security` | `hsts`: an [`HSTSConfig`](hsts). Not sent by default. |
+| Any other | `extra`: names and values, as a mapping or pairs. None by default. |
+
+An application with forms, a camera and a policy for its scripts could use:
+
+```python
+from wirehawk.web import Application, FrameOptions, ReferrerPolicy, SecurityHeadersConfig, ServerConfig
+
+headers = SecurityHeadersConfig(
+    frame_options=FrameOptions.SAMEORIGIN,
+    referrer_policy=ReferrerPolicy.SAME_ORIGIN,
+    permissions_policy="camera=(self), microphone=(self), geolocation=()",
+    content_security_policy="default-src 'self'; object-src 'none'; base-uri 'none'",
+    extra={"X-XSS-Protection": "0"},
+)
+app = Application(config=ServerConfig(security_headers=headers))
+```
+
+Values are checked when the config is built. They must be one line of visible ASCII, and `extra`
+follows the rules of [`error_headers`](native-errors). It refuses the headers that have a field of their
+own. The whole preset can have up to 64 fields and 8 KiB. What a policy means is not
+checked: browsers ignore the parts they don't know, so look at their console once.
+
+:::{warning}
+With `no-referrer`, the default, browsers send `Origin: null` with the forms of your own pages.
+A check of yours that compares `Origin` with your site then refuses them.
+Use `ReferrerPolicy.SAME_ORIGIN` for an application with such a check: other sites still
+learn nothing. See also [requests from other sites](cross-site-requests).
+:::
 
 The preset covers every response of the application: complete, streamed and
 [proxied](proxying.md) ones, files, HTTP exceptions, 404, 405 and the 500 page of
@@ -1974,31 +2005,57 @@ A header you set yourself wins. The preset only adds a header whose name
   [`on_response_prepare` hook](response-hooks) or of a `ProxyResponse`'s upstream win. The preset is
   applied after the hooks: they don't see its headers and can't remove them, but
   can set another value.
+- A page with its own `Content-Security-Policy` replaces that of the preset as a whole.
+  The two are not merged, so repeat the parts that should hold there too.
 - In the server's own errors, `ServerConfig.error_headers` win. These don't
   apply to application responses.
 
 A dashboard that is embedded in pages of the same origin needs
 `frame_options=FrameOptions.SAMEORIGIN`. `X-Frame-Options` can't name other origins. To
-allow those, leave it out and send a `Content-Security-Policy` instead:
+allow those, leave it out and name them in the `Content-Security-Policy`:
 
 ```python
-from wirehawk.web import Application, Request, SecurityHeadersConfig, ServerConfig, StreamResponse
+from wirehawk.web import Application, SecurityHeadersConfig, ServerConfig
 
-app = Application(config=ServerConfig(security_headers=SecurityHeadersConfig(frame_options=None)))
-
-
-def allow_dashboard(request: Request, response: StreamResponse) -> None:
-    response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'self' https://home.example")
-
-
-app.on_response_prepare.append(allow_dashboard)
+headers = SecurityHeadersConfig(
+    frame_options=None,
+    content_security_policy="frame-ancestors 'self' https://home.example",
+)
+app = Application(config=ServerConfig(security_headers=headers))
 ```
+
+Browsers ignore `X-Frame-Options` if the policy has `frame-ancestors`.
 
 A successful WebSocket handshake (101) doesn't get the preset, as it has no document to
 protect. Pass `headers=` to `request.websocket()` to add headers there. A
 refused handshake, such as the 403 for an `Origin` that isn't allowed, is an ordinary
 response and gets the preset. The preset doesn't check `Origin`: for that, set
 [`WebSocketConfig.allowed_origins`](websocket-origins).
+
+(hsts)=
+### Strict-Transport-Security
+
+`hsts=HSTSConfig()` tells browsers to use only HTTPS for your host. It is for a server
+that ends TLS itself. Behind a proxy that does, let the proxy send the header.
+
+```python
+from wirehawk.web import Application, HSTSConfig, SecurityHeadersConfig, ServerConfig
+
+headers = SecurityHeadersConfig(hsts=HSTSConfig(max_age=300))
+app = Application(config=ServerConfig(security_headers=headers))
+```
+
+| `HSTSConfig` | |
+| --- | --- |
+| `max_age` | How many seconds browsers remember it, a year by default. 0 makes them forget. |
+| `include_subdomains` | Also for all subdomains, whoever runs them. Off by default. |
+| `preload` | Asks browser vendors to build your domain in, once you submit it to <https://hstspreload.org>. Needs `include_subdomains` and at least a year. Off by default. |
+
+- The application's responses over TLS connections have it (`request.secure`), over every HTTP
+  version. Responses over plain HTTP don't, whatever a proxy's headers say.
+- The [errors the server sends itself](native-errors) don't have it. Browsers learn it from any other response.
+- Browsers can't be told to go back quickly: until `max_age` is over, those that saw the header don't open
+  the site without a valid certificate. Start with a few minutes, and raise it when everything works.
 
 (response-hooks)=
 ## Response hooks
