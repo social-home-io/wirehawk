@@ -287,6 +287,9 @@ def test_the_loop_is_gone(end) -> None:
         for task in tasks:
             task.cancel()
         loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
+        # That is one more turn, in which the read that nobody waits for any more is marked as seen. Without it,
+        # asyncio logs its error in whatever test runs when the future is collected.
+        loop.run_until_complete(loop.shutdown_asyncgens())
     go.set()
     error = ended.get(timeout=5)
     assert type(error) is ConnectionClosedError
