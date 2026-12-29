@@ -371,7 +371,7 @@ class ProxyResponse(StreamResponse):
     def _request_headers(self, request: Request) -> list[tuple[str, str]]:
         items = request.headers.raw()
         peer = peer_ip(request.remote_address.host)
-        trusted = any(peer in network for network in cast("Iterable[Any]", request.app.config.trusted_proxies))
+        trusted = any(peer in network for network in cast("Iterable[Any]", request._config.trusted_proxies))
         replaced = self._remove | {_key(name) for name, _ in self._set}
         dropped = _REQUEST_DROPPED | _connection_options(items) | replaced
         if self._credentials is not None:
@@ -548,7 +548,7 @@ class ProxyResponse(StreamResponse):
 
     async def _join_async(self, request: AsyncRequest, outgoing: _ForwardRequest) -> None:
         client = self._client
-        prep = request.app._response_prepare
+        prep = request._prepare
         upstream: WebSocket
         try:
             opening = self._open_websocket(request, outgoing)
@@ -603,7 +603,7 @@ class ProxyResponse(StreamResponse):
 
     def _join_sync(self, request: SyncRequest, outgoing: _ForwardRequest) -> None:
         client = self._client
-        prep = request.app._response_prepare
+        prep = request._prepare
         try:
             opening = self._open_websocket(request, outgoing)
             upstream, head = cast("SyncClient", client)._connect_websocket(opening)
@@ -664,7 +664,7 @@ class ProxyResponse(StreamResponse):
             return
         try:
             self._take_head(upstream)
-            prep = request.app._response_prepare
+            prep = request._prepare
             if prep is not None:
                 await self._arun_hooks(prep, request)
             if self._abort_started(request):
@@ -721,7 +721,7 @@ class ProxyResponse(StreamResponse):
             return
         try:
             self._take_head(upstream)
-            prep = request.app._response_prepare
+            prep = request._prepare
             if prep is not None:
                 self._run_hooks(prep, request)
             if self._abort_started(request):

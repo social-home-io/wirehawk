@@ -857,7 +857,7 @@ def _strike(
 
 def _is_proxy(ip: _Address, request: Request) -> bool:
     """The client is unknown and a trusted proxy stands for it, and for everybody else in the same case."""
-    return any(ip in network for network in cast("Sequence[_Network]", request.app.config.trusted_proxies))
+    return any(ip in network for network in cast("Sequence[_Network]", request._config.trusted_proxies))
 
 
 class BanMiddleware(Middleware):

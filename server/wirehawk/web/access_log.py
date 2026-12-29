@@ -53,7 +53,7 @@ def access_log_args(
     request: Request, response: StreamResponse | None, duration: float
 ) -> tuple[str, tuple[object, ...]]:
     """The built-in format string and its arguments (path escaped)."""
-    proxied = bool(request.app.config.trusted_proxies)
+    proxied = bool(request._config.trusted_proxies)
     fields = (
         str(request.client_ip) if proxied else request.remote_address.host,
         request.method,

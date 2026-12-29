@@ -172,9 +172,13 @@ def new(protection: LoginProtection, account: Hashable, cookies: dict[str, str] 
     from ipaddress import ip_address, ip_network
     from types import SimpleNamespace
 
-    app = SimpleNamespace(config=SimpleNamespace(trusted_proxies=[]), _security_events=None)
+    app = SimpleNamespace(_security_events=None)
     request: Any = SimpleNamespace(
-        client_ip=ip_address("203.0.113.7"), client_network=ip_network("203.0.113.7"), app=app, cookies=cookies or {}
+        client_ip=ip_address("203.0.113.7"),
+        client_network=ip_network("203.0.113.7"),
+        app=app,
+        cookies=cookies or {},
+        _config=SimpleNamespace(trusted_proxies=[]),
     )
     return protection.attempt(request, account)
 

@@ -98,7 +98,7 @@ class _DispatchBase:
         self.codec = self.config.json if self.config.json is not default_codec else None
         #: on_response_prepare hooks + compression, run by the responses right before their head
         #: is sent; None (no per-response cost) when there are neither.
-        self.prepare = ResponsePrepare.install(app, loop, self.tasks)
+        self.prepare = ResponsePrepare.install(app, self.config, loop, self.tasks)
         #: 404/405 without middlewares go through a task only when hooks may change them.
         self.hooked = self.prepare is not None and bool(self.prepare.hooks)
         #: Whether the application has a CORS config. Without one, only the routes of the request's
@@ -546,6 +546,7 @@ class AsyncDispatcher(_DispatchBase):
     # Called by the native bridge, on the loop thread, once per request.
     def __call__(self, ex: _core.Exchange) -> None:
         request = AsyncRequest(AsyncChannel(ex, self.bridge), self.app, MatchInfo())
+        request._config, request._prepare = self.config, self.prepare
         if self.access_log is not None and ex.version == "2":
             request._channel.log_bridge = self.bridge.native
         request._channel.reports = self.reports
@@ -827,6 +828,7 @@ class ThreadedDispatcher(_DispatchBase):
         _handler_thread.dispatcher = self
         if admitted is None:
             request = SyncRequest(SyncChannel(ex), self.app, MatchInfo())
+            request._config, request._prepare = self.config, self.prepare
             if self.log_bridge is not None and ex.version == "2":
                 request._channel.log_bridge = self.log_bridge
             request._channel.reports = self.reports

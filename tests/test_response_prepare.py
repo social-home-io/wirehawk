@@ -1224,6 +1224,7 @@ async def test_prepare_after_release_does_not_retain_stream(sync):
 
     request.app.on_response_prepare.append(hook)
     dispatcher = AsyncDispatcher(request.app, LoopBridge.current(), Mock(), Mock())
+    request._prepare = dispatcher.prepare
     worker = _sync_view(request)
 
     class SyncProbe(SyncStreamResponse):
@@ -1309,6 +1310,7 @@ async def test_release_during_prepare_does_not_restore_hook_state(sync):
 
     request.app.on_response_prepare.append(hook)
     dispatcher = AsyncDispatcher(request.app, LoopBridge.current(), Mock(), Mock())
+    request._prepare = dispatcher.prepare
     try:
         with pytest.raises(ConnectionClosedError):
             if sync:

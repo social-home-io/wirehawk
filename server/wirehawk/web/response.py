@@ -262,7 +262,7 @@ class StreamResponse:
         They are not stored on the response, which other requests may share.
         """
         items = self._wire_headers()
-        preset = request.app.config.security_headers
+        preset = request._config.security_headers
         if preset is not None:
             items += preset._missing(items)
         cors = cors_policy(request)
@@ -314,7 +314,7 @@ class StreamResponse:
         have started meanwhile (while the hooks ran): ``False`` if so (see
         :meth:`_abort_started`). An explicit ``prepare()`` raises on refusal.
         """
-        prep = request.app._response_prepare
+        prep = request._prepare
         if prep is not None:
             await self._arun_hooks(prep, request)
         if send and self._abort_started(request):
@@ -340,7 +340,7 @@ class StreamResponse:
 
     def _start_sync(self, request: SyncRequest, *, send: bool = False) -> bool:
         """Blocking :meth:`_start_async`."""
-        prep = request.app._response_prepare
+        prep = request._prepare
         if prep is not None:
             self._run_hooks(prep, request)
         if send and self._abort_started(request):
@@ -604,7 +604,7 @@ class Response(StreamResponse):
     async def _send_async(self, request: AsyncRequest) -> None:
         if self._abort_started(request):
             return
-        prep = request.app._response_prepare
+        prep = request._prepare
         if prep is not None:
             await self._arun_hooks(prep, request)
         self._respond(request)
@@ -612,7 +612,7 @@ class Response(StreamResponse):
     def _send_sync(self, request: SyncRequest) -> None:
         if self._abort_started(request):
             return
-        prep = request.app._response_prepare
+        prep = request._prepare
         if prep is not None:
             self._run_hooks(prep, request)
         self._respond(request)
@@ -764,7 +764,7 @@ class FileResponse(StreamResponse):
             or "if-modified-since" in rh
         ):
             return -1
-        return min(cls.INLINE_LIMIT, chunk_size or request.app.config.file_chunk_size)
+        return min(cls.INLINE_LIMIT, chunk_size or request._config.file_chunk_size)
 
     def _plan(self, request: Request, st: _FileStat | None = None) -> _FilePlan:
         if st is None:
@@ -824,7 +824,7 @@ class FileResponse(StreamResponse):
         return True
 
     def _chunk_size(self, request: Request) -> int:
-        return self.chunk_size or request.app.config.file_chunk_size
+        return self.chunk_size or request._config.file_chunk_size
 
     def _at_hand(self, request: Request) -> tuple[_FilePlan, _core.Content | None, _core.FoundFile | None] | None:
         """The plan and its body, or the open file, from what StaticFiles found; ``None`` if that isn't all it takes.
@@ -929,7 +929,7 @@ class FileResponse(StreamResponse):
                 del preparing  # it holds the error, whose traceback holds this frame
         try:
             self.status = plan.status
-            prep = request.app._response_prepare
+            prep = request._prepare
             if prep is not None:  # the hooks see the final metadata (type, ETag, length, range)
                 await self._arun_hooks(prep, request)
             status, headers = self.status, self._head(request)
@@ -981,7 +981,7 @@ class FileResponse(StreamResponse):
             plan, data, file = self._prepare_file(request)
         try:
             self.status = plan.status
-            prep = request.app._response_prepare
+            prep = request._prepare
             if prep is not None:  # the hooks see the final metadata (type, ETag, length, range)
                 self._run_hooks(prep, request)
             status, headers = self.status, self._head(request)

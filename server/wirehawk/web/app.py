@@ -104,10 +104,10 @@ class Application(RouteMethods):
         #: status line and headers are sent; may change headers, cookies,
         #: status and (``Response``) body. ``async def`` or plain ``def``, in
         #: both execution modes. Read when the server starts, after the
-        #: ``on_startup`` hooks ran; one running server per application.
+        #: ``on_startup`` hooks ran.
         self.on_response_prepare: list[ResponsePrepareHook] = []
-        #: Set by the running server (cleared when it stops): the hooks and
-        #: compression applied before each head.
+        #: The hooks and compression of the server started last (cleared when it stops), for mocked
+        #: requests: those of a server have its own.
         self._response_prepare: ResponsePrepare | None = None
         self._state: dict[Any, Any] = AppState()
         self._decoys: Decoys | None = None
