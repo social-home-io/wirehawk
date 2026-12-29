@@ -129,3 +129,48 @@ def test_the_network_of_a_client() -> None:
     assert client_network(IPv4Address("192.0.2.1"), 64) == IPv4Network("192.0.2.1/32")
     assert client_network(IPv6Address("2001:db8::1"), 64) == IPv6Network("2001:db8::/64")
     assert client_network(IPv6Address("2001:db8::1"), 128) == IPv6Network("2001:db8::1/128")
+
+
+class Subnet4(IPv4Network):
+    """Of an application: equal to the plain network."""
+
+
+class Subnet6(IPv6Network):
+    """The same for IPv6."""
+
+
+class ByOwner(IPv4Network):
+    """With an idea of its own which keys are equal."""
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, ByOwner)
+
+    def __hash__(self) -> int:
+        return 1
+
+
+NETWORKS: list[Any] = [
+    IPv4Network("192.0.2.1"),
+    Subnet4("192.0.2.1"),
+    IPv4Network("192.0.2.0/24"),
+    IPv4Network("0.0.0.1"),
+    IPv6Network("::1"),
+    IPv6Network("2001:db8::/64"),
+    Subnet6("2001:db8::/64"),
+    IPv6Network("fe80::1"),
+    IPv6Network("fe80::1%eth0"),
+    Subnet6("fe80::1%eth0"),
+    IPv6Network("fe80::1%eth1"),
+    ByOwner("192.0.2.1"),
+    ByOwner("198.51.100.1"),
+    (IPv4Network, int(IPv4Address("192.0.2.1")), 32),
+]
+
+
+@pytest.mark.parametrize("wrap", [lambda key: key, lambda key: ("login", key)], ids=["alone", "in-a-tuple"])
+def test_networks_share_a_limit_exactly_if_they_are_the_same_key_of_a_dict(wrap: Any) -> None:
+    for first in NETWORKS:
+        for second in NETWORKS:
+            limiter = RateLimiter(1, 10, clock=Clock())
+            assert limiter.hit(wrap(first)) == 0
+            assert (limiter.hit(wrap(second)) > 0) is (second in {first: 0}), (first, second)

@@ -63,6 +63,9 @@ def _count(name: str, value: int) -> None:
 #: Of this process: nobody who sees a digest can try names against it.
 _DIGEST_KEY = secrets.token_bytes(32)
 
+#: In front of the numbers of a network, so that no key of an application equals them.
+_IPV4, _IPV6 = object(), object()
+
 
 def _stored(key: Hashable) -> Hashable:
     """What a table keeps for ``key``: a digest in place of text and bytes, also inside tuples.
@@ -73,9 +76,11 @@ def _stored(key: Hashable) -> Hashable:
     # A subclass with a hash of its own, such as one that ignores case, has its own idea of equal keys.
     # Others, such as a named tuple, equal the plain value.
     kind = type(key)
-    if kind is IPv4Network or kind is IPv6Network:  # whose own hash and comparison are slow
-        network = cast("_Network", key)
-        return kind, int(network.network_address), network.prefixlen
+    if isinstance(key, IPv4Network) and kind.__hash__ is IPv4Network.__hash__:  # its own hash is slow
+        return _IPV4, int(key.network_address), key.prefixlen
+    if isinstance(key, IPv6Network) and kind.__hash__ is IPv6Network.__hash__:
+        address = key.network_address
+        return _IPV6, int(address), key.prefixlen, address.scope_id
     if isinstance(key, tuple) and kind.__hash__ is tuple.__hash__:
         return tuple(map(_stored, tuple.__iter__(key)))  # not what a subclass iterates
     if isinstance(key, str) and kind.__hash__ is str.__hash__:
@@ -135,9 +140,9 @@ class RateLimiter:
     >>> if wait := attempts.hit(request.client_network):
     ...     raise HTTPTooManyRequests(headers={"Retry-After": str(math.ceil(wait))})
 
-    It keeps up to ``limit`` timestamps (the largest one used) for each of up to ``max_keys`` keys, in
-    the memory of this process. Of keys that are text or bytes, also inside a tuple, it keeps a
-    digest only, so they take the same memory however long they are. Beyond ``max_keys`` it
+    It keeps up to ``limit`` timestamps (the largest one used), and for a while up to a third more, for
+    each of up to ``max_keys`` keys, in the memory of this process. Of keys that are text or bytes, also inside a tuple,
+    it keeps a digest only, so they take the same memory however long they are. Beyond ``max_keys`` it
     forgets the key hit longest ago that isn't used up. If all are, ``when_full`` decides:
     :attr:`WhenFull.FORGET` the one hit longest ago, or :attr:`WhenFull.REFUSE`
     new keys until one isn't, so that no key is let go before its time. A key is used up by the
