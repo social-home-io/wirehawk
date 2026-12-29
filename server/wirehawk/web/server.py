@@ -469,6 +469,12 @@ class Server:
                     f"threaded mode needs SignedRequests with a plain def claim; async def: {', '.join(bad)} "
                     "(use ExecutionMode.AUTO for async def)"
                 )
+            bad = [f"{r.method} {r.path}" for r in routes if r._awaited_links is not None]
+            if bad:
+                raise TypeError(
+                    f"threaded mode needs SignedLinks with a plain def check_subject; async def: {', '.join(bad)} "
+                    "(use ExecutionMode.AUTO for async def)"
+                )
 
     def _claim_routes(self) -> None:
         """Check the routes, fix them and check every later update (``Application(runtime_routes=True)``)."""

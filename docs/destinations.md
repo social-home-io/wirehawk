@@ -18,7 +18,10 @@ With `address_filter=` and/or `resolver=` set, the client resolves each
 request's host itself before connecting (an IP-literal host is taken as
 written), then calls `address_filter(host, address, port)` for every
 address, on the calling thread (the event loop for `AsyncClient`; never a
-native I/O thread). Only addresses for which it returns exactly `True` are
+native I/O thread). Write it like your code, and [don't mix](callback-forms):
+`AsyncClient` awaits an `async def` filter, for example one that asks a database, for one address after
+the other. `SyncClient` needs a plain `def` and refuses an `async def` with a `TypeError` at
+construction. Only addresses for which it returns exactly `True` are
 used; an exception in the filter refuses the request (chained as
 `__cause__`). If none passes, `AddressBlockedError` (a `ConnectError`) is
 raised and nothing is connected to. The native connect is then **pinned**
@@ -59,7 +62,8 @@ the waiting requests may not use are closed to make room.
   `client.clear_dns_cache(host=None)` (one host, or every host; on `SyncClient`
   and `AsyncClient`) never affect another client. After a clear, an answer
   from a lookup that was already running is used but not cached.
-* Resolving counts against the connect timeout: what the lookup took is
+* Resolving, and an `async def` filter, count against the connect timeout, which also ends
+  them: what they took is
   taken off the connect's budget, so lookup plus connect stay within
   `Timeout.connect`. If `Timeout.total` expires first during lookup or
   connect, the request raises `TotalTimeout`. Each retry resolves and

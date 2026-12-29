@@ -58,8 +58,19 @@ streaming and context-manager behaviour.
   descriptive name; use the prefixes only to mark the form.
 - Methods that exist only for the dispatcher or an interceptor are private (leading
   underscore), so they never count as public API.
-- Callbacks (lifecycle hooks, event hooks, `on_response_prepare` and the like) accept
-  `async def` in the async form and plain `def` in the sync form.
+- Callbacks (lifecycle hooks, event hooks, `verify`, `claim`, `check_subject`, the client's
+  `auth=` and `address_filter` and the like) keep both forms: each accepts `async def` in
+  the async form, where it is awaited, and plain `def` in the sync form. A new callback
+  supports both from the start.
+  - The sync form (`SyncClient`, `ExecutionMode.THREADED`) refuses an `async def` one with a
+    `TypeError` at construction or at the start, never with a coroutine that nobody awaits.
+    A coroutine is true, so check the result of a deciding callback for `bool`.
+  - Only functions that compute a value from their arguments and have nothing to wait for
+    stay plain `def` in both forms: clocks, the access log `formatter`, `message` of
+    `SignedRequests`, `match` of a mock route. They refuse `async def` at construction, too
+    (clocks are not checked).
+  - Docs show each callback in both forms and tell users not to mix them: `async def`
+    callbacks with `async def` handlers, plain `def` ones with `def` handlers.
 - Pairs:
 
   | Area | Base | Async | Sync |

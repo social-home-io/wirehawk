@@ -43,7 +43,7 @@ includes the wait until the completion callback runs. A failed write or
 a client cancellation before the write shows `aborted`. The server does
 not wait for the client to consume the body before logging.
 
-The formatter runs on the event loop or a handler thread. Keep it fast,
+The formatter is always a plain `def`, and an `async def` is refused. It runs on the event loop or a handler thread. Keep it fast,
 thread-safe and non-blocking. It is responsible for
 escaping what the client controls (path, headers, query): pass such values
 through `log_safe()`, which escapes quotes, backslashes, CR/LF and other control

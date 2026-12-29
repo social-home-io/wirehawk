@@ -8,8 +8,8 @@ import math
 import re
 import time
 from base64 import urlsafe_b64encode
-from collections.abc import Callable, Coroutine
-from typing import TYPE_CHECKING
+from collections.abc import Awaitable, Callable, Coroutine
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 from urllib.parse import parse_qsl, quote, unquote
 
 from wirehawk.exceptions import InvalidURL
@@ -22,7 +22,7 @@ from .security import SecurityEventKind, SecurityEventOutcome, SecurityEventReas
 from .throttle import _seconds
 
 if TYPE_CHECKING:
-    from .request import Request
+    from .request import AsyncRequest, Request, SyncRequest
 
 __all__ = ["SignedLinks"]
 
@@ -52,36 +52,48 @@ class SignedLinks:
     A link can belong to something that may end before it does, such as a
     session: sign it with a ``subject``. ``check_subject`` is called with the
     request and the subject of each such link, and says whether it is still
-    valid. It is a plain ``def`` that must not wait. Without it, links with a
-    subject are refused.
+    valid. Without it, links with a subject are refused.
+
+    Write it like the handlers: ``async def``, which routes with
+    ``signed=links`` await, or a plain ``def``. Before an ``async def``
+    handler, a plain one runs on the event loop and must not wait. The
+    threaded execution mode needs a plain one, and so do :meth:`check` and
+    :meth:`is_valid`.
 
     >>> links = SignedLinks(key)
     >>> links.sign("/files/report.pdf", 3600)
     '/files/report.pdf?link_expires=1798110000&link_signature=...'
 
     A route with ``signed=links`` needs such a link. A handler can also call ``links.check(request)``.
-    Nothing here blocks or is awaited, and any thread may use it.
+    Its methods are not awaited, and any thread may use them.
     """
 
-    __slots__ = ("_check_subject", "_clock", "_key")
+    __slots__ = ("_check_async", "_check_subject", "_clock", "_key")
 
     def __init__(
         self,
         key: bytes,
         *,
         clock: Callable[[], float] = time.time,
-        check_subject: Callable[[Request, str], bool] | None = None,
+        check_subject: (
+            Callable[[AsyncRequest, str], Awaitable[bool]]
+            | Callable[[Request, str], bool]
+            | Callable[[SyncRequest, str], bool]
+            | None
+        ) = None,
     ) -> None:
         if not isinstance(key, bytes):
             raise TypeError(f"key must be bytes, not {type(key).__name__}")
         if len(key) < _MIN_KEY:
             raise ValueError(f"key must have at least {_MIN_KEY} bytes, got {len(key)}")
-        if check_subject is not None:
-            if not callable(check_subject):
-                raise TypeError(f"check_subject must be callable, not {type(check_subject).__name__}")
-            if is_async_callable(check_subject):
-                raise TypeError("check_subject must be a plain def; to await something, ask subject() in the handler")
-        self._check_subject = check_subject
+        if check_subject is not None and not callable(check_subject):
+            raise TypeError(f"check_subject must be callable, not {type(check_subject).__name__}")
+        self._check_async = check_subject is not None and is_async_callable(check_subject)
+        cls = type(self)
+        if self._check_async and (cls.check is not SignedLinks.check or cls.is_valid is not SignedLinks.is_valid):
+            # Routes can't await these methods, so they would leave out what the subclass adds.
+            raise TypeError(f"{cls.__name__} overrides check() or is_valid(): check_subject must be a plain def then")
+        self._check_subject = cast("Callable[[Request, str], Any] | None", check_subject)
         self._key = key
         self._clock = clock
 
@@ -112,24 +124,25 @@ class SignedLinks:
     def is_valid(self, request: Request) -> bool:
         """Whether ``request`` is a ``GET`` or ``HEAD`` with a link that was signed for it and has not expired.
 
-        If the link has a subject, ``check_subject`` has to accept it, too.
+        If the link has a subject, ``check_subject`` has to accept it, too. An ``async def`` one is a
+        :class:`TypeError`: nothing is awaited here.
         """
+        if self._check_async:
+            raise TypeError(
+                "check_subject is an async def, which check() and is_valid() cannot await: use signed= on the route, "
+                "or ask subject() and await your own check"
+            )
         valid, subject = self._read(request)
-        if not valid or subject is None:
+        if subject is None:
             return valid
         if self._check_subject is None:
             return _refused(request, "it has a subject, and there is no check_subject")
-        accepted = self._check_subject(request, subject)
-        if not isinstance(accepted, bool):  # a coroutine is true
-            if isinstance(accepted, Coroutine):
-                accepted.close()  # the error says enough, without a warning that it was never awaited
-            raise TypeError(f"check_subject must return a bool, not {type(accepted).__name__}")
-        return accepted or _refused(request, "check_subject refused its subject")
+        return _answer(request, self._check_subject(request, subject))
 
     def subject(self, request: Request) -> str | None:
         """The subject of a valid link, without calling ``check_subject``; ``None``: no valid link, or no subject.
 
-        For a check of your own, for example one that needs ``await``.
+        For a check of your own.
         """
         return self._read(request)[1]
 
@@ -139,8 +152,15 @@ class SignedLinks:
         The response doesn't tell why.
         """
         if not self.is_valid(request):
-            emit(request, SecurityEventKind.SIGNED_LINK, SecurityEventOutcome.DENIED, SecurityEventReason.INVALID_LINK)
-            raise HTTPForbidden()
+            _deny(request)
+
+    async def _check_with_await(self, request: AsyncRequest) -> None:
+        """:meth:`check` with an ``async def`` ``check_subject``, for the dispatcher."""
+        valid, subject = self._read(request)
+        if subject is not None:
+            valid = _answer(request, await cast("Callable[[Request, str], Any]", self._check_subject)(request, subject))
+        if not valid:
+            _deny(request)
 
     def _read(self, request: Request) -> tuple[bool, str | None]:
         """Whether the link is valid apart from its subject, and then that subject."""
@@ -174,6 +194,20 @@ class SignedLinks:
     def _signature(self, context: bytes, signed: str) -> str:
         digest = hmac.digest(self._key, context + signed.encode(), "sha256")
         return urlsafe_b64encode(digest).rstrip(b"=").decode()
+
+
+def _answer(request: Request, accepted: object) -> bool:
+    """What ``check_subject`` returned."""
+    if not isinstance(accepted, bool):  # a coroutine is true
+        if isinstance(accepted, Coroutine):
+            accepted.close()  # the error says enough, without a warning that it was never awaited
+        raise TypeError(f"check_subject must return a bool, not {type(accepted).__name__}")
+    return accepted or _refused(request, "check_subject refused its subject")
+
+
+def _deny(request: Request) -> NoReturn:
+    emit(request, SecurityEventKind.SIGNED_LINK, SecurityEventOutcome.DENIED, SecurityEventReason.INVALID_LINK)
+    raise HTTPForbidden()
 
 
 def _refused(request: Request, reason: str) -> bool:

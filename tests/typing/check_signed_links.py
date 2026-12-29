@@ -31,11 +31,34 @@ def session_is_valid(request: Request, session: str) -> bool:
     return request.is_websocket or session == "session-7"
 
 
-async def session_is_valid_async(request: Request, session: str) -> bool:
+async def session_is_valid_async(request: AsyncRequest, session: str) -> bool:
     return True
 
 
+async def session_is_valid_either(request: Request, session: str) -> bool:
+    return True
+
+
+def session_is_valid_sync(request: SyncRequest, session: str) -> bool:
+    return True
+
+
+def subject_only(session: str) -> bool:
+    return True
+
+
+def no_bool(request: Request, session: str) -> str:
+    return session
+
+
+async def no_bool_async(request: AsyncRequest, session: str) -> str:
+    return session
+
+
 SignedLinks(bytes(32), check_subject=session_is_valid)
+SignedLinks(bytes(32), check_subject=session_is_valid_async)
+SignedLinks(bytes(32), check_subject=session_is_valid_either)
+SignedLinks(bytes(32), check_subject=session_is_valid_sync)
 
 
 @app.get("/async", auth_policy=AuthPolicy.PUBLIC)
@@ -97,4 +120,6 @@ links.sign("/a")  # type: ignore[call-arg]
 links.sign(b"/a", 60)  # type: ignore[arg-type]
 links.sign("/a", 60, "session-7")  # type: ignore[call-arg]
 links.sign("/a", 60, subject=7)  # type: ignore[arg-type]
-SignedLinks(bytes(32), check_subject=session_is_valid_async)  # type: ignore[arg-type]
+SignedLinks(bytes(32), check_subject=subject_only)  # type: ignore[arg-type]
+SignedLinks(bytes(32), check_subject=no_bool)  # type: ignore[arg-type]
+SignedLinks(bytes(32), check_subject=no_bool_async)  # type: ignore[arg-type]

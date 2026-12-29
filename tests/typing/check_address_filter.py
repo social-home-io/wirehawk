@@ -44,6 +44,18 @@ with SyncClient(address_filter=only_v4, resolver=static) as c:
 cfg = ClientConfig(address_filter=f, resolver=r)
 
 
+async def allowed_in_db(host: str, address: IPAddress, port: int) -> bool:
+    return False
+
+
+async def no_bool(host: str, address: IPAddress, port: int) -> str:
+    return host
+
+
+AsyncClient(address_filter=allowed_in_db)
+AsyncClient(address_filter=no_bool)  # type: ignore[arg-type]
+
+
 async def main() -> None:
     async with AsyncClient(config=cfg) as ac:
         await ac.get("https://example.com")

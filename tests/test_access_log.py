@@ -314,6 +314,16 @@ def test_formatter_must_be_callable():
         AccessLogConfig(formatter="%a %r")  # type: ignore[arg-type]
 
 
+def test_formatter_is_a_plain_function():
+    """Nothing would await it: each line would be missing."""
+
+    async def later(request: object, response: object, duration: float) -> str:
+        raise AssertionError("called")
+
+    with pytest.raises(TypeError, match="formatter must be a plain def"):
+        AccessLogConfig(formatter=later)  # type: ignore[arg-type]
+
+
 def test_log_safe_is_public():
     assert log_safe('/x"\x1b') == '/x\\"\\x1b'
 

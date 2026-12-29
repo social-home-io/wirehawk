@@ -22,6 +22,7 @@ from wirehawk.client import (
     Auth,
     Client,
     ClientConfig,
+    FunctionAuth,
     HTTPStatusError,
     Request,
     Response,
@@ -55,6 +56,25 @@ class TokenRefresh(Auth):
         if response.status_code == 401:
             request.headers["Authorization"] = "Bearer new"
             yield request
+
+
+def sign(request: Request) -> Request:
+    return request
+
+
+async def sign_async(request: Request) -> Request:
+    return request
+
+
+async def sign_wrong(request: Request) -> str:
+    return "token"
+
+
+SyncClient(auth=sign)
+AsyncClient(auth=sign)
+AsyncClient(auth=sign_async)
+AsyncClient(auth=sign_wrong)  # type: ignore[arg-type]
+FunctionAuth(sign_async)
 
 
 def sync_form(file: BinaryIO) -> None:

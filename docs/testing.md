@@ -425,7 +425,8 @@ returns a `MockRoute` (`route.called`, `route.call_count`, `route.calls`).
   on the full URL), or `None` for any URL. `method=None` / `"*"` matches any method.
 * **Extra matchers**: `match_params={...}` (exact query), `match_headers={...}`
   (these headers present with these values), `match_json=...`,
-  `match_content=b"..."`, `match=lambda request: ...`.
+  `match_content=b"..."`, `match=lambda request: ...`
+  (always a plain function).
 * **Response**: `status=`, `headers=`, and one of `content=`, `text=`,
   `json=`, `chunks=[b"..", b".."]` (for `client.stream(...)`),
   `http_version="HTTP/1.1" | "HTTP/2" | "HTTP/3"`; or `callback=fn(request) -> MockResponse`

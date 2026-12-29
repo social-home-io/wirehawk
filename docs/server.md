@@ -1783,6 +1783,24 @@ annotations that accept either form. The base cannot be instantiated.
 | WebSockets | `WebSocket` | `AsyncWebSocket` | `SyncWebSocket` |
 | Servers | `Server` | `AsyncServer` | `SyncServer` |
 
+(callback-forms)=
+### Callbacks
+
+Callbacks come in both forms as well. Write them like your handlers, and don't mix the two:
+
+| Your application | Callbacks |
+| --- | --- |
+| `async def` handlers | `async def`. They are awaited on the event loop and can use the same database or HTTP client as the handlers. |
+| `def` handlers | Plain `def`, which may block. In `THREADED` mode the server doesn't start with an `async def` that decides about requests, such as `verify`. |
+
+A plain `def` next to `async def` handlers often works, but may run on the event loop, where one that waits
+holds up every other request. An `async def` next to `def` handlers costs a change between threads for each call.
+
+This goes for lifecycle hooks, [`on_response_prepare`](response-hooks), [`on_security_event`](security-events.md),
+the functions of an [`AuthConfig`](authentication.md), `check_subject` of [`SignedLinks`](signed-link-subject),
+`claim` of [`SignedRequests`](signed-requests-repeats), and `on_change` of a [`BanList`](storing-bans). Functions that only compute
+something are a plain `def` everywhere: the access log `formatter`, and `message` of `SignedRequests`.
+
 ## Middlewares
 
 A middleware wraps the handler chain: it receives the request and the rest

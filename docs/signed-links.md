@@ -94,7 +94,7 @@ To decide in your own code, for example because a link is only one way in, use t
 | `subject(request)` | The [subject](signed-link-subject) of a valid link, `None` if there is no valid link or it has none |
 
 The class works the same in `async def` and `def` handlers, in both execution
-modes. Its methods never block, and all handlers can share an instance.
+modes. Its methods never block, apart from a [`check_subject`](signed-link-subject) of yours, and all handlers can share an instance.
 
 ## The key
 
@@ -122,22 +122,50 @@ By default a link works until it expires, also after the user who asked for it h
 out. To end it earlier, sign it with a `subject`, such as the id of the session, and tell
 with `check_subject` whether that is still valid:
 
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
 ```python
-from wirehawk.web import ActiveRequests, Request, SignedLinks
+from wirehawk.web import ActiveRequests, AsyncRequest, SignedLinks
 
 active = ActiveRequests()
 
 
-def session_is_valid(request: Request, session_id: str) -> bool:
+async def session_is_valid(request: AsyncRequest, session_id: str) -> bool:
     active.add(request, session_id)  # optional: the logout also ends downloads under way
-    return session_id in sessions  # yours
+    return await session_exists(session_id)  # yours
 
 
 links = SignedLinks(key, check_subject=session_is_valid)
 link = links.sign("/files/report.pdf", 3600, subject=session.id)
 ```
 
-`signed=links` on a route, `check()` and `is_valid()` then call `check_subject` for every link
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import ActiveRequests, SignedLinks, SyncRequest
+
+active = ActiveRequests()
+
+
+def session_is_valid(request: SyncRequest, session_id: str) -> bool:
+    active.add(request, session_id)  # optional: the logout also ends downloads under way
+    return session_exists(session_id)  # yours
+
+
+links = SignedLinks(key, check_subject=session_is_valid)
+link = links.sign("/files/report.pdf", 3600, subject=session.id)
+```
+
+:::
+::::
+
+`signed=links` on a route then calls `check_subject` for every link
 that has a subject, once its signature and expiry are right. `False` refuses the link as an
 expired one. [`ActiveRequests`](ending-sessions) ends what a link has running already.
 
@@ -147,10 +175,13 @@ expired one. [`ActiveRequests`](ending-sessions) ends what a link has running al
 - Without `check_subject`, a link with a subject is always refused, so forgetting the check lets nobody
   in. A link without a subject is valid as before: `check_subject` isn't called. If a route
   must have links with one only, compare `links.subject(request)` with `None` in the handler.
-- `check_subject` is a plain `def`, and must return a `bool`. Before an `async def` handler it runs on
-  the event loop, so it must not wait: look into memory, not into a database. Before a `def`
-  handler it may run on several worker threads at once, so what it uses has to be thread-safe.
-- To wait for the answer, leave `signed` out and use `subject()` in the handler or in `verify`. It doesn't call
+- It must return a `bool`. Anything else, and an exception, is a 500.
+- Write `check_subject` [like your handlers](callback-forms), and don't mix the two forms. An `async def` is awaited on
+  the event loop. A plain `def` before an `async def` handler or a static file may run there as well, so it must not
+  wait. Before a `def` handler it may run on several worker threads at once, so what it uses has to be
+  thread-safe. `ExecutionMode.THREADED` needs a plain `def`: the server doesn't start otherwise.
+- `check()` and `is_valid()` call a plain `def` as well. They can't await an `async def`, and raise a `TypeError`.
+- To decide in a handler or in `verify`, use `subject()`. It doesn't call
   `check_subject`, so the decision is yours:
 
 ::::{tab-set}
@@ -194,7 +225,7 @@ That includes parameters that mail and analytics services add to links.
 
 - `target` is a path with an optional query, not a whole URL. Add the
   [public origin](public-origin) in front of the result.
-- `target` can't have parameters named `link_subject`, `link_expires` or `link_signature` of its own.
+- `target` can't have parameters named `link_subject`, `link_expires` or `link_signature` of its own, also when percent-encoded.
 - Encode what you insert, with `quote(name, safe="")` in the path and `urlencode()` in the
   query. `sign()` raises a `ValueError` for a target that a browser would change, such as
   one with spaces, non-ASCII characters, a fragment or `..`.

@@ -21,6 +21,7 @@ on every request regardless.
 
 from __future__ import annotations
 
+import inspect
 import ipaddress
 from collections.abc import Awaitable, Callable, Iterable
 from enum import IntEnum
@@ -41,8 +42,9 @@ __all__ = [
 IPAddress: TypeAlias = ipaddress.IPv4Address | ipaddress.IPv6Address
 #: ``address_filter(host, address, port)``: return ``True`` (exactly) to allow
 #: connecting to ``address`` for a request to ``host:port``. Anything else,
-#: an exception included, refuses it.
-AddressFilter: TypeAlias = Callable[[str, IPAddress, int], bool]
+#: an exception included, refuses it. May be a coroutine function for
+#: :class:`~wirehawk.client.AsyncClient`.
+AddressFilter: TypeAlias = Callable[[str, IPAddress, int], bool | Awaitable[bool]]
 ResolverResult: TypeAlias = Iterable[IPAddress | str]
 #: ``resolver(host, port)``: the addresses to connect to for ``host``
 #: (``ipaddress`` objects or numeric strings, in preference order). May be a
@@ -168,21 +170,47 @@ def vet(host: str, port: int, candidates: Iterable[IPAddress], address_filter: A
 
     Raises :class:`~wirehawk.AddressBlockedError` when none passes or the filter raises.
     """
-    unique = list(dict.fromkeys(candidates))[:MAX_ADDRESSES]
+    unique = _unique(candidates)
     if address_filter is None:
         return [str(a) for a in unique]
-    allowed: list[str] = []
-    refused: list[IPAddress] = []
-    for address in unique:
-        try:
+    answers: list[object] = []
+    try:
+        for address in unique:
             ok = address_filter(host, address, port)
-        except Exception as exc:
-            # Fail closed and surface the error: nothing is connected to.
-            raise AddressBlockedError(host, port, tuple(unique)) from exc
-        if ok is True:
-            allowed.append(str(address))
-        else:
-            refused.append(address)
+            if inspect.isawaitable(ok):  # refused at construction for coroutine functions
+                if inspect.iscoroutine(ok):
+                    ok.close()
+                raise TypeError("an async address_filter needs AsyncClient; SyncClient calls it synchronously")
+            answers.append(ok)
+    except Exception as exc:
+        # Fail closed and surface the error: nothing is connected to.
+        raise AddressBlockedError(host, port, tuple(unique)) from exc
+    return _allowed(host, port, unique, answers)
+
+
+async def vet_async(
+    host: str, port: int, candidates: Iterable[IPAddress], address_filter: AddressFilter | None
+) -> list[str]:
+    """:func:`vet`, which awaits what ``address_filter`` returns if it has to. One address after the other."""
+    unique = _unique(candidates)
+    if address_filter is None:
+        return [str(a) for a in unique]
+    answers: list[object] = []
+    try:
+        for address in unique:
+            ok = address_filter(host, address, port)
+            answers.append(await ok if inspect.isawaitable(ok) else ok)
+    except Exception as exc:
+        raise AddressBlockedError(host, port, tuple(unique)) from exc
+    return _allowed(host, port, unique, answers)
+
+
+def _unique(candidates: Iterable[IPAddress]) -> list[IPAddress]:
+    return list(dict.fromkeys(candidates))[:MAX_ADDRESSES]
+
+
+def _allowed(host: str, port: int, addresses: list[IPAddress], answers: list[object]) -> list[str]:
+    allowed = [str(address) for address, ok in zip(addresses, answers, strict=True) if ok is True]
     if not allowed:
-        raise AddressBlockedError(host, port, tuple(refused))
+        raise AddressBlockedError(host, port, tuple(addresses))
     return allowed

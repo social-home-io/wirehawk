@@ -264,6 +264,7 @@ class _DispatchBase:
     def guard(self, request: Request, route: Route) -> AuthConfig[Any] | None:
         """Check the route's signed link, or what the head tells of a signed request.
 
+        A link whose check has to be awaited is left to the caller, before the login.
         Returns the login that must follow (``None``: none).
 
         A method that a view does not implement is a 405 before that, as one
@@ -277,7 +278,7 @@ class _DispatchBase:
             cast("type[View]", route.handler)._handler_name(request)
         if route._signature is not None:  # the body comes last: strangers don't fill the memory
             route._signature._check_head(request)
-        elif route.signed is not None:
+        elif route.signed is not None and route._awaited_links is None:
             cast("SignedLinks", route.signed).check(request)
         return self.auth if guards else None
 
@@ -464,6 +465,8 @@ class AsyncDispatcher(_DispatchBase):
         if route is None:
             _raise_unmatched(request)
         auth = self.guard(request, route)
+        if route._awaited_links is not None:
+            await route._awaited_links._check_with_await(request)
         permissions = cast("frozenset[str]", route.permissions)
         optional = route.auth_policy is AuthPolicy.OPTIONAL
         if auth is not None and auth._is_async:
@@ -550,7 +553,7 @@ class AsyncDispatcher(_DispatchBase):
                 or (route.body is _COMPLETE and (route._signature is not None or _waits_for_body(request, route)))
             ):
                 handler = self._call_route
-            elif not route.is_async:
+            elif not route.is_async and route._awaited_links is None:
                 self.workers.submit(self._run_sync, request, route)
                 return
             elif route.signed is not None:

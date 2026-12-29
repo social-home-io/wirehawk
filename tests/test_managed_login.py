@@ -16,10 +16,12 @@ from wirehawk.client import AsyncClient, ClientConfig, SyncClient, SyncResponse
 from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
 from wirehawk.web import (
     Application,
+    AsyncRequest,
     AuthConfig,
     AuthPolicy,
     BanList,
     BanScope,
+    CredentialSource,
     ExecutionConfig,
     ExecutionMode,
     HTTPUnauthorized,
@@ -662,12 +664,93 @@ def test_config_is_checked():
     base: dict[str, Any] = {"principal": USER, "verify": lambda request: None, "challenges": [CHALLENGE]}
     assert AuthConfig(**base).identify is None
     assert AuthConfig(**base, identify=identify).identify is identify
-    # A plain def whatever the form of verify: nothing is awaited before the attempt is reserved.
-    assert AuthConfig(**base | {"verify": as_async(Verifier())}, identify=identify).identify is identify
+    for hook in (identify, as_async(identify)):  # next to an async def verify, both forms do
+        assert AuthConfig(**base | {"verify": as_async(Verifier())}, identify=hook).identify is hook
     with pytest.raises(TypeError, match="identify must be callable, got str"):
         AuthConfig(**base, identify="header")
-    with pytest.raises(TypeError, match="identify must be a plain def"):
+    with pytest.raises(TypeError, match="identify must be a plain def next to a plain def verify"):
         AuthConfig(**base, identify=as_async(identify))
+
+
+@pytest.mark.parametrize("async_handler", [True, False])
+def test_an_async_hook_can_read_the_body(serve, async_handler):
+    """The account of a login form is in its body, which nothing can read without waiting."""
+    limit, protection, verified = 3, protect(accounts=3), []
+
+    async def identify_form(request: AsyncRequest) -> LoginCredentials | None:
+        account = (await request.post()).get("account")
+        return LoginCredentials(account=account) if isinstance(account, str) else None
+
+    async def verify_form(request: AsyncRequest) -> str | None:
+        form = await request.post()
+        verified.append(form["account"])
+        return str(form["account"]) if form["secret"] == "right" else None
+
+    app = Application(
+        auth=AuthConfig(principal=USER, verify=verify_form, challenges=[CHALLENGE], identify=identify_form),
+        login_protection=protection,
+    )
+
+    def handler(request: Request) -> Response:
+        return Response(text=request[USER])
+
+    app.post("/login")(as_async(handler) if async_handler else handler)
+    with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        assert c.post("/login", data={"account": "ada", "secret": "right"}).text == "ada"
+        assert counted(protection) == (0, 0, 0)
+        assert c.post("/login", data={"x": "1"}).status_code == 401  # no credentials: no guess
+        assert counted(protection) == (0, 0, 0)
+        for _ in range(limit):
+            assert c.post("/login", data={"account": "ada", "secret": "wrong"}).status_code == 401
+        assert counted(protection)[1] == limit
+        verified.clear()
+        assert c.post("/login", data={"account": "ada", "secret": "right"}).status_code == 429
+        assert verified == []
+        assert c.post("/login", data={"account": "bob", "secret": "right"}).text == "bob"
+
+
+def test_async_hooks_are_all_asked_before_the_attempt(serve):
+    protection, order = protect(), []
+
+    def source(name: str) -> tuple[Any, Any]:
+        async def hook(request: AsyncRequest) -> LoginCredentials:
+            await asyncio.sleep(0)
+            order.append((f"identify {name}", counted(protection, name)))
+            return LoginCredentials(account=name)
+
+        async def verify(request: AsyncRequest) -> None:
+            order.append((f"verify {name}", counted(protection, name)))
+
+        return verify, hook
+
+    (verify, hook), (other_verify, other_hook) = source("a"), source("b")
+    plain = CredentialSource(verify=as_async(lambda request: None), identify=lambda request: None)
+    app = Application(
+        auth=AuthConfig(
+            principal=USER,
+            verify=verify,
+            challenges=[CHALLENGE],
+            identify=hook,
+            fallbacks=[plain, CredentialSource(verify=other_verify, identify=other_hook)],
+        ),
+        login_protection=protection,
+    )
+    app.get("/")(as_async(lambda request: Response()))
+    with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        assert c.get("/").status_code == 401
+    assert [name for name, _ in order] == ["identify a", "identify b", "verify a", "verify b"]
+    assert [count for _, count in order[:2]] == [(0, 0, 0)] * 2
+    assert counted(protection, "a") == counted(protection, "b") == (1, 1, 1)
+
+
+@pytest.mark.parametrize("result", ["ada", True, ("ada",)])
+def test_what_an_async_hook_returns_is_checked(serve, result, caplog):
+    protection, verify = protect(), Verifier()
+    app = make_app(Form(AUTO, True, True), protection, verify, as_async(lambda request: result))
+    with serve(app) as srv, SyncClient(config=CFG) as c:
+        assert c.get(srv.url() + "/", headers=bearer("ada.right")).status_code == 500
+    assert verify.calls == 0 and counted(protection) == (0, 0, 0)
+    assert "AuthConfig.identify returned" in caplog.text
 
 
 def test_the_hook_needs_the_protection_of_the_application():
