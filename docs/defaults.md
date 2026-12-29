@@ -79,6 +79,8 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   The client removes credentials from a request URL (`https://user:pw@host/`)
   and uses them for Basic auth unless the request has its own `Authorization`
   header. It ignores credentials in a redirect's `Location`.
+  A redirect may lead to any address, also from a public server into the local network, unless
+  you set [`RedirectZones.NO_MORE_PRIVATE`](redirect-zones).
 
   With `base_url`, a relative reference that parses with credentials
   (`//user:pw@host/x`) raises `InvalidRequestError`. Text that looks like

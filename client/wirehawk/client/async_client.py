@@ -17,7 +17,7 @@ from wirehawk.exceptions import AddressBlockedError, ConnectError, ConnectTimeou
 from wirehawk.http import URL, HeadersInput, QueryParams
 from wirehawk.websocket import AsyncWebSocket, WebSocketConfig
 
-from ._base import USE_CLIENT_DEFAULT, AuthArg, Client, FollowArg, RequestKwargs, TimeoutArg, WebSocketOpen
+from ._base import USE_CLIENT_DEFAULT, AuthArg, Client, FollowArg, RequestKwargs, TimeoutArg, WebSocketOpen, ZoneGuard
 from ._dns import system_resolver
 from ._upload import Content, UploadBody
 from .config import HTTPVersion
@@ -77,11 +77,13 @@ class AsyncClient(Client):
         """Send a prepared request, following redirects and auth challenges."""
         deadline = self._deadline(request)
         flow = self._begin_send(request, auth, follow_redirects)
-        while (response := flow.advance(await self._send_single(flow.outgoing, stream, deadline))) is None:
+        while (response := flow.advance(await self._send_single(flow.outgoing, stream, deadline, flow.zones))) is None:
             pass
         return cast(AsyncResponse, response)  # the flow returns what _send_single produced
 
-    async def _send_single(self, request: Request, stream: bool, deadline: float | None = None) -> AsyncResponse:
+    async def _send_single(
+        self, request: Request, stream: bool, deadline: float | None = None, zones: ZoneGuard | None = None
+    ) -> AsyncResponse:
         """One exchange on the network (or with the installed interceptor), with connect retries.
 
         ``deadline`` (``Timeout.total``, as ``time.monotonic()``) bounds the
@@ -102,6 +104,7 @@ class AsyncClient(Client):
                 request = replace(request, content=data)
         native: NativeResponseLike
         backoff: Iterator[float] | None = None
+        pin: list[str] | None = None
         last: ConnectError | None = None  # kept as the cause when the deadline ends the retries
         try:
             while True:
@@ -110,8 +113,10 @@ class AsyncClient(Client):
                     if deadline is not None:
                         remaining = self._remaining(deadline, last)
                     if interceptor is None:
-                        if self._pinning:
+                        if self._pinning or (zones is not None and zones.pins(request.url)):
                             pin, opts = await self._connect_to(self._pool_now(request), request.url, args[-1], deadline)
+                            if zones is not None:
+                                pin = zones.narrow(request.url, pin)
                             call = (*args[:-1], opts)
                             if deadline is not None:
                                 call = self._with_total(call, self._remaining(deadline))
@@ -172,6 +177,11 @@ class AsyncClient(Client):
             native, request, elapsed=time.perf_counter() - start, bridge=bridge, codec=self.config.json
         )
         self._store_cookies(response)
+        if zones is not None:
+            if interceptor is None:
+                zones.answered(request.url, native.remote, pin)
+            else:
+                zones.mocked()
         return response
 
     async def _connect_to(

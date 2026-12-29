@@ -30,7 +30,7 @@ from .async_api import (
 )
 from .async_client import AsyncClient
 from .auth import Auth, BasicAuth, BearerAuth, DigestAuth, FunctionAuth
-from .config import ClientConfig, HTTPVersion, Limits, ProxyConfig, RedirectConfig, RetryConfig, Timeout
+from .config import ClientConfig, HTTPVersion, Limits, ProxyConfig, RedirectConfig, RedirectZones, RetryConfig, Timeout
 from .cookies import Cookie, CookieJar
 from .models import (
     AsyncResponse,
@@ -73,6 +73,7 @@ __all__ = [
     "NativeResolver",
     "ProxyConfig",
     "RedirectConfig",
+    "RedirectZones",
     "Request",
     "RequestKwargs",
     "Resolver",

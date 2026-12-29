@@ -86,7 +86,8 @@ class ConnectError(TransportError):
 
 
 class AddressBlockedError(ConnectError):
-    """Every address of the host was refused by the client's ``address_filter``; nothing was connected to.
+    """Every address of the host was refused by the client's ``address_filter``, or for a redirect by
+    :attr:`RedirectConfig.zones <wirehawk.client.RedirectConfig.zones>`; nothing was connected to.
 
     ``host`` and ``port`` are the request's (after redirects: the hop that
     was refused), ``addresses`` the refused addresses, in resolver order.
@@ -95,11 +96,16 @@ class AddressBlockedError(ConnectError):
     """
 
     def __init__(
-        self, host: str, port: int, addresses: tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...]
+        self,
+        host: str,
+        port: int,
+        addresses: tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...],
+        *,
+        refused_by: str = "address_filter",
     ) -> None:
         shown = ", ".join(str(a) for a in addresses[:8]) + (", ..." if len(addresses) > 8 else "")
         where = f"[{host}]" if ":" in host else host
-        super().__init__(f"connection to {where}:{port} refused by address_filter ({shown})")
+        super().__init__(f"connection to {where}:{port} refused by {refused_by} ({shown})")
         self.host = host
         self.port = port
         self.addresses = addresses

@@ -10,6 +10,8 @@ from wirehawk.client import (
     AsyncClient,
     ClientConfig,
     IPAddress,
+    RedirectConfig,
+    RedirectZones,
     Resolver,
     SyncClient,
     is_public_address,
@@ -53,3 +55,8 @@ cached = ClientConfig(address_filter=f, dns_cache_ttl=30.0)
 uncached = ClientConfig(address_filter=f, dns_cache_ttl=None)
 with SyncClient(config=cached) as cc:
     cc.clear_dns_cache(host="example.com")
+
+zones = ClientConfig(redirects=RedirectConfig(zones=RedirectZones.NO_MORE_PRIVATE))
+SyncClient(redirects=RedirectConfig(max_redirects=3, zones=RedirectZones.ANY))
+AsyncClient(config=zones)
+RedirectConfig(zones="no-more-private")  # type: ignore[arg-type]

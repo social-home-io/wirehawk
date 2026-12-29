@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ipaddress
 from collections.abc import Awaitable, Callable, Iterable
+from enum import IntEnum
 from typing import TypeAlias
 
 from wirehawk.exceptions import AddressBlockedError, ConnectError
@@ -116,6 +117,25 @@ def public_address_only(host: str, address: IPAddress, port: int) -> bool:
 
 
 # ---------------------------------------------------------------- internals
+class AddressZone(IntEnum):
+    """From where an address can be reached. The higher, the more public."""
+
+    LOOPBACK = 0
+    PRIVATE = 1
+    PUBLIC = 2
+
+
+def address_zone(address: IPAddress) -> AddressZone:
+    """The zone of ``address``. ``PRIVATE`` is all that is neither loopback nor public, such as link-local."""
+    ip = normalize_address(address)
+    if is_public_address(ip):
+        return AddressZone.PUBLIC
+    if isinstance(ip, ipaddress.IPv6Address) and ip in _NAT64:
+        return address_zone(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+    # Unspecified: a connect to it reaches the local host on Linux.
+    return AddressZone.LOOPBACK if ip.is_loopback or ip.is_unspecified else AddressZone.PRIVATE
+
+
 def literal_address(host: str) -> IPAddress | None:
     """The address an IP-literal URL host names (canonical, as the URL parser left it), else ``None``."""
     try:
