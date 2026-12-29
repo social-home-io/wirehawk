@@ -145,7 +145,7 @@ class StreamLoop : public std::enable_shared_from_this<StreamLoop> {
     if (std::this_thread::get_id() == thread_) {
       entered = io->enter();
     } else {
-      GilRelease release;  // a thread that stops here at exit keeps the loop entered, as with Python 3.14
+      GilRelease release;
       entered = io->enter_wait();
     }
     if (entered) {

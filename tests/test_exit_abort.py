@@ -24,8 +24,11 @@ def end_engine():
 
 def call():
     started.wait()
-    while True:
-        {call}()
+    try:
+        while True:
+            {call}()
+    except Exception:  # new_engine() fails at exit, and 16 tracebacks at once can make Python abort by itself
+        time.sleep(60)
 
 for _ in range(16):
     threading.Thread(target=call, daemon=True).start()
@@ -54,10 +57,12 @@ def test_the_process_keeps_its_exit_code(call, tmp_path):
         assert result.returncode == 3, result.stderr
 
 
-def test_the_core_releases_the_gil_in_one_place():
-    """Every other way to take the GIL back brings the abort back."""
+def test_the_core_takes_the_gil_in_one_place():
+    """Every other way to take it can bring the abort back."""
     sources = Path(__file__).parent.parent / "core" / "src"
-    raw = re.compile(r"PyEval_RestoreThread|Py_BEGIN_ALLOW_THREADS|gil_scoped_release")
+    raw = re.compile(
+        r"PyEval_(Restore|Acquire)Thread|Py_BEGIN_ALLOW_THREADS|PyGILState_Ensure|gil_scoped_(release|acquire)"
+    )
     found = [
         f"{path.relative_to(sources)}:{number}"
         for path in sorted(sources.rglob("*.[ch]pp"))
@@ -65,4 +70,4 @@ def test_the_core_releases_the_gil_in_one_place():
         for number, line in enumerate(path.read_text().splitlines(), 1)
         if raw.search(line.split("//")[0])
     ]
-    assert not found, "use whpy::GilRelease"
+    assert not found, "use whpy::GilRelease or whpy::with_gil"
