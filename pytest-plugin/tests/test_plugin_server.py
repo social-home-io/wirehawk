@@ -8,6 +8,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
@@ -121,17 +122,21 @@ def test_port_closed_keeps_nothing_open(monkeypatch: pytest.MonkeyPatch) -> None
     def refuse(**kwargs: object) -> None:
         raise OSError(errno.EINVAL, "refused")
 
-    # Not how many descriptors are open: what an earlier test left behind may be closed meanwhile.
+    # Not how many descriptors are open, nor the calls of other threads: what an earlier test left behind may end now.
+    me = threading.get_ident()
     copies: list[int] = []
     closed: list[int] = []
     dup, close = os.dup, os.close
 
     def note_dup(fd: int) -> int:
-        copies.append(dup(fd))
-        return copies[-1]
+        copy = dup(fd)
+        if threading.get_ident() == me:
+            copies.append(copy)
+        return copy
 
     def note_close(fd: int) -> None:
-        closed.append(fd)
+        if threading.get_ident() == me:
+            closed.append(fd)
         close(fd)
 
     with socket.create_server(("127.0.0.1", 0)) as server, monkeypatch.context() as patch:
