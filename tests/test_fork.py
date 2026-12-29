@@ -476,7 +476,7 @@ def not_running(server, port):
 """
 
 
-@pytest.mark.timeout(60)  # 24 children under load: over 10 s on a busy machine
+@pytest.mark.timeout(90)  # 24 children under load: over 10 s on a busy machine. run_script() ends it after 60
 @pytest.mark.parametrize("mode", ["AUTO", "THREADED"])
 def test_fork_child_of_a_running_sync_server(mode: str) -> None:
     """In the child the parent's server is not running: stopping it returns at once, and nothing of it ends."""
