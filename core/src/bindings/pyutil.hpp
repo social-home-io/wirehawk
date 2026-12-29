@@ -31,24 +31,42 @@ namespace whpy {
 
 class WorkerPool;
 
-// Releases the GIL for a scope that blocks. Use this, never nb::gil_scoped_release: CPython 3.12 and 3.13
-// pthread_exit() a thread that takes the GIL back once the interpreter shuts down (base/unwind.hpp). That
-// would unwind through a destructor, which aborts the process. Such a thread stops here instead, as 3.14
-// does it by itself: the process is about to exit, and nothing waits for a daemon thread. It keeps what it
-// took inside the scope, so release locks before the scope ends where that is possible.
+// True when the calling thread has an attached thread state (holds the GIL).
+inline bool holds_gil() noexcept {
+#if PY_VERSION_HEX >= 0x030D0000
+  return PyThreadState_GetUnchecked() != nullptr;
+#else
+  return _PyThreadState_UncheckedGet() != nullptr;
+#endif
+}
+
+// Runs `f`, which takes the GIL back or runs Python code that may, on a thread that can belong to the
+// application. CPython 3.12 and 3.13 pthread_exit() such a thread once the interpreter shuts down
+// (base/unwind.hpp), and C++ frames can't be unwound then: destructors, noexcept functions (nanobind's
+// wrappers of every bound function, too) and catch (...) abort the process or go on without the GIL. The
+// thread stops here instead, as 3.14 does it by itself: the process is about to exit, and nothing waits for a
+// daemon thread. Every call into Python that can run Python code or print belongs in it.
+//
+// The stop is a destructor, as catch (abi::__forced_unwind&) terminates while another exception is being
+// handled. Not inlined: the compiler may drop a destructor of a noexcept function on the way to terminate().
+template <class F>
+[[gnu::noinline]] decltype(auto) call_python(F&& f) {
+  struct Stop {
+    ~Stop() {
+      while (!holds_gil()) ::pause();  // after f() returned or threw, the thread holds it
+    }
+  } stop;
+  return f();
+}
+
+// Releases the GIL for a scope that blocks. Use this, never nb::gil_scoped_release, whose destructor takes the
+// GIL back without call_python(). A thread that stops there keeps what it took inside the scope, so release
+// locks before the scope ends where that is possible.
 class GilRelease {
  public:
   GilRelease() noexcept : state_(PyEval_SaveThread()) {}
   ~GilRelease() {
-#if defined(__GLIBC__)
-    try {
-      PyEval_RestoreThread(state_);
-    } catch (abi::__forced_unwind&) {
-      for (;;) ::pause();  // never leaves the handler: that would abort, too
-    }
-#else
-    PyEval_RestoreThread(state_);
-#endif
+    call_python([this] { PyEval_RestoreThread(state_); });
   }
   GilRelease(const GilRelease&) = delete;
   GilRelease& operator=(const GilRelease&) = delete;
@@ -63,14 +81,6 @@ inline bool py_finalizing() noexcept {
   return Py_IsFinalizing() != 0;
 #else
   return _Py_IsFinalizing() != 0;  // public as Py_IsFinalizing() from 3.13
-#endif
-}
-// True when the calling thread has an attached thread state (holds the GIL).
-inline bool holds_gil() noexcept {
-#if PY_VERSION_HEX >= 0x030D0000
-  return PyThreadState_GetUnchecked() != nullptr;
-#else
-  return _PyThreadState_UncheckedGet() != nullptr;
 #endif
 }
 
@@ -182,6 +192,10 @@ class Bridge : public std::enable_shared_from_this<Bridge> {
 void set_error_factory(nb::object factory);
 nb::object make_exception(const wh::Error& e);
 [[noreturn]] void raise_error(const wh::Error& e);
+// Pass the error to sys.unraisablehook. Use this, never nb::python_error::discard_as_unraisable() or
+// PyErr_WriteUnraisable(): the hook is Python code, and prints (see call_python).
+void write_unraisable(nb::python_error& e, const char* where) noexcept;
+void write_unraisable(nb::handle where) noexcept;  // the error that is set
 // From inside a catch handler, GIL held: report the exception being handled
 // as an unraisable RuntimeError (sys.unraisablehook). Never throws.
 void report_native_exception(const char* where) noexcept;
@@ -201,7 +215,7 @@ void settle_failed(nb::handle fut) noexcept;
 template <class F>
 void settle(nb::handle fut, F&& body) noexcept {
   try {
-    body();
+    call_python(body);
   } catch (...) {
     settle_failed(fut);
   }

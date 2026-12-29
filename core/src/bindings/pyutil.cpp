@@ -13,10 +13,17 @@ PyObject* s_done() { static PyObject* o = interned("done"); return o; }
 PyObject* s_set_result() { static PyObject* o = interned("set_result"); return o; }
 PyObject* s_set_exception() { static PyObject* o = interned("set_exception"); return o; }
 
-bool future_done(nb::handle fut) {
-  PyObject* args[] = {fut.ptr()};
-  PyObject* r = PyObject_VectorcallMethod(s_done(), args, 1 | PY_VECTORCALL_ARGUMENTS_OFFSET, nullptr);
+// args[0] is the object.
+template <std::size_t N>
+PyObject* call_method(PyObject* name, PyObject* (&&args)[N]) {
+  PyObject* r = call_python(
+      [&] { return PyObject_VectorcallMethod(name, args, N | PY_VECTORCALL_ARGUMENTS_OFFSET, nullptr); });
   if (!r) throw nb::python_error();
+  return r;
+}
+
+bool future_done(nb::handle fut) {
+  PyObject* r = call_method(s_done(), {fut.ptr()});
   bool done = PyObject_IsTrue(r) == 1;
   Py_DECREF(r);
   return done;
@@ -35,7 +42,7 @@ void Bridge::set_signal(nb::object fn) {
       try {
         h->get()();
       } catch (nb::python_error& e) {
-        e.discard_as_unraisable("wirehawk bridge signal");
+        write_unraisable(e, "wirehawk bridge signal");
       }
     });
   });
@@ -50,12 +57,12 @@ void Bridge::drain_into(std::vector<wh::CompletionQueue::Fn>& batch) {
     if (batch.empty()) return;
     for (auto& fn : batch) {
       try {
-        fn();
+        call_python(fn);
       } catch (nb::python_error& e) {
-        e.discard_as_unraisable("wirehawk callback");
+        write_unraisable(e, "wirehawk callback");
       } catch (const std::exception& e) {
         PyErr_SetString(PyExc_RuntimeError, e.what());
-        PyErr_WriteUnraisable(nullptr);
+        write_unraisable(nb::handle());
       }
     }
     // Destroy captured Python references while we still hold the GIL.
@@ -76,7 +83,7 @@ nb::object make_exception(const wh::Error& e) {
   if (!msg) throw nb::python_error();
   if (g_error_factory) {
     nb::handle f(g_error_factory);
-    return f(static_cast<int>(e.kind), msg, static_cast<int>(e.detail), e.os_errno);
+    return call_python([&] { return f(static_cast<int>(e.kind), msg, static_cast<int>(e.detail), e.os_errno); });
   }
   nb::object exc = nb::steal(PyObject_CallFunctionObjArgs(PyExc_RuntimeError, msg.ptr(), nullptr));
   if (!exc) throw nb::python_error();
@@ -92,8 +99,8 @@ void settle_failed(nb::handle fut) noexcept {
       try {
         reject_obj(fut, e.value());
       } catch (nb::python_error& e2) {
-        e2.discard_as_unraisable("wirehawk completion");
-        e.discard_as_unraisable("wirehawk completion");
+        write_unraisable(e2, "wirehawk completion");
+        write_unraisable(e, "wirehawk completion");
       }
     } catch (const std::exception& e) {
       nb::object exc = nb::steal(PyObject_CallFunction(PyExc_RuntimeError, "s", e.what()));
@@ -101,10 +108,22 @@ void settle_failed(nb::handle fut) noexcept {
       reject_obj(fut, exc);
     }
   } catch (nb::python_error& e) {
-    e.discard_as_unraisable("wirehawk completion");
+    write_unraisable(e, "wirehawk completion");
   } catch (...) {
     PyErr_Clear();
   }
+}
+
+void write_unraisable(nb::handle where) noexcept {
+  call_python([&] { PyErr_WriteUnraisable(where.ptr()); });
+}
+
+void write_unraisable(nb::python_error& e, const char* where) noexcept {
+  PyObject* context = PyUnicode_FromString(where);
+  if (!context) PyErr_Clear();
+  e.restore();
+  write_unraisable(nb::handle(context));
+  Py_XDECREF(context);
 }
 
 void report_native_exception(const char* where) noexcept {
@@ -120,7 +139,7 @@ void report_native_exception(const char* where) noexcept {
     }
     PyErr_Format(PyExc_RuntimeError, "unexpected native exception: %s", what.c_str());
     nb::python_error err;
-    err.discard_as_unraisable(where);
+    write_unraisable(err, where);
   } catch (...) {
     PyErr_Clear();
   }
@@ -136,18 +155,12 @@ bool future_is_done(nb::handle fut) { return future_done(fut); }
 
 void resolve(nb::handle fut, nb::handle value) {
   if (future_done(fut)) return;
-  PyObject* args[] = {fut.ptr(), value.ptr()};
-  PyObject* r = PyObject_VectorcallMethod(s_set_result(), args, 2 | PY_VECTORCALL_ARGUMENTS_OFFSET, nullptr);
-  if (!r) throw nb::python_error();
-  Py_DECREF(r);
+  Py_DECREF(call_method(s_set_result(), {fut.ptr(), value.ptr()}));
 }
 
 void reject_obj(nb::handle fut, nb::handle exc) {
   if (future_done(fut)) return;
-  PyObject* args[] = {fut.ptr(), exc.ptr()};
-  PyObject* r = PyObject_VectorcallMethod(s_set_exception(), args, 2 | PY_VECTORCALL_ARGUMENTS_OFFSET, nullptr);
-  if (!r) throw nb::python_error();
-  Py_DECREF(r);
+  Py_DECREF(call_method(s_set_exception(), {fut.ptr(), exc.ptr()}));
 }
 
 void reject(nb::handle fut, const wh::Error& e) { reject_obj(fut, make_exception(e)); }

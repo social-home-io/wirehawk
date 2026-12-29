@@ -415,7 +415,8 @@ void init_client(nb::module_& m) {
               auto ready = std::make_shared<wh::SyncSlot<bool>>();
               upload->wait([ready](bool want) { ready->set(want); });
               if (!wait_slot(ready)) break;
-              nb::object data = nb::steal<nb::object>(PyIter_Next(upload->iterator->get().ptr()));
+              nb::object data = nb::steal<nb::object>(
+                  call_python([&] { return PyIter_Next(upload->iterator->get().ptr()); }));
               if (!data.is_valid()) {
                 if (PyErr_Occurred()) throw nb::python_error();
                 upload->feed({});
