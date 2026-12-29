@@ -21,7 +21,8 @@ class StreamLoop;
 // PyObject_CallOneArg() is not among the symbols that nanobind lets a macOS extension import.
 static PyObject* call_one(PyObject* fn, PyObject* arg) noexcept {
   PyObject* args[] = {nullptr, arg};  // room for the `self` of a bound method
-  return PyObject_Vectorcall(fn, args + 1, 1 | PY_VECTORCALL_ARGUMENTS_OFFSET, nullptr);
+  return call_python(
+      [&] { return PyObject_Vectorcall(fn, args + 1, 1 | PY_VECTORCALL_ARGUMENTS_OFFSET, nullptr); });
 }
 
 // The methods of the asyncio transport, called on the loop's thread.
@@ -34,18 +35,19 @@ struct LoopPeer final : wh::MemoryTransport::Peer {
   // `fn` by value: the call may end in release(). False if it raised.
   static bool call(PyRef fn, PyObject* arg) noexcept {
     if (!fn) return true;
-    PyObject* r = arg ? call_one(fn->get().ptr(), arg) : PyObject_CallNoArgs(fn->get().ptr());
+    PyObject* const f = fn->get().ptr();
+    PyObject* r = arg ? call_one(f, arg) : call_python([&] { return PyObject_CallNoArgs(f); });
     if (r) {
       Py_DECREF(r);
       return true;
     }
-    PyErr_WriteUnraisable(fn->get().ptr());
+    write_unraisable(fn->get());
     return false;
   }
   void attached(wh::MemoryTransport& transport) override { t = &transport; }
   void output(std::string_view data) override {
     PyObject* b = PyBytes_FromStringAndSize(data.data(), static_cast<Py_ssize_t>(data.size()));
-    if (!b) PyErr_WriteUnraisable(nullptr);
+    if (!b) write_unraisable(nb::handle());
     const bool sent = b && call(write, b);
     Py_XDECREF(b);
     if (!sent) broken();
@@ -290,7 +292,8 @@ class StreamLoop : public std::enable_shared_from_this<StreamLoop> {
     const double delay = std::max(0.0, std::chrono::duration<double>(next - wh::Clock::now()).count());
     PyObject* d = PyFloat_FromDouble(delay);
     if (!d) return PyErr_Clear();
-    PyObject* h = PyObject_CallFunctionObjArgs(call_later_->get().ptr(), d, timer_->get().ptr(), nullptr);
+    PyObject* h = call_python(
+        [&] { return PyObject_CallFunctionObjArgs(call_later_->get().ptr(), d, timer_->get().ptr(), nullptr); });
     Py_DECREF(d);
     if (!h) return PyErr_Clear();  // the event loop is closed: retire() comes
     timer_handle_ = ref(nb::handle(h));

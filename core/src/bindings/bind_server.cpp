@@ -51,11 +51,14 @@ void fail_exchange(const ExPtr& ex) {
 
 // Run the Python handler (GIL held) on one exchange; never leave the client
 // without an answer when it raises.
-void call_handler(const PyRef& handler, const ExPtr& ex, const char* where) {
+void call_handler(const PyRef& handler, const ExPtr& ex, bool on_loop) {
+  const char* const where = on_loop ? "wirehawk handler" : "wirehawk sync handler";
   try {
-    handler->get()(nb::cast(ex));
+    call_python([&] { handler->get()(nb::cast(ex)); });
   } catch (nb::python_error& e) {
-    e.discard_as_unraisable(where);
+    // An event loop on a daemon thread serves on while the process exits. The worker pool is stopped then,
+    // so every request fails: that is no news, and printing it at exit can make Python abort.
+    if (!on_loop || !quiesced()) write_unraisable(e, where);
     fail_exchange(ex);
   }
   WH_RETHROW_FORCED_UNWIND  // the worker thread is being exited: let it unwind
@@ -74,7 +77,7 @@ void call_handler(const PyRef& handler, const ExPtr& ex, const char* where) {
 
 // Server handler job: call the Python handler, answer 500 if it raises.
 WorkerPool::Job handler_job(PyRef handler, ExPtr ex) {
-  return [handler = std::move(handler), ex = std::move(ex)] { call_handler(handler, ex, "wirehawk sync handler"); };
+  return [handler = std::move(handler), ex = std::move(ex)] { call_handler(handler, ex, /*on_loop=*/false); };
 }
 
 // Owns an exchange on its way to the event loop. Destroyed without having
@@ -126,7 +129,7 @@ class PyServer {
         auto pd = std::make_shared<PendingDispatch>(ex);
         b->post([h = std::move(h), pd] {
           ExPtr e = std::move(pd->ex);
-          call_handler(h, e, "wirehawk handler");
+          call_handler(h, e, /*on_loop=*/true);
         });
         // Watched from here on, without another trip to this thread. After the post: the same queue
         // carries both, so the dispatcher knows the exchange before it hears that its client left.
@@ -604,9 +607,9 @@ void init_server(nb::module_& m) {
         auto a = ref(args);
         bool queued = p.push([f, a] {
           try {
-            f->get()(*nb::borrow<nb::tuple>(a->get()));
+            call_python([&] { f->get()(*nb::borrow<nb::tuple>(a->get())); });
           } catch (nb::python_error& e) {
-            e.discard_as_unraisable("wirehawk worker");
+            write_unraisable(e, "wirehawk worker");
           }
           WH_RETHROW_FORCED_UNWIND
           catch (...) {
