@@ -141,16 +141,19 @@ and the other private networks, link-local with the metadata services of clouds,
 `0.0.0.0` and `::` count as loopback.
 
 * The default is `RedirectZones.ANY`: a redirect may lead anywhere. It works the same in `SyncClient` and `AsyncClient`.
-* What counts is the address that the first response really came from, not its host name. The next host is
+* What counts is the address that the redirect really came from, not its host name. The next host is
   resolved and pinned [as above](#address-filtering-and-dns-pinning), so a name can't change its address after the
   check. If it has addresses in several zones, only the allowed ones are used.
-* Requests that no redirect led to are neither checked nor resolved separately. Use
-  `address_filter` for URLs that others choose. Both work together: an address has to pass both.
+* Only redirects are checked. A host name in the URL that you request can itself lead into the local
+  network, if its owner wants that. For URLs that others choose, use `address_filter`. Both work
+  together: an address has to pass both.
+* The error's `redirect_from` is the zone that the redirect came from, and `None` if `address_filter` refused.
 * This computer's own address in the local network is private, not loopback.
 * It applies to redirects that the client follows. With `follow_redirects=False`, checking `Location` is up to you.
 * **Through a proxy** the client can't see who answered. So it resolves and pins every request
-  that may follow redirects, with what [that means for proxies](#address-filtering-and-dns-pinning): `http://` URLs are
-  tunnelled with `CONNECT`, and `socks5h://` is refused for host names.
+  that may follow redirects, also with a proxy from the environment (`trust_env`). This computer then has to
+  be able to look up the host names itself, and the proxy has to allow `CONNECT` for `http://` URLs too
+  (to port 80), or the requests fail. Only the first allowed address of a host is tried. `socks5h://` is refused for host names.
 * A client for a [Unix domain socket](client-unix-socket) follows no redirect to another origin anyway.
 * A redirect from a [mock](testing.md) has no address, so it isn't checked.
 

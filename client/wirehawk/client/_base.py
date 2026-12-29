@@ -216,19 +216,20 @@ class ZoneGuard:
         return self._limit is not None or self._client._proxy_for(url) is not None
 
     def narrow(self, url: URL, pin: list[str]) -> list[str]:
-        """The addresses in ``pin`` that a redirect may lead to; all of them if there was none."""
+        """The addresses in ``pin`` to connect to: after a redirect, those that it may lead to."""
+        if self._client._proxy_for(url) is not None:
+            # One only: a pooled tunnel to another of them would do as well, and nothing tells which it was.
+            return self._allowed(url, pin)[:1]
+        return self._allowed(url, pin)
+
+    def _allowed(self, url: URL, pin: list[str]) -> list[str]:
         limit = self._limit
         if limit is None:
             return pin
         addresses = [normalize_address(a) for a in pin]
         allowed = [str(a) for a in addresses if address_zone(a) >= limit]
         if not allowed:
-            raise AddressBlockedError(
-                url.host,
-                url.effective_port,
-                tuple(addresses),
-                refused_by=f"RedirectZones.NO_MORE_PRIVATE after a redirect from a {limit.name.lower()} address",
-            )
+            raise AddressBlockedError(url.host, url.effective_port, tuple(addresses), redirect_from=limit.name.lower())
         return allowed
 
     def answered(self, url: URL, remote: tuple[str, int], pin: list[str] | None) -> None:
@@ -240,7 +241,12 @@ class ZoneGuard:
         self._source = None
 
     def redirected(self) -> None:
-        self._limit = None if self._source is None else address_zone(normalize_address(self._source))
+        if self._source is None:
+            self._limit = None
+        elif not self._source:  # the connection is gone, and its address with it: the strictest
+            self._limit = AddressZone.PUBLIC
+        else:
+            self._limit = address_zone(normalize_address(self._source))
 
 
 class SendFlow:
@@ -674,7 +680,8 @@ class Client:
             # The proxy would resolve the name itself: nothing local could vet
             # (or pin) the address it connects to. (An IP literal is fine.)
             raise InvalidRequestError(
-                "a socks5h:// proxy resolves host names remotely, so address_filter / resolver cannot vet them; "
+                "a socks5h:// proxy resolves host names remotely, so address_filter, resolver and RedirectZones "
+                "cannot check them; "
                 "use socks5:// (resolved and pinned locally)"
             )
         return None

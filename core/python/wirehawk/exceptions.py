@@ -91,6 +91,8 @@ class AddressBlockedError(ConnectError):
 
     ``host`` and ``port`` are the request's (after redirects: the hop that
     was refused), ``addresses`` the refused addresses, in resolver order.
+    ``redirect_from`` is ``None`` for ``address_filter``, otherwise the zone
+    that the refused redirect came from: ``"public"`` or ``"private"``.
     Never retried by :class:`~wirehawk.client.RetryConfig`. When the filter
     itself raised, that exception is the ``__cause__``.
     """
@@ -101,14 +103,18 @@ class AddressBlockedError(ConnectError):
         port: int,
         addresses: tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...],
         *,
-        refused_by: str = "address_filter",
+        redirect_from: str | None = None,
     ) -> None:
         shown = ", ".join(str(a) for a in addresses[:8]) + (", ..." if len(addresses) > 8 else "")
         where = f"[{host}]" if ":" in host else host
-        super().__init__(f"connection to {where}:{port} refused by {refused_by} ({shown})")
+        by = "address_filter"
+        if redirect_from is not None:
+            by = f"RedirectZones.NO_MORE_PRIVATE after a redirect from a {redirect_from} address"
+        super().__init__(f"connection to {where}:{port} refused by {by} ({shown})")
         self.host = host
         self.port = port
         self.addresses = addresses
+        self.redirect_from = redirect_from
 
 
 class TimeoutException(TransportError, builtins.TimeoutError):

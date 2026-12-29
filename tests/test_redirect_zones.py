@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 from test_address_filter import (
+    Driver,
     Recorder,
     _Proxy,
     any_address_for,
@@ -25,8 +26,18 @@ from test_address_filter import (
     second_loopback,
     static_resolver,
 )
-from wirehawk import AddressBlockedError, InvalidRequestError
-from wirehawk.client import ClientConfig, NativeResolver, ProxyConfig, RedirectConfig, RedirectZones, _base
+from wirehawk import URL, AddressBlockedError, InvalidRequestError
+from wirehawk.client import (
+    ClientConfig,
+    HTTPVersion,
+    NativeResolver,
+    ProxyConfig,
+    RedirectConfig,
+    RedirectZones,
+    RetryConfig,
+    SyncClient,
+    _base,
+)
 from wirehawk.client.addresses import AddressZone, address_zone
 from wirehawk.testing import MockRouter
 from wirehawk.web import Application
@@ -107,6 +118,7 @@ async def test_every_pair_of_zones(
             assert hits == ["/redirect"]
             assert (info.value.host, info.value.port) == (second.strip("[]"), port)
             assert info.value.addresses == (ipaddress.ip_address(there),)
+            assert info.value.redirect_from == source.name.lower()
             assert f"NO_MORE_PRIVATE after a redirect from a {source.name.lower()} address ({there})" in str(info.value)
             # Each request starts anew: one that names the address itself is fine, and so is not following.
             assert (await c.get(f"http://{second}:{port}/target")).text == "reached"
@@ -164,6 +176,57 @@ async def test_each_redirect_counts_from_the_one_before(serve, kind: str, preten
     assert hits == ["/redirect", "/redirect"]
 
 
+async def test_following_one_request_only(serve, kind: str, pretend) -> None:
+    there = second_loopback()
+    pretend({"127.0.0.1": PUBLIC, there: PRIVATE})
+    config = replace(ZONES, follow=False)
+    with listening(serve, make_app(), any_address_for(there)) as srv:
+        port = port_of(srv.url())
+        shown = f"[{there}]" if ":" in there else there
+        async with driver(kind, redirects=config) as c:
+            url = f"http://127.0.0.1:{port}/redirect?to=http://{shown}:{port}/target"
+            assert (await c.get(url)).status_code == 302
+            with pytest.raises(AddressBlockedError):
+                await c.get(url, follow_redirects=True)
+
+
+async def test_a_connect_retry_is_checked_too(serve, kind: str, pretend) -> None:
+    """The name has another address by then."""
+    there = second_loopback()
+    pretend({"127.0.0.1": PUBLIC, there: PRIVATE})
+    answers = [["127.0.0.1"], ["127.0.0.1"], [there]]  # the first is for the redirecting host itself
+    with socket.socket() as closed:  # bound, but nobody listens
+        closed.bind(("127.0.0.1", 0))
+        with serve(make_app()) as srv:
+            retries = RetryConfig(connect_retries=3, backoff_factor=0)
+            async with driver(kind, redirects=ZONES, retries=retries, resolver=lambda h, p: answers.pop(0)) as c:
+                with pytest.raises(AddressBlockedError):
+                    await c.get(f"{srv.url()}/redirect?to=http://evil.test:{closed.getsockname()[1]}/")
+    assert answers == []
+
+
+@pytest.mark.parametrize("version", [HTTPVersion.HTTP_2, HTTPVersion.HTTP_3])
+async def test_other_http_versions(serve, pki, kind: str, pretend, version: HTTPVersion) -> None:
+    pretend({"127.0.0.1": PUBLIC, "::1": PRIVATE})
+    with serve(make_app(), tls=pki.server_tls(), http3=version is HTTPVersion.HTTP_3) as srv:
+        async with driver(kind, tls=pki.client_tls(), redirects=ZONES, http_version=version) as c:
+            url = srv.url(host="127.0.0.1")
+            r = await c.get(f"{url}/redirect?to=/target")
+            assert (r.text, r.http_version) == ("reached", f"HTTP/{version.value}")
+            with pytest.raises(AddressBlockedError):
+                await c.get(f"{url}/redirect?to=https://[::1]:{port_of(url)}/target")
+
+
+def test_a_peer_that_is_not_known_any_more_counts_as_public() -> None:
+    """The native side tells "" when the socket has no peer address any more."""
+    with SyncClient(trust_env=False) as client:
+        guard = _base.ZoneGuard(client)
+        url = URL.parse("http://a.test/")
+        guard.answered(url, ("", 0), None)
+        guard.redirected()
+        assert guard.narrow(url, ["10.0.0.1", "8.8.8.8"]) == ["8.8.8.8"]
+
+
 async def test_a_request_without_a_redirect_is_not_resolved_here(serve, kind: str, fake_dns) -> None:
     dns = fake_dns({})
     with serve(make_app()) as srv:
@@ -182,8 +245,9 @@ async def test_with_an_address_filter(serve, kind: str, pretend) -> None:
         port = port_of(srv.url())
         async with driver(kind, redirects=ZONES, resolver=static_resolver(names), address_filter=rec) as c:
             for name, by in (("lan.test", "NO_MORE_PRIVATE"), ("refused.test", "address_filter")):
-                with pytest.raises(AddressBlockedError, match=by):
+                with pytest.raises(AddressBlockedError, match=by) as info:
                     await c.get(f"http://a.test:{port}/redirect?to=http://{name}:{port}/target")
+                assert info.value.redirect_from == ("public" if name == "lan.test" else None)
     assert [call[0] for call in rec.calls] == ["a.test", "lan.test", "a.test", "refused.test"]
 
 
@@ -252,6 +316,52 @@ def asked(px: _Proxy) -> set[str]:
     return {line.split(" ")[-1] if line.startswith("SOCKS") else line.split(" ")[1] for line in px.targets}
 
 
+@pytest.mark.parametrize("scheme", ["http", "socks5"])
+@pytest.mark.parametrize("decoy", ["10.0.0.9", "127.0.0.1"])
+async def test_a_reused_tunnel(serve, kind: str, everything_leads_to, scheme: str, decoy: str) -> None:
+    """The host claims a second address, in the local network. Its tunnel to the public one must not count for it."""
+    answers = {"evil.test": ["8.8.8.8"], "lan.test": ["10.0.0.7"]}
+    with serve(make_app()) as srv, proxy_server() as px:
+        everything_leads_to(port_of(srv.url()))
+        proxy = ProxyConfig(f"{scheme}://127.0.0.1:{px.server_address[1]}")
+        async with driver(kind, proxy=proxy, redirects=ZONES, resolver=static_resolver(answers)) as c:
+            assert (await c.get("http://evil.test/target")).text == "reached"
+            answers["evil.test"] = [decoy, "8.8.8.8"]
+            r = await c.get("http://evil.test/redirect?to=http://lan.test/target")
+            assert r.text == "reached"  # this answer did come from the local network, through a tunnel of its own
+            assert asked(px) == {"8.8.8.8:80", f"{decoy}:80", "10.0.0.7:80"}
+            answers["evil.test"] = ["8.8.8.8", decoy]
+            with pytest.raises(AddressBlockedError):
+                await c.get("http://evil.test/redirect?to=http://lan.test/target")
+
+
+@pytest.mark.parametrize("first_by_proxy", [False, True])
+async def test_a_proxy_for_some_hosts_only(
+    serve, kind: str, everything_leads_to, monkeypatch: pytest.MonkeyPatch, first_by_proxy: bool
+) -> None:
+    """``NO_PROXY``: one of the two requests goes to the proxy, the other doesn't."""
+    with serve(make_app()) as srv, proxy_server() as px:
+        port = port_of(srv.url())
+        everything_leads_to(port)
+        for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY", "NO_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{px.server_address[1]}")
+        monkeypatch.setenv("no_proxy", "127.0.0.1")
+        # Not proxied: loopback. Proxied: whatever the name leads to.
+        resolver = static_resolver({"far.test": ["10.0.0.7"]})
+        c = Driver(kind, ClientConfig(redirects=ZONES, resolver=resolver))
+        try:
+            if first_by_proxy:
+                with pytest.raises(AddressBlockedError):
+                    await c.get(f"http://far.test:{port}/redirect?to=http://127.0.0.1:{port}/target")
+            else:
+                r = await c.get(f"http://127.0.0.1:{port}/redirect?to=http://far.test:{port}/target")
+                assert r.text == "reached"
+        finally:
+            await c.close()
+        assert asked(px) == {f"10.0.0.7:{port}"}
+
+
 async def test_through_a_proxy_without_following(kind: str) -> None:
     """No redirect to check, so the request goes to the proxy as always, and is not resolved here."""
     with proxy_server() as px:
@@ -263,7 +373,7 @@ async def test_through_a_proxy_without_following(kind: str) -> None:
 
 async def test_a_proxy_that_resolves_names_itself_is_refused(kind: str) -> None:
     async with driver(kind, proxy=ProxyConfig("socks5h://127.0.0.1:9"), redirects=ZONES) as c:
-        with pytest.raises(InvalidRequestError, match="socks5h"):
+        with pytest.raises(InvalidRequestError, match=r"socks5h.*RedirectZones"):
             await c.get("http://public.test/")
 
 
