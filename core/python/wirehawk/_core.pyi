@@ -665,7 +665,9 @@ class Http3Settings:
     def enable_connect_protocol(self, arg: bool, /) -> None: ...
 
 class HostList:
-    """The hosts of ServerConfig.allowed_hosts, normalized as in there."""
+    """
+    The hosts of ServerConfig.allowed_hosts, normalized as in there; "[*]" is every IP address.
+    """
 
     def __init__(self, hosts: Sequence[str]) -> None: ...
 

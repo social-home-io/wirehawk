@@ -156,7 +156,8 @@ open. Browsers don't repeat a request that got a 429, so a guessed limit would l
 
 The profile doesn't set [`allowed_hosts`](allowed-hosts), not even if you set `public_origin`: a proxy may send
 another `Host` than the one in the address bar, and health checks often name an IP
-address. With a guessed list, all of these would get a 421.
+address. With a guessed list, all of these would get a 421. If you don't know the addresses of your server,
+list its names and [`HostGroup.IP_ADDRESSES`](allowed-ip-addresses).
 
 The profile doesn't refuse [requests from other sites](cross-site-requests). It can't know
 which other sites send forms to your server, or whether your

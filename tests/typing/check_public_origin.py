@@ -6,13 +6,14 @@ from collections.abc import Collection
 from typing import assert_type
 
 from wirehawk.http import URL
-from wirehawk.web import AsyncRequest, Request, ServerConfig, SyncRequest
+from wirehawk.web import AsyncRequest, HostGroup, Request, ServerConfig, SyncRequest
 
 
 def configure() -> None:
     config = ServerConfig(public_origin="https://app.example")
     assert_type(config.public_origin, str | None)
-    assert_type(ServerConfig(allowed_hosts=["app.example"]).allowed_hosts, Collection[str] | None)
+    assert_type(ServerConfig(allowed_hosts=["app.example"]).allowed_hosts, Collection[str | HostGroup] | None)
+    ServerConfig(allowed_hosts=[HostGroup.IP_ADDRESSES])
     ServerConfig(allowed_hosts={"app.example"})
     ServerConfig(allowed_hosts=[1])  # type: ignore[list-item]
     assert_type(config.forwarded_origin, bool)
