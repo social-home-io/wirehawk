@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import json
-import re
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Collection, Hashable, Iterator, Set
 from dataclasses import dataclass
 from enum import StrEnum
 from ipaddress import IPv4Network, IPv6Network
@@ -100,14 +99,13 @@ def make_report(app: Application, config: ServerConfig) -> ProtectionReport:
     origins = config.websocket.allowed_origins
     table = app.router._table  # one state, also if the routes change meanwhile
     routes: list[RouteProtection] = []
-    seen: set[tuple[str, str, bool, re.Pattern[str] | None]] = set()
+    patterns: dict[Hashable, dict[str, Route]] = {}
     for route in table:  # in the order in which they are tried: of the same pattern and method, the first answers
-        if type(route).match is Route.match:  # otherwise nobody knows what it answers
-            key = (route._label, route.method, route.prefix, route.regex)
-            if key in seen:
-                continue
-            seen.add(key)
-        routes += _entries(app, config, route, table.siblings)
+        patterns.setdefault(_pattern(route), {}).setdefault(route.method, route)
+    for methods in patterns.values():
+        for route in methods.values():
+            # File trees are tried one after the other: none goes before another for its method.
+            routes += _entries(app, config, route, frozenset() if route.prefix else methods.keys() - {"*"})
     routes.sort(key=lambda entry: (entry.path, entry.method))
     return ProtectionReport(
         routes=tuple(routes),
@@ -117,13 +115,18 @@ def make_report(app: Application, config: ServerConfig) -> ProtectionReport:
     )
 
 
-def _entries(
-    app: Application, config: ServerConfig, route: Route, siblings: Mapping[str, frozenset[str]]
-) -> Iterator[RouteProtection]:
+def _pattern(route: Route) -> Hashable:
+    """The same for routes that answer the same paths. Their path string alone doesn't tell that."""
+    if route.dynamic and type(route).match is not Route.match:  # on a static path, match() isn't called
+        return id(route)  # nobody knows what it answers
+    return route._label, route.prefix, None if route.prefix else route.regex  # a file tree ignores its regex
+
+
+def _entries(app: Application, config: ServerConfig, route: Route, others: Set[str]) -> Iterator[RouteProtection]:
+    """``others``: the methods with a route of their own on the same pattern."""
     methods: Collection[str] = (route.method,)
     if route.method == "*" and (implemented := _view_methods(route)) is not None:
-        # The path's routes for one method go before the view, and that for GET also answers HEAD.
-        others = siblings.get(route.path, frozenset())
+        # The routes for one method go before the view, and that for GET also answers HEAD.
         methods = implemented - others - ({"HEAD"} if "GET" in others else set())
     networks = route.networks if route.networks is not None else app.networks
     limit = config.limits.max_body_size if route.max_body_size is None else route.max_body_size

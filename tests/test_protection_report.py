@@ -285,6 +285,51 @@ def test_routes_with_a_pattern_of_their_own_are_not_left_out(serve, handler):
     assert statuses == [401, 401, 200, 401, 200]
 
 
+@pytest.mark.parametrize("view", [AView, SView])
+def test_a_view_keeps_the_methods_of_routes_that_only_share_its_path_string(serve, handler, view):
+    """A route with its own ``regex`` or ``match`` answers other paths, so it takes nothing from the view."""
+    public = [(method, AuthPolicy.PUBLIC) for method in ("GET", "HEAD", "POST")]
+    own = {"regex": re.compile("/b/.*")}
+    for view_options, route in (
+        ({}, Route("GET", "/a", handler, regex=re.compile("/b/.*"))),
+        (own, Route("GET", "/a", handler)),
+    ):
+        app = Application(auth=AUTH)
+        app.router.add(Route("*", "/a", view, auth_policy=AuthPolicy.PUBLIC, **view_options))
+        app.router.add(route)
+        entries = [(r.method, r.auth_policy) for r in app.protection_report()]
+        assert sorted(entries) == sorted([*public, ("GET", AuthPolicy.REQUIRED)])
+        with serve(app) as srv, SyncClient(trust_env=False, base_url=srv.url()) as c:
+            assert c.get("/b/1" if view_options else "/a").status_code == 200
+
+
+def test_a_view_beside_a_route_with_its_own_match(handler):
+    for path, methods in (("/a/{x}", ["GET", "GET", "HEAD", "POST"]), ("/a", ["GET", "POST"])):
+        app = Application()
+        app.add_view(path, AView)
+        app.router.add(OwnMatch("GET", path, handler))  # only asked on a pattern: a static path is just compared
+        assert [r.method for r in app.protection_report()] == methods
+
+
+def test_a_view_on_a_file_tree_keeps_its_methods(serve, handler):
+    """File trees are tried in their order, also when a later one has a route for the method."""
+    app = Application(auth=AUTH)
+    app.router.add(Route("*", "/f", AView, prefix=True, auth_policy=AuthPolicy.PUBLIC))
+    app.router.add(Route("GET", "/f", handler, prefix=True))
+    entries = [(r.method, r.auth_policy) for r in app.protection_report()]
+    assert ("GET", AuthPolicy.PUBLIC) in entries
+    with serve(app) as srv, SyncClient(trust_env=False, base_url=srv.url()) as c:
+        assert c.get("/f/x").status_code == 200
+
+
+def test_a_file_tree_answers_the_same_with_any_regex(handler):
+    """A route with ``prefix`` ignores its ``regex``."""
+    app = Application(auth=AUTH)
+    app.router.add(Route("GET", "/f", handler, prefix=True, auth_policy=AuthPolicy.PUBLIC))
+    app.router.add(Route("GET", "/f", handler, prefix=True, regex=re.compile("/x")))
+    assert only(app).auth_policy is AuthPolicy.PUBLIC
+
+
 def test_a_file_tree_is_told_apart_from_a_pattern(handler, tmp_path: Path):
     """The router tries them one after the other, so neither takes a method away from the other."""
     app = Application()
