@@ -619,3 +619,7 @@ In a plain handler behind async middlewares, what it started loses the request a
 as the handler returns. New threads (`threading.Thread`, `ThreadPoolExecutor`) don't
 inherit the current request on most Python builds. Run their code with
 `contextvars.copy_context().run` if it needs the request while the handler waits.
+
+**Context variables of your own** work the same way, without `request_context=True`: what a login, a middleware or a
+handler sets with `ContextVar.set()` ends with its request, in both execution modes. The next request doesn't see it,
+even on the same thread.
