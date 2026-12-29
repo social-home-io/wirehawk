@@ -27,6 +27,7 @@ from wirehawk.web import (
     Response,
     Route,
     RouteProtection,
+    SecurityPolicy,
     ServerConfig,
     ServerLimits,
     SignatureKind,
@@ -476,3 +477,20 @@ def test_the_report_changes_nothing(handler):
     assert isinstance(app.protection_report(), ProtectionReport)
     app.get("/b")(handler)  # not frozen
     assert not app.frozen
+
+
+def test_a_policy_that_is_only_reported_protects_nothing(serve, handler):
+    cross_site = CrossSiteConfig(trusted_origins=["https://a.example"])
+    app = Application(cross_site=cross_site, on_security_event=lambda event: None)
+    app.post("/a")(handler)
+    trial = ServerConfig(report_only=[SecurityPolicy.CROSS_SITE])
+    report = app.protection_report(trial)
+    assert report.routes[0].cross_site is CrossSite.ALLOW
+    assert report.cross_site_trusted_origins is None
+    assert only(app).cross_site is CrossSite.CHECK
+    other = ServerConfig(allowed_hosts=["a.example"], report_only=[SecurityPolicy.ALLOWED_HOSTS])
+    assert app.protection_report(other) == app.protection_report()
+    foreign = {"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}
+    for report_only, status in ((trial.report_only, 200), ((), 403)):  # as the server does it
+        with serve(app, report_only=report_only) as srv, SyncClient(trust_env=False) as c:
+            assert c.post(srv.url() + "/a", headers=foreign).status_code == status

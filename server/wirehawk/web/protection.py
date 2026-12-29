@@ -11,8 +11,9 @@ from typing import TYPE_CHECKING, Any, cast
 
 from ._dispatch import _view_methods
 from .auth import AuthPolicy, CheckedNetworks, NetworkList
+from .config import SecurityPolicy
 from .cors import CORSConfig
-from .cross_site import CrossSite
+from .cross_site import CrossSite, CrossSiteConfig
 from .routing import Route
 from .signed_links import SignedLinks
 
@@ -53,7 +54,8 @@ class RouteProtection:
     networks: tuple[IPv4Network | IPv6Network, ...] | None
     #: ``None``: no signature is needed.
     signed: SignatureKind | None
-    #: ``ALLOW`` also where the application has no ``cross_site`` config.
+    #: ``ALLOW`` also where the application has no ``cross_site`` config, or the server only reports
+    #: such requests (``ServerConfig.report_only``).
     cross_site: CrossSite
     #: Of the route, or else of the application. ``None``: no CORS headers.
     cors: CORSConfig | None
@@ -71,7 +73,7 @@ class ProtectionReport:
 
     routes: tuple[RouteProtection, ...]
     #: Whose pages may send any request to the routes with ``CrossSite.CHECK``, besides the server's own, sorted.
-    #: ``None``: the application has no ``cross_site`` config.
+    #: ``None``: those of every site, as the application has no ``cross_site`` config or the server only reports.
     cross_site_trusted_origins: tuple[str, ...] | None
     #: Whose pages may open WebSockets, sorted. ``None``: those of every site. A handler can pass a config of its own.
     websocket_origins: tuple[str, ...] | None
@@ -106,13 +108,19 @@ def make_report(app: Application, config: ServerConfig) -> ProtectionReport:
         for route in methods.values():
             # File trees are tried one after the other: none goes before another for its method.
             routes += _entries(app, config, route, frozenset() if route.prefix else methods.keys() - {"*"})
+    cross_site = _enforced_cross_site(app, config)
     routes.sort(key=lambda entry: (entry.path, entry.method))
     return ProtectionReport(
         routes=tuple(routes),
-        cross_site_trusted_origins=None if app.cross_site is None else tuple(sorted(app.cross_site.trusted_origins)),
+        cross_site_trusted_origins=None if cross_site is None else tuple(sorted(cross_site.trusted_origins)),
         websocket_origins=None if origins is None or "*" in origins else tuple(sorted(origins)),
         websocket_require_origin=bool(config.websocket.require_origin),
     )
+
+
+def _enforced_cross_site(app: Application, config: ServerConfig) -> CrossSiteConfig | None:
+    """The config, unless the server lets through what it would refuse."""
+    return None if SecurityPolicy.CROSS_SITE in config.report_only else app.cross_site
 
 
 def _pattern(route: Route) -> Hashable:
@@ -139,7 +147,7 @@ def _entries(app: Application, config: ServerConfig, route: Route, others: Set[s
             permissions=tuple(sorted(route.permissions)),
             networks=None if networks is None else _networks(cast("CheckedNetworks", networks)),
             signed=_signature(route),
-            cross_site=CrossSite.ALLOW if app.cross_site is None else route.cross_site,
+            cross_site=CrossSite.ALLOW if _enforced_cross_site(app, config) is None else route.cross_site,
             cors=route.cors if route.cors is not None else app.cors,
             max_body_size=None if method == "CONNECT" else limit or None,
         )

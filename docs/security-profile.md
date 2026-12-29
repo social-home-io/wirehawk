@@ -213,7 +213,7 @@ def test_protection_is_as_approved():
 | `permissions` | What the caller must have |
 | `networks` | [Those](route-networks) of the route or else of the application. `None`: every client. For a `NetworkList`, what it holds now |
 | `signed` | `SignatureKind.LINK` for [signed links](signed-routes), `SignatureKind.REQUEST` for [signed requests](signed-requests.md), or `None` |
-| `cross_site` | `CrossSite.ALLOW` for all routes if the application has no [`CrossSiteConfig`](cross-site-requests) |
+| `cross_site` | `CrossSite.ALLOW` for all routes if the application has no [`CrossSiteConfig`](cross-site-requests), or if it is only [reported](report-only) |
 | `cors` | The [`CORSConfig`](cors.md) of the route or else of the application, or `None` |
 | `max_body_size` | [The limit](request-body-limits) of the route or else of the server, in bytes. `None`: no limit |
 
@@ -221,7 +221,7 @@ Besides `routes`, the report has what applies to the whole server:
 
 | `ProtectionReport` | |
 | --- | --- |
-| `cross_site_trusted_origins` | Whose pages may [send any request](cross-site-requests) to routes with `CrossSite.CHECK`. `None`: the application has no `CrossSiteConfig` |
+| `cross_site_trusted_origins` | Whose pages may [send any request](cross-site-requests) to routes with `CrossSite.CHECK`. `None`: those of every site, as the application has no `CrossSiteConfig` or it is only [reported](report-only) |
 | `websocket_origins` | Whose pages [may open WebSockets](websocket-origins). `None`: those of every site |
 | `websocket_require_origin` | Whether a handshake needs an `Origin` header |
 
