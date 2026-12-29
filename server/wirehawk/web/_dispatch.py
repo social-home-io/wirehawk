@@ -29,7 +29,7 @@ from ._running import RunningRequests
 from .access_log import access_log_args
 from .auth import AuthConfig, AuthPolicy, CheckedNetworks, NetworkList
 from .config import ClientDisconnect, SecurityPolicy
-from .context import call_with_request, enter_request, request_scope
+from .context import call_with_request, enter_request, request_scope, take_over
 from .cors import cors_policy, requested_method
 from .cross_site import CrossSite
 from .exceptions import (
@@ -577,14 +577,12 @@ class AsyncDispatcher(_DispatchBase):
             auth = None
         waits = _waits_for_body(request, route)
         signature = route._signature
-        ctx: contextvars.Context | None = None
         # Whether something comes between the login and a ``def`` handler: otherwise both run in one call.
         separate = route.is_async or route._static is not None or waits or signature is not None
         if (separate or (limits is not None and limits.awaits)) and (login := auth) is not None:
-            ctx = contextvars.copy_context()
-            refused = await self._in_thread(request, lambda sreq: self.enter(sreq, route, login, after), ctx)
+            refused = await self._in_thread(request, lambda sreq: self.enter(sreq, route, login, after), keep=True)
             if refused is not None:
-                return await self._refuse(request, route, *refused, ctx)
+                return await self._refuse(request, route, *refused)
             auth = None
         if separate:
             if waits:  # only now: strangers don't fill the memory
@@ -595,43 +593,47 @@ class AsyncDispatcher(_DispatchBase):
                 if signature._claim_async:
                     await signature._claim_with_await(request, delivery)
                 else:
-                    await self._in_thread(request, lambda sreq: signature._claim_blocking(sreq, delivery))
+                    await self._in_thread(request, lambda sreq: signature._claim_blocking(sreq, delivery), keep=True)
             if route._static is not None:
                 return await route._static._serve(request, self.files, self.bridge)
             if route.is_async:
                 return _route_response(await cast("AsyncRouteHandler", route.call)(request))
         sync_handler = cast("SyncRouteHandler", route.call)
         if auth is None:
-            return _route_response(await self._in_thread(request, sync_handler, ctx))  # it sees what the login set
+            return _route_response(await self._in_thread(request, sync_handler))
 
         def guarded(sreq: SyncRequest) -> StreamResponse | HTTPException | None:
             if (refused := self.enter(sreq, route, auth, after)) is not None:
                 return refused[0]._refuse(sreq, refused[1])
             return sync_handler(sreq)
 
-        return _route_response(await self._in_thread(request, guarded))
+        return _route_response(await self._in_thread(request, guarded, keep=True))
 
-    async def _refuse(
-        self, request: AsyncRequest, route: Route, limit: RateLimit, wait: float, ctx: contextvars.Context | None = None
-    ) -> StreamResponse:
-        """The answer to a request above ``limit``. A plain ``refusal`` runs where the handler would, and in ``ctx``."""
+    async def _refuse(self, request: AsyncRequest, route: Route, limit: RateLimit, wait: float) -> StreamResponse:
+        """The answer to a request above ``limit``. A plain ``refusal`` runs where the handler would."""
         if limit.refusal is None or limit._awaits or route.is_async or route._static is not None:
             return await limit._refuse_async(request, wait)
-        return await self._in_thread(request, lambda sreq: limit._refuse(sreq, wait), ctx)
+        return await self._in_thread(request, lambda sreq: limit._refuse(sreq, wait))
 
     async def _in_thread[R](
-        self, request: AsyncRequest, function: Callable[[SyncRequest], R], ctx: contextvars.Context | None = None
+        self, request: AsyncRequest, function: Callable[[SyncRequest], R], *, keep: bool = False
     ) -> R:
-        """Run blocking code for ``request`` in the executor (in ``ctx``, or a copy of this task's context)."""
+        """Run blocking code for ``request`` in the executor, in a copy of this task's context.
+
+        ``keep``: for the checks that come before the handler. What they set, also if they refuse the request,
+        is set in this task as well, for all that comes after them.
+        """
         sreq = _sync_view(request)
         # copy_context(): the code sees the request's context variables (JSON codec, user vars).
-        if ctx is None:
-            ctx = contextvars.copy_context()
+        ctx = contextvars.copy_context()
         if self.request_context:
             function = functools.partial(call_with_request, function)
+        call = self.loop.run_in_executor(self.executor, ctx.run, function, sreq)
         try:
-            return await self.loop.run_in_executor(self.executor, ctx.run, function, sreq)
+            return await call
         finally:
+            if keep and not call.cancelled():  # then it may still run
+                take_over(ctx)
             if sreq._websocket is not None:
                 request._websocket = sreq._websocket
 

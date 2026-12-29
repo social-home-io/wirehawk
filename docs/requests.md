@@ -622,4 +622,6 @@ inherit the current request on most Python builds. Run their code with
 
 **Context variables of your own** work the same way, without `request_context=True`: what a login, a middleware or a
 handler sets with `ContextVar.set()` ends with its request, in both execution modes. The next request doesn't see it,
-even on the same thread.
+even on the same thread. Within the request, what comes later sees it: a handler what the login (`verify`, `authorize`)
+and the `claim` of a [signed request](signed-requests.md) set, and the middlewares around it what the login set. That
+holds for `async def` and `def` in any combination.
