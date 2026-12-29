@@ -31,6 +31,11 @@ PyObject* call_method(PyObject* name, PyObject* (&&args)[N]) {
   return r;
 }
 
+// How long drain_into() goes on taking new batches: under a steady load the queue is never empty,
+// and the timers and tasks of the event loop wait meanwhile. Going back to the loop costs some
+// microseconds, too little to show in the throughput.
+constexpr std::chrono::microseconds kDrainFor{100};
+
 bool future_done(nb::handle fut) {
   PyObject* r = call_method(s_done(), {fut.ptr()});
   bool done = PyObject_IsTrue(r) == 1;
@@ -60,6 +65,7 @@ void Bridge::set_signal(nb::object fn) {
 void Bridge::drain() { drain_into(batch_); }
 
 void Bridge::drain_into(std::vector<wh::CompletionQueue::Fn>& batch) {
+  const auto until = wh::Clock::now() + kDrainFor;
   for (;;) {
     batch.clear();
     q_->take(batch);
@@ -76,6 +82,8 @@ void Bridge::drain_into(std::vector<wh::CompletionQueue::Fn>& batch) {
     }
     // Destroy captured Python references while we still hold the GIL.
     batch.clear();
+    // The loop's turn. take() cleared the signal, so whatever was queued since has woken the loop again.
+    if (wh::Clock::now() >= until) return;
   }
 }
 
