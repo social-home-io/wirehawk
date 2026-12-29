@@ -172,6 +172,72 @@ or a login instead, make the signature one of the
 [policy order](policy-order), `strict_paths` rejects paths containing an encoded slash
 before either check runs.
 
+(protection-report)=
+## What protects each route
+
+It is easy to make a route public by accident, and hard to notice in a review.
+`app.protection_report()` lists what the server checks before the handler of each route
+runs, after all defaults of the application and the server. It is the same for `async def` and
+`def` handlers, and changes nothing about how requests are served:
+
+```python
+for route in app.protection_report():
+    print(route.method, route.path, route.auth_policy, route.permissions, route.networks)
+```
+
+Let a test compare it with an approved copy in your repository. A change of the protection then shows up
+in the diff of a pull request:
+
+```python
+from pathlib import Path
+
+from myapp import app
+
+APPROVED = Path(__file__).with_name("protection.json")
+
+
+def test_protection_is_as_approved():
+    # After a change that you want: APPROVED.write_text(app.protection_report().to_json())
+    assert app.protection_report().to_json() == APPROVED.read_text()
+```
+
+| `RouteProtection` | |
+| --- | --- |
+| `path`, `method` | As registered. `"*"` is every method for which the path has no route of its own. A view has an entry for each method it implements, unless the path has a route of its own for it. |
+| `file_tree` | Whether these are the files of `add_static()`, which also answer `HEAD` |
+| `auth_policy` | An [`AuthPolicy`](authentication.md). `PUBLIC` for all routes if the application has no `AuthConfig` |
+| `permissions` | What the caller must have |
+| `networks` | [Those](route-networks) of the route or else of the application. `None`: every client. For a `NetworkList`, what it holds now |
+| `signed` | `SignatureKind.LINK` for [signed links](signed-routes), `SignatureKind.REQUEST` for [signed requests](signed-requests.md), or `None` |
+| `cross_site` | `CrossSite.ALLOW` for all routes if the application has no [`CrossSiteConfig`](cross-site-requests) |
+| `cors` | The [`CORSConfig`](cors.md) of the route or else of the application, or `None` |
+| `max_body_size` | [The limit](request-body-limits) of the route or else of the server, in bytes. `None`: no limit |
+
+Besides `routes`, the report has what applies to the whole server:
+
+| `ProtectionReport` | |
+| --- | --- |
+| `cross_site_trusted_origins` | Whose pages may [send any request](cross-site-requests) to routes with `CrossSite.CHECK`. `None`: the application has no `CrossSiteConfig` |
+| `websocket_origins` | Whose pages [may open WebSockets](websocket-origins). `None`: those of every site |
+| `websocket_require_origin` | Whether a handshake needs an `Origin` header |
+
+Routes are sorted by path and method. If several have the same pattern and method, only the first one ever
+answers, so the others are left out. The report lists too much rather than too little: a class-based view beside a
+`Route` subclass with its own `match()`, or beside a file tree on the same path, is shown with all its methods, even
+one that the other route answers.
+
+- **It can't see checks that your middlewares and handlers make**, a `WebSocketConfig` passed to
+  `request.websocket()`, or what `verify` and `authorize` decide. A route listed as public may be protected there.
+- It doesn't tell which route answers a path that several match, such as `/users/me` and `/users/{id}`, or a file
+  tree and a pattern beside it. A route for exactly that path goes first. Patterns and file trees are then
+  tried in the order of their registration, which the report doesn't show.
+- An application whose routes need an `AuthConfig` that is missing is reported as public, but its server doesn't start.
+- `GET` routes also answer `HEAD`. `app.websocket()` makes two, `GET` and `CONNECT`.
+- It lists the routes registered so far. If the server gets a config of its own, pass that:
+  `app.protection_report(config)`.
+- It also doesn't list what applies to every request alike, such as [bans](login-protection) and the limits per
+  client, or which key, kind of login or body format a route expects.
+
 ## A complete example
 
 An API with bearer tokens behind a reverse proxy that ends TLS. A web app on another
