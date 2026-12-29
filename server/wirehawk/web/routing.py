@@ -8,7 +8,7 @@ import operator
 import re
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Collection, Hashable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -193,6 +193,9 @@ class Route:
     #: What each path of a dynamic route begins with, up to a "/" (a file tree also has its root, without it).
     #: Empty: unknown.
     _begins: str = field(default="", init=False, repr=False, compare=False)
+    #: The same for the routes of one path or pattern, which stand in for each other by method. That is the path,
+    #: unless a ``regex`` or :meth:`match` of the route's own decides what it answers.
+    _pattern: Hashable = field(default="", init=False, repr=False, compare=False)
     #: The handler, if it is a ``StaticFiles`` that an event loop can serve without a worker thread.
     _static: StaticFiles | None = field(default=None, init=False, repr=False, compare=False)
     #: ``signed``, if it needs the body.
@@ -220,12 +223,18 @@ class Route:
             self.call = cast("AsyncRouteHandler | SyncRouteHandler", self.handler)
         self.is_async = _is_async(self.handler)
         self._static = _static_files(self.handler)
+        own_match = type(self).match is not Route.match
+        self._pattern = self.path
         if self.prefix:
             self._begins = self.path.rstrip("/") + "/"
         elif param := _PARAM.search(self.path):
             self.regex = _compile(self.path)
             self._begins = self.path[: self.path.rindex("/", 0, param.start()) + 1]
-        if type(self).match is not Route.match or not _keeps_to_its_place(self.path, self.regex):
+        elif self.regex is not None:
+            self._pattern = self.path, self.regex
+        if own_match and self.dynamic:  # on a static path, match() isn't called
+            self._pattern = self._pattern, type(self).match
+        if own_match or not _keeps_to_its_place(self.path, self.regex):
             self._begins = ""
 
     @property
@@ -459,11 +468,11 @@ class _RouteTable:
         # Per longest of these prefixes (or root) that a path has: all routes that may match, in the order of
         # their registration. Each is put together when it is needed first, in any thread: they come out alike.
         self.candidates: dict[str, tuple[Route, ...]] = {}
-        # Dynamic routes by path and method: a method route beside a "*" route
+        # Dynamic routes by pattern and method: a method route beside a "*" route
         # (an AsyncView) on the same pattern wins for its method, as on static paths.
-        self.dynamic_methods: dict[str, dict[str, Route]] = {}
+        self.dynamic_methods: dict[Hashable, dict[str, Route]] = {}
         # Per path (or pattern): its method routes, for the 405 of a "*" route (a view) beside them.
-        self.siblings: dict[str, frozenset[str]] = {}
+        self.siblings: dict[Hashable, frozenset[str]] = {}
         self.by_name: dict[str, Route] = {}
         #: Whether a route has a CORS config of its own: only then (or with the
         #: application's) can a request be a preflight to answer.
@@ -486,7 +495,7 @@ class _RouteTable:
             self.candidates = {}
             if route.prefix:
                 return
-            methods = self.dynamic_methods.setdefault(route.path, {})
+            methods = self.dynamic_methods.setdefault(route._pattern, {})
             methods.setdefault(route.method, route)
         else:
             methods = self.static.setdefault(route.path, {})
@@ -497,7 +506,7 @@ class _RouteTable:
                 match = self.static_matches[route.method, route.path] = RouteMatch(route, {})
                 if route.method == "GET":
                     self.static_matches.setdefault(("HEAD", route.path), match)
-        self.siblings[route.path] = frozenset(methods).difference(("*",))
+        self.siblings[route._pattern] = frozenset(methods).difference(("*",))
 
     def _index(self, route: Route) -> None:
         entry = (len(self.dynamic), route)
@@ -560,7 +569,14 @@ class _RouteTable:
                 if route.prefix:  # a file tree: one route per prefix
                     return RouteMatch(route, params)
                 # Same precedence as on static paths: the method, then GET for HEAD, then "*".
-                return self._match(_pick(self.dynamic_methods[route.path], method) or route, params)
+                picked = _pick(self.dynamic_methods[route._pattern], method) or route
+                if picked is not route and type(route).match is not Route.match:
+                    # Routes of one class can still match different paths.
+                    if (own := picked.match(path)) is None:
+                        picked = route
+                    else:
+                        params = own
+                return self._match(picked, params)
             allowed.add(route.method)
         return RouteMatch(None, {}, frozenset(allowed))
 
@@ -568,7 +584,7 @@ class _RouteTable:
         """A match; a ``*`` route (a view) also gets the methods of the other routes on its path (for 405s)."""
         if route.method != "*":
             return RouteMatch(route, params)
-        return RouteMatch(route, params, self.siblings.get(route.path, frozenset()))
+        return RouteMatch(route, params, self.siblings.get(route._pattern, frozenset()))
 
 
 class Router:

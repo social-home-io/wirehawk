@@ -8,7 +8,18 @@ import re
 import time
 
 import pytest
-from wirehawk.web import AsyncRequest
+from wirehawk.client import SyncClient
+from wirehawk.web import (
+    Application,
+    AsyncRequest,
+    AsyncView,
+    AuthConfig,
+    AuthPolicy,
+    RequestKey,
+    Response,
+    SyncRequest,
+    SyncView,
+)
 from wirehawk.web.routing import _ENCODED_SLASH, Route, RouteMatch, Router, _pick
 
 
@@ -33,7 +44,7 @@ def resolve_all(router: Router, method: str, path: str) -> RouteMatch:
         if route.method == "*" or (method == "HEAD" and route.method == "GET"):
             if route.prefix:
                 return RouteMatch(route, params)
-            return table._match(_pick(table.dynamic_methods[route.path], method) or route, params)
+            return table._match(_pick(table.dynamic_methods[route._pattern], method) or route, params)
         allowed.add(route.method)
     return RouteMatch(None, {}, frozenset(allowed))
 
@@ -240,3 +251,83 @@ def test_a_path_of_slashes_is_cheap():
     start = time.perf_counter()
     assert router.resolve("GET", path).route is None
     assert time.perf_counter() - start < 0.5  # with every prefix of it: tens of seconds
+
+
+class AView(AsyncView):
+    async def get(self) -> Response:
+        return Response()
+
+
+class SView(SyncView):
+    def get(self) -> Response:
+        return Response()
+
+
+async def ahandler(request: AsyncRequest) -> Response:
+    return Response()
+
+
+def shandler(request: SyncRequest) -> Response:
+    return Response()
+
+
+class Tagged(Route):
+    """Matches by more than its class and its path tell."""
+
+    tag = ""
+
+    def match(self, path: str) -> dict[str, str] | None:
+        return {"tag": self.tag} if path.startswith(f"/{self.tag}/") else None
+
+
+def tagged(tag: str, method: str, handler: object, path: str = "/x/{y}") -> Route:
+    route = Tagged(method, path, handler)  # type: ignore[arg-type]
+    route.tag = tag
+    return route
+
+
+@pytest.mark.parametrize("path", ["/b/1", "/c/1"])
+@pytest.mark.parametrize(("view", "other"), [(AView, ahandler), (SView, shandler)])
+def test_a_shared_path_string_opens_no_protected_view(serve, view, other, path):
+    """Two routes with a ``regex`` of their own: "/a" is only their name."""
+    app = Application(
+        auth=AuthConfig(principal=RequestKey("user", str), verify=lambda request: None, challenges=["Test"])
+    )
+    app.router.add(Route("*", "/a", view, regex=re.compile("/b/.*")))
+    app.router.add(Route("GET", "/a", other, regex=re.compile("/c/.*"), auth_policy=AuthPolicy.PUBLIC))
+    with serve(app) as srv, SyncClient(trust_env=False, base_url=srv.url()) as c:
+        for method in ("GET", "HEAD"):
+            assert c.request(method, path).status_code == (401 if path == "/b/1" else 200)
+
+
+def test_only_routes_of_one_pattern_go_before_a_view():
+    router = Router()
+    view = router.add(Route("*", "/a", AView, regex=re.compile("/b/(?P<x>.*)")))
+    get = router.add(Route("GET", "/a", ahandler, regex=re.compile("/c/(?P<y>.*)")))
+    same = router.add(Route("POST", "/a", ahandler, regex=re.compile("/b/(?P<x>.*)")))
+    static = router.add(Route("PUT", "/a", ahandler))
+    assert router.resolve("GET", "/b/1") == RouteMatch(view, {"x": "1"}, frozenset({"POST"}))
+    assert router.resolve("HEAD", "/b/1").route is view
+    assert router.resolve("POST", "/b/1") == RouteMatch(same, {"x": "1"})
+    assert router.resolve("GET", "/c/1") == RouteMatch(get, {"y": "1"})
+    assert router.resolve("PUT", "/a").route is static
+
+
+def test_a_static_view_names_only_the_methods_of_its_path():
+    router = Router()
+    view = router.add(Route("*", "/a", AView))
+    router.add(Route("POST", "/a", ahandler))
+    router.add(Route("DELETE", "/a", ahandler, regex=re.compile("/c/.*")))
+    assert router.resolve("PUT", "/a") == RouteMatch(view, {}, frozenset({"POST"}))
+
+
+def test_a_route_with_its_own_match_goes_before_a_view_only_if_it_matches():
+    router = Router()
+    view = router.add(tagged("b", "*", AView))
+    other = router.add(tagged("c", "GET", ahandler))
+    post = router.add(tagged("b", "POST", ahandler))
+    plain = router.add_route("GET", "/x/{y}", ahandler)
+    assert router.resolve("GET", "/b/1").route is view
+    assert router.resolve("POST", "/b/1") == RouteMatch(post, {"tag": "b"})
+    assert router.resolve("GET", "/c/1") == RouteMatch(other, {"tag": "c"})
+    assert router.resolve("GET", "/x/1") == RouteMatch(plain, {"y": "1"})
