@@ -7,6 +7,8 @@ them stops being an error.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 from pathlib import Path
 from typing import ClassVar, assert_type
 
@@ -318,12 +320,15 @@ async def body_streams(request: AsyncRequest) -> None:
         assert_type(await part.read_chunk(1024), bytes)
         assert_type(await part.text(), str)
         assert_type(await part.save("photo", max_size=1024), int)
+        await part.save("photo", digest=hashlib.blake2b())
         part.save("photo")  # type: ignore[unused-coroutine]
     async for p in reader:
         assert_type(p, AsyncBodyPartReader)
     reader.next()  # type: ignore[unused-coroutine]
     assert_type(await request.save_body(Path("backup"), max_size=None, replace=True), int)
     await request.save_body(b"backup")  # type: ignore[arg-type]
+    await request.save_body("backup", digest=hashlib.sha256())
+    await request.save_body("backup", digest="sha256")  # type: ignore[arg-type]
 
 
 def sync_body_streams(request: SyncRequest) -> None:
@@ -337,7 +342,10 @@ def sync_body_streams(request: SyncRequest) -> None:
         assert_type(part, SyncBodyPartReader)
         assert_type(part.read_chunk(), bytes)
         assert_type(part.save("photo", max_size=1024), int)
+        part.save("photo", digest=hashlib.sha256())
     assert_type(request.save_body(Path("backup"), max_size=None, replace=True), int)
+    request.save_body("backup", digest=hmac.new(b"key", digestmod="sha256"))
+    request.save_body("backup", digest=hashlib.sha256)  # type: ignore[arg-type]
 
 
 # ------------------------------------------------------------------ manual streaming, one class per form

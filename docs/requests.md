@@ -266,6 +266,80 @@ Both return the number of bytes.
   save it in a directory that they can't enter. The file is not flushed to the disk
   (`fsync`), so a power failure can still lose an upload that was just saved.
 
+(upload-digest)=
+### A hash of the upload
+
+To find duplicates, to store files by their content or to compare with a checksum that the client sent, pass a new hash
+object as `digest`. It is updated with what is written, by the same thread, so nothing is read twice.
+This stores each file under its SHA-256:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+import hashlib
+import os
+import uuid
+from pathlib import Path
+
+from wirehawk.web import Application, AsyncRequest, Response
+
+app = Application()
+FILES = Path("files")
+FILES.mkdir(exist_ok=True)
+
+
+@app.post("/files", max_body_size=200 * 1024 * 1024)
+async def add_file(request: AsyncRequest) -> Response:
+    digest = hashlib.sha256()
+    new = FILES / f"{uuid.uuid4().hex}.new"
+    await request.save_body(new, digest=digest)
+    name = digest.hexdigest()
+    os.replace(new, FILES / name)  # the same content again takes the place of the first
+    return Response(text=name)
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+import hashlib
+import os
+import uuid
+from pathlib import Path
+
+from wirehawk.web import Application, Response, SyncRequest
+
+app = Application()
+FILES = Path("files")
+FILES.mkdir(exist_ok=True)
+
+
+@app.post("/files", max_body_size=200 * 1024 * 1024)
+def add_file(request: SyncRequest) -> Response:
+    digest = hashlib.sha256()
+    new = FILES / f"{uuid.uuid4().hex}.new"
+    request.save_body(new, digest=digest)
+    name = digest.hexdigest()
+    os.replace(new, FILES / name)  # the same content again takes the place of the first
+    return Response(text=name)
+```
+
+:::
+::::
+
+- `part.save()` takes it, too, for the data of that part. Without `digest`, nothing is hashed.
+- **Any object with an `update()`** that takes bytes will do, such as those of `hashlib` and `hmac`. An algorithm's name is a `TypeError`.
+- **Compare a checksum before the file takes its place:** save it under another name in the same
+  directory as above, and delete it if the checksum is wrong. With `replace=True` and the final
+  name, the old file is gone by then.
+- **After an error or a cancellation**, the hash object has a part of the data. Don't use it.
+- What was read before saving is not in the file, so it is not in the hash either.
+
 ## Aborting a request
 
 `request.abort()` (on `AsyncRequest` and `SyncRequest`, from handlers or

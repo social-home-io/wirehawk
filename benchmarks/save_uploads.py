@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import multiprocessing
 import os
 import resource
@@ -40,10 +41,12 @@ ROUTES = (
     "/async/read-only",
     "/async/own-loop",
     "/async/save_body",
+    "/async/save_body-digest",
     "/async-part/read-only",
     "/async-part/save",
     "/def/read-only",
     "/def/save_body",
+    "/def/save_body-digest",
 )
 
 
@@ -75,6 +78,13 @@ def make_app(directory: str) -> Application:
         os.unlink(name)
         return Response()
 
+    @app.post("/async/save_body-digest")
+    async def save_body_digest(request: AsyncRequest) -> Response:
+        name = path()
+        await request.save_body(name, digest=hashlib.sha256())
+        os.unlink(name)
+        return Response()
+
     @app.post("/async-part/read-only")
     async def part_read_only(request: AsyncRequest) -> Response:
         async for part in await request.multipart():
@@ -99,6 +109,13 @@ def make_app(directory: str) -> Application:
     def sync_save_body(request: SyncRequest) -> Response:
         name = path()
         request.save_body(name)
+        os.unlink(name)
+        return Response()
+
+    @app.post("/def/save_body-digest")
+    def sync_save_body_digest(request: SyncRequest) -> Response:
+        name = path()
+        request.save_body(name, digest=hashlib.sha256())
         os.unlink(name)
         return Response()
 
