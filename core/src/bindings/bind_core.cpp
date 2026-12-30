@@ -1,6 +1,8 @@
 // Engine, Bridge, TLS contexts, codecs.
 #include "pyutil.hpp"  // first: includes Python.h
 
+#include <algorithm>
+
 #include "base/adaptive.hpp"
 #include "codec/decoder.hpp"
 #include "tls/tls.hpp"

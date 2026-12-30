@@ -143,29 +143,54 @@ async def test_an_async_server(many_cpus: None, scaling: IoThreadScaling, active
         assert server.io_threads == IoThreadStats()
 
 
-@needs_scaling
-async def test_the_threads_of_plain_handlers_behind_async_middlewares_count(
-    many_cpus: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    engines: list[_core.Engine] = []
+@pytest.fixture
+def engines(many_cpus: None, monkeypatch: pytest.MonkeyPatch) -> list[_core.Engine]:
+    """Those that servers make from now on."""
+    made: list[_core.Engine] = []
     make = EngineProvider.dedicated
-    monkeypatch.setattr(EngineProvider, "dedicated", lambda *args: engines.append(make(*args)) or engines[-1])
+    monkeypatch.setattr(EngineProvider, "dedicated", lambda *args: made.append(make(*args)) or made[-1])
+    return made
 
+
+def app_with_async_middleware() -> Application:
     async def through(request: AsyncRequest, handler: AsyncHandler) -> StreamResponse:
         return await handler(request)
 
     app = make_app()
     app.middlewares.append(through)
-    server = AsyncServer(app, server_config(io_threads=4, handler_threads=3))
+    return app
+
+
+# Plain handlers behind async middlewares have threads of their own. With the three of the pool and the
+# loop's, 4 threads run Python code before the first of them starts, and 7 at most.
+@needs_scaling
+async def test_the_threads_behind_async_middlewares_count_in_an_async_server(engines: list[_core.Engine]) -> None:
+    server = AsyncServer(app_with_async_middleware(), server_config(io_threads=4, handler_threads=3))
     await server.start()
     try:
-        assert engines[0].python_threads == 4  # the pool, and the loop's
         async with AsyncClient(config=ClientConfig(trust_env=False)) as client:
-            for path, threads in (("async", 4), ("sync", 5), ("sync", 5)):  # one more, once
-                await client.get(f"http://127.0.0.1:{server.addresses[0].port}/{path}")
-                assert engines[0].python_threads == threads
+            url = f"http://127.0.0.1:{server.addresses[0].port}/"
+            assert (await client.get(url + "async")).text == "ok"
+            assert engines[0].python_threads == 4
+            assert (await client.get(url + "sync")).text == "ok"
+            assert 5 <= engines[0].python_threads <= 7
     finally:
         await server.stop()
+
+
+@needs_scaling
+def test_the_threads_behind_async_middlewares_count_in_a_sync_server(engines: list[_core.Engine]) -> None:
+    server = SyncServer(app_with_async_middleware(), server_config(io_threads=4, handler_threads=3))
+    server.start()
+    try:
+        with SyncClient(config=ClientConfig(trust_env=False)) as client:
+            url = f"http://127.0.0.1:{server.addresses[0].port}/"
+            assert client.get(url + "async").text == "ok"
+            assert engines[0].python_threads == 4
+            assert client.get(url + "sync").text == "ok"
+            assert 5 <= engines[0].python_threads <= 7
+    finally:
+        server.stop()
 
 
 def test_the_worker_processes_share_the_cpus(monkeypatch: pytest.MonkeyPatch) -> None:
