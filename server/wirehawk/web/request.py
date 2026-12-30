@@ -19,7 +19,16 @@ from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
 
 from ._channel import AsyncChannel, SyncChannel
 from ._fields import check_timeout
-from ._forwarded import client_ip, client_network, forwarded_host, forwarded_scheme, origin_of, peer_ip
+from ._forwarded import (
+    RawAddress,
+    client_address,
+    client_network,
+    forwarded_host,
+    forwarded_scheme,
+    origin_of,
+    peer_ip,
+    to_ip,
+)
 from ._save import Digest, StrPath, save_async, save_sync
 from .exceptions import HTTPBadRequest, HTTPUnsupportedMediaType
 from .forms import FormData, _parse_pairs
@@ -470,7 +479,15 @@ class Request:
         peer = self._channel.exchange.remote[0]
         if not config._trusted:
             return peer_ip(peer)
-        return client_ip(peer, self.headers, config._trusted, config.proxy_hops)
+        return to_ip(client_address(peer, self.headers, config._trusted, config.proxy_hops))
+
+    def _client_address(self) -> RawAddress:
+        """:attr:`client_ip` as the core has it: a key that is quicker to look up."""
+        config = self._config
+        peer = self._channel.exchange.remote[0]
+        if not config._trusted:
+            return peer
+        return client_address(peer, self.headers, config._trusted, config.proxy_hops)
 
     @property
     def client_network(self) -> IPv4Network | IPv6Network:
@@ -480,7 +497,7 @@ class Request:
         it. ``ServerLimits.client_ipv6_prefix`` sets the size, as for
         ``max_connections_per_client``.
         """
-        return client_network(self.client_ip, self._config.limits.client_ipv6_prefix)
+        return client_network(self._client_address(), self._config.limits.client_ipv6_prefix)
 
     @property
     def listener(self) -> Listener:

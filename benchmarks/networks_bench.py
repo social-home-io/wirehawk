@@ -26,10 +26,11 @@ from wirehawk.web import (
 from wirehawk.web._dispatch import _DispatchBase
 from wirehawk.web.routing import RouteMatch
 
-REQUESTS = 4096
+REQUESTS = 5000  # more than the addresses that the server remembers
 ROUNDS = 51
 LIMITS = ServerLimits(max_requests_per_client=REQUESTS * ROUNDS)  # counts every request and refuses none
 LAN = ["10.0.0.0/8", "192.168.0.0/16", "fd00::/8"]
+LONG = [f"172.16.{n}.0/24" for n in range(30)]
 PROXY, CLIENT, OUTSIDE = "10.0.0.1", "192.168.1.20", "203.0.113.7"
 
 #: Name: (ServerConfig, the application's networks, the route's, peer, X-Forwarded-For)
@@ -52,6 +53,10 @@ CASES: dict[str, tuple[dict[str, Any], Any, Any, str, str | None]] = {
     ),
     "WebSocket limit, ordinary request": ({"limits": ServerLimits(max_websockets=1)}, None, None, CLIENT, None),
     "refused": ({}, None, LAN, OUTSIDE, None),
+    "30 networks, refused": ({}, None, LONG, OUTSIDE, None),
+    # As in an attack from many addresses: no answer is remembered long enough.
+    "each request another address, refused": ({}, None, LAN, "", None),
+    "each request another address, 30 networks": ({}, None, LONG, "", None),
 }
 
 
@@ -78,7 +83,8 @@ def main() -> None:
         if forwarded:
             headers.append(("X-Forwarded-For", forwarded))
         made: list[Request] = [
-            make_mocked_sync_request("GET", "/", headers, remote=peer, app=app) for _ in range(REQUESTS)
+            make_mocked_sync_request("GET", "/", headers, remote=peer or f"203.0.{n >> 8}.{n & 255}", app=app)
+            for n in range(REQUESTS)
         ]
         for request in made:
             _ = request.headers.raw()  # not measured: most handlers read them

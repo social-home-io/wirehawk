@@ -174,9 +174,8 @@ def _entries(app: Application, config: ServerConfig, route: Route, others: Set[s
 
 
 def _networks(networks: CheckedNetworks) -> tuple[IPv4Network | IPv6Network, ...]:
-    if isinstance(networks, NetworkList):
-        networks = networks.networks
-    return tuple(sorted(networks, key=lambda n: (n.version, int(n.network_address), n.prefixlen)))
+    current = networks.networks if isinstance(networks, NetworkList) else networks
+    return tuple(sorted(current, key=lambda n: (n.version, int(n.network_address), n.prefixlen)))
 
 
 def _signature(route: Route) -> SignatureKind | None:

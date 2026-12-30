@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import math
 from collections.abc import Awaitable, Callable, Collection, Hashable, Iterable
@@ -10,6 +11,7 @@ from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any, TypeAlias, cast, final
 
 from ._fields import is_async_callable
+from ._forwarded import RawAddress, client_network
 from .exceptions import HTTPException, HTTPTooManyRequests
 from .response import StreamResponse
 from .throttle import RateLimiter, _stored
@@ -113,7 +115,7 @@ class RateLimit:
         if by is RateLimitKey.PRINCIPAL:
             principal = None if auth is None else request.get(auth.principal)
             if principal is None:
-                return _stored(request.client_network)
+                return _client(request)
             # With the kind of principal: a user and a device can have the same number.
             of = cast("AuthConfig[Any]", auth).principal
             if (
@@ -124,9 +126,9 @@ class RateLimit:
                 return of, _NAME, str.__str__(principal)  # plain text also of a subclass, which equals it
             return of, _stored(_checked(principal, "the principal"))
         if by is RateLimitKey.CLIENT:
-            return _stored(request.client_network)
+            return _client(request)
         key = cast("Callable[[Request], Hashable]", by)(request)
-        return _stored(request.client_network if key is None else _checked(key, "what RateLimit.key returned"))
+        return _client(request) if key is None else _stored(_checked(key, "what RateLimit.key returned"))
 
     def _refuse(self, request: SyncRequest, wait: float) -> StreamResponse:
         """The answer of a plain ``refusal``, or without one an :class:`HTTPTooManyRequests`, which is raised."""
@@ -259,6 +261,16 @@ def _response(request: Request, answer: object, seconds: int) -> StreamResponse:
     if not request._channel.started and "Retry-After" not in answer.headers:
         answer.headers["Retry-After"] = str(seconds)
     return answer
+
+
+def _client(request: Request) -> Hashable:
+    """:attr:`Request.client_network` as the limiter stores it."""
+    return _stored_client(request._client_address(), request._config.limits.client_ipv6_prefix)
+
+
+@functools.lru_cache(maxsize=1024)
+def _stored_client(address: RawAddress, ipv6_prefix: int) -> Hashable:
+    return _stored(client_network(address, ipv6_prefix))
 
 
 def _checked(key: Hashable, what: str, *, inside: bool = False) -> Hashable:

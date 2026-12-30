@@ -12,7 +12,6 @@ import time
 import traceback
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Executor, Future
-from ipaddress import IPv4Address, IPv6Address
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 from wirehawk import _core
@@ -23,7 +22,8 @@ from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 
 from ._channel import AsyncChannel, Cancellable, SyncChannel
 from ._error_log import ERROR_INTERVAL, _ErrorRateLimit
-from ._forwarded import forwarding_error, peer_ip, scan_client
+from ._forwarded import RawAddress, forwarding_error, scan_client
+from ._networks import FixedNetworks
 from ._prepare import HookCancelled, ResponsePrepare
 from ._report_only import ReportOnly
 from ._running import RunningRequests
@@ -388,7 +388,7 @@ class _DispatchBase:
         """The limits of ``entries`` that count for who sent ``request``. ``auth``: the config that verified it."""
         found: list[RateLimit] = []
         authenticated = auth is not None and request.get(auth.principal) is not None
-        client: tuple[IPv4Address | IPv6Address, bool | None] | None = None
+        client: tuple[RawAddress, bool | None] | None = None
         fits = False  # a tier with networks
         for entry in entries:
             if isinstance(entry, RateLimit):
@@ -436,19 +436,19 @@ class _DispatchBase:
 
     def in_networks(self, request: Request, networks: CheckedNetworks) -> bool:
         """Whether the client is in one of ``networks``; warns if one passes that may be an unlisted proxy."""
-        ip, unlisted = self.client(request)
-        if not _is_in(ip, networks):
+        address, unlisted = self.client(request)
+        if not _is_in(address, networks):
             return False
         self.warn_unlisted(request, unlisted)
         return True
 
-    def client(self, request: Request) -> tuple[IPv4Address | IPv6Address, bool | None]:
+    def client(self, request: Request) -> tuple[RawAddress, bool | None]:
         """The client's address, and whether it may be an unlisted proxy's (``None``: not looked at yet)."""
         config = self.config
         peer = request._channel.exchange.remote[0]
         if config._trusted:  # one pass over the headers answers both questions
             return scan_client(peer, request.headers, config._trusted, config.proxy_hops)
-        return peer_ip(peer), None
+        return peer, None
 
     def warn_unlisted(self, request: Request, unlisted: bool | None) -> None:
         """Warn about a client that a networks check let pass, if it may be an unlisted proxy."""
@@ -1063,13 +1063,11 @@ class ThreadedDispatcher(_DispatchBase):
         self.log_access(request, response, start)
 
 
-def _is_in(ip: IPv4Address | IPv6Address, networks: CheckedNetworks) -> bool:
-    if isinstance(networks, NetworkList):
-        networks = networks.networks
-    for network in networks:  # noqa: SIM110 - any() is slower
-        if ip in network:
-            return True
-    return False
+def _is_in(address: RawAddress, networks: CheckedNetworks) -> bool:
+    current = networks.networks if isinstance(networks, NetworkList) else networks
+    if not isinstance(current, FixedNetworks):  # of a subclass, or set on a route later
+        current = FixedNetworks(current)
+    return current.has(address)
 
 
 def _waits_for_body(request: Request, route: Route) -> bool:

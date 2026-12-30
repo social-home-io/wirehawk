@@ -1242,7 +1242,8 @@ def setup(request: SyncRequest) -> Response:
 - List IPv4 and IPv6 networks separately. `0.0.0.0/0` covers only IPv4.
   An IPv4 client of a `"::"` listener
   (`::ffff:192.0.2.1`) counts as IPv4. Devices in a LAN often use global IPv6
-  addresses: add the prefix of your network for them, and `fe80::/10` for link-local ones.
+  addresses: add the prefix of your network for them, and `fe80::/10` for link-local ones. That one fits the direct
+  neighbours on every interface, so leave it out on a machine that is also connected to a network of others.
 - To let other networks in, but only over HTTPS, use [`plain_http`](plain-http) instead.
 - Nothing is included by itself. For the machine the server runs on, add
   `127.0.0.0/8` and `::1`.
