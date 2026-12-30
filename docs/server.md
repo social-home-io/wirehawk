@@ -2010,7 +2010,7 @@ except OSError as exc:
 ::::
 
 With worker processes, `run()` checks the addresses before it starts the first
-one, and raises the same `BindError`. A port that another program shares
+one, and raises the same `BindError`. A TCP port that another program shares
 (`SO_REUSEPORT`) counts as in use too, such as that of the same server started
 twice. To run several on purpose, for example to replace one without a gap,
 give all of them `ListenConfig(reuse_port=True)`. HTTP/3 connections can break

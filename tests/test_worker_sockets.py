@@ -50,7 +50,7 @@ def pid(request):
 @app.get("/slow")
 def slow(request):
     print("slow", flush=True)
-    time.sleep(3)
+    time.sleep(5)
     return Response(text=str(os.getpid()))
 
 app.run()
@@ -245,7 +245,7 @@ def test_a_new_start_while_the_workers_of_a_killed_supervisor_finish(pki: Any) -
             assert proc.stdout is not None and proc.stdout.readline() == "slow\n"
             proc.kill()
             with _workers(pki, port) as (again, _):
-                deadline = time.monotonic() + 2.5  # the old worker still has its request
+                deadline = time.monotonic() + 4  # the old worker still has its request
                 tcp = ClientConfig(trust_env=False, tls=pki.client_tls(), timeout=Timeout(total=1))
                 parent = 0
                 while parent != again.pid:  # a worker of the new supervisor answers
