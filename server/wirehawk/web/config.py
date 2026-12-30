@@ -479,11 +479,11 @@ class ClientDisconnect(StrEnum):
     * ``CONTINUE``: it runs to its end, and its response is discarded.
     * ``CANCEL``: the task of an ``async def`` handler is cancelled, with its
       middlewares (aiohttp's ``handler_cancellation=True``). A ``def`` handler
-      can't be interrupted and runs on, in either :class:`ExecutionMode`.
+      can't be interrupted and runs on, but one that still waits for a thread
+      doesn't start. Both hold in either :class:`ExecutionMode`.
 
     Under both, :attr:`Request.disconnected` tells a handler of either form.
-    With ``CANCEL`` every request is watched from the start (not in
-    ``ExecutionMode.THREADED``, which has nothing to cancel); otherwise only
+    With ``CANCEL`` every request is watched from the start; otherwise only
     those that read the property.
     """
 
@@ -961,8 +961,8 @@ class ServerConfig:
 
     #: What becomes of a handler whose client went away before it answered:
     #: see :class:`ClientDisconnect`. ``CANCEL`` cancels ``async def`` handlers
-    #: only, so an application may have both kinds, and it changes nothing in
-    #: ``ExecutionMode.THREADED``.
+    #: and skips ``def`` handlers that have not started yet, so an application
+    #: may have both kinds.
     client_disconnect: ClientDisconnect = ClientDisconnect.CONTINUE
 
     #: ``trusted_proxies`` as every request needs them, see ``pack_networks()``.
@@ -1106,6 +1106,7 @@ class ServerConfig:
         n.server_header = self.server_header
         n.date_header = self.date_header
         n.file_threads = self.execution.file_threads
+        n.watch_clients = self.client_disconnect is ClientDisconnect.CANCEL
         if self.kernel_tls is not None:
             n.kernel_tls_min_file = self.kernel_tls.min_file_size
         errors = list(_static_headers("error_headers", self.error_headers))

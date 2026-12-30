@@ -103,6 +103,7 @@ class _DispatchBase:
         self.app = app
         #: That of the server. The application has the config of the last server made for it.
         self.config = app.config if config is None else config
+        self.cancels = self.config.client_disconnect is ClientDisconnect.CANCEL
         self.router = app.router
         self.strict_paths = self.config.strict_paths
         self.strict_forwarded = self.config.strict_forwarded
@@ -240,6 +241,19 @@ class _DispatchBase:
         if not _consists_of(exc, lambda e: e is lost):
             return False
         request.abort()
+        return True
+
+    def skipped(self, request: SyncRequest, start: float) -> bool:
+        """On a thread that is about to run the handler: whether that is off, as its client left meanwhile.
+
+        Only with ``ClientDisconnect.CANCEL``, which has the engine watch every request.
+        """
+        ex = request._channel.exchange
+        if not self.cancels or not ex.disconnected:
+            return False
+        log.debug("Cancelled %s %s: %s", request.method, _route_label(request), ex.loss)
+        request.abort()
+        self.log_access(request, None, start)
         return True
 
     def body_timed_out(self, request: Request, exc: BaseException) -> bool:
@@ -582,6 +596,10 @@ class _DispatchBase:
         logger.log(self.access_level, "%s", line)
 
 
+class _NotStarted(Exception):
+    """The client left while blocking code for its request waited for a thread."""
+
+
 class AsyncDispatcher(_DispatchBase):
     """Runs on the event loop. ``async`` handlers run as eager tasks; plain handlers in a thread pool."""
 
@@ -606,11 +624,7 @@ class AsyncDispatcher(_DispatchBase):
         self.cancellable = Cancellable()
         #: For the native server: how it reports a client that went away. None (one check per task that
         #: waits): nobody is cancelled. It must not hold this dispatcher (see ``_core.DisconnectHook``).
-        self.gone = (
-            _core.DisconnectHook(bridge.native, self.cancellable.gone)
-            if self.config.client_disconnect is ClientDisconnect.CANCEL
-            else None
-        )
+        self.gone = _core.DisconnectHook(bridge.native, self.cancellable.gone) if self.cancels else None
 
     def _build_chain(self) -> Callable[[AsyncRequest], Awaitable[Any]] | None:
         """Compose middlewares around the route handler; ``None`` when there are none (fast path)."""
@@ -698,8 +712,13 @@ class AsyncDispatcher(_DispatchBase):
         ctx = contextvars.copy_context()
         if self.request_context:
             function = functools.partial(call_with_request, function)
+        if self.cancels:
+            function = functools.partial(self._unless_gone, function)
         try:
             result = await self.loop.run_in_executor(self.executor, ctx.run, function, sreq)
+        except _NotStarted as exc:
+            # As if this task was cancelled while it waited: nothing runs that its middlewares have to wait for.
+            raise asyncio.CancelledError(*exc.args) from None
         except Exception:
             take_over(ctx)
             raise
@@ -709,6 +728,14 @@ class AsyncDispatcher(_DispatchBase):
         finally:
             if sreq._websocket is not None:
                 request._websocket = sreq._websocket
+
+    def _unless_gone[R](self, function: Callable[[SyncRequest], R], request: SyncRequest) -> R:
+        """On a thread of the executor, for ``ClientDisconnect.CANCEL``: ``function``, unless its client left."""
+        ex = request._channel.exchange
+        # The shutdown cancels the tasks that wait, once; see Cancellable.stopping.
+        if ex.disconnected and not self.cancellable.stopping:
+            raise _NotStarted(ex.loss)
+        return function(request)
 
     # Called by the native bridge, on the loop thread, once per request.
     def __call__(self, ex: _core.Exchange) -> None:
@@ -886,6 +913,8 @@ class AsyncDispatcher(_DispatchBase):
         token = request_json_codec.set(self.codec) if self.codec is not None else None
         scope = enter_request(sreq) if self.request_context else None
         try:
+            if self.skipped(sreq, start):
+                return
             result: object = None
             if route.signed is not None or self.limits_of(route) is not None:
                 result = self.admit(sreq, route)
@@ -1013,6 +1042,8 @@ class ThreadedDispatcher(_DispatchBase):
             # One table for the whole request: routes that change meanwhile (runtime_routes) don't split it.
             table = self.router._table
             if admitted is not None:
+                if self.skipped(request, start):
+                    return
                 _check_collected(request)
                 _check_signature(request, admitted[1])
                 result = _route_response(cast("SyncRouteHandler", admitted[1].call)(request))
@@ -1031,6 +1062,8 @@ class ThreadedDispatcher(_DispatchBase):
                         if self.decoys is not None:
                             self.decoys.note(request, request._routing_path())
                     else:
+                        if self.skipped(request, start):
+                            return
                         _apply_options(ex, route)
                         if (
                             route.body is _COMPLETE

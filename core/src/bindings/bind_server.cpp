@@ -147,9 +147,10 @@ class PyServer {
       pool_ = WorkerPool::create(workers ? workers : 1);
       register_pool(pool_);
       auto p = pool_;
-      native = [p, weak](ExPtr ex) {
+      native = [p, weak, watch = cfg.watch_clients](ExPtr ex) {
         auto h = weak.lock();
-        if (!h || !p->push(handler_job(std::move(h), ex))) ex->abort();  // stopped: the job would never run
+        if (!h || !p->push(handler_job(std::move(h), ex))) return ex->abort();  // stopped: the job would never run
+        if (watch) ex->disconnected();
       };
     }
     srv_ = std::make_unique<wh::Server>(std::move(engine), std::move(cfg), std::move(native));
@@ -542,7 +543,10 @@ void init_server(nb::module_& m) {
       .def_rw("kernel_tls_min_file", &wh::ServerConfig::kernel_tls_min_file)
       .def_rw("error_headers", &wh::ServerConfig::error_headers)
       .def_rw("refusals", &wh::ServerConfig::refusals, nb::arg().none(),
-              nb::for_getter(nb::sig("def refusals(self, /) -> RefusalCounter | None")));
+              nb::for_getter(nb::sig("def refusals(self, /) -> RefusalCounter | None")))
+      .def_rw("watch_clients", &wh::ServerConfig::watch_clients,
+              "Without a bridge: whether every exchange is watched from its dispatch on, so that the first read of "
+              "`Exchange.disconnected` tells. (With one, `on_disconnect` does that.)");
 
   m.def("kernel_tls_available", &wh::kernel_tls_available,
         "Whether this system has kernel TLS: Linux with its `tls` module loaded.");

@@ -93,6 +93,9 @@ struct ServerConfig {
   Headers error_headers;
   // Counts what the server refuses by itself. Null: nothing is counted.
   std::shared_ptr<RefusalCounter> refusals;
+  // For a server whose handler runs on a pool of threads: watch the client of every exchange from its dispatch
+  // on, so that Exchange::disconnected() tells whether it left while the exchange waited for a thread.
+  bool watch_clients = false;
 };
 
 }  // namespace wh
