@@ -81,6 +81,10 @@ TLS, proxy, HTTP version, retry and
 [address](destinations.md) settings apply. Its default headers, cookies, `auth`
 and redirects don't: those belong to the browser and the upstream.
 
+The client's `resolver` and `address_filter` see the
+[context variables](requests.md#current-request) of the request, such as the
+tenant that a login has set.
+
 (proxy-unix-upstream)=
 ## An upstream on a Unix domain socket
 

@@ -17,6 +17,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import Any
 
@@ -1554,6 +1555,54 @@ def test_address_filter_applies(serve, form, up, browser, allowed):
     config = ClientConfig(trust_env=False, address_filter=lambda host, ip, port: allowed)
     with proxied(serve, form, up.url(), client=config) as srv:
         assert browser.get(srv.url() + "/").status_code == (200 if allowed else 502)
+
+
+TRAIL: ContextVar[tuple[str, ...]] = ContextVar("trail", default=())
+
+
+def mark(step: str) -> None:
+    TRAIL.set((*TRAIL.get(), step))
+
+
+def with_trail(form: str, url: str, allowed: bool = True) -> tuple[Any, ClientConfig, Any, list[tuple[str, ...]]]:
+    """What a handler, the client's callbacks and a hook set in a context variable, one after the other.
+
+    Returns ``make``, ``client`` and ``setup`` for :func:`proxied`, and what the hook finds.
+    """
+    found: list[tuple[str, ...]] = []
+
+    def resolver(host: str, port: int) -> list[str]:
+        mark("resolver")
+        return ["127.0.0.1"]
+
+    def only_known(host: str, address: Any, port: int) -> bool:
+        mark("filter")
+        return allowed and TRAIL.get()[0] == "handler"
+
+    def make(client: Any, request: Any) -> ProxyResponse:
+        mark("handler")
+        return ProxyResponse(client, url.replace("127.0.0.1", "up.test"))
+
+    def hook(request: Any, response: StreamResponse) -> None:
+        found.append(TRAIL.get())
+
+    config = ClientConfig(trust_env=False, resolver=resolver, address_filter=only_known)
+    return make, config, lambda app: app.on_response_prepare.append(hook), found
+
+
+def test_the_clients_callbacks_see_the_context_variables(serve, form, up, browser):
+    """Those of the request, such as its tenant; and what they set is there afterwards."""
+    make, client, setup, found = with_trail(form, up.url())
+    with proxied(serve, form, up.url(), make, client=client, setup=setup) as srv:
+        assert [browser.get(srv.url() + "/").status_code for _ in range(2)] == [200, 200]
+    assert found == [("handler", "resolver", "filter")] * 2
+
+
+def test_what_the_clients_callbacks_set_before_they_refuse(serve, form, up, browser):
+    make, client, setup, found = with_trail(form, up.url(), allowed=False)
+    with proxied(serve, form, up.url(), make, client=client, setup=setup) as srv:
+        assert browser.get(srv.url() + "/").status_code == 502
+    assert found == [("handler", "resolver", "filter")]
 
 
 def test_many_at_once(serve, form, up, browser):

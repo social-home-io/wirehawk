@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 from test_cov_web_websocket import _h2_connect, _h2_open
 from test_http3_hardening import h3_port, h3_server, open_websocket, peer, ws_frame, ws_texts
-from test_proxy_response import FORMS, proxied, raw_request, raw_upstream, read_head
+from test_proxy_response import FORMS, TRAIL, mark, proxied, raw_request, raw_upstream, read_head, with_trail
 from wirehawk import WebSocketHandshakeError, _core
 from wirehawk.client import AsyncClient, ClientConfig, ProxyConfig, SyncClient, Timeout
 from wirehawk.web import (
@@ -223,6 +223,22 @@ def test_the_handshake(serve, form, up, upstream):
 
 def ws_frame_close(payload: bytes = b"") -> bytes:
     return bytes([0x88, 0x80 | len(payload), 0, 0, 0, 0]) + payload
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+def test_the_clients_callbacks_see_the_context_variables(serve, form, up, browser, allowed):
+    """Those of the request; and what they set is there afterwards, also if they refuse."""
+    make, client, setup, found = with_trail(form, up, allowed)
+    with proxied(serve, form, up, make, client=client, setup=setup) as srv:
+        if allowed:
+            with browser.websocket(srv.url() + "/echo") as ws:
+                ws.send_text("hi")
+                assert ws.receive_text(5) == "hi"
+        else:
+            with pytest.raises(WebSocketHandshakeError) as refusal:
+                browser.websocket(srv.url() + "/echo")
+            assert refusal.value.status_code == 502
+    assert found == [("handler", "resolver", "filter")]
 
 
 def test_hooks_see_the_answer(serve, form, up):
@@ -770,6 +786,36 @@ async def test_a_blocking_client_connects_for_nobody():
         async with asyncio.timeout(5):
             while client._sockets:
                 await asyncio.sleep(0.01)
+
+
+async def test_a_cancelled_connect_sets_no_context_variables():
+    """Its thread goes on, and may be setting them at that moment."""
+    asked, go = threading.Event(), threading.Event()
+    found: list[tuple[str, ...]] = []
+
+    def resolver(host: str, port: int) -> list[str]:
+        mark("resolver")
+        asked.set()
+        go.wait(5)
+        raise OSError("no such host")
+
+    async def connect(client: SyncClient) -> None:
+        opening = client._websocket_open("ws://up.test/", None, (), None, 5)
+        try:
+            await ProxyResponse._connect_in_thread(client, opening)
+        finally:
+            found.append(TRAIL.get())
+
+    with SyncClient(trust_env=False, resolver=resolver) as client:
+        connecting = asyncio.create_task(connect(client))
+        try:
+            assert await asyncio.to_thread(asked.wait, 5)
+            connecting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await connecting
+        finally:
+            go.set()
+    assert found == [()]
 
 
 def test_the_client_leaves_before_it_is_told(serve, form, up, upstream):

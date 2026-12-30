@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import functools
 import inspect
 import logging
 import re
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from types import EllipsisType
 from typing import TYPE_CHECKING, Any, cast
@@ -29,6 +30,7 @@ from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocket, WebSock
 
 from ._fields import is_token, valid_field_value, valid_reason
 from ._forwarded import peer_ip
+from .context import take_over
 from .exceptions import (
     HTTPBadGateway,
     HTTPBadRequest,
@@ -592,14 +594,7 @@ class ProxyResponse(StreamResponse):
 
     @staticmethod
     async def _connect_in_thread(client: SyncClient, opening: WebSocketOpen) -> tuple[SyncWebSocket, _core.Response]:
-        connecting = asyncio.get_running_loop().run_in_executor(None, client._connect_websocket, opening)
-        try:
-            return await asyncio.shield(connecting)
-        except asyncio.CancelledError:
-            connecting.add_done_callback(_abort_websocket)
-            raise
-        finally:
-            del connecting  # it holds the error, whose traceback holds this frame
+        return await _in_thread(lambda: client._connect_websocket(opening), _abort_websocket)
 
     def _join_sync(self, request: SyncRequest, outgoing: _ForwardRequest) -> None:
         client = self._client
@@ -688,16 +683,8 @@ class ProxyResponse(StreamResponse):
     @staticmethod
     async def _fetch_in_thread(client: SyncClient, outgoing: _ForwardRequest) -> SyncResponse:
         """The blocking client's answer; its connection is freed if nobody waits for it any more."""
-        fetching = asyncio.get_running_loop().run_in_executor(
-            None, client._send_single, outgoing, True, client._deadline(outgoing)
-        )
-        try:
-            return await asyncio.shield(fetching)
-        except asyncio.CancelledError:
-            fetching.add_done_callback(_close_response)
-            raise
-        finally:
-            del fetching  # it holds the error, whose traceback holds this frame
+        deadline = client._deadline(outgoing)
+        return await _in_thread(lambda: client._send_single(outgoing, True, deadline), _close_response)
 
     def _send_sync(self, request: SyncRequest) -> None:
         if self._abort_started(request):
@@ -744,6 +731,29 @@ class ProxyResponse(StreamResponse):
         if not request._channel.started:
             raise exc
         self._report(request, exc)
+
+
+async def _in_thread[R](call: Callable[[], R], discard: Callable[[asyncio.Future[R]], None]) -> R:
+    """Run ``call`` of a blocking client in the default executor; ``discard`` its result if nobody waits any more.
+
+    The client's callbacks (``resolver``, ``address_filter``) see the context variables of this task, and what
+    they set is set in the task as well, as with an AsyncClient. Not if the task is cancelled: they may still run.
+    """
+    ctx = contextvars.copy_context()
+    running = asyncio.get_running_loop().run_in_executor(None, ctx.run, call)
+    try:
+        result = await asyncio.shield(running)
+    except asyncio.CancelledError:
+        running.add_done_callback(discard)
+        raise
+    except Exception:
+        take_over(ctx)
+        raise
+    else:
+        take_over(ctx)
+        return result
+    finally:
+        del running  # it holds the error, whose traceback holds this frame
 
 
 def _abort_websocket(connecting: asyncio.Future[tuple[SyncWebSocket, _core.Response]]) -> None:
