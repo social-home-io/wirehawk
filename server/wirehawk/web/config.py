@@ -30,6 +30,7 @@ from wirehawk import _core
 from wirehawk._checks import check_duration, check_server_tls, check_type
 from wirehawk._files import DEFAULT_FILE_CHUNK_SIZE, validate_chunk_size
 from wirehawk._origin import canonical_origin, shown
+from wirehawk._runtime.cpus import usable_cpus
 from wirehawk.http import URL
 from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSConfig
@@ -453,12 +454,6 @@ class HTTP3Config:
         return n
 
 
-def _usable_cpus() -> int:
-    if hasattr(os, "sched_getaffinity"):  # fewer than the machine has, in some containers
-        return len(os.sched_getaffinity(0))
-    return os.cpu_count() or 1  # pragma: no cover - not on Linux
-
-
 class ExecutionMode(StrEnum):
     """How handlers run.
 
@@ -509,11 +504,12 @@ class IoThreadScaling(StrEnum):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ExecutionConfig:
     mode: ExecutionMode = ExecutionMode.AUTO
-    #: Native I/O threads, at most (see ``io_scaling``); 0: ``min(4, cpu count)``.
+    #: Native I/O threads, at most (see ``io_scaling``); 0: ``min(4, cpus)``, with the CPUs that the process
+    #: may use.
     io_threads: int = 0
     #: How many of them serve connections: as many as the load asks for, or all.
     io_scaling: IoThreadScaling = IoThreadScaling.ADAPTIVE
-    #: Threads for ``def`` handlers; 0: ``min(32, cpu + 4)``. In ``AUTO`` mode as many native ones find
+    #: Threads for ``def`` handlers; 0: ``min(32, cpus + 4)``. In ``AUTO`` mode as many native ones find
     #: static files, and read the small ones.
     handler_threads: int = 0
     file_threads: int = 4  # native threads reading and sending all other files, started on demand
@@ -537,21 +533,21 @@ class ExecutionConfig:
 
     @property
     def resolved_io_threads(self) -> int:
-        return self.io_threads or max(1, min(4, os.cpu_count() or 1))
+        return self.io_threads or min(4, usable_cpus())
 
     def _io_scale(self, processes: int) -> tuple[int, int] | None:
         """The fewest and the most threads that serve connections; None: all, always."""
         threads = self.resolved_io_threads
         if self.io_scaling is IoThreadScaling.FIXED or not _core.can_scale():
             return None
-        cpus = max(1, _usable_cpus() // processes)
+        cpus = max(1, usable_cpus() // processes)
         most = min(threads, cpus)
         least = min(most, 2 if cpus > 2 else 1)
         return None if least == threads else (least, most)
 
     @property
     def resolved_handler_threads(self) -> int:
-        return self.handler_threads or min(32, (os.cpu_count() or 1) + 4)
+        return self.handler_threads or min(32, usable_cpus() + 4)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

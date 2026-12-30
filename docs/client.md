@@ -439,8 +439,9 @@ it uploads an iterable or a stream of which a part was already read.
 ## I/O threads
 
 A client's connections are spread over up to four native I/O threads
-(`io_threads` sets another number). Requests use the first thread until eight of
-them wait for their response there, or a response keeps it busy with a large
+(fewer if the process may use fewer CPUs; `io_threads` sets another number, as
+you should under a CPU quota). Requests use the first thread until eight of them
+wait for their response there, or a response keeps it busy with a large
 body. The next ones then go to the least busy thread. So a client can have one
 HTTP/2 or HTTP/3 connection per thread to the same server.
 

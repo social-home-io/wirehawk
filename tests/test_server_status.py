@@ -251,7 +251,7 @@ async def test_a_handler_that_runs_on_after_its_task_is_cancelled_counts() -> No
 @pytest.mark.skipif(not _core.can_scale(), reason="I/O threads scale on Linux only")
 @pytest.mark.parametrize(("scaling", "active"), [(IoThreadScaling.ADAPTIVE, 2), (IoThreadScaling.FIXED, 4)])
 def test_io_threads(monkeypatch, scaling, active) -> None:
-    monkeypatch.setattr(config, "_usable_cpus", lambda: 16)
+    monkeypatch.setattr(config, "usable_cpus", lambda: 16)
     server = SyncServer(Application(), server_config(io_threads=4, io_scaling=scaling))
     server.start()
     try:

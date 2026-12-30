@@ -134,6 +134,14 @@ class _LoopRun:
     dispatcher: AsyncDispatcher
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ThreadCounts:
+    handlers: int
+    io: int
+    #: The fewest and the most I/O threads that serve connections; ``None``: all, always.
+    serving: tuple[int, int] | None
+
+
 class Server:
     """The common base of :class:`AsyncServer` and :class:`SyncServer`: serves one application.
 
@@ -201,6 +209,8 @@ class Server:
         self._ending: threading.Thread | None = None
         #: For ``Application(refusals=..., on_security_event=...)`` while the server runs.
         self._reports: Reports | None = None
+        #: What _count_threads() said when the server started.
+        self._thread_counts: _ThreadCounts | None = None
         _servers.add(self)
 
     def _after_fork(self) -> None:
@@ -297,9 +307,10 @@ class Server:
         native, executor, workers, since = self._native, self._executor, self._workers, self._since
         config = self.config
         execution, limits = config.execution, config.limits
-        threads = execution.resolved_handler_threads
+        # As they were at the start: the defaults follow the CPUs, which can change, also from thread to thread.
+        counts = (self._thread_counts if native is not None else None) or self._count_threads()
         connections = admitted = websockets = active = grown = shrunk = 0
-        handlers = awaited = (threads, 0, 0)
+        handlers = awaited = (counts.handlers, 0, 0)
         if native is not None:
             state = ServerState.RUNNING
             connections, admitted, websockets, active, grown, shrunk = native.load()
@@ -311,7 +322,6 @@ class Server:
             state = ServerState.STOPPING
         else:
             state = ServerState.STARTING if self._starting else ServerState.STOPPED
-        scales = execution._io_scale(config.workers.processes) is not None
         return ServerStatus(
             state=state,
             mode=execution.mode,
@@ -325,11 +335,11 @@ class Server:
             ),
             websockets=WebSocketStatus(open=websockets, limit=limits.max_websockets or None),
             io_threads=IoThreadStatus(
-                configured=execution.resolved_io_threads,
+                configured=counts.io,
                 active=active,
                 grown=grown,
                 shrunk=shrunk,
-                scaling=IoThreadScaling.ADAPTIVE if scales else IoThreadScaling.FIXED,
+                scaling=IoThreadScaling.FIXED if counts.serving is None else IoThreadScaling.ADAPTIVE,
             ),
             handler_threads=_handler_threads(handlers),
             awaited_handler_threads=None if execution.mode is ExecutionMode.THREADED else _handler_threads(awaited),
@@ -925,10 +935,20 @@ class Server:
         for loop in loops:
             loop.retire()
 
-    def _engine(self) -> _core.Engine:
+    @staticmethod
+    def _engine(counts: _ThreadCounts) -> _core.Engine:
+        return EngineProvider.dedicated(counts.io, counts.serving)
+
+    def _count_threads(self) -> _ThreadCounts:
+        """What a start on this thread uses now."""
         execution = self.config.execution
-        return EngineProvider.dedicated(
-            execution.resolved_io_threads, execution._io_scale(self.config.workers.processes)
+        # A worker's own configuration is that of one process: its supervisor knows how many share the CPUs.
+        supervisor: WorkerSupervisor | None = getattr(self, "_supervisor", None)
+        config = self.config if supervisor is None else supervisor.server.config
+        return _ThreadCounts(
+            handlers=execution.resolved_handler_threads,
+            io=execution.resolved_io_threads,
+            serving=execution._io_scale(config.workers.processes),
         )
 
     def _native_config(self) -> _core.ServerConfig:
@@ -962,13 +982,13 @@ class Server:
         try:
             await self.app.startup()
             self._bridge = LoopBridge.for_loop(loop)
-            threads = self.config.execution.resolved_handler_threads
-            executor = self._executor = HandlerExecutor(threads, self._mark_handler_thread)
-            workers = self._workers = _core.WorkerPool(threads)
+            counts = self._thread_counts = self._count_threads()
+            executor = self._executor = HandlerExecutor(counts.handlers, self._mark_handler_thread)
+            workers = self._workers = _core.WorkerPool(counts.handlers)
             dispatcher = self._dispatcher = AsyncDispatcher(self.app, self._bridge, executor, workers, self.config)
             dispatcher.server = weakref.ref(self)
             reports = dispatcher.reports = self._new_reports(loop)
-            engine = self._engine()
+            engine = self._engine(counts)
             engine.count_python(workers, this_thread=True)
             native = _core.Server(
                 engine,
@@ -1134,13 +1154,14 @@ class Server:
             self._dispatcher.log_bridge = log_bridge
             self._dispatcher.server = weakref.ref(self)
             reports = self._dispatcher.reports = self._new_reports(hooks.loop)
-            engine = self._engine()
+            counts = self._thread_counts = self._count_threads()
+            engine = self._engine(counts)
             native = _core.Server(
                 engine,
                 self._native_config(),
                 self._dispatcher,
                 None,
-                self.config.execution.resolved_handler_threads,
+                counts.handlers,
             )
             self._dispatcher.workers = native.workers
             engine.count_python(native.workers, this_thread=False)

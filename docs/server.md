@@ -363,7 +363,12 @@ Application(config=config).run()
 
 `ExecutionConfig` also sets the thread counts: `io_threads` for the network
 (see [below](io-threads)), `handler_threads` for `def` handlers and
-`file_threads` for [sending files](file-responses).
+`file_threads` for [sending files](file-responses). The defaults of the first
+two follow the CPUs that the process may use: a CPU set (`taskset`,
+`docker --cpuset-cpus`, `CPUAffinity=` in systemd) counts on Linux, a quota
+(`docker --cpus`, `CPUQuota=`) doesn't. With a quota, set both, or
+`PYTHON_CPU_COUNT` with Python 3.13 or later. The defaults are per worker
+process.
 
 A section of the wrong type, such as `execution="threaded"` or
 `websocket=None`, raises `TypeError` when the `ServerConfig` is made. Leave a
@@ -388,8 +393,8 @@ time: add worker processes (`WorkersConfig`) or move CPU-heavy work elsewhere.
 
 Native threads do the network work of a server: they accept, encrypt, parse
 and write. `ExecutionConfig(io_threads=)` is the most that a server process
-uses, by default the number of CPUs, up to 4. How many of them serve
-connections depends on the load (`io_scaling`):
+uses, by default the number of CPUs that the process may use, up to 4. How
+many of them serve connections depends on the load (`io_scaling`):
 
 | `io_scaling` | Threads that serve connections |
 |---|---|
@@ -420,8 +425,7 @@ app = Application(config=ServerConfig(execution=ExecutionConfig(io_threads=8)))
   thread.
 - Never more threads serve than the process has CPUs, divided by
   `WorkersConfig.processes`. If that leaves two or fewer, one thread serves at
-  first. (A CPU limit of a container that is a quota doesn't count: set
-  `io_threads` there.)
+  first. (A quota doesn't count: set `io_threads` there.)
 - Only Linux has the adaptive setting. On other systems all `io_threads`
   serve, as with `FIXED`.
 - `FIXED` is for a load that you know, and for measurements that have to be
@@ -2603,7 +2607,7 @@ Both classes behave the same:
 
 A blocked `SyncStreamResponse.write()` holds its worker thread, and the pool
 of handler threads is finite (`execution.handler_threads`, by default
-`min(32, CPU count + 4)`). A client that stops reading keeps the thread until
+`min(32, CPUs + 4)` with the CPUs that the process may use). A client that stops reading keeps the thread until
 the [write timeout](#timeouts) expires (60 seconds by default), so a few stalled readers can
 use up the pool and delay every other sync handler. For slow or untrusted
 readers, stream from an `async def` handler: a waiting `await write()` holds
