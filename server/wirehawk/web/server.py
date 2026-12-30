@@ -30,6 +30,7 @@ from wirehawk.http import Address
 from ._dispatch import AsyncDispatcher, ThreadedDispatcher, _handler_thread
 from ._reports import Reports
 from ._sockets import WorkerSockets, listen_addresses
+from ._stall import LoopPulse, StallWatch, Vital
 from .auth import AuthPolicy
 from .config import ExecutionMode, IoThreadScaling, SecurityPolicy, ServerConfig
 from .listener import (
@@ -65,6 +66,7 @@ if TYPE_CHECKING:
 
     from .app import Application
     from .routing import Route
+    from .status import PoolLoad
 
 __all__ = ["AsyncServer", "BoundAddress", "Server", "SyncServer", "run_app"]
 
@@ -197,6 +199,10 @@ class Server:
         self._reports: Reports | None = None
         #: What _count_threads() said when the server started.
         self._thread_counts: _ThreadCounts | None = None
+        #: AUTO mode, while the server runs: how late its event loop is.
+        self._pulse: LoopPulse | None = None
+        #: Makes it. In a worker process with WorkersConfig(stall_timeout=...), one that the supervisor sees, too.
+        self._new_pulse: Callable[[asyncio.AbstractEventLoop], LoopPulse] = LoopPulse
         _servers.add(self)
 
     def _after_fork(self) -> None:
@@ -223,7 +229,7 @@ class Server:
             self._ending,
             self._reports,
         )
-        self._reports = None
+        self._reports = self._pulse = None
         self._native = self._bridge = self._executor = self._workers = self._dispatcher = None
         self._loop_thread = self._stop_event = self._stop_loop = None
         self._stop_requested = self._starting = self._stopping = False
@@ -290,20 +296,17 @@ class Server:
         ``WorkersConfig(processes=...)`` each worker process tells its own.
         """
         # Read once each: the server may stop meanwhile.
-        native, executor, workers, since = self._native, self._executor, self._workers, self._since
+        native, pulse, since = self._native, self._pulse, self._since
         config = self.config
         execution, limits = config.execution, config.limits
         # As they were at the start: the defaults follow the CPUs, which can change, also from thread to thread.
         counts = (self._thread_counts if native is not None else None) or self._count_threads()
         connections = admitted = websockets = active = grown = shrunk = 0
-        handlers = awaited = (counts.handlers, 0, 0)
+        handlers = awaited = _idle(counts.handlers)
         if native is not None:
             state = ServerState.RUNNING
             connections, admitted, websockets, active, grown, shrunk = native.load()
-            if (pool := workers or native.workers) is not None:
-                handlers = pool.load()
-            if executor is not None:
-                awaited = executor.load()
+            handlers, awaited = self._pool_loads(native, handlers)
         elif self._stopping:
             state = ServerState.STOPPING
         else:
@@ -329,8 +332,14 @@ class Server:
             ),
             handler_threads=_handler_threads(handlers),
             awaited_handler_threads=None if execution.mode is ExecutionMode.THREADED else _handler_threads(awaited),
+            loop_delay=None if execution.mode is ExecutionMode.THREADED else 0.0 if pulse is None else pulse.delay,
             core=CORE,
         )
+
+    def _pool_loads(self, native: _core.Server, idle: PoolLoad) -> tuple[PoolLoad, PoolLoad]:
+        """Of the pools behind ``handler_threads`` and ``awaited_handler_threads`` of :class:`ServerStatus`."""
+        pool, executor = self._workers or native.workers, self._executor
+        return idle if pool is None else pool.load(), idle if executor is None else executor.load()
 
     def _listener_status(self) -> tuple[ListenerStatus, ...]:
         with self._listeners_lock:
@@ -652,6 +661,12 @@ class Server:
         """Claim the start (one at a time, never twice); :meth:`_end_start` releases the claim."""
         if self._native is not None or self._starting:
             raise RuntimeError("server already started")
+        workers = self.config.workers
+        if workers.stall_timeout is not None and workers.processes == 1:
+            log.warning(
+                "WorkersConfig.stall_timeout does nothing with one process: only the main process of several "
+                "workers (WorkersConfig.processes > 1) can replace one that is stuck"
+            )
         self._stopping = False  # a stop() that a closed event loop cut short leaves it set
         self._starting, self._start_loop = True, loop
 
@@ -1017,6 +1032,7 @@ class Server:
                     self._release_routes()
             raise
         self._since = time.monotonic()
+        self._pulse = self._new_pulse(loop)
         self._native = native
         self._loop_run = _LoopRun(self._bridge, self._bridge.native, native, executor, workers, dispatcher)
         self._bridge.users.add(self)
@@ -1034,6 +1050,9 @@ class Server:
         run, self._native = self._loop_run, None
         if run is None:  # pragma: no cover - both callers check first (no await in between, or a lock)
             return
+        pulse, self._pulse = self._pulse, None
+        if pulse is not None:
+            pulse.stop()
         reports, self._reports = self._reports, None
         self._forget_listeners()
         bridge = run.bridge
@@ -1094,7 +1113,7 @@ class Server:
             self._ending = ending
             bridge.users.discard(self)
             self._loop_run = self._native = self._bridge = None
-            self._executor = self._workers = self._dispatcher = self._reports = None
+            self._executor = self._workers = self._dispatcher = self._reports = self._pulse = None
             self._listeners.clear()
             self._stop_requested = False
             if self._stop_loop is not None and self._stop_loop.is_closed():
@@ -1222,9 +1241,13 @@ class Server:
             loop_thread.close()
 
 
-def _handler_threads(load: tuple[int, int, int]) -> HandlerThreadStatus:
-    threads, busy, queued = load
-    return HandlerThreadStatus(threads=threads, busy=busy, queued=queued)
+def _idle(threads: int) -> PoolLoad:
+    return threads, 0, 0, 0.0, 0
+
+
+def _handler_threads(load: PoolLoad) -> HandlerThreadStatus:
+    threads, busy, queued, waited, _ = load
+    return HandlerThreadStatus(threads=threads, busy=busy, queued=queued, oldest_wait=waited)
 
 
 class AsyncServer(Server):
@@ -2225,6 +2248,29 @@ class _SlotState:
 
     started: float = 0.0  # monotonic time the current worker was forked
     failures: int = 0  # consecutive exits of short-lived workers
+    stuck: bool = False  # the current worker made no progress and was told to stop
+    kill_at: float | None = None  # when it gets SIGKILL for that
+
+
+class _HandlerTurns:
+    """In a worker: shows that its ``def`` handlers get threads, for each of the two pools on its own."""
+
+    __slots__ = ("_slot", "_taken", "_vitals", "_worker")
+
+    def __init__(self, worker: SyncServer, watch: StallWatch, slot: int) -> None:
+        self._worker, self._vitals, self._slot = worker, watch.vitals, slot
+        self._taken = [0, 0]
+
+    def show(self) -> None:
+        native = self._worker._native
+        if native is None:  # it starts or stops
+            for vital in (Vital.HANDLERS, Vital.AWAITED_HANDLERS):
+                self._vitals.beat(self._slot, vital, alive=False)
+            return
+        for i, (_, _, queued, _, taken) in enumerate(self._worker._pool_loads(native)):
+            if not queued or taken != self._taken[i]:
+                self._taken[i] = taken
+                self._vitals.beat(self._slot, (Vital.HANDLERS, Vital.AWAITED_HANDLERS)[i], alive=True)
 
 
 def _kill_delay(grace: float, kill_after: float) -> float:
@@ -2294,6 +2340,8 @@ class WorkerSupervisor:
     wakeup: tuple[int, int] | None = field(init=False, default=None)
     #: What the workers use of sockets that this process opened.
     sockets: WorkerSockets | None = field(init=False, default=None)
+    #: Finds workers that are stuck, with ``WorkersConfig(stall_timeout=...)``.
+    stalls: StallWatch | None = field(init=False, default=None)
     #: The application's handlers of SIGHUP and SIGCHLD, which :meth:`run` replaced.
     hangup: signal._HANDLER = field(init=False, default=None)
     child_ended: signal._HANDLER = field(init=False, default=None)
@@ -2306,11 +2354,14 @@ class WorkerSupervisor:
         self.pause = self._wait_for_signal
         cfg = self.server.config
         listen = tuple(replace(spec, reuse_port=True) for spec in cfg.listen)
-        self.config = replace(cfg, listen=listen, workers=replace(cfg.workers, processes=1))
+        self.config = replace(cfg, listen=listen, workers=replace(cfg.workers, processes=1, stall_timeout=None))
 
     # ------------------------------------------------------------ workers
     def _spawn(self, slot: int) -> None:
-        self.slots.setdefault(slot, _SlotState()).started = self.clock()
+        state = self.slots.setdefault(slot, _SlotState())
+        state.started, state.stuck, state.kill_at = self.clock(), False, None
+        if self.stalls is not None:
+            self.stalls.forget(slot)
         # A signal between fork() and the child's own handlers would run the supervisor's in the child.
         blocked = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGCHLD}
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, blocked)
@@ -2345,6 +2396,9 @@ class WorkerSupervisor:
             self.pipes_lock = threading.Lock()  # a thread of the supervisor may have held it
             worker = SyncServer(self.server.app, self.config)
             worker._supervisor, worker._slot = self, slot
+            if (watch := self.stalls) is not None:
+                beat = functools.partial(watch.vitals.beat, slot, Vital.LOOP)
+                worker._new_pulse = functools.partial(LoopPulse, interval=watch.pulse, beat=beat)
             if self.sockets is not None:
                 self.sockets.keep_only(slot)
             threading.Thread(
@@ -2360,14 +2414,22 @@ class WorkerSupervisor:
             os._exit(code)
 
     def _watch_pipes(self, slot: int, worker: SyncServer) -> None:
-        """In a worker: reload when asked to, and stop once the supervisor is gone."""
+        """In a worker: reload when asked to, and stop once the supervisor is gone.
+
+        With a stall timeout it also shows that ``def`` handlers get their threads. That needs the GIL,
+        so a worker in which nobody gives it back shows nothing either.
+        """
         assert self.lifeline is not None
         lifeline, reload = self.lifeline, self.pipes[slot][0]
         poll = select.poll()
         poll.register(lifeline, select.POLLIN)
         poll.register(reload, select.POLLIN)
+        turns = None if self.stalls is None else _HandlerTurns(worker, self.stalls, slot)
+        every = None if self.stalls is None else math.ceil(self.stalls.pulse * 1000)
         while True:
-            ready = {fd for fd, _ in poll.poll()}
+            ready = {fd for fd, _ in poll.poll(every)}
+            if turns is not None:
+                turns.show()
             if lifeline in ready:  # nobody writes to it: its other end was closed
                 self._orphaned()
                 return
@@ -2455,8 +2517,12 @@ class WorkerSupervisor:
 
     def _signal_children(self, sig: int) -> None:
         for pid in self.children:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, sig)
+            self._signal_child(pid, sig)
+
+    @staticmethod
+    def _signal_child(pid: int, sig: int) -> None:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, sig)
 
     # ------------------------------------------------------------ the loop
     def _restart_delay(self, slot: int) -> float | None:
@@ -2504,10 +2570,11 @@ class WorkerSupervisor:
             if self.stopping:
                 continue
             log.warning("worker %d exited with %s", pid, "an unknown status" if code is None else code)
+            stuck = slot in self.slots and self.slots[slot].stuck
             if self.server.config.workers.restart_on_crash:
                 self._schedule(slot)
             else:
-                self.failed = code != 0
+                self.failed = code != 0 or stuck
                 self._leave_empty(slot)
 
     def _start_due(self) -> None:
@@ -2534,24 +2601,57 @@ class WorkerSupervisor:
             self.kill_at = None
             self._signal_children(signal.SIGKILL)
 
+    def _end_stuck(self) -> float | None:
+        """End the workers that are stuck. Returns when to look again."""
+        if self.stalls is None:
+            return None
+        now = self.clock()
+        for stall in self.stalls.look(
+            now, {p: slot for p, slot in self.children.items() if not self.slots[slot].stuck}
+        ):
+            log.error("worker %d is stuck, ending it (WorkersConfig.stall_timeout): %s", stall.pid, stall)
+            state = self.slots[stall.slot]
+            state.stuck, state.kill_at = True, now + self._kill_delay()
+            self._signal_child(stall.pid, signal.SIGTERM)
+        until = self.stalls.due
+        for pid, slot in self.children.items():
+            state = self.slots[slot]
+            if state.kill_at is None:
+                continue
+            if now >= state.kill_at:
+                log.warning("worker %d did not stop in time; killing it", pid)
+                state.kill_at = None
+                self._signal_child(pid, signal.SIGKILL)
+            else:
+                until = min(until, state.kill_at)
+        return until
+
     def _supervise(self) -> None:
         """Until no worker runs and none is to be restarted."""
         while True:
             self._reap()
+            look: float | None = None
             if self.stopping:
                 self._stop_children()
             else:
                 self._start_due()
+                look = self._end_stuck()
             if not self.children and not self.due:
                 return
-            until = self.kill_at if self.stopping else min(self.due.values(), default=None)
+            if self.stopping:
+                until = self.kill_at
+            else:
+                until = min((*self.due.values(), *(() if look is None else (look,))), default=None)
             self.pause(None if until is None else until - self.clock())
 
     def run(self) -> None:
         self.server._check_report_only()  # here: a worker that fails is started again and again
         self._warn_about_counters()
         self.sockets = WorkerSockets(self.server.config)
+        workers = self.server.config.workers
         try:
+            if workers.stall_timeout is not None:
+                self.stalls = StallWatch(workers.stall_timeout, workers.processes)
             self._open_pipes()
             with self._signal_handlers():
                 self.server._supervisor = self
@@ -2567,6 +2667,9 @@ class WorkerSupervisor:
                     self.server._supervisor = None
         finally:
             self.sockets.close()
+            if self.stalls is not None:
+                self.stalls.close()
+                self.stalls = None
             self._close_pipes()  # after the SIGHUP handler, which writes to them, is gone
         if self.failed and not self.stopping:
             raise RuntimeError("no worker process is left: each one failed, see the log for the reasons")

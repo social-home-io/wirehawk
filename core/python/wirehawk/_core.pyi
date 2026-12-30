@@ -883,8 +883,10 @@ class WorkerPool:
 
     def submit(self, fn: Callable[..., object], /, *args: object) -> None: ...
 
-    def load(self) -> tuple[int, int, int]:
-        """Its threads, those that are at a job, and the jobs that wait for one."""
+    def load(self) -> tuple[int, int, int, float, int]:
+        """
+        Its threads, those that are at a job, the jobs that wait for one, the seconds that the oldest of them has waited for, and how many got a thread since the start.
+        """
 
     def stop(self) -> None: ...
 

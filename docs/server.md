@@ -1849,8 +1849,9 @@ of the listeners are of use to an attacker. Nothing in it is about a client or a
 | `connections` | `open`: those that are served. `limit`: `ServerLimits.max_connections`. `admitted`: those that count against it, also the ones that wait, are in their TLS handshake or have sent nothing yet. The last two are `None` without a limit |
 | `websockets` | `open`, and `limit`: [`ServerLimits.max_websockets`](server-websocket-limit) or `None` |
 | `io_threads` | [The threads for the network](io-threads): `configured`, `active`, `grown`, `shrunk` and the `scaling` that applies. That is `FIXED` as well where there is nothing to adapt, such as on other systems than Linux |
-| `handler_threads` | The threads for `def` handlers: `threads`, how many are `busy`, and how many calls are `queued` |
+| `handler_threads` | The threads for `def` handlers: `threads`, how many are `busy`, how many calls are `queued`, and for how many seconds the oldest of these has waited (`oldest_wait`) |
 | `awaited_handler_threads` | The same for the second pool of `AUTO` mode, see below. `None` in threaded mode |
+| `loop_delay` | By how many seconds the event loop is late, measured once a second. `None` in threaded mode |
 | `core` | The versions of `wirehawk` and of its libraries: `tls`, `http2`, `http3` and `quic` |
 
 `to_json()` has the same names. How to read the figures:
@@ -1858,6 +1859,10 @@ of the listeners are of use to an attacker. Nothing in it is about a client or a
 - **All handler threads `busy` and calls `queued`:** the `def` handlers wait for something slow, or are too many for the
   threads. Raise `handler_threads`, or find out what they wait for. A `def` handler with an open WebSocket keeps
   its thread busy all the time.
+- **`oldest_wait` keeps growing:** no thread gets free. The handlers that run are stuck, or keep their threads for long.
+- **`loop_delay` well above 0:** something blocks the event loop, such as `time.sleep()` or a long computation in an
+  `async def` handler. While it is blocked, an `async def` status route can't answer either: ask from a `def` handler
+  or a thread of your own, which see the delay grow.
 - **There are two pools in `AUTO` mode**, each with `handler_threads` threads. A `def` handler runs in the second one,
   `awaited_handler_threads`, if the event loop has to wait for its end: behind a middleware, a login or some rate limits. `def`
   functions of the login itself run there, too. Every other `def` handler is in `handler_threads`.
@@ -1874,7 +1879,7 @@ For metrics, take the figures that you need:
 from wirehawk.web import Server
 
 
-def metrics(server: Server) -> dict[str, int]:
+def metrics(server: Server) -> dict[str, float]:
     status = server.status()
     return {
         "connections": status.connections.open,
@@ -1882,6 +1887,8 @@ def metrics(server: Server) -> dict[str, int]:
         "io_threads": status.io_threads.active,
         "handlers_busy": status.handler_threads.busy,
         "handlers_queued": status.handler_threads.queued,
+        "handlers_oldest_wait": status.handler_threads.oldest_wait,
+        "loop_delay": status.loop_delay or 0.0,
     }
 ```
 
@@ -2025,6 +2032,38 @@ worker is left because the last one failed, `run()` raises `RuntimeError`: the
 process ends with an exit code other than 0 (also with
 `restart_on_crash=False`), and a service manager
 (`Restart=on-failure` in systemd) or container runtime can start it again.
+
+(stall-timeout)=
+**Workers that are stuck.** A worker whose event loop is blocked, or whose handler threads all
+wait for something that never comes, doesn't end. It still accepts its share of
+the new connections, and they hang. `stall_timeout` replaces such a worker:
+
+```python
+from wirehawk.web import Application, ServerConfig, WorkersConfig
+
+app = Application(config=ServerConfig(workers=WorkersConfig(processes=4, stall_timeout=60)))
+```
+
+A worker counts as stuck if for so many seconds
+
+- its event loop did not turn (`AUTO` mode), as with `time.sleep()` or a deadlock in an `async def` handler, or
+- `def` handlers waited for a thread and none of them got one (both modes).
+
+The main process logs which worker it was and why, and ends it as on shutdown: SIGTERM, and SIGKILL if it still
+runs `shutdown_grace + kill_after` seconds later. Its other requests and WebSockets end with it. A new worker
+follows, after the pause for a failure as above. With `restart_on_crash=False` none does.
+
+- It is off by default, because it can't tell a deadlock from work that takes long. Choose a time well above
+  the longest that a handler keeps its thread or blocks the loop. For most applications that is a minute or more.
+- A `def` handler with an open WebSocket or a long stream keeps its thread. If these take all threads and further
+  requests wait, the worker counts as stuck. Set `handler_threads` higher than their number.
+- Many waiting requests alone are no reason: as long as one of them gets a thread now and then, the worker goes on.
+- It takes a few seconds longer than `stall_timeout` to notice.
+- The time in the startup and shutdown hooks doesn't count, nor the time in which the machine sleeps, or the worker is stopped
+  (SIGSTOP) or has a debugger such as `gdb` attached. `breakpoint()` does count: leave the option off while you debug.
+- It needs `processes` above 1. With one process nobody could replace it, and the server logs a warning. There,
+  watch `loop_delay` and `oldest_wait` of the [server status](server-status), or let a service manager or
+  container runtime check a route of yours.
 
 **HTTP/3 with several workers.** The main process opens the UDP sockets, one
 per worker, and gives those of a worker that ended to the next one. So a restart

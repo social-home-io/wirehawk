@@ -689,10 +689,11 @@ void init_server(nb::module_& m) {
           "load",
           [](WorkerPool& p) {
             const auto l = p.load();
-            return nb::make_tuple(l.threads, l.busy, l.queued);
+            return nb::make_tuple(l.threads, l.busy, l.queued, l.waited, l.taken);
           },
-          nb::sig("def load(self) -> tuple[int, int, int]"),
-          "Its threads, those that are at a job, and the jobs that wait for one.")
+          nb::sig("def load(self) -> tuple[int, int, int, float, int]"),
+          "Its threads, those that are at a job, the jobs that wait for one, the seconds that the oldest of them "
+          "has waited for, and how many got a thread since the start.")
       .def("stop", [](WorkerPool& p) {
         GilRelease r;
         p.stop();

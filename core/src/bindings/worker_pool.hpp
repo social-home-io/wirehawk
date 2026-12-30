@@ -55,8 +55,10 @@ class WorkerPool {
   std::vector<wh::CpuClock> clocks() const { return clocks_; }
   struct Load {
     size_t threads = 0;
-    size_t busy = 0;    // at a job
-    size_t queued = 0;  // jobs that wait for a thread
+    size_t busy = 0;     // at a job
+    size_t queued = 0;   // jobs that wait for a thread
+    double waited = 0;   // the seconds that the oldest of them has waited for
+    uint64_t taken = 0;  // jobs that got a thread, since the start
   };
   // Thread-safe; at this moment.
   Load load();
