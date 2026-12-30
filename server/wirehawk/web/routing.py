@@ -19,6 +19,7 @@ from ._fields import check_timeout, is_async_callable, is_token
 from .auth import AuthConfig, AuthPolicy, NetworksOption, check_access, check_auth, check_networks
 from .cors import CORSConfig, check_cors
 from .cross_site import CrossSite, check_route_cross_site
+from .plain_http import PlainHTTPOption, check_route_plain_http
 from .view import AsyncView, SyncView, View, _call_sync_view, _handler_attribute, _serving_method
 
 if TYPE_CHECKING:
@@ -89,6 +90,7 @@ class AccessOptions(TypedDict, total=False):
 
     permissions: Collection[str]
     networks: NetworksOption
+    plain_http: PlainHTTPOption | None
     auth_policy: AuthPolicy
     auth: AuthConfig[Any] | None
     rate_limit: RateLimitOption
@@ -209,6 +211,9 @@ class Route:
     #: Which clients may call it, by ``Request.client_ip``: a :class:`NetworkList`, or fixed networks (a tuple
     #: once the route is made). ``None``: the application's ``networks``.
     networks: NetworksOption = None
+    #: What becomes of a request over plain HTTP. With networks (as for ``networks``), their clients may use it
+    #: and others are redirected. ``None``: the application's ``plain_http``.
+    plain_http: PlainHTTPOption | None = None
     #: Requires a valid link of these, or a signature that these find valid, besides what ``auth_policy``
     #: and ``permissions`` ask for. :class:`SignedRequests` make ``body`` ``BodyDelivery.COMPLETE``.
     signed: SignedLinks | SignedRequests | None = None
@@ -242,6 +247,7 @@ class Route:
         self.method = _route_method(self.method)
         self.permissions = check_access(self.permissions, self.auth_policy)
         self.networks = check_networks(self.networks)
+        self.plain_http = check_route_plain_http(self.plain_http)
         check_auth(self.auth)
         if self.rate_limit is not DefaultLimit.APPLICATION:
             self._limits = limits = _check_rate_limit(self.rate_limit)
@@ -488,6 +494,7 @@ class _RouteTable:
     """
 
     __slots__ = (
+        "bars",
         "by_name",
         "by_prefix",
         "candidates",
@@ -496,7 +503,6 @@ class _RouteTable:
         "dynamic_methods",
         "longest_prefix",
         "mounts",
-        "networks",
         "siblings",
         "static",
         "static_matches",
@@ -526,8 +532,9 @@ class _RouteTable:
         #: Whether a route has a CORS config of its own: only then (or with the
         #: application's) can a request be a preflight to answer.
         self.cors = False
-        #: Whether a route has networks of its own: only then (or with the application's) must they be checked.
-        self.networks = False
+        #: Whether a route has ``networks`` or ``plain_http`` of its own: only then (or with the application's)
+        #: must they be checked.
+        self.bars = False
 
     def add(self, route: Route) -> None:
         if route.name:
@@ -536,8 +543,8 @@ class _RouteTable:
             self.by_name[route.name] = route
         if route.cors is not None:
             self.cors = True
-        if route.networks is not None:
-            self.networks = True
+        if route.networks is not None or route.plain_http is not None:
+            self.bars = True
         if route.dynamic:
             self._index(route)
             self.dynamic.append(route)
@@ -777,6 +784,7 @@ class RouteDef:
     cors: CORSConfig | None = None
     permissions: Collection[str] = ()
     networks: NetworksOption = None
+    plain_http: PlainHTTPOption | None = None
     signed: SignedLinks | SignedRequests | None = None
     auth_policy: AuthPolicy = AuthPolicy.REQUIRED
     cross_site: CrossSite = CrossSite.CHECK
@@ -843,6 +851,9 @@ class RouteDecorators(ABC):
         ``networks`` refuses clients whose :attr:`Request.client_ip` is in none
         of them, whatever the ``auth_policy``. A :class:`~wirehawk.web.NetworkList` can
         change at runtime. ``None``: the application's ``networks``.
+        ``plain_http`` says what becomes of requests that come without TLS: a
+        :class:`~wirehawk.web.PlainHTTP`, or the networks whose clients may do that while
+        others are redirected. ``None``: the application's ``plain_http``.
         ``signed`` requires a valid link of these
         :class:`~wirehawk.web.SignedLinks` as well (``GET`` and ``HEAD`` only), or
         a body signed as :class:`~wirehawk.web.SignedRequests` say: the handler then
@@ -913,7 +924,8 @@ class RouteDecorators(ABC):
     ) -> Callable[[H], H]:
         """Route for WebSocket handlers (GET upgrades and HTTP/2-3 extended CONNECT).
 
-        ``permissions``, ``networks``, ``auth_policy``, ``auth`` and ``rate_limit`` as in :meth:`route`: a refusal
+        ``permissions``, ``networks``, ``plain_http``, ``auth_policy``, ``auth`` and ``rate_limit`` as in
+        :meth:`route`, but a handshake without TLS is never redirected, only refused: a refusal
         answers the handshake. Of the defaults of a :class:`RouteTableDef`, those for the body and the response
         don't apply.
         """
@@ -935,7 +947,7 @@ class RouteDecorators(ABC):
 
 
 def _check_route_options(options: RouteOptions, method: str) -> None:
-    """Refuse options at the decorator, where the mistake is, not when the handler follows. Parses ``networks``."""
+    """Refuse options at the decorator, where the mistake is, not when the handler follows. Parses networks."""
     max_body_size = options.get("max_body_size")
     _check_options(
         max_body_size,
@@ -949,6 +961,8 @@ def _check_route_options(options: RouteOptions, method: str) -> None:
     _check_rate_limit(options.get("rate_limit"))
     if "networks" in options:
         options["networks"] = check_networks(options["networks"])
+    if "plain_http" in options:
+        options["plain_http"] = check_route_plain_http(options["plain_http"])
     _check_signed(options.get("signed"), method, max_body_size)
     check_route_cross_site(options.get("cross_site", CrossSite.CHECK))
     _check_body_delivery(options.get("body", BodyDelivery.STREAM), method, max_body_size)
@@ -999,6 +1013,11 @@ class RouteMethods(RouteDecorators):
         ``networks``: only clients whose :attr:`Request.client_ip` is in one of
         them may call the route, whatever its ``auth_policy``. A :class:`NetworkList` can
         change at runtime. ``None``: the application's ``networks``.
+
+        ``plain_http``: what becomes of requests that come without TLS, a
+        :class:`PlainHTTP`. With networks instead, only clients in one of them may
+        do that, and others are redirected; over HTTPS everybody may call the
+        route. ``None``: the application's ``plain_http``.
 
         ``signed`` also requires a valid link of these
         :class:`~wirehawk.web.SignedLinks`, on public routes too: without
@@ -1058,7 +1077,7 @@ class RouteMethods(RouteDecorators):
     ) -> Route:
         """Serve files below ``directory`` at ``prefix/...`` (options: see :class:`StaticFiles`).
 
-        ``write_timeout``, ``cors``, ``permissions``, ``networks``, ``signed``,
+        ``write_timeout``, ``cors``, ``permissions``, ``networks``, ``plain_http``, ``signed``,
         ``auth_policy``, ``auth`` and ``rate_limit`` as in :meth:`add_route`, but not ``AuthPolicy.OPTIONAL``: no
         handler of yours would decide about a request without a principal.
         """

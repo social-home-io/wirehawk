@@ -42,6 +42,7 @@ from .listener import (
 )
 from .login import BanScope
 from .middleware import _is_async_middleware
+from .plain_http import PlainHTTP, ToHTTPS
 from .rate_limit import Limits
 from .routing import BodyDelivery
 from .throttle import BanMiddleware
@@ -526,6 +527,11 @@ class Server:
         if self.app._decoys is not None:
             self.app._decoys.check(routes)
         routes = tuple(routes)
+        if self.config._https_unclear and self._sends_to_https(routes):
+            raise ValueError(
+                "plain_http redirects to HTTPS, but the listeners with TLS have different ports: name the one that "
+                "clients use with ServerConfig(https_port=...), or set public_origin to an https origin"
+            )
         self._check_route_auth(routes)
         if self.config.limits.max_body_size == 0:
             unbounded = [
@@ -558,6 +564,13 @@ class Server:
                     f"threaded mode needs SignedLinks with a plain def check_subject; async def: {', '.join(bad)} "
                     "(use ExecutionMode.AUTO for async def)"
                 )
+
+    def _sends_to_https(self, routes: Iterable[Route]) -> bool:
+        """Whether the application or one of ``routes`` refuses plain HTTP to anybody."""
+        return any(
+            option is not None and option is not PlainHTTP.ALLOW
+            for option in (self.app.plain_http, *(route.plain_http for route in routes))
+        )
 
     def _claim_routes(self) -> None:
         """Check the routes, fix them and check every later update (``Application(runtime_routes=True)``)."""
@@ -607,6 +620,13 @@ class Server:
                 for address in skipped:
                     log.warning("not listening on %s (%s): this machine does not have the address", address, host)
             self.addresses.append(BoundAddress(host, port, scheme=spec.scheme, http3=spec.http3))
+
+    def _set_https_port(self, to_https: ToHTTPS) -> None:
+        """Once the listeners are bound and before they accept: where clients of plain HTTP are sent."""
+        if self.config.https_port is None:
+            to_https.port = next((a.port for a in self.addresses if a.scheme == "https"), to_https.port)
+        if self._sends_to_https(self.app.router):
+            log.info("plain HTTP is redirected to %s where plain_http doesn't allow it", to_https.target)
 
     # ------------------------------------------------------------ Unix domain socket listeners
     def _start_unix(self, config: UnixListenConfig) -> Listener:
@@ -898,6 +918,7 @@ class Server:
             )
             dispatcher.set_websockets(native.websockets)
             self._listen(native)
+            self._set_https_port(dispatcher.to_https)
             native.start()
             if reports is not None:
                 reports.start(loop)
@@ -1062,6 +1083,7 @@ class Server:
             engine.count_python(native.workers, this_thread=False)
             self._dispatcher.set_websockets(native.websockets)
             self._listen(native)
+            self._set_https_port(self._dispatcher.to_https)
             native.start()
             if reports is not None:
                 hooks.loop.call_soon_threadsafe(reports.start, hooks.loop)

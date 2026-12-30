@@ -1,6 +1,6 @@
 """Time per request that the checks before middlewares take, from the resolved route on.
 
-``networks``, ``cross_site``, ``max_requests_per_client`` and ``max_websockets``.
+``networks``, ``plain_http``, ``cross_site``, ``max_requests_per_client`` and ``max_websockets``.
 No network. ``no networks`` is what every request without the feature pays.
 """
 
@@ -16,6 +16,7 @@ from wirehawk.web import (
     Application,
     CrossSiteConfig,
     NetworkList,
+    PlainHTTP,
     Request,
     Response,
     Route,
@@ -61,7 +62,7 @@ def measure(dispatcher: _DispatchBase, route: Route, made: list[Request]) -> flo
     for _ in range(ROUNDS):
         start = time.perf_counter()
         for request in made:
-            if dispatcher.bars or table.networks:
+            if dispatcher.bars or table.bars:
                 dispatcher.barred(request, match)
         times.append(time.perf_counter() - start)
     return median(times) / len(made) * 1e6
@@ -81,6 +82,26 @@ def main() -> None:
         ]
         for request in made:
             _ = request.headers.raw()  # not measured: most handlers read them
+        print(f"| {name} | {measure(_DispatchBase(app, None), route, made):.3f} |")
+
+    # Over HTTPS, but for the last two.
+    print("\n| plain_http | us per request |\n|---|---:|")
+    proxied = {"trusted_proxies": [PROXY]}
+    for name, config, plain_http, peer, scheme, sent in (
+        ("not used", {}, PlainHTTP.ALLOW, CLIENT, "https", []),
+        ("HTTPS", {}, PlainHTTP.REDIRECT, CLIENT, "https", []),
+        ("HTTPS, trusted proxy", proxied, PlainHTTP.REDIRECT, PROXY, "http", [("X-Forwarded-Proto", "https")]),
+        ("HTTP, allowed network", {}, LAN, CLIENT, "http", []),
+        ("HTTP, redirected", {}, PlainHTTP.REDIRECT, CLIENT, "http", []),
+    ):
+        app = Application(config=ServerConfig(**config), plain_http=plain_http)
+        route = app.add_route("GET", "/", lambda request: Response())
+        headers = [("Host", "example.org"), *((f"X-Test-{n}", "test") for n in range(12)), *sent]
+        made = [
+            make_mocked_sync_request("GET", "/", headers, remote=peer, scheme=scheme, app=app) for _ in range(REQUESTS)
+        ]
+        for request in made:
+            _ = request.headers.raw()
         print(f"| {name} | {measure(_DispatchBase(app, None), route, made):.3f} |")
 
     # A POST with the headers of a browser, on a route without networks.

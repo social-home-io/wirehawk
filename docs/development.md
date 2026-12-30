@@ -162,7 +162,7 @@ network, once with a single client and once with another client per request.
 Compare runs on the same machine only.
 
 Run `python benchmarks/networks_bench.py` in the same way to measure the
-`networks` of routes and applications and the `cross_site` check, and what requests pay that
+`networks` and `plain_http` of routes and applications and the `cross_site` check, and what requests pay that
 don't use them.
 `python benchmarks/security_events_bench.py` measures the route guard without and
 with `Application(on_security_event=...)`.

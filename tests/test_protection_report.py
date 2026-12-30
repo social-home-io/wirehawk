@@ -22,6 +22,7 @@ from wirehawk.web import (
     CrossSiteConfig,
     HardenedServerConfig,
     NetworkList,
+    PlainHTTP,
     ProtectionReport,
     RequestKey,
     Response,
@@ -86,6 +87,7 @@ def test_an_open_route(handler):
         auth=None,
         permissions=(),
         networks=None,
+        plain_http=PlainHTTP.ALLOW,
         signed=None,
         cross_site=CrossSite.ALLOW,
         cors=None,
@@ -102,6 +104,21 @@ def test_the_defaults_of_the_application(handler):
     assert route.networks == (ip_network("10.0.0.0/8"),)
     assert route.cors is CORS
     assert route.cross_site is CrossSite.CHECK
+
+
+def test_plain_http(handler):
+    changing = NetworkList(["10.0.0.0/8"])
+    app = Application(plain_http=PlainHTTP.REDIRECT)
+    app.get("/a")(handler)
+    app.get("/b", plain_http=PlainHTTP.ALLOW)(handler)
+    app.get("/c", plain_http=["::1", "192.168.0.0/16"])(handler)
+    app.websocket("/d", plain_http=changing)(handler)
+    changing.replace(["10.0.0.1"])
+    report = {r.path: r.plain_http for r in app.protection_report()}
+    assert report["/a"] is PlainHTTP.REDIRECT
+    assert report["/b"] is PlainHTTP.ALLOW
+    assert report["/c"] == (ip_network("192.168.0.0/16"), ip_network("::1"))
+    assert report["/d"] == (ip_network("10.0.0.1"),)
 
 
 def test_the_options_of_a_route_win(handler):
@@ -410,8 +427,15 @@ def test_routes_that_change_at_runtime(serve, handler):
 
 
 def test_json(handler):
-    app = Application(auth=AUTH)
-    app.get("/a", permissions=["read"], networks=["10.0.0.0/8", "::1"], cors=CORS, signed=LINKS)(handler)
+    app = Application(auth=AUTH, plain_http=PlainHTTP.REDIRECT)
+    app.get(
+        "/a",
+        permissions=["read"],
+        networks=["10.0.0.0/8", "::1"],
+        plain_http=["10.0.0.0/8", "::1"],
+        cors=CORS,
+        signed=LINKS,
+    )(handler)
     app.get("/ü", auth_policy=AuthPolicy.PUBLIC)(handler)
     text = app.protection_report().to_json()
     assert text.endswith("}\n")
@@ -428,6 +452,7 @@ def test_json(handler):
                 "auth": [f"{__name__}.verify"],
                 "permissions": ["read"],
                 "networks": ["10.0.0.0/8", "::1/128"],
+                "plain_http": ["10.0.0.0/8", "::1/128"],
                 "signed": "link",
                 "cross_site": "allow",
                 "cors": {
@@ -448,6 +473,7 @@ def test_json(handler):
                 "auth": None,
                 "permissions": [],
                 "networks": None,
+                "plain_http": "redirect",
                 "signed": None,
                 "cross_site": "allow",
                 "cors": None,

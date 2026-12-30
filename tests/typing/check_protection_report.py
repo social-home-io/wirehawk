@@ -11,6 +11,7 @@ from wirehawk.web import (
     CORSConfig,
     CrossSite,
     HardenedServerConfig,
+    PlainHTTP,
     ProtectionReport,
     RouteProtection,
     SignatureKind,
@@ -29,6 +30,7 @@ for route in report:
     assert_type(route.auth_policy, AuthPolicy)
     assert_type(route.permissions, tuple[str, ...])
     assert_type(route.networks, tuple[IPv4Network | IPv6Network, ...] | None)
+    assert_type(route.plain_http, PlainHTTP | tuple[IPv4Network | IPv6Network, ...])
     assert_type(route.signed, SignatureKind | None)
     assert_type(route.cross_site, CrossSite)
     assert_type(route.cors, CORSConfig | None)

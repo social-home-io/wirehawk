@@ -56,7 +56,7 @@ class NetworkList:
         A check sees either the old ones or the new ones, never a mix. If one
         is invalid, the error is raised and the current ones stay.
         """
-        self._networks = _parse_networks(networks)  # one assignment: nobody sees a part of it
+        self._networks = parse_networks("networks", networks)  # one assignment: nobody sees a part of it
 
     def __repr__(self) -> str:
         return f"NetworkList({[str(network) for network in self._networks]})"
@@ -508,19 +508,22 @@ def check_access(permissions: object, auth_policy: object) -> frozenset[str]:
     return frozenset(permissions)
 
 
-def _parse_networks(networks: Collection[str | IPv4Network | IPv6Network]) -> tuple[IPv4Network | IPv6Network, ...]:
-    from .config import networks as parse_networks  # import cycle
+def parse_networks(
+    name: str, networks: Collection[str | IPv4Network | IPv6Network]
+) -> tuple[IPv4Network | IPv6Network, ...]:
+    """The networks of the option ``name``, IPv4-mapped ones as IPv4."""
+    from .config import networks as parse  # import cycle
 
     if isinstance(networks, (str, bytes)) or not isinstance(networks, Collection):
-        raise TypeError(f"networks must be a collection of networks, got {type(networks).__name__}")
-    return parse_networks("networks", tuple(networks))
+        raise TypeError(f"{name} must be a collection of networks, got {type(networks).__name__}")
+    return parse(name, tuple(networks))
 
 
 def check_networks(networks: NetworksOption) -> CheckedNetworks | None:
     """Validate a ``networks`` option; returns fixed ones parsed, IPv4-mapped ones as IPv4."""
     if networks is None or isinstance(networks, NetworkList):
         return networks
-    parsed = _parse_networks(networks)
+    parsed = parse_networks("networks", networks)
     if not parsed:
         raise ValueError("networks must not be empty: nobody could pass (to allow that, use a NetworkList)")
     return parsed

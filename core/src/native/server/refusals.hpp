@@ -30,13 +30,14 @@ enum class RefusalReason : uint8_t {
   ambiguous_path,
   forwarding_headers,
   websocket_origin,
+  plain_http,
   websockets,  // ServerLimits::max_websockets
 };
-inline constexpr size_t kRefusals = 11;
+inline constexpr size_t kRefusals = 12;
 // The values of wirehawk.web.RefusalReason, by RefusalReason.
 inline constexpr std::array<std::string_view, kRefusals> kRefusalNames = {
     "malformed",   "head_too_large", "slow_head",          "unknown_host",     "too_many_resets", "client_connections",
-    "connections", "ambiguous_path", "forwarding_headers", "websocket_origin", "websockets"};
+    "connections", "ambiguous_path", "forwarding_headers", "websocket_origin", "plain_http",      "websockets"};
 
 constexpr std::optional<RefusalReason> refusal_of(std::string_view name) {
   for (size_t i = 0; i < kRefusals; ++i)

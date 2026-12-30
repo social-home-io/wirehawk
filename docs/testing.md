@@ -308,7 +308,7 @@ def test_middleware():
 For a middleware that uses `request.client_ip`, also pass
 `app=Application(config=ServerConfig(trusted_proxies=["10.0.0.0/8"]))`. For
 `request.public_origin`, set `public_origin` or `forwarded_origin` there, too.
-A mocked request is not checked for `allowed_hosts`, `max_requests_per_client`, `max_websockets`, `strict_forwarded` or
+A mocked request is not checked for `allowed_hosts`, `plain_http`, `max_requests_per_client`, `max_websockets`, `strict_forwarded` or
 `strict_paths`: that needs a test server.
 
 For code that looks at [`request.listener`](unix-listeners), pass

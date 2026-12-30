@@ -43,6 +43,7 @@ from .exceptions import (
     HTTPTooManyRequests,
 )
 from .login import BanScope
+from .plain_http import PlainHTTP, PlainHTTPOption, ToHTTPS
 from .rate_limit import Limits, RateLimit, count
 from .refusals import RefusalReason
 from .request import AsyncRequest, Request, SyncRequest
@@ -121,6 +122,8 @@ class _DispatchBase:
         self.limits = app._limits
         #: Of the routes that have none of their own.
         self.networks = app.networks
+        self.plain_http = app.plain_http
+        self.to_https = ToHTTPS(self.config)
         self.unlisted_proxies = _ErrorRateLimit(ERROR_INTERVAL)
         protection = app.login_protection
         #: The bans to refuse every request by (BanScope.APPLICATION); None: nothing to check per request.
@@ -140,10 +143,14 @@ class _DispatchBase:
         self.websockets: _core.WebSocketLimit | None = None
         #: Whether requests above a rate limit are served and reported.
         self.reports_limits = SecurityPolicy.RATE_LIMIT in self.config.report_only
-        #: Whether bans, networks, the cross-site check or one of these limits can refuse or
-        #: report any request. Without, only the networks of a route can (``_RouteTable.networks``).
+        #: Whether bans, networks, plain_http, the cross-site check or one of these limits can refuse or
+        #: report any request. Without, only a route's own options can (``_RouteTable.bars``).
         checks = (self.bans, self.networks, self.cross_site, self.running, self.report_only)
-        self.bars = any(x is not None for x in checks) or self.config.limits.max_websockets > 0
+        self.bars = (
+            any(x is not None for x in checks)
+            or self.config.limits.max_websockets > 0
+            or self.plain_http is not PlainHTTP.ALLOW
+        )
         #: Paths that count towards a ban where no route matches; None: nothing to look up.
         self.decoys = app._decoys
         self.request_context = app.request_context
@@ -265,18 +272,23 @@ class _DispatchBase:
     def barred(self, request: Request, match: RouteMatch) -> Response | None:
         """The 403 for a client that is banned or in none of the allowed networks, or for a request
         that another site made its browser send, or the 429 for one too many running requests of a
-        client, or the 503 for one WebSocket too many; ``None``: go on.
+        client, or the 503 for one WebSocket too many, or what sends a client from plain HTTP to
+        HTTPS; ``None``: go on.
 
         Before the middlewares, the route's guard and the handler, also where no route matches: what
         a client learns there must not depend on whether the path exists (a CORS preflight, answered
-        before, still tells). The networks are the route's, or else the application's.
+        before, still tells). The networks and ``plain_http`` are the route's, or else the
+        application's.
         """
         bans, route = self.bans, match.route
         networks = route.networks if route is not None and route.networks is not None else self.networks
+        plain_http = self.plain_http if route is None or route.plain_http is None else route.plain_http
         if bans is not None and _bars(bans, request):
             kind, reason = SecurityEventKind.BAN, SecurityEventReason.BANNED
         elif networks is not None and not self.in_networks(request, cast("CheckedNetworks", networks)):
             kind, reason = SecurityEventKind.NETWORK, SecurityEventReason.OUTSIDE_NETWORKS
+        elif plain_http is not PlainHTTP.ALLOW and self.needs_https(request, plain_http):
+            return self.send_to_https(request, match)
         elif (
             self.cross_site is not None
             and (route is None or route.cross_site is CrossSite.CHECK)
@@ -303,6 +315,22 @@ class _DispatchBase:
             # Nobody knows when one of them ends. A second keeps clients from asking again at once.
             return HTTPTooManyRequests(headers={"Retry-After": "1"}).to_response()
         return HTTPForbidden().to_response()
+
+    def needs_https(self, request: Request, plain_http: PlainHTTPOption) -> bool:
+        """Whether ``request`` came over plain HTTP and ``plain_http``, which isn't ``ALLOW``, doesn't permit that."""
+        if not self.to_https.is_plain(request):
+            return False
+        return plain_http is PlainHTTP.REDIRECT or not self.in_networks(request, cast("CheckedNetworks", plain_http))
+
+    def send_to_https(self, request: Request, match: RouteMatch) -> Response:
+        """The redirect, or the 403 for what can't be redirected."""
+        if match.route is None and self.decoys is not None:
+            self.decoys.note(request, request._routing_path())
+        request.match_info = MatchInfo(match.route, match.params, match.allowed)  # its CORS config
+        answer = self.to_https.answer(request)
+        if isinstance(answer, HTTPForbidden) and self.reports is not None and self.reports.refusals is not None:
+            self.reports.refusals.count(RefusalReason.PLAIN_HTTP, str(request.client_ip))
+        return answer.to_response()
 
     def guards(self, route: Route) -> bool:
         """Whether ``route`` needs a login. A link alone is checked where the handler runs."""
@@ -655,7 +683,7 @@ class AsyncDispatcher(_DispatchBase):
             self._answer(request, preflight)
             return
         match, handler = table.resolve(ex.method, request._routing_path()), self.chain
-        if (self.bars or table.networks) and (refusal := self.barred(request, match)) is not None:
+        if (self.bars or table.bars) and (refusal := self.barred(request, match)) is not None:
             self._answer(request, refusal)
             return
         route = match.route
@@ -951,7 +979,7 @@ class ThreadedDispatcher(_DispatchBase):
                 result = preflight
             else:
                 match = table.resolve(ex.method, request._routing_path())
-                if (self.bars or table.networks) and (refusal := self.barred(request, match)) is not None:
+                if (self.bars or table.bars) and (refusal := self.barred(request, match)) is not None:
                     result = refusal
                 else:
                     request.match_info._set(match)

@@ -8,7 +8,8 @@ For stricter defaults and an example of an API behind a reverse proxy, see
 [Security profile](security-profile.md).
 
 To require a login, see [Authentication and permissions](authentication.md). To
-allow a route from some networks only, see its [`networks`](route-networks).
+allow a route from some networks only, see its [`networks`](route-networks), and to allow it
+without TLS from some only, its [`plain_http`](plain-http).
 
 To record refused requests, failed logins and bans, see
 [security events](security-events.md).
