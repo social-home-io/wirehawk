@@ -11,6 +11,8 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -31,7 +33,7 @@ from wirehawk.web._sockets import WorkerSockets
 pytestmark = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork()")
 
 _SCRIPT = r"""
-import os, sys
+import os, sys, time
 from wirehawk.web import *
 
 port, cert, key = sys.argv[1:]
@@ -43,6 +45,12 @@ app = Application(config=ServerConfig(
 
 @app.get("/")
 def pid(request):
+    return Response(text=str(os.getpid()))
+
+@app.get("/slow")
+def slow(request):
+    print("slow", flush=True)
+    time.sleep(3)
     return Response(text=str(os.getpid()))
 
 app.run()
@@ -71,7 +79,7 @@ def _never_forks(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(os, "fork", fork)
 
 
-@pytest.mark.parametrize("taken", ["tcp", "udp", "tcp-reuse-port", "udp-reuse-port"])
+@pytest.mark.parametrize("taken", ["tcp", "udp", "tcp-reuse-port"])
 def test_run_tells_that_a_port_is_in_use(monkeypatch: pytest.MonkeyPatch, pki: Any, taken: str) -> None:
     """Also if the other program would share it: such as a second start of the same server."""
     _never_forks(monkeypatch)
@@ -155,17 +163,19 @@ def test_a_worker_keeps_its_own_only(pki: Any) -> None:
 
 
 @contextlib.contextmanager
-def _workers(pki: Any) -> Iterator[tuple[subprocess.Popen[str], int]]:
-    tls, port = pki.server_tls(), _free_port()
+def _workers(pki: Any, port: int = 0) -> Iterator[tuple[subprocess.Popen[str], int]]:
+    tls, port = pki.server_tls(), port or _free_port()
     proc = subprocess.Popen(
         [sys.executable, "-c", _SCRIPT, str(port), str(tls.cert_file), str(tls.key_file)],
+        stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
     try:
         yield proc, port
-        proc.send_signal(signal.SIGTERM)
-        assert proc.wait(8) == 0
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            assert proc.wait(8) == 0
     finally:
         proc.kill()
         proc.communicate(timeout=5)
@@ -219,10 +229,32 @@ def test_a_restarted_worker_leaves_the_others_their_http3_connections(pki: Any) 
         for _ in range(2):
             pids = clients.spread()
             assert len(pids) == 2
-            for victim in sorted(pids)[:1]:
-                os.kill(victim, signal.SIGKILL)
-                time.sleep(0.5)  # until the new one has its socket: 0.1 s and its start
-                assert clients.broken(victim) == 0
+            victim = min(pids)
+            os.kill(victim, signal.SIGKILL)
+            time.sleep(0.5)  # until the new one has its socket: 0.1 s and its start
+            assert clients.broken(victim) == 0
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="only Linux spreads datagrams over the workers")
+def test_a_new_start_while_the_workers_of_a_killed_supervisor_finish(pki: Any) -> None:
+    with _workers(pki) as (proc, port), contextlib.closing(_Clients(pki, port)) as clients:
+        clients.spread(1)
+        ((client, old),) = clients.of.items()
+        with ThreadPoolExecutor(1) as pool:
+            slow = pool.submit(client.get, clients.url + "slow", timeout=Timeout(total=8))
+            assert proc.stdout is not None and proc.stdout.readline() == "slow\n"
+            proc.kill()
+            with _workers(pki, port) as (again, _):
+                deadline = time.monotonic() + 2.5  # the old worker still has its request
+                tcp = ClientConfig(trust_env=False, tls=pki.client_tls(), timeout=Timeout(total=1))
+                parent = 0
+                while parent != again.pid:  # a worker of the new supervisor answers
+                    assert again.poll() is None and time.monotonic() < deadline
+                    with contextlib.suppress(WirehawkError, OSError), SyncClient(tcp) as other:
+                        stat = Path(f"/proc/{other.get(clients.url).text}/stat").read_text()
+                        parent = int(stat.rpartition(")")[2].split()[1])
+                assert not slow.done()
+                assert slow.result().text == str(old)
 
 
 def test_http3_of_a_single_process_is_as_before(pki: Any) -> None:

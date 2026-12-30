@@ -2013,7 +2013,8 @@ With worker processes, `run()` checks the addresses before it starts the first
 one, and raises the same `BindError`. A port that another program shares
 (`SO_REUSEPORT`) counts as in use too, such as that of the same server started
 twice. To run several on purpose, for example to replace one without a gap,
-give all of them `ListenConfig(reuse_port=True)`. A worker binds its TCP sockets
+give all of them `ListenConfig(reuse_port=True)`. HTTP/3 connections can break
+when one of them ends. A worker binds its TCP sockets
 itself, once its startup hooks ran. If that fails, it is logged and the worker
 restarted, as after any other crash.
 
@@ -2029,7 +2030,8 @@ process ends with an exit code other than 0 (also with
 per worker, and gives those of a worker that ended to the next one. So a restart
 doesn't disturb the HTTP/3 connections of the other workers. Until the new worker
 is ready, new HTTP/3 connections that the system assigns to its socket have to
-wait; browsers use HTTP/2 over TCP meanwhile. When a worker's place stays empty, its
+wait; browsers use HTTP/2 over TCP meanwhile. With a worker that fails again and
+again, that lasts until its place is given up. When a worker's place stays empty, its
 sockets close, and HTTP/3 connections of other workers can break once. The
 system chooses the worker by the addresses and ports of a datagram: a client
 whose address or port changes, such as a phone that leaves the Wi-Fi, can reach

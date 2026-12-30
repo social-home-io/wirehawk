@@ -680,10 +680,14 @@ class Server:
                 for address in skipped:
                     log.warning("not listening on %s (%s): this machine does not have the address", address, host)
             self.addresses.append(BoundAddress(host, port, scheme=spec.scheme, http3=spec.http3))
+        self._close_worker_sockets()
 
     def _worker_sockets(self, index: int) -> tuple[list[str], list[int]]:
         """What the supervisor opened for this listener: see :meth:`WorkerSockets.of`."""
         return [], []
+
+    def _close_worker_sockets(self) -> None:
+        """The native server has duplicates, and closes them when it stops."""
 
     def _set_https_port(self, to_https: ToHTTPS) -> None:
         """Once the listeners are bound and before they accept: where clients of plain HTTP are sent."""
@@ -1657,6 +1661,10 @@ class SyncServer(Server):
             return [], []
         assert self._supervisor is not None and self._supervisor.sockets is not None
         return self._supervisor.sockets.of(self._slot, index)
+
+    def _close_worker_sockets(self) -> None:
+        if self._slot is not None and self._supervisor is not None and self._supervisor.sockets is not None:
+            self._supervisor.sockets.close()
 
     def _after_fork(self) -> None:
         super()._after_fork()

@@ -73,12 +73,11 @@ class WorkerSockets:
         missing: BindError | None = None
         found = False
         for address in addresses:
-            # Without SO_REUSEPORT first: a program that would share the port is in the way as well.
-            alone = not spec.reuse_port
+            # A program that would share the port with SO_REUSEPORT is in the way as well, such as this server
+            # started twice. TCP tells: the workers of a supervisor that was killed close it at once, but
+            # keep UDP for the HTTP/3 connections that they still serve, and must not hinder the next start.
             try:
-                _bind(address, spec.port, socket.SOCK_STREAM, v6_only, reuse_port=not alone).close()
-                if spec.http3 and alone:
-                    _bind(address, spec.port, socket.SOCK_DGRAM, v6_only, reuse_port=False).close()
+                _bind(address, spec.port, socket.SOCK_STREAM, v6_only, reuse_port=spec.reuse_port).close()
             except BindError as exc:
                 if exc.errno not in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
                     raise
@@ -109,7 +108,7 @@ class WorkerSockets:
         for sockets in self.slots[slot].values():
             for s in sockets:
                 if s is not None:
-                    s.close()
+                    s.close()  # again: does nothing
 
     def close(self) -> None:
         for slot in range(len(self.slots)):
@@ -122,9 +121,7 @@ def _bind(address: str, port: int, kind: socket.SocketKind, v6_only: bool, *, re
     s: socket.socket | None = None
     try:
         s = socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, kind)
-        # Two UDP sockets that both have it get the same port on Linux: not in a check for one that is free.
-        if kind is socket.SOCK_STREAM or reuse_port:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         if reuse_port:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
         if v6:
