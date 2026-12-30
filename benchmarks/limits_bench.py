@@ -103,24 +103,26 @@ def tiers() -> None:
     def home(limit: RateLimit | None, networks: list[str] = HOME) -> RateLimitTiers:
         return RateLimitTiers([RateLimitTier(limit, networks=networks)], default=many())
 
-    login = RateLimitTiers([RateLimitTier(many(), logged_in=True)], default=many())
-    both = RateLimitTiers([RateLimitTier(many(), networks=HOME), RateLimitTier(many(), logged_in=True)], default=many())
+    login = RateLimitTiers([RateLimitTier(many(), authenticated=True)], default=many())
+    both = RateLimitTiers(
+        [RateLimitTier(many(), networks=HOME), RateLimitTier(many(), authenticated=True)], default=many()
+    )
     long = [f"172.16.{n}.0/24" for n in range(30)]
     for name, rate_limit, client, user, proxy in (
         ("one limit, user", many(), OUTSIDE, "ann", False),
         ("one limit, nobody", many(), OUTSIDE, None, False),
-        ("login tier, user", login, OUTSIDE, "ann", False),
-        ("login tier, nobody", login, OUTSIDE, None, False),
+        ("authenticated tier, user", login, OUTSIDE, "ann", False),
+        ("authenticated tier, nobody", login, OUTSIDE, None, False),
         ("home tier, home", home(many()), INSIDE, None, False),
         ("home tier, elsewhere", home(many()), OUTSIDE, None, False),
         ("home tier, behind a proxy", home(many()), INSIDE, None, True),
         ("home tier, IPv6", home(many()), "fd00::7", None, False),
         ("30 networks, elsewhere", home(many(), long), OUTSIDE, None, False),
         ("no limit at home, home", home(None), INSIDE, None, False),
-        ("home + login, user elsewhere", both, OUTSIDE, "ann", False),
+        ("home + authenticated, user elsewhere", both, OUTSIDE, "ann", False),
         ("two groups, elsewhere", [home(many()), home(many())], OUTSIDE, None, False),
     ):
-        print(f"by caller: {name:30} {caller(rate_limit, client, user, proxy=proxy):6.0f} ns")
+        print(f"by caller: {name:36} {caller(rate_limit, client, user, proxy=proxy):6.0f} ns")
 
 
 def main() -> None:

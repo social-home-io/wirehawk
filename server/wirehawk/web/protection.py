@@ -214,10 +214,10 @@ def _rate_limit_data(limit: RateLimit | RateLimitTiers | None) -> dict[str, Any]
             "tiers": [
                 {
                     "networks": None if networks is None else [str(network) for network in _networks(networks)],
-                    "logged_in": logged_in,
+                    "authenticated": authenticated,
                     "limit": _rate_limit_data(own),
                 }
-                for networks, logged_in, own in limit._rules
+                for networks, authenticated, own in limit._rules
             ],
             "default": _rate_limit_data(limit.default),
         }

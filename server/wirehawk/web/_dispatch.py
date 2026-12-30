@@ -387,7 +387,7 @@ class _DispatchBase:
     def limits_for(self, request: Request, auth: AuthConfig[Any] | None, entries: Tiered) -> tuple[RateLimit, ...]:
         """The limits of ``entries`` that count for who sent ``request``. ``auth``: the config that verified it."""
         found: list[RateLimit] = []
-        logged_in = auth is not None and request.get(auth.principal) is not None
+        authenticated = auth is not None and request.get(auth.principal) is not None
         client: tuple[IPv4Address | IPv6Address, bool | None] | None = None
         fits = False  # a tier with networks
         for entry in entries:
@@ -395,8 +395,8 @@ class _DispatchBase:
                 found.append(entry)
                 continue
             limit = entry.default
-            for networks, needs_login, own in entry._rules:
-                if needs_login and not logged_in:
+            for networks, needs_auth, own in entry._rules:
+                if needs_auth and not authenticated:
                     continue
                 if networks is not None:
                     if client is None:  # once for all tiers

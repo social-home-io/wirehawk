@@ -550,7 +550,7 @@ def health(request: SyncRequest) -> Response: ...
 (rate-limit-tiers)=
 ### Different limits for different callers
 
-`RateLimitTiers` picks the limit by where the client is and whether the user is logged in. This home server is
+`RateLimitTiers` picks the limit by where the client is and whether it is authenticated. This home server is
 generous at home, gives each user 600 requests a minute from outside, and strangers 60:
 
 ```python
@@ -563,7 +563,7 @@ app = Application(
     rate_limit=RateLimitTiers(
         [
             RateLimitTier(RateLimit(6000, 60), networks=HOME),
-            RateLimitTier(RateLimit(600, 60), logged_in=True),
+            RateLimitTier(RateLimit(600, 60), authenticated=True),
         ],
         default=RateLimit(60, 60),
     ),
@@ -573,14 +573,14 @@ app = Application(
 It goes wherever a `RateLimit` goes, and works the same for `async def` and `def` handlers.
 
 - **The first tier that fits counts**, and no other: above, a user at home gets the limit of the home. All others get
-  `default`. A tier with both `networks` and `logged_in=True` is for users who are logged in and in one of the networks.
+  `default`. A tier with both `networks` and `authenticated=True` is for authenticated callers in one of the networks.
 - **`None` instead of a limit** means that these callers have none.
 - **Each limit is a `RateLimit` of its own**, with its own count, `key` and `refusal`. So a user who comes home or logs in
   starts with a new count. With the default `key`, callers with a principal count by that, others by client network.
 - **Other limits beside it** count for everybody, for example a total:
 
   ```python
-  browse = RateLimitTiers([RateLimitTier(RateLimit(600, 60), logged_in=True)], default=RateLimit(60, 60))
+  browse = RateLimitTiers([RateLimitTier(RateLimit(600, 60), authenticated=True)], default=RateLimit(60, 60))
   total = RateLimit(5000, 60, key=lambda request: "all")
 
 
@@ -588,9 +588,10 @@ It goes wherever a `RateLimit` goes, and works the same for `async def` and `def
   async def search(request: AsyncRequest) -> Response: ...
   ```
 
-`logged_in=True` means that the route's `AuthConfig` has verified a principal. A made-up token isn't a login:
+`authenticated=True` means that the route's `AuthConfig` has verified a principal, such as a user who has logged in or a
+device with an API key. A made-up token doesn't count as that:
 
-| Route | At home | Elsewhere, logged in | Elsewhere, not logged in or with wrong credentials |
+| Route | At home | Elsewhere, authenticated | Elsewhere, without or with wrong credentials |
 | --- | --- | --- | --- |
 | [`AuthPolicy.OPTIONAL`](optional-login) | 6000 | 600 | 60 |
 | `AuthPolicy.REQUIRED` | 6000. Without a login a 401, which doesn't count | 600 | A 401, which doesn't count |
@@ -604,11 +605,11 @@ limits everybody but the devices at home before their login is checked:
 RateLimitTiers([RateLimitTier(None, networks=HOME)], default=RateLimit(300, 60, key=RateLimitKey.CLIENT))
 ```
 
-Either all limits in one `RateLimitTiers` have `RateLimitKey.CLIENT` or none has, and none can beside `logged_in=True`.
+Either all limits in one `RateLimitTiers` have `RateLimitKey.CLIENT` or none has, and none can beside `authenticated=True`.
 Pass two of them if you need both.
 
 **Refused when you create it:** a mixture as above, and a tier that can never apply because one before it fits all its
-callers. The server doesn't start if a route that isn't public has a `logged_in=True` tier and no `AuthConfig`.
+callers. The server doesn't start if a route that isn't public has an `authenticated=True` tier and no `AuthConfig`.
 
 :::{warning}
 Networks are compared with [`request.client_ip`](behind-a-reverse-proxy). **List every proxy and tunnel in

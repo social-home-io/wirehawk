@@ -1,4 +1,4 @@
-"""``RateLimitTiers``: another limit for clients at home or users who are logged in."""
+"""``RateLimitTiers``: another limit for clients at home or authenticated callers."""
 
 from __future__ import annotations
 
@@ -85,7 +85,7 @@ def keys(limit: RateLimit) -> int:
 
 def by_caller(home: int = 5, user: int = 3, others: int = 1) -> RateLimitTiers:
     return RateLimitTiers(
-        [RateLimitTier(RateLimit(home, 60), networks=HOME), RateLimitTier(RateLimit(user, 60), logged_in=True)],
+        [RateLimitTier(RateLimit(home, 60), networks=HOME), RateLimitTier(RateLimit(user, 60), authenticated=True)],
         default=RateLimit(others, 60),
     )
 
@@ -131,8 +131,8 @@ def test_the_first_tier_that_fits(serve, client, form) -> None:
     both, user, home = RateLimit(4, 60), RateLimit(2, 60), RateLimit(3, 60)
     tiers = RateLimitTiers(
         [
-            RateLimitTier(both, networks=HOME, logged_in=True),
-            RateLimitTier(user, logged_in=True),
+            RateLimitTier(both, networks=HOME, authenticated=True),
+            RateLimitTier(user, authenticated=True),
             RateLimitTier(home, networks=HOME),
         ],
         default=RateLimit(1, 60),
@@ -219,7 +219,7 @@ def test_counts_together_or_not_at_all(serve, client, form) -> None:
 
     own, total = timed(RateLimit(1, 100), clock), timed(RateLimit(1, 60, key=key), clock)
     service = Service(form)
-    service.add("/", rate_limit=[RateLimitTiers([RateLimitTier(own, logged_in=True)], default=None), total])
+    service.add("/", rate_limit=[RateLimitTiers([RateLimitTier(own, authenticated=True)], default=None), total])
     with serve(service.app, mode=form.mode) as srv:
         ask = asker(client, srv.url())
         assert ask(OUTSIDE, "ann") == 500
@@ -236,7 +236,7 @@ def test_no_limit_for_some(serve, client, form) -> None:
     service.add(
         "/",
         auth_policy=AuthPolicy.OPTIONAL,
-        rate_limit=RateLimitTiers([RateLimitTier(own, logged_in=True)], default=None),
+        rate_limit=RateLimitTiers([RateLimitTier(own, authenticated=True)], default=None),
     )
     with serve(service.app, mode=form.mode) as srv:
         ask = asker(client, srv.url())
@@ -248,9 +248,11 @@ def test_no_limit_for_some(serve, client, form) -> None:
 def test_the_same_limit_is_one_count(serve, client, form) -> None:
     shared = RateLimit(2, 60)
     service = Service(form)
-    tiers = RateLimitTiers([RateLimitTier(shared, networks=HOME), RateLimitTier(shared, logged_in=True)], default=None)
+    tiers = RateLimitTiers(
+        [RateLimitTier(shared, networks=HOME), RateLimitTier(shared, authenticated=True)], default=None
+    )
     service.add("/a", rate_limit=tiers)
-    service.add("/b", rate_limit=RateLimitTiers([RateLimitTier(shared, logged_in=True)], default=None))
+    service.add("/b", rate_limit=RateLimitTiers([RateLimitTier(shared, authenticated=True)], default=None))
     service.add("/c", rate_limit=shared)
     with serve(service.app, mode=form.mode, trusted_proxies=[PROXY]) as srv:
         ask = asker(client, srv.url())
@@ -300,7 +302,7 @@ def test_the_refusal_of_the_tier(serve, client, form, async_refusal) -> None:
         return Response(status=429, text="strangers")
 
     limit = RateLimit(1, 60, refusal=written(refuse, as_async=async_refusal))
-    tiers = RateLimitTiers([RateLimitTier(RateLimit(1, 60), logged_in=True)], default=limit)
+    tiers = RateLimitTiers([RateLimitTier(RateLimit(1, 60), authenticated=True)], default=limit)
     service = Service(form)
     service.add("/", auth_policy=AuthPolicy.OPTIONAL, rate_limit=tiers)
     if async_refusal and form.mode is THREADED:
@@ -394,7 +396,7 @@ def test_middlewares_and_what_comes_while_the_server_runs(serve, client, form) -
     )
     with serve(service.app, mode=form.mode, trusted_proxies=[PROXY]) as srv:
         ask = asker(client, srv.url())
-        with pytest.raises(ValueError, match=r"logged-in callers: GET /login; they need"):
+        with pytest.raises(ValueError, match=r"authenticated callers: GET /login; they need"):
             service.add("/login", rate_limit=by_caller())
         service.add("/", rate_limit=RateLimitTiers([RateLimitTier(None, networks=HOME)], default=RateLimit(1, 60)))
         assert [times(ask, INSIDE), times(ask, OUTSIDE), ask(OUTSIDE, path="/login")] == [9, 1, 404]
@@ -446,7 +448,7 @@ def test_no_address_for_a_login_tier(monkeypatch) -> None:
 
 def by_caller_login_first() -> RateLimitTiers:
     return RateLimitTiers(
-        [RateLimitTier(None, logged_in=True), RateLimitTier(RateLimit(1, 60), networks=HOME)], default=None
+        [RateLimitTier(None, authenticated=True), RateLimitTier(RateLimit(1, 60), networks=HOME)], default=None
     )
 
 
@@ -485,8 +487,8 @@ def test_the_protection_report() -> None:
     group = RateLimitTiers(
         [
             RateLimitTier(None, networks=networks),
-            RateLimitTier(RateLimit(5, 60), networks=["10.1.0.0/16", "10.0.0.0/16"], logged_in=True),
-            RateLimitTier(RateLimit(600, 60), logged_in=True),
+            RateLimitTier(RateLimit(5, 60), networks=["10.1.0.0/16", "10.0.0.0/16"], authenticated=True),
+            RateLimitTier(RateLimit(600, 60), authenticated=True),
         ],
         default=RateLimit(60, 60),
     )
@@ -503,22 +505,22 @@ def test_the_protection_report() -> None:
         {"limit": 300, "window": 60, "key": "client"},
         {
             "tiers": [
-                {"networks": ["10.0.0.0/8", "fd00::/8"], "logged_in": False, "limit": None},
+                {"networks": ["10.0.0.0/8", "fd00::/8"], "authenticated": False, "limit": None},
                 {
                     "networks": ["10.0.0.0/16", "10.1.0.0/16"],
-                    "logged_in": True,
+                    "authenticated": True,
                     "limit": {"limit": 5, "window": 60, "key": "principal"},
                 },
                 {
                     "networks": None,
-                    "logged_in": True,
+                    "authenticated": True,
                     "limit": {"limit": 600, "window": 60, "key": "principal"},
                 },
             ],
             "default": {"limit": 60, "window": 60, "key": "principal"},
         },
     ]
-    nobody_else = RateLimitTiers([RateLimitTier(RateLimit(1, 1), logged_in=True)], default=None)
+    nobody_else = RateLimitTiers([RateLimitTier(RateLimit(1, 1), authenticated=True)], default=None)
     app.add_route("GET", "/b", lambda request: Response(), rate_limit=nobody_else)
     assert json.loads(app.protection_report().to_json())["routes"][1]["rate_limits"][0]["default"] is None
 
@@ -540,8 +542,8 @@ SHARED = NetworkList(HOME)
     ("limit", "options", "error", "text"),
     [
         (LIMIT, {}, ValueError, "fits every caller"),
-        (5, {"logged_in": True}, TypeError, "must be a RateLimit or None"),
-        (LIMIT, {"logged_in": 1}, TypeError, "logged_in must be a bool"),
+        (5, {"authenticated": True}, TypeError, "must be a RateLimit or None"),
+        (LIMIT, {"authenticated": 1}, TypeError, "authenticated must be a bool"),
         (LIMIT, {"networks": []}, ValueError, "must not be empty"),
         (LIMIT, {"networks": "10.0.0.0/8"}, TypeError, "collection of networks"),
         (LIMIT, {"networks": ["home"]}, ValueError, "home"),
@@ -556,21 +558,21 @@ def test_wrong_tiers(limit, options, error, text) -> None:
     ("tiers", "default", "error", "text"),
     [
         ([], LIMIT, ValueError, "without tiers"),
-        (RateLimitTier(LIMIT, logged_in=True), LIMIT, TypeError, "tiers must be a collection"),
+        (RateLimitTier(LIMIT, authenticated=True), LIMIT, TypeError, "tiers must be a collection"),
         ("tiers", LIMIT, TypeError, "tiers must be a collection"),
         ([LIMIT], LIMIT, TypeError, "expected a RateLimitTier, got RateLimit"),
-        ([RateLimitTier(LIMIT, logged_in=True)], 5, TypeError, "default must be a RateLimit or None"),
+        ([RateLimitTier(LIMIT, authenticated=True)], 5, TypeError, "default must be a RateLimit or None"),
         ([RateLimitTier(None, networks=HOME)], None, ValueError, "limits nobody"),
-        ([RateLimitTier(LIMIT, logged_in=True)], FIRST, ValueError, "before the login"),
+        ([RateLimitTier(LIMIT, authenticated=True)], FIRST, ValueError, "before the login"),
         ([RateLimitTier(LIMIT, networks=HOME)], FIRST, ValueError, "all have RateLimitKey.CLIENT"),
         (
-            [RateLimitTier(LIMIT, networks=HOME), RateLimitTier(None, networks=HOME[::-1], logged_in=True)],
+            [RateLimitTier(LIMIT, networks=HOME), RateLimitTier(None, networks=HOME[::-1], authenticated=True)],
             LIMIT,
             ValueError,
             "tier 2 can never apply: tier 1",
         ),
         (
-            [RateLimitTier(LIMIT, logged_in=True), RateLimitTier(None, networks=HOME, logged_in=True)],
+            [RateLimitTier(LIMIT, authenticated=True), RateLimitTier(None, networks=HOME, authenticated=True)],
             LIMIT,
             ValueError,
             "tier 2 can never apply: tier 1",
@@ -600,14 +602,14 @@ def test_wrong_groups(tiers, default, error, text) -> None:
 def test_tiers_that_only_look_alike() -> None:
     """Lists that hold the same now can differ later, and a login makes a tier narrower."""
     RateLimitTiers([RateLimitTier(LIMIT, networks=SHARED), RateLimitTier(None, networks=NetworkList(HOME))], LIMIT)
-    RateLimitTiers([RateLimitTier(LIMIT, networks=HOME, logged_in=True), RateLimitTier(None, networks=HOME)], LIMIT)
+    RateLimitTiers([RateLimitTier(LIMIT, networks=HOME, authenticated=True), RateLimitTier(None, networks=HOME)], LIMIT)
     RateLimitTiers(
         [RateLimitTier(LIMIT, networks=["10.1.0.0/16"]), RateLimitTier(None, networks=["10.0.0.0/8"])], LIMIT
     )
 
 
 def test_a_limit_in_two_entries_would_count_twice() -> None:
-    group = RateLimitTiers([RateLimitTier(LIMIT, networks=HOME), RateLimitTier(LIMIT, logged_in=True)], None)
+    group = RateLimitTiers([RateLimitTier(LIMIT, networks=HOME), RateLimitTier(LIMIT, authenticated=True)], None)
     for value in ([group, LIMIT], [group, group], [group, RateLimitTiers([RateLimitTier(None, networks=HOME)], LIMIT)]):
         with pytest.raises(ValueError, match="twice"):
             Application(rate_limit=value)
@@ -620,7 +622,7 @@ def test_a_login_tier_needs_a_login(serve) -> None:
         with serve(app):
             pass
 
-    with pytest.raises(ValueError, match=r"logged-in callers: GET /x; they need Application\(auth=\.\.\.\)"):
+    with pytest.raises(ValueError, match=r"authenticated callers: GET /x; they need Application\(auth=\.\.\.\)"):
         start()
     start(auth=AuthConfig(principal=USER, verify=lambda request: None, challenges=["Test"]))
     start(auth_policy=AuthPolicy.PUBLIC)

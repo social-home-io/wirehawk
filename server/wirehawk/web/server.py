@@ -504,7 +504,12 @@ class Server:
             if route.auth is not None and route.auth._is_async:
                 awaited.append(name)
             limits = self.app._limits if route._limits is DefaultLimit.APPLICATION else route._limits
-            if auth is None and limits is not None and limits.logged_in and route.auth_policy is not AuthPolicy.PUBLIC:
+            if (
+                auth is None
+                and limits is not None
+                and limits.authenticated
+                and route.auth_policy is not AuthPolicy.PUBLIC
+            ):
                 nobody.append(name)
         if unchecked:
             raise ValueError(
@@ -524,8 +529,8 @@ class Server:
             )
         if nobody:
             raise ValueError(
-                f"routes with a rate limit tier for logged-in callers: {', '.join(nobody)}; they need "
-                "Application(auth=...), or an auth config of their own: without one nobody is ever logged in"
+                f"routes with a rate limit tier for authenticated callers: {', '.join(nobody)}; they need "
+                "Application(auth=...), or an auth config of their own: without one nobody is ever authenticated"
             )
         if awaited and self.mode is ExecutionMode.THREADED:
             raise TypeError(f"{_ASYNC_AUTH}. Routes: {', '.join(awaited)}")

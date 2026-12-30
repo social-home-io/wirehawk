@@ -365,7 +365,9 @@ per_client = RateLimit(lambda: 100, 1.5, key=RateLimitKey.CLIENT, refusal=refuse
 RateLimit(1, 60, key=by_path, max_keys=10)
 assert_type(Application(rate_limit=per_user).rate_limit, tuple[RateLimit | RateLimitTiers, ...])
 at_home = RateLimitTier(None, networks=NetworkList(["10.0.0.0/8"]))
-by_caller = RateLimitTiers([at_home, RateLimitTier(per_user, networks=["fd00::/8"], logged_in=True)], default=per_user)
+by_caller = RateLimitTiers(
+    [at_home, RateLimitTier(per_user, networks=["fd00::/8"], authenticated=True)], default=per_user
+)
 Application(rate_limit=by_caller).get("/tiers", rate_limit=[by_caller, per_client])
 Application().websocket("/tiers-ws", rate_limit=by_caller)
 Application().add_static("/tiers-files", ".", rate_limit=by_caller)
@@ -375,7 +377,7 @@ for entry in Application().protection_report():
 RateLimitTiers([at_home])  # type: ignore[call-arg]
 RateLimitTiers([per_user], default=None)  # type: ignore[list-item]
 RateLimitTier(per_user, ["10.0.0.0/8"])  # type: ignore[call-arg]
-RateLimitTier(20, logged_in=True)  # type: ignore[arg-type]
+RateLimitTier(20, authenticated=True)  # type: ignore[arg-type]
 Application().get("/tiers", rate_limit=at_home)  # type: ignore[arg-type]
 Application().get("/limited", rate_limit=[per_user, per_client])
 Application().websocket("/limited-ws", rate_limit=per_user)
