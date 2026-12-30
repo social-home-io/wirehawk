@@ -6,6 +6,7 @@ import functools
 import re
 from collections.abc import Iterable, Sequence
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
+from typing import TypeAlias
 
 from wirehawk import _core
 from wirehawk._origin import HOST, canonical_origin
@@ -14,7 +15,8 @@ from wirehawk.http import URL, Headers
 
 __all__ = [
     "PLAIN_HOST",
-    "client_ip",
+    "RawAddress",
+    "client_address",
     "forwarded_host",
     "forwarded_scheme",
     "forwarding_error",
@@ -23,7 +25,12 @@ __all__ = [
     "parse_origin",
     "peer_ip",
     "scan_client",
+    "to_ip",
 ]
+
+#: A client's address as the core has it, which is quick to look up: the text of a peer, or what a trusted
+#: proxy said, IPv4 as a number and IPv6 as 16 bytes.
+RawAddress: TypeAlias = str | int | bytes
 
 #: Those the URL parser never refuses or changes but for letter case: no IDNA
 #: label, no last label that could be a number (IPv4), and an ordinary port.
@@ -43,9 +50,16 @@ def peer_ip(peer: str) -> IPv4Address | IPv6Address:
     return ip.ipv4_mapped or (IPv6Address(int(ip)) if ip.scope_id else ip)
 
 
+def to_ip(address: RawAddress) -> IPv4Address | IPv6Address:
+    if isinstance(address, str):
+        return peer_ip(address)
+    return IPv4Address(address) if isinstance(address, int) else IPv6Address(address)
+
+
 @functools.lru_cache(maxsize=1024)
-def client_network(ip: IPv4Address | IPv6Address, ipv6_prefix: int) -> IPv4Network | IPv6Network:
+def client_network(address: RawAddress, ipv6_prefix: int) -> IPv4Network | IPv6Network:
     """What a client counts by: its IPv4 address, or the IPv6 network of that size around it."""
+    ip = to_ip(address)
     if isinstance(ip, IPv4Address):
         return IPv4Network(int(ip))
     # From numbers: ipaddress would write addresses out as text and parse them again.
@@ -58,7 +72,7 @@ def pack_networks(networks: Iterable[IPv4Network | IPv6Network]) -> bytes:
     return b"".join(bytes((n.version, n.prefixlen)) + n.network_address.packed.ljust(16, b"\0") for n in networks)
 
 
-def client_ip(peer: str, headers: Headers, trusted: bytes, hops: int | None) -> IPv4Address | IPv6Address:
+def client_address(peer: str, headers: Headers, trusted: bytes, hops: int | None) -> RawAddress:
     """The first address that is no trusted proxy, seen from this server, or the one ``hops`` proxies away.
 
     ``trusted``: of :func:`pack_networks`. The headers are read on every call,
@@ -67,12 +81,10 @@ def client_ip(peer: str, headers: Headers, trusted: bytes, hops: int | None) -> 
     return scan_client(peer, headers, trusted, hops)[0]
 
 
-def scan_client(
-    peer: str, headers: Headers, trusted: bytes, hops: int | None
-) -> tuple[IPv4Address | IPv6Address, bool]:
-    """:func:`client_ip`, and whether there are forwarding headers although the peer is no trusted proxy."""
+def scan_client(peer: str, headers: Headers, trusted: bytes, hops: int | None) -> tuple[RawAddress, bool]:
+    """:func:`client_address`, and whether there are forwarding headers although the peer is no trusted proxy."""
     address, _, believed, refused, _, _ = _core.scan_forwarded(headers.raw(), peer, trusted, hops, False)
-    return IPv4Address(address) if isinstance(address, int) else IPv6Address(address), refused and not believed
+    return address, refused and not believed
 
 
 def forwarded_scheme(values: Sequence[str]) -> str | None:

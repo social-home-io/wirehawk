@@ -126,9 +126,9 @@ def test_a_mapped_address_is_its_ipv4_address() -> None:
 
 
 def test_the_network_of_a_client() -> None:
-    assert client_network(IPv4Address("192.0.2.1"), 64) == IPv4Network("192.0.2.1/32")
-    assert client_network(IPv6Address("2001:db8::1"), 64) == IPv6Network("2001:db8::/64")
-    assert client_network(IPv6Address("2001:db8::1"), 128) == IPv6Network("2001:db8::1/128")
+    assert client_network("192.0.2.1", 64) == IPv4Network("192.0.2.1/32")
+    assert client_network(IPv6Address("2001:db8::1").packed, 64) == IPv6Network("2001:db8::/64")
+    assert client_network("2001:db8::1", 128) == IPv6Network("2001:db8::1/128")
 
 
 class Subnet4(IPv4Network):

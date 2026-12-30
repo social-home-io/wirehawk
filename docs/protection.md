@@ -556,7 +556,7 @@ generous at home, gives each user 600 requests a minute from outside, and strang
 ```python
 from wirehawk.web import Application, NetworkList, RateLimit, RateLimitTier, RateLimitTiers
 
-HOME = NetworkList(["192.168.0.0/16", "fd00::/8", "fe80::/10"])
+HOME = NetworkList(["192.168.0.0/16", "fd00::/8"])
 
 app = Application(
     auth=auth,

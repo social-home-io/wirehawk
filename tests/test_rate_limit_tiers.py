@@ -437,7 +437,7 @@ def test_no_address_for_a_login_tier(monkeypatch) -> None:
     def never(*args: Any) -> Any:
         raise AssertionError
 
-    monkeypatch.setattr(_dispatch, "peer_ip", never)
+    monkeypatch.setattr(_DispatchBase, "client", never)
     auth = AuthConfig(principal=USER, verify=lambda request: None, challenges=["Test"])
     app = Application(auth=auth)
     route = app.add_route("GET", "/", lambda request: Response(), rate_limit=by_caller_login_first())
