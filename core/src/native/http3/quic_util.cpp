@@ -13,9 +13,12 @@
 
 #if !defined(_WIN32)
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/ip.h>
 #include <netinet/udp.h>
 #include <unistd.h>
+
+#include "base/fd.hpp"
 #endif
 
 #if defined(__linux__)
@@ -177,6 +180,29 @@ Error UdpSocket::open_bind(const asio::ip::udp::endpoint& ep, bool reuse_port, b
   local_ = SockAddr::from(sock_.local_endpoint(ec));
   setup_options();
   return {};
+}
+
+Error UdpSocket::open_inherited(int socket) {
+#if defined(_WIN32)
+  (void)socket;
+  return Error::make(ErrorKind::invalid, "sockets cannot be inherited on Windows");
+#else
+  sockaddr_storage local{};
+  socklen_t len = sizeof(local);
+  Fd fd(::fcntl(socket, F_DUPFD_CLOEXEC, 0));
+  if (!fd || ::getsockname(fd.get(), reinterpret_cast<sockaddr*>(&local), &len) != 0)
+    return Error::make_bind("inherit a UDP socket", std::error_code(errno, std::generic_category()));
+  asio::error_code ec;
+  sock_.assign(local.ss_family == AF_INET6 ? asio::ip::udp::v6() : asio::ip::udp::v4(), fd.get(), ec);
+  if (ec) return Error::make_bind("inherit a UDP socket", ec);
+  (void)fd.release();  // the socket's
+  const auto ep = sock_.local_endpoint(ec);
+  v6_ = ep.address().is_v6();
+  wildcard_ = ep.address().is_unspecified();
+  local_ = SockAddr::from(ep);
+  setup_options();
+  return {};
+#endif
 }
 
 Error UdpSocket::open_connect(const asio::ip::udp::endpoint& remote) {

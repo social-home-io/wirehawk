@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import errno
 import functools
 import itertools
 import logging
@@ -22,7 +21,7 @@ from dataclasses import dataclass, field, replace
 from ipaddress import IPv4Address, IPv6Address, ip_address
 from typing import TYPE_CHECKING, Any
 
-from wirehawk import BindError, _core
+from wirehawk import _core
 from wirehawk._runtime.bridge import LoopBridge
 from wirehawk._runtime.engine import EngineProvider, abandon_after_fork, on_fork_child
 from wirehawk.exceptions import ConnectionClosedError
@@ -30,8 +29,9 @@ from wirehawk.http import Address
 
 from ._dispatch import AsyncDispatcher, ThreadedDispatcher, _handler_thread
 from ._reports import Reports
+from ._sockets import WorkerSockets, listen_addresses
 from .auth import AuthPolicy
-from .config import ExecutionMode, IoThreadScaling, SecurityPolicy, ServerConfig, ip_version
+from .config import ExecutionMode, IoThreadScaling, SecurityPolicy, ServerConfig
 from .listener import (
     AdoptedListenConfig,
     AsyncAdoptedStream,
@@ -72,21 +72,6 @@ log = logging.getLogger("wirehawk.web")
 
 _ASYNC_AUTH = "threaded mode needs an AuthConfig with plain def functions; async def needs ExecutionMode.AUTO"
 _ASYNC_REFUSAL = "threaded mode needs a RateLimit with a plain def refusal; async def needs ExecutionMode.AUTO"
-
-
-def _listen_addresses(host: str, *, ipv6_only: bool) -> list[str]:
-    """The IP addresses of a :attr:`ListenConfig.host`: itself, all interfaces, or all a name resolves to."""
-    if not host:
-        return ["::"] if ipv6_only else ["::", "0.0.0.0"]
-    if ip_version(host):
-        return [host]
-    family = socket.AF_INET6 if ipv6_only else socket.AF_UNSPEC
-    try:
-        found = socket.getaddrinfo(host, None, family, socket.SOCK_STREAM)
-    except (OSError, UnicodeError) as exc:  # UnicodeError: not a host name at all
-        # The resolver's own codes (EAI_*) are no errno values and share numbers with them.
-        raise BindError(errno.EADDRNOTAVAIL, f"cannot resolve listen host {host}: {exc}") from exc
-    return [str(sockaddr[0]) for *_, sockaddr in found]
 
 
 #: Live servers, reset in a fork() child (see Server._after_fork).
@@ -676,10 +661,11 @@ class Server:
     def _listen(self, native: _core.Server) -> None:
         self.addresses.clear()
         self._tls_reload_pending = False  # the files are read from here on
-        for spec in self.config.listen:
+        for index, spec in enumerate(self.config.listen):
             tls = self.config.build_tls(spec)
+            addresses, udp_sockets = self._worker_sockets(index)
             port, skipped = native.listen(
-                _listen_addresses(spec.host, ipv6_only=spec.ipv6_only),
+                addresses or listen_addresses(spec.host, ipv6_only=spec.ipv6_only),
                 spec.port,
                 tls.tcp,
                 reuse_port=spec.reuse_port,
@@ -687,12 +673,17 @@ class Server:
                 http3=spec.http3,
                 quic_tls=tls.quic,
                 ipv6_only=spec.ipv6_only,
+                udp_sockets=udp_sockets,
             )
             host = spec.host or ("0.0.0.0" if "::" in skipped else "::")
             if spec.host:  # without a host, a machine without IPv6 is fine
                 for address in skipped:
                     log.warning("not listening on %s (%s): this machine does not have the address", address, host)
             self.addresses.append(BoundAddress(host, port, scheme=spec.scheme, http3=spec.http3))
+
+    def _worker_sockets(self, index: int) -> tuple[list[str], list[int]]:
+        """What the supervisor opened for this listener: see :meth:`WorkerSockets.of`."""
+        return [], []
 
     def _set_https_port(self, to_https: ToHTTPS) -> None:
         """Once the listeners are bound and before they accept: where clients of plain HTTP are sent."""
@@ -1658,6 +1649,14 @@ class SyncServer(Server):
         self._run_wake: Callable[[], None] | None = None
         #: While run() forks workers: their supervisor (set in the supervisor process and in the workers).
         self._supervisor: WorkerSupervisor | None = None
+        #: In a worker: its slot.
+        self._slot: int | None = None
+
+    def _worker_sockets(self, index: int) -> tuple[list[str], list[int]]:
+        if self._slot is None:
+            return [], []
+        assert self._supervisor is not None and self._supervisor.sockets is not None
+        return self._supervisor.sockets.of(self._slot, index)
 
     def _after_fork(self) -> None:
         super()._after_fork()
@@ -2232,7 +2231,9 @@ _MAX_PAUSE = 5.0
 
 @dataclass(slots=True)
 class WorkerSupervisor:
-    """Forks ``processes`` workers that share the listening ports via SO_REUSEPORT.
+    """Forks ``processes`` workers that share the listening ports via SO_REUSEPORT (see :class:`WorkerSockets`).
+
+    :meth:`run` raises :class:`~wirehawk.BindError` before the first fork if a port can't be used.
 
     Exited workers are restarted with exponential backoff (see
     :class:`~wirehawk.web.WorkersConfig`), each slot in its own time; a slot
@@ -2283,6 +2284,8 @@ class WorkerSupervisor:
     lifeline_write: int | None = field(init=False, default=None)
     #: Python writes to it when a signal arrives (:func:`signal.set_wakeup_fd`): none is missed by :attr:`pause`.
     wakeup: tuple[int, int] | None = field(init=False, default=None)
+    #: What the workers use of sockets that this process opened.
+    sockets: WorkerSockets | None = field(init=False, default=None)
     #: The application's handlers of SIGHUP and SIGCHLD, which :meth:`run` replaced.
     hangup: signal._HANDLER = field(init=False, default=None)
     child_ended: signal._HANDLER = field(init=False, default=None)
@@ -2333,7 +2336,9 @@ class WorkerSupervisor:
                 os.close(fd)
             self.pipes_lock = threading.Lock()  # a thread of the supervisor may have held it
             worker = SyncServer(self.server.app, self.config)
-            worker._supervisor = self
+            worker._supervisor, worker._slot = self, slot
+            if self.sockets is not None:
+                self.sockets.keep_only(slot)
             threading.Thread(
                 target=self._watch_pipes, args=(slot, worker), name="wirehawk-supervisor-watch", daemon=True
             ).start()
@@ -2467,8 +2472,14 @@ class WorkerSupervisor:
         delay = self._restart_delay(slot)
         if delay is None:
             log.error("worker slot %d failed %d times in a row; not restarting it", slot, self.slots[slot].failures)
+            self._leave_empty(slot)
         else:
             self.due[slot] = self.clock() + delay
+
+    def _leave_empty(self, slot: int) -> None:
+        """No worker follows: the kernel must not give the sockets of ``slot`` any more datagrams."""
+        if self.sockets is not None:
+            self.sockets.close_slot(slot)
 
     def _reap(self) -> None:
         """Take note of the workers that ended."""
@@ -2489,6 +2500,7 @@ class WorkerSupervisor:
                 self._schedule(slot)
             else:
                 self.failed = code != 0
+                self._leave_empty(slot)
 
     def _start_due(self) -> None:
         for slot, due in list(self.due.items()):
@@ -2530,6 +2542,7 @@ class WorkerSupervisor:
     def run(self) -> None:
         self.server._check_report_only()  # here: a worker that fails is started again and again
         self._warn_about_counters()
+        self.sockets = WorkerSockets(self.server.config)
         try:
             self._open_pipes()
             with self._signal_handlers():
@@ -2545,6 +2558,7 @@ class WorkerSupervisor:
                     self._signal_children(signal.SIGKILL)  # none is left, unless stopping them failed, too
                     self.server._supervisor = None
         finally:
+            self.sockets.close()
             self._close_pipes()  # after the SIGHUP handler, which writes to them, is gone
         if self.failed and not self.stopping:
             raise RuntimeError("no worker process is left: each one failed, see the log for the reasons")

@@ -37,6 +37,12 @@ Error H3Listener::bind(const std::string& addr, uint16_t port, bool reuse_port, 
   return {};
 }
 
+Error H3Listener::inherit(int socket) {
+  if (Error e = sock.open_inherited(socket)) return e;
+  port_ = sock.local_addr().port();
+  return {};
+}
+
 void H3Listener::start() {
   // Weak: see Server::start().
   io.submit([weak = std::weak_ptr<H3Listener>(shared())] {
@@ -329,14 +335,14 @@ Error Http3Listener::prepare_tls(const std::shared_ptr<TlsContext>& tls) {
 }
 
 Error Http3Listener::create(std::shared_ptr<ServerCore> core, IoThread& io, const std::string& addr, uint16_t port,
-                            std::shared_ptr<TlsContext> tls, bool reuse_port, bool v6_only,
+                            std::shared_ptr<TlsContext> tls, bool reuse_port, bool v6_only, int socket,
                             std::shared_ptr<Http3Listener>& out) {
   if (!core) return Error::make(ErrorKind::invalid, "HTTP/3 listener without server core");
   if (!core->config.http3.enabled)
     return Error::make(ErrorKind::invalid, "HTTP/3 is disabled (http3.enabled is false)");
   if (Error e = prepare_tls(tls)) return e;
   auto l = std::make_shared<h3::srv::H3Listener>(std::move(core), io, std::move(tls));
-  if (Error e = l->bind(addr, port, reuse_port, v6_only)) return e;
+  if (Error e = socket < 0 ? l->bind(addr, port, reuse_port, v6_only) : l->inherit(socket)) return e;
   out = l;
   return {};
 }
