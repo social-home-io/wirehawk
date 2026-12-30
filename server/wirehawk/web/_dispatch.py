@@ -12,6 +12,7 @@ import time
 import traceback
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Executor, Future
+from ipaddress import IPv4Address, IPv6Address
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 from wirehawk import _core
@@ -44,7 +45,7 @@ from .exceptions import (
 )
 from .login import BanScope
 from .plain_http import PlainHTTP, PlainHTTPOption, ToHTTPS
-from .rate_limit import Limits, RateLimit, count
+from .rate_limit import Limits, RateLimit, Tiered, count
 from .refusals import RefusalReason
 from .request import AsyncRequest, Request, SyncRequest
 from .response import Response, StreamResponse, request_json_codec
@@ -365,17 +366,51 @@ class _DispatchBase:
         own = route._limits
         return self.limits if own is DefaultLimit.APPLICATION else own
 
-    def limited(self, request: Request, route: Route, limits: tuple[RateLimit, ...]) -> tuple[RateLimit, float] | None:
+    def limited(
+        self, request: Request, route: Route, limits: tuple[RateLimit, ...] | Tiered
+    ) -> tuple[RateLimit, float] | None:
         """Count ``request`` for ``limits``; the one that refuses it and the seconds to wait, or ``None``: go on."""
         if _view_methods(route) is not None:  # a 405, as in guard(): it doesn't count
             cast("type[View]", route.handler)._handler_name(request)
         auth = (route.auth or self.auth) if route.auth_policy is not AuthPolicy.PUBLIC else None
+        if type(limits) is Tiered:
+            limits = self.limits_for(request, auth, limits)
+            if not limits:
+                return None
         refused = count(limits, request, auth)
         if refused is None:
             return None
         outcome = SecurityEventOutcome.REPORTED if self.reports_limits else SecurityEventOutcome.DENIED
         emit(request, SecurityEventKind.THROTTLING, outcome, SecurityEventReason.RATE_LIMIT)
         return None if self.reports_limits else refused
+
+    def limits_for(self, request: Request, auth: AuthConfig[Any] | None, entries: Tiered) -> tuple[RateLimit, ...]:
+        """The limits of ``entries`` that count for who sent ``request``. ``auth``: the config that verified it."""
+        found: list[RateLimit] = []
+        logged_in = auth is not None and request.get(auth.principal) is not None
+        client: tuple[IPv4Address | IPv6Address, bool | None] | None = None
+        fits = False  # a tier with networks
+        for entry in entries:
+            if isinstance(entry, RateLimit):
+                found.append(entry)
+                continue
+            limit = entry.default
+            for networks, needs_login, own in entry._rules:
+                if needs_login and not logged_in:
+                    continue
+                if networks is not None:
+                    if client is None:  # once for all tiers
+                        client = self.client(request)
+                    if not _is_in(client[0], networks):
+                        continue
+                    fits = True
+                limit = own
+                break
+            if limit is not None:
+                found.append(limit)
+        if fits:
+            self.warn_unlisted(request, cast("tuple[Any, bool | None]", client)[1])
+        return tuple(found)
 
     def admit(self, request: SyncRequest, route: Route) -> StreamResponse | None:
         """The route's rate limits, guard and login in blocking code; the answer if a limit refuses the request."""
@@ -388,7 +423,7 @@ class _DispatchBase:
         return None
 
     def enter(
-        self, request: SyncRequest, route: Route, auth: AuthConfig[Any] | None, limits: tuple[RateLimit, ...]
+        self, request: SyncRequest, route: Route, auth: AuthConfig[Any] | None, limits: tuple[RateLimit, ...] | Tiered
     ) -> tuple[RateLimit, float] | None:
         """The login in blocking code. ``limits`` count before ``authorize``: what it refuses isn't free."""
         if auth is not None:
@@ -401,20 +436,22 @@ class _DispatchBase:
 
     def in_networks(self, request: Request, networks: CheckedNetworks) -> bool:
         """Whether the client is in one of ``networks``; warns if one passes that may be an unlisted proxy."""
+        ip, unlisted = self.client(request)
+        if not _is_in(ip, networks):
+            return False
+        self.warn_unlisted(request, unlisted)
+        return True
+
+    def client(self, request: Request) -> tuple[IPv4Address | IPv6Address, bool | None]:
+        """The client's address, and whether it may be an unlisted proxy's (``None``: not looked at yet)."""
         config = self.config
         peer = request._channel.exchange.remote[0]
-        unlisted: bool | None = None
         if config._trusted:  # one pass over the headers answers both questions
-            ip, unlisted = scan_client(peer, request.headers, config._trusted, config.proxy_hops)
-        else:
-            ip = peer_ip(peer)
-        if isinstance(networks, NetworkList):
-            networks = networks.networks
-        for network in networks:
-            if ip in network:
-                break
-        else:
-            return False
+            return scan_client(peer, request.headers, config._trusted, config.proxy_hops)
+        return peer_ip(peer), None
+
+    def warn_unlisted(self, request: Request, unlisted: bool | None) -> None:
+        """Warn about a client that a networks check let pass, if it may be an unlisted proxy."""
         if unlisted is None and not self.strict_forwarded:  # which has refused such requests already
             unlisted = request._channel.exchange.has_forwarding_headers
         if unlisted and (suppressed := self.unlisted_proxies.due()) is not None:
@@ -423,10 +460,9 @@ class _DispatchBase:
                 "Let a request from %s pass a networks check, but it has forwarding headers and that peer is not in "
                 "trusted_proxies. If it is a reverse proxy, all its clients pass: add it to "
                 "ServerConfig.trusted_proxies. ServerConfig.strict_forwarded refuses such requests%s",
-                peer,
+                request._channel.exchange.remote[0],
                 f" ({suppressed} more suppressed)" if suppressed else "",
             )
-        return True
 
     def preflight(self, request: Request, table: _RouteTable) -> Response | None:
         """The answer to a CORS preflight; ``None``: not one, or its target has no CORS config.
@@ -1025,6 +1061,15 @@ class ThreadedDispatcher(_DispatchBase):
             if scope is not None:
                 request_scope.reset(scope)
         self.log_access(request, response, start)
+
+
+def _is_in(ip: IPv4Address | IPv6Address, networks: CheckedNetworks) -> bool:
+    if isinstance(networks, NetworkList):
+        networks = networks.networks
+    for network in networks:  # noqa: SIM110 - any() is slower
+        if ip in network:
+            return True
+    return False
 
 
 def _waits_for_body(request: Request, route: Route) -> bool:

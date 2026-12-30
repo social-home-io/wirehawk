@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import inspect
 import math
-from collections.abc import Awaitable, Callable, Collection, Hashable
+from collections.abc import Awaitable, Callable, Collection, Hashable, Iterable
 from dataclasses import KW_ONLY, dataclass, field
 from enum import Enum, StrEnum
-from typing import TYPE_CHECKING, Any, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, TypeAlias, cast, final
 
 from ._fields import is_async_callable
 from .exceptions import HTTPException, HTTPTooManyRequests
@@ -15,10 +15,10 @@ from .response import StreamResponse
 from .throttle import RateLimiter, _stored
 
 if TYPE_CHECKING:
-    from .auth import AuthConfig
+    from .auth import AuthConfig, CheckedNetworks, NetworksOption
     from .request import AsyncRequest, Request, SyncRequest
 
-__all__ = ["RateLimit", "RateLimitKey"]
+__all__ = ["RateLimit", "RateLimitKey", "RateLimitTier", "RateLimitTiers"]
 
 #: A principal's name up to this length is kept as it is. A digest, as of other text, takes longer than the counting.
 _SHORT = 64
@@ -144,6 +144,111 @@ class RateLimit:
         return cast("Callable[[Request, int], Any]", self.refusal)(request, seconds)
 
 
+@dataclass(frozen=True, slots=True)
+class RateLimitTier:
+    """Callers with a limit of their own, in :class:`RateLimitTiers`. All conditions that are set have to hold."""
+
+    #: ``None``: no limit for these callers.
+    limit: RateLimit | None
+    _: KW_ONLY
+    #: Only clients whose :attr:`Request.client_ip` is in one of these. ``None``: clients anywhere.
+    networks: NetworksOption = None
+    #: Only callers with a principal that ``verify`` of the route's ``auth`` config returned. Never on routes with
+    #: ``AuthPolicy.PUBLIC``, where nobody is asked.
+    logged_in: bool = False
+    _networks: CheckedNetworks | None = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        from .auth import check_networks  # import cycle
+
+        _check_limit("limit", self.limit)
+        if not isinstance(self.logged_in, bool):
+            raise TypeError(f"logged_in must be a bool, got {type(self.logged_in).__name__}")
+        if self.networks is None and not self.logged_in:
+            raise ValueError(
+                "a RateLimitTier without networks or logged_in fits every caller: "
+                "pass its limit as the default of RateLimitTiers"
+            )
+        object.__setattr__(self, "_networks", check_networks(self.networks))
+
+    def _covers(self, other: RateLimitTier) -> bool:
+        """Whether every caller that ``other`` fits is one of this tier's, whatever a ``NetworkList`` holds."""
+        if self.logged_in and not other.logged_in:
+            return False
+        mine, theirs = self._networks, other._networks
+        if mine is None or mine is theirs:
+            return True
+        if not isinstance(mine, tuple) or not isinstance(theirs, tuple):
+            return False
+        return all(any(net.network_address in own and net.prefixlen >= own.prefixlen for own in mine) for net in theirs)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class RateLimitTiers:
+    """Different limits for different callers: the first of ``tiers`` that fits counts, and no other.
+
+    >>> home = RateLimitTier(RateLimit(6000, 60), networks=["192.168.0.0/16", "fd00::/8"])
+    >>> users = RateLimitTier(RateLimit(600, 60), logged_in=True)
+    >>> app = Application(auth=auth, rate_limit=RateLimitTiers([home, users], default=RateLimit(60, 60)))
+
+    Each limit has a count of its own. They count between ``verify`` and ``authorize``, or
+    before the login if all have ``RateLimitKey.CLIENT``.
+    """
+
+    #: In the order in which they are tried.
+    tiers: Collection[RateLimitTier]
+    #: For all other callers. ``None``: no limit.
+    default: RateLimit | None
+    #: Each limit once.
+    _limits: tuple[RateLimit, ...] = field(init=False, repr=False)
+    #: Whether they count before the login.
+    _before: bool = field(init=False, repr=False)
+    #: ``networks``, ``logged_in`` and ``limit`` of each tier, for the dispatcher.
+    _rules: tuple[tuple[CheckedNetworks | None, bool, RateLimit | None], ...] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.tiers, (str, bytes)) or not isinstance(self.tiers, Collection):
+            raise TypeError(f"tiers must be a collection of RateLimitTier, got {type(self.tiers).__name__}")
+        tiers = tuple(self.tiers)
+        for tier in tiers:
+            if not isinstance(tier, RateLimitTier):
+                raise TypeError(f"tiers: expected a RateLimitTier, got {type(tier).__name__}")
+        _check_limit("default", self.default)
+        if not tiers:
+            raise ValueError("RateLimitTiers without tiers: pass the RateLimit itself")
+        for n, tier in enumerate(tiers):
+            for m, earlier in enumerate(tiers[:n]):
+                if earlier._covers(tier):
+                    raise ValueError(f"tier {n + 1} can never apply: tier {m + 1} before it fits all its callers")
+        limits = tuple(
+            dict.fromkeys(limit for limit in (*(tier.limit for tier in tiers), self.default) if limit is not None)
+        )
+        if not limits:
+            raise ValueError(
+                "RateLimitTiers limits nobody: give a tier or default a RateLimit, or pass rate_limit=None"
+            )
+        first = [limit.key is RateLimitKey.CLIENT for limit in limits]
+        if any(first) and any(tier.logged_in for tier in tiers):
+            raise ValueError(
+                "RateLimitKey.CLIENT counts before the login, when nobody is logged in yet: with a logged_in tier, "
+                "use the default key, which counts callers without a principal by client network"
+            )
+        if any(first) and not all(first):
+            raise ValueError(
+                "the limits of RateLimitTiers must all have RateLimitKey.CLIENT (counted before the login) or none "
+                "of them: put the others into a second RateLimitTiers"
+            )
+        object.__setattr__(self, "tiers", tiers)
+        object.__setattr__(self, "_limits", limits)
+        object.__setattr__(self, "_before", first[0])
+        object.__setattr__(self, "_rules", tuple((tier._networks, tier.logged_in, tier.limit) for tier in tiers))
+
+
+def _check_limit(name: str, limit: object) -> None:
+    if limit is not None and not isinstance(limit, RateLimit):
+        raise TypeError(f"{name} must be a RateLimit or None (no limit), got {type(limit).__name__}")
+
+
 def _response(request: Request, answer: object, seconds: int) -> StreamResponse:
     if isinstance(answer, HTTPException):
         answer = answer.to_response()
@@ -180,40 +285,66 @@ def _checked(key: Hashable, what: str, *, inside: bool = False) -> Hashable:
 
 
 #: The ``rate_limit`` of a route or an application. ``None``: none.
-RateLimitOption: TypeAlias = RateLimit | Collection[RateLimit] | None
+RateLimitOption: TypeAlias = RateLimit | RateLimitTiers | Collection[RateLimit | RateLimitTiers] | None
+
+
+@final
+class Tiered(tuple[RateLimit | RateLimitTiers, ...]):
+    """Limits that are counted at the same time, with :class:`RateLimitTiers` among them: the caller decides which."""
+
+    __slots__ = ()
 
 
 class Limits:
     """The limits of a route, by when they are counted."""
 
-    __slots__ = ("after", "all", "awaits", "before")
+    __slots__ = ("after", "all", "awaits", "before", "logged_in")
 
-    def __init__(self, limits: tuple[RateLimit, ...]) -> None:
-        self.all = limits
+    def __init__(self, entries: tuple[RateLimit | RateLimitTiers, ...], limits: list[RateLimit]) -> None:
+        self.all = entries
         #: Before the signed link and the login.
-        self.before = tuple(limit for limit in limits if limit.key is RateLimitKey.CLIENT)
+        self.before = _phase(entry for entry in entries if _counts_before(entry))
         #: After ``verify``, before ``authorize`` and the body.
-        self.after = tuple(limit for limit in limits if limit.key is not RateLimitKey.CLIENT)
+        self.after = _phase(entry for entry in entries if not _counts_before(entry))
         #: Whether an answer may have to be awaited.
         self.awaits = any(limit._awaits for limit in limits)
+        #: Whether a tier is for callers who are logged in.
+        self.logged_in = any(
+            tier.logged_in for entry in entries if isinstance(entry, RateLimitTiers) for tier in entry.tiers
+        )
+
+
+def _counts_before(entry: RateLimit | RateLimitTiers) -> bool:
+    return entry._before if isinstance(entry, RateLimitTiers) else entry.key is RateLimitKey.CLIENT
+
+
+def _phase(entries: Iterable[RateLimit | RateLimitTiers]) -> tuple[RateLimit, ...] | Tiered:
+    found = tuple(entries)
+    if any(isinstance(entry, RateLimitTiers) for entry in found):
+        return Tiered(found)
+    return cast("tuple[RateLimit, ...]", found)  # as most: nothing to choose
 
 
 def check_rate_limit(value: object) -> Limits | None:
     """Validate a ``rate_limit`` option (``None``: no limit)."""
     if value is None:
         return None
-    limits = (value,) if isinstance(value, RateLimit) else value
-    if isinstance(limits, (str, bytes)) or not isinstance(limits, Collection):
-        raise TypeError(f"rate_limit must be a RateLimit, a collection of them or None, got {type(value).__name__}")
-    limits = tuple(limits)
-    for limit in limits:
-        if not isinstance(limit, RateLimit):
-            raise TypeError(f"rate_limit: expected a RateLimit, got {type(limit).__name__}")
+    entries = (value,) if isinstance(value, (RateLimit, RateLimitTiers)) else value
+    if isinstance(entries, (str, bytes)) or not isinstance(entries, Collection):
+        raise TypeError(
+            f"rate_limit must be a RateLimit, RateLimitTiers, a collection of them or None, got {type(value).__name__}"
+        )
+    entries = tuple(entries)
+    limits: list[RateLimit] = []
+    for entry in entries:
+        if not isinstance(entry, (RateLimit, RateLimitTiers)):
+            raise TypeError(f"rate_limit: expected a RateLimit or RateLimitTiers, got {type(entry).__name__}")
+        limits += (entry,) if isinstance(entry, RateLimit) else entry._limits
     if not limits:
         raise ValueError("rate_limit must not be empty: pass None for a route without a limit")
     if len(set(limits)) != len(limits):
         raise ValueError("rate_limit has the same RateLimit twice: each request would count twice")
-    return Limits(limits)
+    return Limits(entries, limits)
 
 
 def count(

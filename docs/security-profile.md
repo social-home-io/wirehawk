@@ -227,7 +227,7 @@ def test_protection_is_as_approved():
 | `cross_site` | `CrossSite.ALLOW` for all routes if the application has no [`CrossSiteConfig`](cross-site-requests), or if it is only [reported](report-only) |
 | `cors` | The [`CORSConfig`](cors.md) of the route or else of the application, or `None` |
 | `max_body_size` | [The limit](request-body-limits) of the route or else of the server, in bytes. `None`: no limit |
-| `rate_limits` | [Those](route-rate-limits) of the route or else of the application, in the order in which they are counted. Empty: none, or they are only [reported](report-only). The JSON has the names of functions |
+| `rate_limits` | [Those](route-rate-limits) of the route or else of the application, in the order in which they are counted. Empty: none, or they are only [reported](report-only). [`RateLimitTiers`](rate-limit-tiers) are one entry. The JSON has the names of functions |
 
 Besides `routes`, the report has what applies to the whole server:
 
@@ -517,7 +517,7 @@ and the later ones don't run.
 | 11 | [`max_websockets`](server-websocket-limit) for a WebSocket handshake, also if no route matches | 503 |
 | 12 | Middlewares, in the order of the list: put a ban middleware of your own first | 403 for a banned client |
 | 13 | A route for the path and method. A request for a [decoy](decoys) that passed step 11, or was sent to HTTPS in step 8, was counted before that. | 404, 405 |
-| 14 | A [`rate_limit`](route-rate-limits) of the route with `RateLimitKey.CLIENT` | 429 |
+| 14 | A [`rate_limit`](route-rate-limits) of the route with `RateLimitKey.CLIENT`, also in [`RateLimitTiers`](rate-limit-tiers) | 429 |
 | 15 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
 | 16 | Optional `identify`, then `verify` with login limits, each for the config and its [`fallbacks`](alternative-credentials). On an [optional route](optional-login) the handler runs without a principal too. | 401, 429 |
 | 17 | The other [`rate_limit`s](route-rate-limits) of the route | 429 |

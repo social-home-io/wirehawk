@@ -665,6 +665,9 @@ def camera_page(request: SyncRequest) -> Response:
 `auth.identity(request)` returns an `Identity` with a `status` and a `principal`. It
 is the same call in both forms, and nothing is awaited:
 
+To let users who are signed in call the route more often than others, give it
+[`RateLimitTiers`](rate-limit-tiers).
+
 | `status` | | `principal` | Counted |
 | --- | --- | --- | --- |
 | `CredentialStatus.ABSENT` | No `identify` returned credentials. `verify` wasn't called. | `None` | Nothing |

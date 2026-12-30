@@ -860,8 +860,9 @@ class RouteDecorators(ABC):
         starts once it is there.
         With a :class:`~wirehawk.web.CrossSiteConfig`, ``cross_site=CrossSite.ALLOW``
         accepts the requests of other sites.
-        ``rate_limit`` is a :class:`~wirehawk.web.RateLimit`, or several: routes with the
-        same object share its count. It replaces the application's, ``None`` with no limit.
+        ``rate_limit`` is a :class:`~wirehawk.web.RateLimit`, :class:`~wirehawk.web.RateLimitTiers`
+        or several of them: routes with the same object share its count. It replaces the
+        application's, ``None`` with no limit.
 
         On a :class:`RouteTableDef`, an option that isn't given is that of the table, and
         ``permissions`` add to those of the table.
@@ -1029,9 +1030,9 @@ class RouteMethods(RouteDecorators):
         If the application has a ``cross_site`` config, a route with
         ``cross_site=CrossSite.ALLOW`` accepts the requests of other sites.
 
-        ``rate_limit`` is a :class:`~wirehawk.web.RateLimit` or a collection of them: how often
-        the route may be called. Routes with the same object share its count. It
-        replaces the application's ``rate_limit``, ``None`` with no limit.
+        ``rate_limit`` is a :class:`~wirehawk.web.RateLimit` (how often the route may be called),
+        :class:`~wirehawk.web.RateLimitTiers` (that by caller) or a collection of them. Routes
+        with the same object share its count. It replaces the application's ``rate_limit``, ``None`` with no limit.
         """
         return self._add(_route(method, path, handler, name, self._options(options)))
 
