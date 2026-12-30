@@ -107,9 +107,9 @@ class HandlerThreadStatus:
     threads: int
     #: Those that are at something now, also if it only waits. All of them: further requests wait.
     busy: int
-    #: What waits for a thread.
+    #: What waits for a thread. A call that was cancelled meanwhile counts until a thread gets to it.
     queued: int
-    #: For how many seconds the oldest of :attr:`queued` has waited; 0 if nothing waits.
+    #: For how many seconds the oldest of :attr:`queued` that was not cancelled has waited; 0 if there is none.
     oldest_wait: float
 
 
@@ -208,4 +208,4 @@ class HandlerExecutor(ThreadPoolExecutor):
         """As ``_core.WorkerPool.load()``."""
         since = min(list(self._waiting.values()), default=None)
         waited = 0.0 if since is None else time.monotonic() - since
-        return self._threads_at_most, len(self._threads_at_work), len(self._waiting), waited, self._taken
+        return self._threads_at_most, len(self._threads_at_work), self._work_queue.qsize(), waited, self._taken

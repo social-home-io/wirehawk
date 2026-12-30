@@ -137,7 +137,8 @@ def test_a_cancelled_call_waits_no_more() -> None:
         _eventually(lambda: pool.load()[4] == 1)
         assert pool.load()[2] == 1 and pool.load()[3] > 0
         assert second.cancel()
-        assert pool.load()[2:4] == (0, 0)
+        # It stays in the queue: clients that give up must not hide that no thread gets free.
+        assert pool.load()[2:4] == (1, 0)
         go.set()
         assert first.result()
     with pytest.raises(RuntimeError):

@@ -2059,7 +2059,8 @@ that ran for more than `restart_reset_after` seconds isn't a quick failure: with
 again and again are replaced again and again.
 
 - It is off by default, because it can't tell a deadlock from work that takes long. Choose a time well above
-  the longest that a handler keeps its thread or blocks the loop. For most applications that is a minute or more.
+  the longest that a handler keeps its thread or blocks the loop. For most applications that is a minute or more;
+  the minimum is 1 second.
 - A `def` handler with an open WebSocket or a long stream keeps its thread. If these take all threads and further
   requests wait, the worker counts as stuck. Set `handler_threads` higher than their number.
 - Many waiting requests alone are no reason: as long as one of them gets a thread now and then, the worker goes on.
