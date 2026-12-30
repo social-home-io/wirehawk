@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import http.client
 import itertools
+import json
 import logging
 import os
 import signal
@@ -492,6 +493,10 @@ app.on_startup.append(record_worker)
 async def index(request):
     return Response(text=str(os.getpid()))
 
+@app.get("/status")
+async def status(request):
+    return Response(text=request.server.status().to_json())
+
 @app.get("/crash")
 async def crash(request):
     os._exit(3)
@@ -561,6 +566,8 @@ def test_real_workers_share_port_restart_and_stop_on_sigterm(tmp_path: Path, wor
         assert len(first) == 2 and workers <= first
         assert proc.pid not in first  # requests are served by forked workers
         workers.update(first)
+        status = json.loads(_get(port, "/status") or "")
+        assert (status["state"], status["pid"] in first) == ("running", True)  # each worker tells its own
         assert _get(port, "/crash") is None  # the worker dies mid-request
         # the supervisor forks a replacement
         _wait_for_pids(port, lambda s: bool(s - first), workers)

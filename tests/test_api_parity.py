@@ -82,7 +82,7 @@ _IMMEDIATE = {
         "login_attempt",
     },  # Local state and cancellation; a login attempt is a plain ``with`` in both forms.
     "StreamResponse": {"set_cookie", "del_cookie"},  # Edit headers before sending.
-    "Server": {"request_stop"},  # Signal only, without waiting for shutdown.
+    "Server": {"request_stop", "status"},  # Signal only, without waiting for shutdown; reads what is there.
     # Inspect failure, drop immediately without a handshake, or change a limit without waiting for it.
     "WebSocket": {"exception", "abort", "set_max_message_size"},
     "BodyReader": {"at_eof"},  # All three readers expose their current state.

@@ -56,6 +56,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Ending what a session has open](ending-sessions) | WebSockets, streams and downloads under way go on after a logout | `ActiveRequests`, with `add()` in `verify` and `close()` in the logout |
 | [Allowed networks](route-networks) | **Every address can call the routes** | `Application(networks=...)`, `networks=...` on the route. [`InterfaceNetworks`](interface-networks) finds the network at home, but isn't for a data centre |
 | [HTTPS for all or some routes](plain-http) | **A listener without TLS serves every route.** The profile can't know whether there is one with TLS, or a proxy that ends it | `Application(plain_http=...)`, `plain_http=...` on the route |
+| [Who sees the server's status](server-status) | No route shows it. One that you add tells the versions and the addresses of the listeners | `networks=...` or `auth` on the route |
 | [Signed links](signed-routes) | No route needs one | `signed=links` on a route |
 | [Links that end with a session](signed-link-subject) | A link works until it expires, also after a logout | `sign(..., subject=...)` and `SignedLinks(check_subject=...)` |
 | [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |

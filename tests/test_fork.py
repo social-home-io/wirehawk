@@ -387,7 +387,7 @@ SERVER_PRELUDE = """
 import asyncio, contextlib, ctypes, http.client, tempfile, threading
 from wirehawk.web import (
     Application, AsyncServer, ExecutionConfig, ExecutionMode, ListenConfig, Response, ServerConfig, SyncServer,
-    UnixListenConfig,
+    ServerState, UnixListenConfig,
 )
 
 MODE = ExecutionMode[URL]
@@ -470,6 +470,9 @@ class Stopping:
 def not_running(server, port):
     assert not server.running
     assert server.unix_listeners == () and server.connection_count == 0
+    status = server.status()
+    assert status.state is ServerState.STOPPED and (status.pid, status.listeners) == (os.getpid(), ())
+    assert status.connections.open == status.handler_threads.busy == 0
     # Where the parent's server listens: the child can still send it requests.
     assert [address.port for address in server.addresses] == [port]
     assert get(port) == b"ok"

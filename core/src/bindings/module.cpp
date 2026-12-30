@@ -1,7 +1,12 @@
 // wirehawk._core: native engine module.
 #include "pyutil.hpp"  // first: includes Python.h
 
+#include <nghttp2/nghttp2.h>
+#include <nghttp3/nghttp3.h>
+#include <ngtcp2/ngtcp2.h>
 #include <openssl/crypto.h>
+
+#include <string>
 
 #include "base/io.hpp"
 
@@ -38,6 +43,9 @@ void engine_blocking(void (*fn)(void*), void* arg) {
 NB_MODULE(_core, m) {
   m.doc() = "wirehawk native engine (C++23 / Asio / AWS-LC / nghttp2 / ngtcp2 / nghttp3)";
   m.attr("tls_library") = OpenSSL_version(OPENSSL_VERSION);
+  m.attr("http2_library") = std::string("nghttp2/") + nghttp2_version(0)->version_str;
+  m.attr("http3_library") = std::string("nghttp3/") + nghttp3_version(0)->version_str;
+  m.attr("quic_library") = std::string("ngtcp2/") + ngtcp2_version(0)->version_str;
 #ifdef NDEBUG
   // Interpreter shutdown with live daemon threads skips module cleanup, so
   // nanobind's exit-time leak check reports false positives there. Sanitizer

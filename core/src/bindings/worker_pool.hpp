@@ -53,6 +53,13 @@ class WorkerPool {
   [[nodiscard]] bool push(Job job);
   // Of the workers.
   std::vector<wh::CpuClock> clocks() const { return clocks_; }
+  struct Load {
+    size_t threads = 0;
+    size_t busy = 0;    // at a job
+    size_t queued = 0;  // jobs that wait for a thread
+  };
+  // Thread-safe; at this moment.
+  Load load();
   // Joins the workers after the queue drained; call without the GIL.
   void stop();
 

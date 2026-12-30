@@ -88,6 +88,15 @@ bool WorkerPool::wake(bool stalled, Turn behind) {
   return true;
 }
 
+WorkerPool::Load WorkerPool::load() {
+  Load load{.threads = threads_.size()};
+  if (inherited()) return load;  // fork() child: the lock may be held for ever
+  std::lock_guard lk(mu_);
+  for (size_t i = 0; i < begun_; ++i) load.busy += workers_[i].job != 0;
+  load.queued = q_.size();
+  return load;
+}
+
 void WorkerPool::stop() {
   if (inherited()) return;
   {
@@ -159,8 +168,11 @@ void WorkerPool::run() {
       }
     }
     if (q_.empty()) {
-      if (stopped_) return;  // stopped and drained
-      continue;              // another worker was faster
+      if (stopped_) {  // and drained
+        me.job = 0;
+        return;
+      }
+      continue;  // another worker was faster
     }
     ++draining_;
     ++entering_;

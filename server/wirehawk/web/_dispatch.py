@@ -10,6 +10,7 @@ import re
 import threading
 import time
 import traceback
+import weakref
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Executor, Future
 from typing import TYPE_CHECKING, Any, NoReturn, cast
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
     from ._reports import Reports
     from .app import Application
     from .config import ServerConfig
+    from .server import Server
     from .signed_links import SignedLinks
 
 __all__ = ["AsyncDispatcher", "ThreadedDispatcher"]
@@ -157,6 +159,8 @@ class _DispatchBase:
         self.request_context = app.request_context
         #: Of this server, if the application asked for any. Set by the server.
         self.reports: Reports | None = None
+        #: For Request.server. Set by the server; weak, as that holds this.
+        self.server: weakref.ref[Server] | None = None
         access = self.config.access_log
         #: None when the access log is disabled: log_access() is then a single check.
         self.access_log = logging.getLogger(access.logger) if access.enabled else None
@@ -709,7 +713,7 @@ class AsyncDispatcher(_DispatchBase):
     # Called by the native bridge, on the loop thread, once per request.
     def __call__(self, ex: _core.Exchange) -> None:
         request = AsyncRequest(AsyncChannel(ex, self.bridge), self.app, MatchInfo())
-        request._config, request._prepare = self.config, self.prepare
+        request._config, request._prepare, request._server = self.config, self.prepare, self.server
         if self.access_log is not None and ex.version == "2":
             request._channel.log_bridge = self.bridge.native
         request._channel.reports = self.reports
@@ -992,7 +996,7 @@ class ThreadedDispatcher(_DispatchBase):
         _handler_thread.dispatcher = self
         if admitted is None:
             request = SyncRequest(SyncChannel(ex), self.app, MatchInfo())
-            request._config, request._prepare = self.config, self.prepare
+            request._config, request._prepare, request._server = self.config, self.prepare, self.server
             if self.log_bridge is not None and ex.version == "2":
                 request._channel.log_bridge = self.log_bridge
             request._channel.reports = self.reports

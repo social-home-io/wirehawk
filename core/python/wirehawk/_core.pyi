@@ -15,6 +15,12 @@ import socket
 
 tls_library: str
 
+http2_library: str
+
+http3_library: str
+
+quic_library: str
+
 def set_error_factory(factory: Callable[[int, str, int, int], BaseException]) -> None:
     """
     Register factory(kind: int, message: str, detail: int, os_errno: int) -> Exception used for native errors.
@@ -868,6 +874,9 @@ class WorkerPool:
 
     def submit(self, fn: Callable[..., object], /, *args: object) -> None: ...
 
+    def load(self) -> tuple[int, int, int]:
+        """Its threads, those that are at a job, and the jobs that wait for one."""
+
     def stop(self) -> None: ...
 
 class DisconnectHook:
@@ -899,9 +908,10 @@ class Server:
     @property
     def connection_count(self) -> int: ...
 
-    @property
-    def io_threads(self) -> tuple[int, int, int]:
-        """Engine.serving of its engine."""
+    def load(self) -> tuple[int, int, int, int, int, int]:
+        """
+        What it is doing now: connections that it serves, those that count against max_connections (0 without that limit), open WebSockets; and of its engine the I/O threads that serve, how often one was added and how often one was taken away.
+        """
 
     @property
     def websockets(self) -> WebSocketLimit:
