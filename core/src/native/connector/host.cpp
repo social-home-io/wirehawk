@@ -221,8 +221,8 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
   uint32_t listener_id = 0;
 
   // ---- any thread
-  // The I/O thread's id, once known: who is on it may touch `io` without the lock.
-  std::atomic<std::thread::id> thread{};
+  // The loop that serves it, whichever thread that runs on: who is in it may touch `io` without the lock.
+  std::atomic<const IoThread*> loop{nullptr};
   std::atomic<int> reason{0};        // WH_END_*: the first that asked for the end
   std::atomic<bool> stopped{false};  // the handles have ended (the first step)
   std::atomic<bool> ended{false};    // the second step has begun
@@ -335,7 +335,10 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
   bool work_all = false;
 
   bool forked() const noexcept { return fork_generation != Engine::fork_generation(); }
-  bool on_thread() const noexcept { return std::this_thread::get_id() == thread.load(std::memory_order_relaxed); }
+  bool on_thread() const noexcept {
+    const IoThread* at = IoThread::current();
+    return at && at == loop.load(std::memory_order_relaxed);
+  }
 
   // For a function of the I/O thread: WH_OK there, otherwise why not (section 4: stopped before thread).
   int check_io() noexcept {
@@ -393,7 +396,6 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
     {
       std::lock_guard lk(mu);
     }  // attach() has written `*out` and is done with this object
-    thread.store(std::this_thread::get_id(), std::memory_order_relaxed);
     started = true;
     if (!reason.load(std::memory_order_acquire)) call([this] { plugin.on_start(ctx, this); });
     serve();
@@ -1201,7 +1203,7 @@ int host_attach(void* listener, const wh_attach* args, wh_att** out) noexcept {
     a->name.assign(args->name.data, args->name.size);
     a->io = &core->engine->next();
     a->engine = core->engine.get();
-    a->thread.store(a->io->thread_id(), std::memory_order_relaxed);
+    a->loop.store(a->io, std::memory_order_relaxed);
     a->fork_generation = Engine::fork_generation();
     const double write = core->config.timeouts.write;
     a->write_timeout_ms = write <= 0 ? 0 : write >= 4294967.0 ? UINT32_MAX : static_cast<uint32_t>(write * 1000.0);

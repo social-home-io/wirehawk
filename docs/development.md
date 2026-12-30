@@ -528,6 +528,37 @@ As the result is the same, a mistake in the call would go unnoticed:
 `test_linux_has_openat2` fails if a Linux build doesn't have it, or if it doesn't work.
 `_core._openat2()` is for these tests only.
 
+### Loops that share threads
+
+An `IoThread` is an event loop. Those of a client's engine, and of a server
+with `IoThreadScaling.FIXED`, have a thread each. With an `IoRange` (`Engine::create()`)
+the loops of an engine are served by `Carrier` threads, more or fewer of them:
+
+- Each loop stays an `io_context` of its own with its own epoll, so
+  connections, timers and protocol code know nothing of it. A carrier waits in
+  an epoll of its loops' epolls, and runs up to 128 handlers of one before it
+  looks at the next.
+- A loop changes its carrier between two rounds, when none of its handlers is
+  on a stack. The old carrier hands it over itself. `IoThread::in_thread()` is
+  right all the time; a thread id that was stored for later is not, and
+  `thread_local` state must not outlive a handler. To ask from outside
+  which loop runs on this thread, compare with `IoThread::current()`.
+- Code on one loop must never wait for another loop: both may be on the same
+  thread.
+- `IoScaling` decides, without clocks or threads of its own, so that
+  `test_scaling.cpp` can test it with made-up loads. `Adaptive` measures and
+  moves: a timer on the first loop, ten times a second (once a second while
+  nothing happens). It counts the CPU time of the threads that run Python code
+  as well, and adds no I/O thread while they are the limit.
+
+A carrier that sleeps must hear of a `post()` from another thread. asio
+interrupts a reactor only while it believes a thread to wait in it, so
+`carrier.cpp` sets that flag of asio's scheduler before it sleeps and takes it
+back afterwards. It reaches four private members of asio by explicit template
+instantiation. `test_carrier.cpp` fails, or doesn't compile, if an update of
+asio changes them: run it after each one. That exists with epoll and timerfd
+only; `Engine::can_scale()` is false elsewhere, and each loop has its thread.
+
 ### Stopping an engine that is in use
 
 Nothing in wirehawk stops an engine while a server or a client still uses
@@ -615,7 +646,7 @@ stop, and nothing enforces it:
   was offered.
 
 A stop from one of the engine's own threads returns without steps 2 and 3
-for that thread: its handler is still on the stack. They come when the
+for the loops of that thread: its handler is still on the stack. They come when the
 engine is destroyed, so a server with a connection on that thread keeps the
 engine. The handler may let go of the last reference: the engine is then
 destroyed on a helper thread, which joins the handler's thread first. If

@@ -11,6 +11,8 @@
 #include <thread>
 #include <vector>
 
+#include "base/cpu_clock.hpp"
+
 namespace whpy {
 
 // GIL strategy (as in aiolibdatachannel's inbox): a worker takes the GIL
@@ -49,6 +51,8 @@ class WorkerPool {
   // Thread-safe. Returns false (and drops the job, which never runs) once
   // the pool is stopped.
   [[nodiscard]] bool push(Job job);
+  // Of the workers.
+  std::vector<wh::CpuClock> clocks() const { return clocks_; }
   // Joins the workers after the queue drained; call without the GIL.
   void stop();
 
@@ -94,6 +98,7 @@ class WorkerPool {
   const std::unique_ptr<Worker[]> workers_;  // of threads_, in the order in which they began
   size_t begun_ = 0;                         // of them
   std::vector<std::thread> threads_;
+  std::vector<wh::CpuClock> clocks_;  // from the start on
   std::thread supervisor_;
   std::mutex mu_;
   std::condition_variable sup_cv_;

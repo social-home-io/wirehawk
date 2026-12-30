@@ -52,10 +52,11 @@ class EngineProvider:
         return max(1, min(4, os.cpu_count() or 1))
 
     @staticmethod
-    def dedicated(threads: int) -> _core.Engine:
+    def dedicated(threads: int, scale: tuple[int, int] | None = None) -> _core.Engine:
+        """``threads`` event loops with a thread each; ``scale``: with this many threads for all, by the load."""
         if threads < 1:
             raise ValueError("an engine needs at least one I/O thread")
-        return _core.new_engine(threads)
+        return _core.new_engine(threads, *(scale or ()))
 
     @classmethod
     def _after_fork_in_child(cls) -> None:

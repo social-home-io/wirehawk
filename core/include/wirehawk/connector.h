@@ -140,7 +140,11 @@
  * 5. THREADS
  *
  * Every plugin function is called on the attachment's I/O thread, one at a
- * time. Two attachments are served independently, possibly on two threads at
+ * time. That may be another thread of the system from one call to the next:
+ * the server spreads its work over more or fewer threads as the load asks
+ * for. All that the last call wrote is there in the next one, but a plugin
+ * keeps nothing in thread-local storage and never compares thread ids.
+ * Two attachments are served independently, possibly on two threads at
  * once, also on one listener. The exception: when the engine is stopped,
  * on_end() and the dropped tasks of post() are called on whichever thread
  * stops it. That is still never at the same time as another plugin function

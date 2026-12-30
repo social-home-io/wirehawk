@@ -1,5 +1,7 @@
 #include "base/io.hpp"
 
+#include "base/adaptive.hpp"
+#include "base/carrier.hpp"
 #include "base/common.hpp"
 #include "base/unwind.hpp"
 
@@ -14,6 +16,7 @@
 #include <pthread.h>
 #endif
 
+#include <algorithm>
 #include <cerrno>
 #include <new>
 #include <utility>
@@ -194,9 +197,31 @@ void IoThread::drop_timers() {
   next_timer_.store(Clock::time_point::max().time_since_epoch().count(), std::memory_order_release);
 }
 
+namespace {
+thread_local const IoThread* t_current = nullptr;
+}  // namespace
+
+const IoThread* IoThread::current() noexcept { return t_current; }
+void IoThread::set_current(const IoThread* loop) noexcept { t_current = loop; }
+
+bool IoThread::settle() {
+  std::lock_guard lk(carrier_mu_);
+  settled_ = true;
+  if (thread_.joinable()) return std::this_thread::get_id() == thread_.get_id();
+  auto* carrier = carrier_.load(std::memory_order_relaxed);
+  return carrier && carrier == Carrier::current();
+}
+
+void IoThread::wait_free() {
+  if (thread_.joinable()) thread_.join();
+  std::unique_lock lk(carrier_mu_);
+  carrier_cv_.wait(lk, [this] { return !carrier_.load(std::memory_order_relaxed); });
+}
+
 void IoThread::start() {
   thread_ = std::thread([this] {
     thread_id_.store(std::this_thread::get_id(), std::memory_order_relaxed);
+    t_current = this;
     for (;;) {
       try {
         ctx_.run();
@@ -213,17 +238,19 @@ void IoThread::start() {
 }
 
 void IoThread::halt() {
+  const bool own = settle();
   refuse_tasks();
   stopped_.store(true);
   guard_.reset();
   ctx_.stop();
   // From its own thread: whoever destroys the loop joins it, as after stop().
-  if (thread_.joinable() && std::this_thread::get_id() != thread_.get_id()) thread_.join();
+  if (!own) wait_free();
   // A manual loop: the thread that serves it leaves first, as a thread of its own is joined.
   if (manual_ && !in_thread()) std::lock_guard sl(serve_mu_);
 }
 
 void IoThread::abandon() {
+  settle();
   refuse_tasks();
   stopped_.store(true);
   guard_.reset();
@@ -236,13 +263,13 @@ void IoThread::stop(bool emptied_after) {
   emptied_after = false;  // drop_waiting() does nothing there
 #endif
   // From its own thread, and for a manual loop, no drop_waiting() follows.
-  const bool own = thread_.joinable() && std::this_thread::get_id() == thread_.get_id();
+  const bool own = settle();
   refuse_tasks(emptied_after && !own && !manual_);
   stopped_.store(true);
   guard_.reset();
   ctx_.stop();
   if (own) return;  // the handler that called this goes on in the loop: the destructor waits for it
-  if (thread_.joinable()) thread_.join();
+  wait_free();
   if (manual_) {
     if (in_thread()) {  // from the thread that serves it: pump() ends at its next step, leave() drops
       std::lock_guard lk(mu_);
@@ -411,16 +438,32 @@ void IoThread::drain() {
 }
 
 // ------------------------------------------------------------------ Engine
-Engine::Engine(unsigned threads) {
+Engine::Engine(unsigned threads, std::optional<IoRange> range) {
   if (threads == 0) threads = 1;
+  if (!can_scale()) range.reset();
   threads_.reserve(threads);
   for (unsigned i = 0; i < threads; ++i) {
     threads_.push_back(std::make_unique<IoThread>());
-    threads_.back()->start();
+    if (!range) threads_.back()->start();
   }
+  if (!range) return;
+  const unsigned most = std::clamp(range->most, 1U, threads);
+  adaptive_ = std::make_unique<Adaptive>(this, threads_, std::clamp(range->least, 1U, most), most);
 }
 
 Engine::~Engine() { stop(); }
+
+bool Engine::can_scale() noexcept { return Carrier::supported(); }
+
+Engine::Threads Engine::serving() const noexcept {
+  if (!adaptive_) return {.active = threads_.size()};
+  const auto s = adaptive_->stats();
+  return {.active = s.active, .grown = s.grown, .shrunk = s.shrunk};
+}
+
+void Engine::count_python(std::vector<PythonThreads> threads) {
+  if (adaptive_ && !inherited()) adaptive_->count_python(std::move(threads));
+}
 
 namespace {
 std::atomic<bool (*)()> g_abandon{nullptr};
@@ -477,8 +520,8 @@ unsigned watched_fork_generation() noexcept {
 }
 }  // namespace detail
 
-std::shared_ptr<Engine> Engine::create(unsigned threads) {
-  return std::shared_ptr<Engine>(new Engine(threads), [](Engine* e) {
+std::shared_ptr<Engine> Engine::create(unsigned threads, std::optional<IoRange> range) {
+  return std::shared_ptr<Engine>(new Engine(threads, range), [](Engine* e) {
     if (e->inherited()) return;  // fork() child: leaked, see inherited()
     if (e->on_engine_thread()) {
       auto& d = deferred();
@@ -502,6 +545,7 @@ std::shared_ptr<Engine> Engine::create(unsigned threads) {
       e->stopped_.store(true);
       for (auto& t : e->threads_) t->abandon();
       for (auto& t : e->manual_) t->abandon();
+      if (e->adaptive_) e->adaptive_->abandon();
       return;
     }
     if (auto blocking = g_blocking.load()) {
@@ -514,6 +558,7 @@ std::shared_ptr<Engine> Engine::create(unsigned threads) {
 }
 
 bool Engine::on_engine_thread() const noexcept {
+  if (adaptive_ && adaptive_->mine()) return true;
   for (auto& t : threads_)
     if (t->in_thread()) return true;
   // The thread of a manual loop is the application's: it is an engine thread while it serves the loop.
@@ -566,6 +611,7 @@ void Engine::stop() {
   if (stopped_.exchange(true)) return;
   TearingDown mine(tearing_down_);
   for (auto& t : threads_) t->stop(true);
+  if (adaptive_) adaptive_->end();
   for (auto* t : manual_loops()) t->stop();
   // Only now: every thread is joined, and whoever was parked has been told and has ended what it
   // had on the loops. What that left waiting goes with the rest.
@@ -585,6 +631,7 @@ void Engine::join() {
   std::lock_guard lk(teardown_mu_);
   TearingDown mine(tearing_down_);
   for (auto& t : threads_) t->halt();
+  if (adaptive_) adaptive_->end();
   for (auto* t : manual_loops()) t->halt();
 }
 

@@ -360,9 +360,9 @@ config = ServerConfig(
 Application(config=config).run()
 ```
 
-`ExecutionConfig` also sets the thread counts: `io_threads` for the network,
-`handler_threads` for `def` handlers and `file_threads` for
-[sending files](file-responses).
+`ExecutionConfig` also sets the thread counts: `io_threads` for the network
+(see [below](io-threads)), `handler_threads` for `def` handlers and
+`file_threads` for [sending files](file-responses).
 
 A section of the wrong type, such as `execution="threaded"` or
 `websocket=None`, raises `TypeError` when the `ServerConfig` is made. Leave a
@@ -381,6 +381,72 @@ threads of `def` handlers. A loop that is busy all the time delays them, and
 all other Python threads of the process, for a second or more in the worst
 case. That is true of any asyncio program. If it matters, leave the loop idle
 time: add worker processes (`WorkersConfig`) or move CPU-heavy work elsewhere.
+
+(io-threads)=
+### I/O threads
+
+Native threads do the network work of a server: they accept, encrypt, parse
+and write. `ExecutionConfig(io_threads=)` is the most that a server process
+uses, by default the number of CPUs, up to 4. How many of them serve
+connections depends on the load (`io_scaling`):
+
+| `io_scaling` | Threads that serve connections |
+|---|---|
+| `IoThreadScaling.ADAPTIVE` (default) | two at first; one more, up to `io_threads`, whenever they are busy and Python isn't; fewer again when the load falls |
+| `IoThreadScaling.FIXED` | all `io_threads`, always |
+
+More threads are faster only if the network work is what holds a server up:
+large responses over TLS, many new TLS connections, uploads. With small
+responses Python is the limit, and each extra thread then costs: it sleeps
+between two responses and has to be woken for the next one. The adaptive
+setting looks at the CPU time of the threads ten times a second. It reacts to
+more load within a second or two, and takes a thread away after some seconds
+with little to do. A thread that isn't needed sleeps and costs a little memory.
+
+So if a server sends large bodies over TLS and has CPUs to spare, set
+`io_threads` higher. Threads that aren't needed sleep, but the connections are
+spread over more event loops, which can cost some percent of the highest rate
+of small responses:
+
+```python
+from wirehawk.web import Application, ExecutionConfig, ServerConfig
+
+app = Application(config=ServerConfig(execution=ExecutionConfig(io_threads=8)))
+```
+
+- A connection stays with one of `io_threads` event loops for its life. The
+  threads share these loops among them, so what one connection can take is one
+  thread.
+- Never more threads serve than the process has CPUs, divided by
+  `WorkersConfig.processes`. If that leaves two or fewer, one thread serves at
+  first. (A CPU limit of a container that is a quota doesn't count: set
+  `io_threads` there.)
+- Only Linux has the adaptive setting. On other systems all `io_threads`
+  serve, as with `FIXED`.
+- `FIXED` is for a load that you know, and for measurements that have to be
+  alike from the first second on.
+
+`server.io_threads` tells for both forms, `AsyncServer` and `SyncServer`, how
+many threads serve now (`active`), and how often one was added (`grown`) and
+taken away (`shrunk`) since the start. If `active` stays at `io_threads` and
+Python has time left, a higher `io_threads` may help:
+
+```python
+from wirehawk.web import AsyncServer, SyncServer
+
+
+def metrics(server: AsyncServer | SyncServer) -> dict[str, int]:
+    threads = server.io_threads
+    return {"io_threads": threads.active, "io_threads_grown": threads.grown}
+```
+
+It works for `async def` and `def` handlers and in both execution modes. The
+CPU time of Python is that of the event loop's thread and of the
+`handler_threads`. Other threads don't count: those of `asyncio.to_thread()`
+and `run_in_executor()`, and in the default mode those of `def` handlers behind
+an `AsyncMiddleware`. If they do most of the Python work, threads may be added
+although Python is the limit; use `FIXED` with two `io_threads` there. With
+several worker processes, each one decides and counts for itself.
 
 Requests share the loop with your own timers and tasks. Under a steady load the
 server starts new `async def` handlers for about 0.1 ms, or as long as the ones
@@ -1563,7 +1629,7 @@ return, including `SIG_IGN` and (`AsyncServer`) a handler the loop had for
 the signal.
 
 `Server` is their common base: `app`, `config`, `addresses`, `mode`,
-`running`, `connection_count`, `websocket_count` and `request_stop()` (thread- and
+`running`, `connection_count`, `websocket_count`, `io_threads` and `request_stop()` (thread- and
 signal-safe; a request made before or during startup is honoured once the
 server serves). Use it in annotations that accept either form;
 `Server(app)` raises `TypeError`.

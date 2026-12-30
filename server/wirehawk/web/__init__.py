@@ -23,6 +23,7 @@ from .config import (
     HTTP1Config,
     HTTP2Config,
     HTTP3Config,
+    IoThreadScaling,
     KernelTLSConfig,
     ListenConfig,
     ReferrerPolicy,
@@ -79,7 +80,7 @@ from .response import (
 )
 from .routing import BodyDelivery, DefaultLimit, MatchInfo, Route, Router, RouteTableDef, RouteUpdate
 from .security import SecurityEvent, SecurityEventKind, SecurityEventOutcome, SecurityEventReason
-from .server import AsyncServer, BoundAddress, Server, SyncServer, run_app
+from .server import AsyncServer, BoundAddress, IoThreadStats, Server, SyncServer, run_app
 from .signed_links import SignedLinks
 from .signed_requests import SignatureEncoding, SignedRequests
 from .static import StaticFiles
@@ -140,6 +141,8 @@ __all__ = [
     "Headers",
     "HostGroup",
     "Identity",
+    "IoThreadScaling",
+    "IoThreadStats",
     "KernelTLSConfig",
     "ListenConfig",
     "Listener",

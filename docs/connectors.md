@@ -179,7 +179,9 @@ plugin's protocol; the crypto functions are there for it.
 
 ## Threads, re-entry and Python
 
-Every plugin function runs on the attachment's I/O thread, one at a time. The plugin calls
+Every plugin function runs on the attachment's I/O thread, one at a time. Which thread of the
+system that is may change between two calls, so keep nothing in thread-local storage and never
+compare thread ids. The plugin calls
 the server from inside those functions; from another thread (a Python call) it uses `post()`,
 whose task runs on the I/O thread, or is handed back as dropped if the attachment ends first.
 

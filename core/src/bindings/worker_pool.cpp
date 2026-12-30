@@ -17,6 +17,7 @@ WorkerPool::WorkerPool(unsigned n)
   threads_.resize(n);
   asleep_.reserve(n);  // so that going to sleep needs no memory
   for (auto& t : threads_) spawn(&WorkerPool::run, t);
+  for (auto& t : threads_) clocks_.emplace_back(t.native_handle());
   if (n > 1) spawn(&WorkerPool::supervise, supervisor_);
 }
 

@@ -48,6 +48,8 @@ unsigned watched_fork_generation() noexcept;
 }  // namespace detail
 inline unsigned fork_generation() noexcept { return detail::fork_generation.load(std::memory_order_relaxed); }
 
+class Carrier;
+
 class IoThread {
  public:
   IoThread();
@@ -119,6 +121,17 @@ class IoThread {
   std::thread::id thread_id() const noexcept { return thread_id_.load(std::memory_order_relaxed); }
 
   void start();
+  // The loop whose handler runs on this thread, or null: only to compare, it may be gone. (A manual loop: null.)
+  static const IoThread* current() noexcept;
+
+  // ---- A loop that carriers serve, instead of start(): see Carrier.
+  Carrier* carrier() const noexcept { return carrier_.load(std::memory_order_acquire); }
+  // On its way to another carrier.
+  bool moving() const noexcept { return moving_.load(std::memory_order_acquire); }
+  // How long handlers of the loop have run so far.
+  std::chrono::nanoseconds busy() const noexcept {
+    return std::chrono::nanoseconds(busy_.load(std::memory_order_relaxed));
+  }
 
   // ---- A manual loop only.
   bool manual() const noexcept { return manual_; }
@@ -208,6 +221,13 @@ class IoThread {
 
  private:
   friend class Timer;
+  friend class Carrier;
+  // The first step of every end: from here on it stays with its carrier. True: that, or the loop's own thread,
+  // is the calling thread, which must not wait for itself.
+  bool settle();
+  static void set_current(const IoThread* loop) noexcept;
+  // Until no thread is in the loop any more. Not after a settle() that said true.
+  void wait_free();
   void drain();
   void refuse_tasks(bool emptied_after = false);
   // With mu_ held; takes `fn` unless it throws. True: a manual loop needs its wake().
@@ -238,6 +258,13 @@ class IoThread {
   Context ctx_;
   asio::executor_work_guard<asio::io_context::executor_type> guard_;
   std::thread thread_;
+  // Of a loop that a Carrier serves. Written under carrier_mu_.
+  std::mutex carrier_mu_;
+  std::condition_variable carrier_cv_;
+  std::atomic<Carrier*> carrier_{nullptr};  // null: none, or it has let go of the stopped loop
+  std::atomic<bool> moving_{false};
+  bool settled_ = false;  // under carrier_mu_
+  std::atomic<std::chrono::nanoseconds::rep> busy_{0};
   // Written by the I/O thread when it starts, read from any thread.
   std::atomic<std::thread::id> thread_id_{};
   std::mutex mu_;
@@ -324,16 +351,36 @@ class Timer {
   bool waiting_ = false;
 };
 
+class Adaptive;
+struct PythonThreads;
+
+// How many threads serve the loops of an engine: between these two, by the load (IoScaling).
+struct IoRange {
+  unsigned least = 0;
+  unsigned most = 0;
+};
+
 class Engine : public std::enable_shared_from_this<Engine> {
  public:
-  explicit Engine(unsigned threads);
+  // `threads` loops. Each has a thread of its own, unless `range` says how many serve them all.
+  explicit Engine(unsigned threads, std::optional<IoRange> range = {});
   ~Engine();
 
   // Preferred factory. The returned pointer's deleter never destroys the
   // engine on one of its own I/O threads (which would free the io_context
   // the thread is still running): if the last reference is dropped there,
   // destruction is handed to a short-lived helper thread.
-  static std::shared_ptr<Engine> create(unsigned threads);
+  static std::shared_ptr<Engine> create(unsigned threads, std::optional<IoRange> range = {});
+  // A `range` is possible here.
+  static bool can_scale() noexcept;
+  // How many threads serve the loops, and how often that has changed.
+  struct Threads {
+    size_t active = 0, grown = 0, shrunk = 0;
+  };
+  Threads serving() const noexcept;
+  // The threads that run Python code for what this engine serves: when they are the limit, more I/O threads
+  // cost more than they give. Replaces those of the last call; nothing for an engine without a `range`.
+  void count_python(std::vector<PythonThreads> threads);
   bool on_engine_thread() const noexcept;
 
   IoThread& next() noexcept;
@@ -345,6 +392,7 @@ class Engine : public std::enable_shared_from_this<Engine> {
   IoThread& add_manual(IoThread::Wake wake);
   // wh::fork_generation().
   static unsigned fork_generation() noexcept { return wh::fork_generation(); }
+  // Of its loops.
   size_t size() const noexcept { return threads_.size(); }
   // Stop the loops, join the threads and drop queued tasks, and then what
   // waits in the loops (IoThread::drop_waiting(), with what it asks of other
@@ -408,9 +456,11 @@ class Engine : public std::enable_shared_from_this<Engine> {
   bool inherited() const noexcept { return fork_ != wh::fork_generation(); }
 
  private:
+  friend struct EngineTest;  // tests/native: moves the loops itself
   std::vector<IoThread*> manual_loops() const;
   void join();  // halt() for the last owner, which destroys the engine next: not terminal
   std::vector<std::unique_ptr<IoThread>> threads_;
+  std::unique_ptr<Adaptive> adaptive_;  // behind threads_: goes first, as its threads are in them
   mutable std::mutex manual_mu_;
   std::vector<std::unique_ptr<IoThread>> manual_;  // under manual_mu_
   const unsigned fork_ = detail::watched_fork_generation();
