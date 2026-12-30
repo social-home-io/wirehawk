@@ -577,10 +577,11 @@ class WorkersConfig:
 
     ``stall_timeout`` replaces a worker that still runs but is stuck: for so
     many seconds its event loop did not turn, or ``def`` handlers waited and
-    none of them got a thread. It gets SIGTERM, and SIGKILL as on shutdown or,
-    if its event loop is blocked, ``kill_after`` seconds later. That counts as
+    none of them got a thread. The same goes for one in which something
+    keeps the GIL. It gets SIGTERM, and SIGKILL as on shutdown, or already
+    ``kill_after`` seconds later if it doesn't begin to stop. That counts as
     a failure of its slot. Off by default (``None``): it also ends a worker
-    whose handlers block for that long on purpose.
+    whose handlers block for that long on purpose. At least 1 second.
     """
 
     processes: int = 1
@@ -599,6 +600,8 @@ class WorkersConfig:
             check_duration(name, getattr(self, name), allow_zero=True)
         if self.stall_timeout is not None:
             check_duration("stall_timeout", self.stall_timeout)
+            if self.stall_timeout < 1:
+                raise ValueError(f"stall_timeout must be >= 1 second, got {self.stall_timeout!r}")
         if self.processes > 1 and os.name == "nt":
             raise ValueError("multiple worker processes are not supported on Windows")
 

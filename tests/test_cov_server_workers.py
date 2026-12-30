@@ -1065,10 +1065,13 @@ def test_supervisor_warns_that_each_worker_counts_requests(
 class StuckWorkers(FakeOS):
     """Two workers with a stall timeout of 4 s; that of slot 1 shows ``still`` once and gets nowhere from then on."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, still: Vital, events: list[Event], restart: bool) -> None:
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, still: Vital, events: list[Event], *, restart: bool, reacts: bool = False
+    ) -> None:
         super().__init__(monkeypatch, events)
         monkeypatch.setattr(_stall, "stands_still", lambda pid: False)
         self.signals: list[tuple[float, int, int]] = []
+        self.reacts = reacts
         self.waits: list[float | None] = []
         config = make_server().config
         workers = WorkersConfig(processes=2, stall_timeout=4, kill_after=3, restart_on_crash=restart)
@@ -1079,10 +1082,11 @@ class StuckWorkers(FakeOS):
         def wait(timeout: float | None) -> None:
             assert self.sup.stalls is not None
             self.waits.append(timeout)
+            stops = self.reacts and (1002, signal.SIGTERM) in self.killed and 1002 in self.sup.children
             for vital in Vital:
                 self.sup.stalls.vitals.beat(0, vital, alive=True)
-                if vital is not still or self.sup.stalls.vitals.read(1)[vital] == 0:
-                    self.sup.stalls.vitals.beat(1, vital, alive=True)
+                if stops or vital is not still or self.sup.stalls.vitals.read(1)[vital] == 0:
+                    self.sup.stalls.vitals.beat(1, vital, alive=not stops)
             pause(timeout)
 
         self.sup.pause = wait
@@ -1100,7 +1104,7 @@ def seconds_pass(count: int) -> list[Event]:
 
 
 @main_thread_only
-@pytest.mark.parametrize(("still", "delay"), [(Vital.LOOP, 3), (Vital.HANDLERS, 5), (Vital.AWAITED_HANDLERS, 5)])
+@pytest.mark.parametrize(("still", "delay"), [(vital, delay) for vital in Vital for delay in (3, 5)])
 def test_supervisor_ends_a_stuck_worker_and_starts_another(
     monkeypatch: pytest.MonkeyPatch,
     saved_signals: None,
@@ -1108,6 +1112,7 @@ def test_supervisor_ends_a_stuck_worker_and_starts_another(
     still: Vital,
     delay: float,
 ) -> None:
+    """SIGKILL after ``kill_after``, or after the grace period, too, if the worker begins to stop."""
     states: list[tuple[bool, float | None]] = []
 
     def killed(fake: FakeOS) -> tuple[int, int]:
@@ -1121,7 +1126,7 @@ def test_supervisor_ends_a_stuck_worker_and_starts_another(
     # 1 s to be seen, 5 s to be found, then the wait for its end, and some more: nothing is sent twice.
     events = [*seconds_pass(6 + int(delay) + 3), killed, look_and_stop]
     events += [lambda f: (f.forked[0], exited(0)), lambda f: (f.forked[2], exited(0))]
-    stuck = StuckWorkers(monkeypatch, still, events, restart=True)
+    stuck = StuckWorkers(monkeypatch, still, events, restart=True, reacts=delay == 5)
     with caplog.at_level(logging.WARNING, logger="wirehawk.web"):
         stuck.sup.run()
     (found, *first), (ended, *second), *shutdown = stuck.signals

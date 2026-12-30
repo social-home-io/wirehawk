@@ -161,7 +161,7 @@ class ServerStatus:
     #: end the event loop waits for: handlers behind a middleware, a login or some rate limits, and that login.
     awaited_handler_threads: HandlerThreadStatus | None
     #: ``ExecutionMode.AUTO`` only, otherwise ``None``: by how many seconds the event loop is late. It is
-    #: measured once a second. If the loop is blocked now, for how long that has been so.
+    #: measured at least once a second. If the loop is blocked now, for how long that has been so.
     loop_delay: float | None
     core: CoreInfo
 
@@ -208,4 +208,4 @@ class HandlerExecutor(ThreadPoolExecutor):
         """As ``_core.WorkerPool.load()``."""
         since = min(list(self._waiting.values()), default=None)
         waited = 0.0 if since is None else time.monotonic() - since
-        return self._threads_at_most, len(self._threads_at_work), self._work_queue.qsize(), waited, self._taken
+        return self._threads_at_most, len(self._threads_at_work), len(self._waiting), waited, self._taken

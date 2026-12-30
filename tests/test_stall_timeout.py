@@ -49,7 +49,7 @@ def test_off_by_default() -> None:
     assert HardenedServerConfig().workers.stall_timeout is None
 
 
-@pytest.mark.parametrize("seconds", [0, -1, float("nan"), float("inf")])
+@pytest.mark.parametrize("seconds", [0, 0.9, -1, float("nan"), float("inf")])
 def test_the_timeout_is_a_duration(seconds: float) -> None:
     with pytest.raises(ValueError, match="stall_timeout must be"):
         WorkersConfig(stall_timeout=seconds)
@@ -135,9 +135,9 @@ def test_a_cancelled_call_waits_no_more() -> None:
         first = pool.submit(go.wait, 20)
         second = pool.submit(go.wait, 20)
         _eventually(lambda: pool.load()[4] == 1)
-        assert pool.load()[3] > 0
+        assert pool.load()[2] == 1 and pool.load()[3] > 0
         assert second.cancel()
-        assert pool.load()[3] == 0
+        assert pool.load()[2:4] == (0, 0)
         go.set()
         assert first.result()
     with pytest.raises(RuntimeError):

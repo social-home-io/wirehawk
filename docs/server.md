@@ -2046,12 +2046,14 @@ app = Application(config=ServerConfig(workers=WorkersConfig(processes=4, stall_t
 
 A worker counts as stuck if for so many seconds
 
-- its event loop did not turn (`AUTO` mode), as with `time.sleep()` or a deadlock in an `async def` handler, or
-- `def` handlers waited for a thread and none of them got one (both modes).
+- its event loop did not turn (`AUTO` mode), as with `time.sleep()` or a deadlock in an `async def` handler,
+- `def` handlers waited for a thread and none of them got one (both modes), or
+- something kept the GIL (both modes), such as an extension module that never releases it.
 
-The main process logs which worker it was and why, and sends it SIGTERM. If it still runs `shutdown_grace + kill_after`
-seconds later, or `kill_after` seconds if its event loop is blocked, it gets SIGKILL. A blocked worker accepts
-connections until then, so lower `kill_after` (10 by default) if that is too long. Its other requests and WebSockets end
+The main process logs which worker it was and why, and sends it SIGTERM. If it can still react, it stops as on
+shutdown, with `shutdown_grace + kill_after` seconds until SIGKILL. If it doesn't begin to stop, SIGKILL comes after
+`kill_after` seconds (10 by default; never less than 2 seconds or a quarter of `stall_timeout`, whichever is shorter). It
+accepts connections until then, so lower `kill_after` if that is too long. Its other requests and WebSockets end
 with it. A new worker follows, after the pause for a failure as above. With `restart_on_crash=False` none does. A worker
 that ran for more than `restart_reset_after` seconds isn't a quick failure: with the defaults, workers that get stuck
 again and again are replaced again and again.

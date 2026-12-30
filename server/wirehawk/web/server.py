@@ -2255,6 +2255,7 @@ class _SlotState:
     started: float = 0.0  # monotonic time the current worker was forked
     failures: int = 0  # consecutive exits of short-lived workers
     stuck: bool = False  # the current worker made no progress and was told to stop
+    told: float | None = None  # when that was; None once it began to stop
     kill_at: float | None = None  # when it gets SIGKILL for that
 
 
@@ -2371,7 +2372,7 @@ class WorkerSupervisor:
     # ------------------------------------------------------------ workers
     def _spawn(self, slot: int) -> None:
         state = self.slots.setdefault(slot, _SlotState())
-        state.started, state.stuck, state.kill_at = self.clock(), False, None
+        state.started, state.stuck, state.told, state.kill_at = self.clock(), False, None, None
         if self.stalls is not None:
             self.stalls.forget(slot)
         # A signal between fork() and the child's own handlers would run the supervisor's in the child.
@@ -2624,15 +2625,17 @@ class WorkerSupervisor:
         ):
             log.error("worker %d is stuck, ending it (WorkersConfig.stall_timeout): %s", stall.pid, stall)
             state = self.slots[stall.slot]
-            # SIGTERM is of use to an event loop only if that goes on: its worker takes connections until it ends.
-            delay = self.server.config.workers.kill_after if stall.vital is Vital.LOOP else self._kill_delay()
-            state.stuck, state.kill_at = True, now + delay
+            # It takes connections until it stops, so it gets the whole time only if it begins to (see below).
+            state.stuck, state.told = True, now
+            state.kill_at = now + max(self.server.config.workers.kill_after, self.stalls.interval)
             self._signal_child(stall.pid, signal.SIGTERM)
         until = self.stalls.due
         for pid, slot in self.children.items():
             state = self.slots[slot]
             if state.kill_at is None:
                 continue
+            if state.told is not None and not any(self.stalls.vitals.read(slot)):  # it stops, as on shutdown
+                state.kill_at, state.told = max(state.kill_at, state.told + self._kill_delay()), None
             if now >= state.kill_at:
                 log.warning("worker %d did not stop in time; killing it", pid)
                 state.kill_at = None
