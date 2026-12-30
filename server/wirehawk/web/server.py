@@ -869,9 +869,6 @@ class Server:
     def _mark_handler_thread(self) -> None:
         """Executor thread initializer: the thread runs this server's plain handlers (see :meth:`_own_caller`)."""
         _handler_thread.dispatcher = self._dispatcher
-        native = self._native
-        if native is not None:  # not stopped meanwhile
-            native.count_this_thread()
 
     # ------------------------------------------------------------ AUTO mode (on an event loop)
     async def _start_on_loop(self) -> None:

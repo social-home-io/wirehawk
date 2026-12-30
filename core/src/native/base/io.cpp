@@ -465,12 +465,6 @@ void Engine::count_python(std::vector<PythonThreads> threads) {
   if (adaptive_ && !inherited()) adaptive_->count_python(std::move(threads));
 }
 
-void Engine::add_python(const CpuClock& thread) {
-  if (adaptive_ && !inherited()) adaptive_->add_python(thread);
-}
-
-size_t Engine::python_threads() const { return adaptive_ && !inherited() ? adaptive_->python_threads() : 0; }
-
 namespace {
 std::atomic<bool (*)()> g_abandon{nullptr};
 std::atomic<void (*)(void (*)(void*), void*)> g_blocking{nullptr};

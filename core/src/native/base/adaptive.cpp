@@ -59,20 +59,6 @@ void Adaptive::count_python(std::vector<PythonThreads> threads) {
   python_cpu_.swap(cpu);
 }
 
-void Adaptive::add_python(const CpuClock& thread) {
-  std::lock_guard lk(python_mu_);
-  if (python_.empty()) return;
-  python_.back().clocks.push_back(thread);
-  python_cpu_.back() += thread.now().value_or(std::chrono::nanoseconds());  // only from now on
-}
-
-size_t Adaptive::python_threads() {
-  std::lock_guard lk(python_mu_);
-  size_t n = 0;
-  for (const auto& group : python_) n += group.clocks.size();
-  return n;
-}
-
 IoScaling::Stats Adaptive::stats() const noexcept {
   return {.active = active_.load(std::memory_order_relaxed),
           .grown = grown_.load(std::memory_order_relaxed),

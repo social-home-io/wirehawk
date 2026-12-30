@@ -35,8 +35,6 @@ class Adaptive {
   void abandon();
 
   void count_python(std::vector<PythonThreads> threads);
-  void add_python(const CpuClock& thread);
-  size_t python_threads();
   // Any thread. As of the last look.
   IoScaling::Stats stats() const noexcept;
 

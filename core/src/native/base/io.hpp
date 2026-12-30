@@ -352,7 +352,6 @@ class Timer {
 };
 
 class Adaptive;
-class CpuClock;
 struct PythonThreads;
 
 // How many threads serve the loops of an engine: between these two, by the load (IoScaling).
@@ -382,10 +381,6 @@ class Engine : public std::enable_shared_from_this<Engine> {
   // The threads that run Python code for what this engine serves: when they are the limit, more I/O threads
   // cost more than they give. Replaces those of the last call; nothing for an engine without a `range`.
   void count_python(std::vector<PythonThreads> threads);
-  // One more, which started later: it joins the last group of that call.
-  void add_python(const CpuClock& thread);
-  // How many of them there are.
-  size_t python_threads() const;
   bool on_engine_thread() const noexcept;
 
   IoThread& next() noexcept;
