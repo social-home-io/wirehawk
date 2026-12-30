@@ -759,7 +759,7 @@ cfg = ServerConfig(
     workers=WorkersConfig(processes=2, restart_backoff=0.01, max_rapid_restarts=2, kill_after=0.3),
 )
 other = subprocess.Popen([sys.executable, "-c", "raise SystemExit(17)"])  # the application's own
-signal.signal(signal.SIGCHLD, lambda signum, frame: print("own SIGCHLD handler", flush=True))
+signal.signal(signal.SIGCHLD, lambda signum, frame: os.write(1, b"own SIGCHLD handler\n"))
 run_app(app, config=cfg)
 print("other exited with", other.wait(), "wakeup", signal.set_wakeup_fd(-1), flush=True)
 """
@@ -795,7 +795,12 @@ def test_real_supervisor_leaves_the_applications_child_processes_alone(worker_po
     try:
         _wait_for_pids(worker_port, bool, set())
         _get(worker_port, "/crash")
-        _wait_for_pids(worker_port, bool, set())
+        assert proc.stderr is not None
+        seen = ""
+        while "exited with 3" not in seen:  # not reported any more once the supervisor stops
+            line = proc.stderr.readline()
+            assert line, seen
+            seen += line
         proc.terminate()
         out, err = proc.communicate(timeout=20)
     finally:
@@ -803,7 +808,6 @@ def test_real_supervisor_leaves_the_applications_child_processes_alone(worker_po
             os.killpg(proc.pid, signal.SIGKILL)
         proc.wait(DEADLINE)
     assert proc.returncode == 0, err
-    assert "exited with 3" in err
     assert "other exited with 17 wakeup -1" in out
     assert "own SIGCHLD handler" in out
 
