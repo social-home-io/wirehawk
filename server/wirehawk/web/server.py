@@ -1121,20 +1121,19 @@ class Server:
         except BaseException:
             self._release_routes()
             raise
-        log_bridge: _core.Bridge | None = None
+        bridge: _core.Bridge | None = None
 
         async def startup() -> None:
-            nonlocal log_bridge
+            nonlocal bridge
             await self.app.startup()
             # Register the completion bridge on the lifecycle loop itself.
-            if self.config.access_log.enabled:
-                log_bridge = LoopBridge.current().native
+            bridge = LoopBridge.current().native
 
         try:
             hooks.run(startup, timeout)
             # Async on_response_prepare hooks run on the lifecycle hook loop.
             self._dispatcher = ThreadedDispatcher(self.app, hooks.loop, self.config)
-            self._dispatcher.log_bridge = log_bridge
+            self._dispatcher.log_bridge = bridge if self.config.access_log.enabled else None
             self._dispatcher.server = weakref.ref(self)
             reports = self._dispatcher.reports = self._new_reports(hooks.loop)
             engine = self._engine()
@@ -1145,6 +1144,7 @@ class Server:
                 None,
                 self.config.execution.resolved_handler_threads,
                 on_accept_failure=accept_failure_logger(self.config.limits),
+                failure_bridge=bridge,
             )
             self._dispatcher.workers = native.workers
             engine.count_python(native.workers, this_thread=False)

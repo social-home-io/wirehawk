@@ -733,7 +733,7 @@ than `max_connections`, with room for everything else:
 | --- | --- |
 | systemd | `LimitNOFILE=20000` in the `[Service]` section |
 | Docker | `docker run --ulimit nofile=20000:20000`, or `ulimits:` in Compose |
-| A shell | `ulimit -n 20000` before the start |
+| A shell | `ulimit -n 20000` before the start, up to the hard limit (`ulimit -Hn`) |
 
 If you can't raise it, lower `max_connections` to well below the limit: more
 clients are then refused at once instead of waiting.
@@ -742,8 +742,8 @@ The limit is one of each process, so every worker process has all of it for
 itself, like `max_connections`. `ulimit -n` shows the limit of a shell,
 `/proc/<pid>/limits` that of a running process on Linux.
 
-The server logs a warning when it can't accept connections, at most once a
-minute, and tries again 20 times a second.
+The server logs a warning to `wirehawk.web` when it can't accept connections, at
+most once a minute, and tries again 20 times a second.
 [`server.status().connections.accept_failures`](server-status) counts the
 attempts that failed.
 

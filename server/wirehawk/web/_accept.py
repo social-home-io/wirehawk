@@ -10,6 +10,12 @@ from collections.abc import Callable
 
 from .config import ServerLimits
 
+# Here, not when it is needed: then no file can be opened any more, that of the module neither.
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None  # type: ignore[assignment]
+
 __all__ = ["accept_failure_logger"]
 
 log = logging.getLogger("wirehawk.web")
@@ -21,11 +27,7 @@ def accept_failure_logger(limits: ServerLimits) -> Callable[[int, int], None]:
 
 
 def _open_files() -> str:
-    try:
-        import resource  # not on Windows
-    except ImportError:
-        return ""
-    return f", now {resource.getrlimit(resource.RLIMIT_NOFILE)[0]}"
+    return "" if resource is None else f", now {resource.getrlimit(resource.RLIMIT_NOFILE)[0]}"
 
 
 def _log_failure(max_connections: int, code: int, count: int) -> None:

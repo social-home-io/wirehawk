@@ -114,25 +114,30 @@ struct DisconnectHook {
 class PyServer {
  public:
   PyServer(std::shared_ptr<wh::Engine> engine, wh::ServerConfig cfg, nb::object handler, std::shared_ptr<Bridge> bridge,
-           unsigned workers, const DisconnectHook* on_disconnect, nb::object on_accept_failure)
+           unsigned workers, const DisconnectHook* on_disconnect, nb::object on_accept_failure,
+           std::shared_ptr<Bridge> failure_bridge)
       : bridge_(std::move(bridge)),
         handler_(ref(handler)),
         on_accept_failure_(on_accept_failure.is_none() ? nullptr : ref(on_accept_failure)) {
     if (on_disconnect && !bridge_) throw nb::value_error("on_disconnect requires a bridge");
+    if (!failure_bridge) failure_bridge = bridge_;
+    if (on_accept_failure_) {
+      if (!failure_bridge) throw nb::value_error("on_accept_failure requires a bridge");
+      // Not on the I/O thread, as logging may block, nor on the threads of the handlers: they can all be busy
+      // for long, just when connections pile up.
+      cfg.on_accept_failure = [b = std::move(failure_bridge), failed = std::weak_ptr<PyHandle>(on_accept_failure_)](
+                                  int code, uint64_t count) {
+        auto fn = failed.lock();  // weak, as the handler below
+        if (fn && !b->closed()) b->post([fn = std::move(fn), code, count] { fn->get()(code, count); });
+      };
+    }
     // Weak: a WebSocket or request that the application keeps holds the native
     // server, and that would hold the application, in a cycle that Python's
     // garbage collector can't see. This object goes when the server has stopped.
     std::weak_ptr<PyHandle> weak = handler_;
     wh::RequestHandler native;
-    // Where the handler runs, too: what it does (logging) may block, which an I/O thread must not.
-    std::function<void(int, uint64_t)> report;
-    std::weak_ptr<PyHandle> failed = on_accept_failure_;  // as the handler
     if (bridge_) {
       auto b = bridge_;
-      report = [b, failed](int code, uint64_t count) {
-        auto fn = failed.lock();
-        if (fn && !b->closed()) b->post([fn = std::move(fn), code, count] { fn->get()(code, count); });
-      };
       auto gone = on_disconnect ? on_disconnect->state : nullptr;
       native = [b, weak, gone](ExPtr ex) {
         auto h = weak.lock();
@@ -156,23 +161,11 @@ class PyServer {
       pool_ = WorkerPool::create(workers ? workers : 1);
       register_pool(pool_);
       auto p = pool_;
-      report = [p, failed](int code, uint64_t count) {
-        auto fn = failed.lock();
-        if (!fn) return;
-        p->push([fn = std::move(fn), code, count] {
-          try {
-            call_python([&] { fn->get()(code, count); });
-          } catch (nb::python_error& e) {
-            write_unraisable(e, "wirehawk accept failure");
-          }
-        });
-      };
       native = [p, weak](ExPtr ex) {
         auto h = weak.lock();
         if (!h || !p->push(handler_job(std::move(h), ex))) ex->abort();  // stopped: the job would never run
       };
     }
-    if (on_accept_failure_) cfg.on_accept_failure = std::move(report);
     srv_ = std::make_unique<wh::Server>(std::move(engine), std::move(cfg), std::move(native));
   }
   ~PyServer() {
@@ -730,16 +723,19 @@ void init_server(nb::module_& m) {
 
   nb::class_<PyServer>(m, "Server")
       .def(nb::init<std::shared_ptr<wh::Engine>, wh::ServerConfig, nb::object, std::shared_ptr<Bridge>, unsigned,
-                    const DisconnectHook*, nb::object>(),
+                    const DisconnectHook*, nb::object, std::shared_ptr<Bridge>>(),
            nb::arg("engine"), nb::arg("config"), nb::arg("handler"), nb::arg("bridge").none(), nb::arg("workers") = 0,
            nb::arg("on_disconnect").none() = nb::none(), nb::arg("on_accept_failure") = nb::none(),
+           nb::arg("failure_bridge").none() = nb::none(),
            nb::sig("def __init__(self, engine: Engine, config: ServerConfig, "
                    "handler: collections.abc.Callable[[Exchange], object], bridge: Bridge | None, "
                    "workers: int = 0, on_disconnect: DisconnectHook | None = None, "
-                   "on_accept_failure: collections.abc.Callable[[int, int], object] | None = None) -> None"),
+                   "on_accept_failure: collections.abc.Callable[[int, int], object] | None = None, "
+                   "failure_bridge: Bridge | None = None) -> None"),
            "With `on_disconnect` (and a bridge), every exchange is watched from its dispatch on. "
            "`on_accept_failure(errno, count)` hears of connections that could not be accepted, at most once a "
-           "minute, where the handler runs: `count` is how many there were since it was called last.")
+           "minute, on the loop of `failure_bridge` (by default `bridge`; one of them is needed): `count` is how many "
+           "there were since it was called last.")
       .def("listen", &PyServer::listen, nb::arg("addresses"), nb::arg("port"), nb::arg("tls").none(),
            nb::arg("reuse_port") = false, nb::arg("backlog") = 1024, nb::arg("http3") = false,
            nb::arg("quic_tls").none() = nb::none(), nb::arg("ipv6_only") = false)

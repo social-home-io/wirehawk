@@ -887,9 +887,9 @@ class DisconnectHook:
     def __init__(self, bridge: Bridge, callback: Callable[[Exchange], object]) -> None: ...
 
 class Server:
-    def __init__(self, engine: Engine, config: ServerConfig, handler: Callable[[Exchange], object], bridge: Bridge | None, workers: int = 0, on_disconnect: DisconnectHook | None = None, on_accept_failure: Callable[[int, int], object] | None = None) -> None:
+    def __init__(self, engine: Engine, config: ServerConfig, handler: Callable[[Exchange], object], bridge: Bridge | None, workers: int = 0, on_disconnect: DisconnectHook | None = None, on_accept_failure: Callable[[int, int], object] | None = None, failure_bridge: Bridge | None = None) -> None:
         """
-        With `on_disconnect` (and a bridge), every exchange is watched from its dispatch on. `on_accept_failure(errno, count)` hears of connections that could not be accepted, at most once a minute, where the handler runs: `count` is how many there were since it was called last.
+        With `on_disconnect` (and a bridge), every exchange is watched from its dispatch on. `on_accept_failure(errno, count)` hears of connections that could not be accepted, at most once a minute, on the loop of `failure_bridge` (by default `bridge`; one of them is needed): `count` is how many there were since it was called last.
         """
 
     def listen(self, addresses: Sequence[str], port: int, tls: TlsContext | None, reuse_port: bool = False, backlog: int = 1024, http3: bool = False, quic_tls: TlsContext | None = None, ipv6_only: bool = False) -> tuple[int, list[str]]: ...

@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -20,8 +21,9 @@ import pytest
 from wirehawk.web import ExecutionMode, ServerLimits, _accept
 
 _SCRIPT = r"""
-import asyncio, logging, resource, sys
+import asyncio, logging, sys, time
 from wirehawk.web import *
+from wirehawk.web._accept import resource  # an own import would hide that it lacks it
 
 path, form, mode = sys.argv[1:]
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -30,6 +32,11 @@ app = Application()
 @app.get("/")
 def status(request):
     return Response(text=request.server.status().to_json())
+
+@app.get("/block")
+def block(request):
+    print("blocked", flush=True)
+    time.sleep(60)
 
 config = ServerConfig(
     listen=(ListenConfig(port=0),), execution=ExecutionConfig(mode=ExecutionMode(mode), io_threads=1, handler_threads=1)
@@ -72,6 +79,17 @@ def _connect(address: int | str, timeout: float) -> socket.socket:
     s.settimeout(timeout)
     s.connect(("127.0.0.1", address) if isinstance(address, int) else address)
     return s
+
+
+def _warning(proc: subprocess.Popen[str]) -> str:
+    """The first one; fails after 20 s without."""
+    assert proc.stderr is not None
+    timer = threading.Timer(20, proc.kill)
+    timer.start()
+    try:
+        return next((line for line in proc.stderr if "WARNING" in line), "no warning")
+    finally:
+        timer.cancel()
 
 
 def _status(address: int | str, timeout: float = 5) -> dict[str, object]:
@@ -117,8 +135,7 @@ def test_no_descriptor_left(sock_dir: Path, form: str, mode: str, listener: str)
         assert _status(address)["connections"]["accept_failures"] == 0  # type: ignore[index]
         idle = [_connect(address, 5) for _ in range(70)]  # the system takes them, the server can't
         try:
-            assert proc.stderr is not None
-            warning = next(line for line in proc.stderr if "WARNING" in line)
+            warning = _warning(proc)
             assert "cannot accept new connections, they have to wait" in warning
             assert os.strerror(errno.EMFILE) in warning
             assert "`ulimit -n`, now 64" in warning and "ServerLimits.max_connections (10000)" in warning
@@ -129,7 +146,22 @@ def test_no_descriptor_left(sock_dir: Path, form: str, mode: str, listener: str)
         failures = _status(address)["connections"]["accept_failures"]  # type: ignore[index]
         assert 2 <= failures < 100  # not as fast as it can
         proc.kill()
+        assert proc.stderr is not None
         assert "cannot accept" not in proc.stderr.read()  # said once
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs setrlimit() and Unix sockets")
+@pytest.mark.parametrize("mode", [str(m) for m in ExecutionMode])
+@pytest.mark.parametrize("form", ["async", "sync"])
+def test_the_warning_does_not_wait_for_busy_handler_threads(sock_dir: Path, form: str, mode: str) -> None:
+    with contextlib.ExitStack() as stack:
+        proc, port = stack.enter_context(_server(sock_dir / "s", form, mode))
+        busy = stack.enter_context(_connect(port, 5))
+        busy.sendall(b"GET /block HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert proc.stdout is not None and proc.stdout.readline() == "blocked\n"
+        for _ in range(70):
+            stack.enter_context(_connect(port, 5))
+        assert "cannot accept new connections" in _warning(proc)
 
 
 @pytest.mark.parametrize("code", [errno.ENFILE, errno.ENOMEM])
@@ -142,7 +174,7 @@ def test_other_causes_get_no_advice_about_the_process(caplog: pytest.LogCaptureF
 
 
 def test_without_a_connection_limit(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(sys.modules, "resource", None)  # Windows
+    monkeypatch.setattr(_accept, "resource", None)  # Windows
     with caplog.at_level(logging.WARNING, logger="wirehawk.web"):
         _accept.accept_failure_logger(ServerLimits(max_connections=0))(errno.EMFILE, 1)
     assert "raise its limit (`ulimit -n`), or set ServerLimits.max_connections well below it" in caplog.text
