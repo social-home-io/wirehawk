@@ -512,7 +512,7 @@ def test_supervisor_tells_the_workers(files, monkeypatch, own):
                 counts.append(0)
         return counts
 
-    def wait() -> tuple[int, int]:
+    def wait(timeout: float | None) -> None:
         server.reload_tls()  # as from another thread of the supervisor process
         assert requests() == [1, 1]
         files.key.unlink()
@@ -525,10 +525,12 @@ def test_supervisor_tells_the_workers(files, monkeypatch, own):
         for _ in range(100_000):  # more than a pipe holds: a worker that hangs must not block the others
             supervisor.reload_workers()
         assert min(requests()) > 0
-        raise ChildProcessError
+        ended.update((1001, 1002))
 
     monkeypatch.setattr(os, "fork", lambda: next(pids))
-    monkeypatch.setattr(os, "wait", wait)
+    ended: set[int] = set()
+    monkeypatch.setattr(os, "waitpid", lambda pid, options: (pid, 0) if pid in ended else (0, 0))
+    supervisor.pause = wait
     previous = signal.getsignal(signal.SIGHUP)
     handler = (lambda signum, frame: called.append(signum)) if own == "callable" else own
     try:
