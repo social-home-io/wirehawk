@@ -203,6 +203,8 @@ class Server:
         self._pulse: LoopPulse | None = None
         #: Makes it. In a worker process with WorkersConfig(stall_timeout=...), one that the supervisor sees, too.
         self._new_pulse: Callable[[asyncio.AbstractEventLoop], LoopPulse] = LoopPulse
+        #: In such a worker: shows the supervisor that `def` handlers get their threads.
+        self._handler_turns: _HandlerTurns | None = None
         _servers.add(self)
 
     def _after_fork(self) -> None:
@@ -1035,6 +1037,8 @@ class Server:
         self._pulse = self._new_pulse(loop)
         self._native = native
         self._loop_run = _LoopRun(self._bridge, self._bridge.native, native, executor, workers, dispatcher)
+        if self._handler_turns is not None:
+            self._handler_turns.show()
         self._bridge.users.add(self)
         for addr in self.addresses:
             log.info("listening on %s%s", addr.url, " (+HTTP/3)" if addr.http3 else "")
@@ -1199,6 +1203,8 @@ class Server:
             raise
         self._since = time.monotonic()
         self._native = native
+        if self._handler_turns is not None:
+            self._handler_turns.show()
         for addr in self.addresses:
             log.info("listening on %s (threaded)", addr.url)
         self._run_pending_tls_reload()
@@ -2253,20 +2259,26 @@ class _SlotState:
 
 
 class _HandlerTurns:
-    """In a worker: shows that its ``def`` handlers get threads, for each of the two pools on its own."""
+    """In a worker: shows that its ``def`` handlers get threads, for each of the two pools on its own.
 
-    __slots__ = ("_slot", "_taken", "_vitals", "_worker")
+    First when the server runs: a handler that keeps the GIL from then on would let nobody show anything.
+    """
+
+    __slots__ = ("_shown", "_slot", "_taken", "_vitals", "_worker")
 
     def __init__(self, worker: SyncServer, watch: StallWatch, slot: int) -> None:
         self._worker, self._vitals, self._slot = worker, watch.vitals, slot
-        self._taken = [0, 0]
+        self._taken = [-1, -1]
+        self._shown = False
 
     def show(self) -> None:
         native = self._worker._native
-        if native is None:  # it starts or stops
-            for vital in (Vital.HANDLERS, Vital.AWAITED_HANDLERS):
-                self._vitals.beat(self._slot, vital, alive=False)
+        if native is None:
+            if self._shown:  # it stops
+                for vital in (Vital.HANDLERS, Vital.AWAITED_HANDLERS):
+                    self._vitals.beat(self._slot, vital, alive=False)
             return
+        self._shown = True
         for i, (_, _, queued, _, taken) in enumerate(self._worker._pool_loads(native)):
             if not queued or taken != self._taken[i]:
                 self._taken[i] = taken
@@ -2398,6 +2410,7 @@ class WorkerSupervisor:
             worker._supervisor, worker._slot = self, slot
             if (watch := self.stalls) is not None:
                 beat = functools.partial(watch.vitals.beat, slot, Vital.LOOP)
+                worker._handler_turns = _HandlerTurns(worker, watch, slot)
                 worker._new_pulse = functools.partial(LoopPulse, interval=watch.pulse, beat=beat)
             if self.sockets is not None:
                 self.sockets.keep_only(slot)
@@ -2424,7 +2437,7 @@ class WorkerSupervisor:
         poll = select.poll()
         poll.register(lifeline, select.POLLIN)
         poll.register(reload, select.POLLIN)
-        turns = None if self.stalls is None else _HandlerTurns(worker, self.stalls, slot)
+        turns = worker._handler_turns
         every = None if self.stalls is None else math.ceil(self.stalls.pulse * 1000)
         while True:
             ready = {fd for fd, _ in poll.poll(every)}
@@ -2611,7 +2624,9 @@ class WorkerSupervisor:
         ):
             log.error("worker %d is stuck, ending it (WorkersConfig.stall_timeout): %s", stall.pid, stall)
             state = self.slots[stall.slot]
-            state.stuck, state.kill_at = True, now + self._kill_delay()
+            # SIGTERM is of use to an event loop only if that goes on: its worker takes connections until it ends.
+            delay = self.server.config.workers.kill_after if stall.vital is Vital.LOOP else self._kill_delay()
+            state.stuck, state.kill_at = True, now + delay
             self._signal_child(stall.pid, signal.SIGTERM)
         until = self.stalls.due
         for pid, slot in self.children.items():

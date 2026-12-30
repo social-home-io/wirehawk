@@ -577,7 +577,8 @@ class WorkersConfig:
 
     ``stall_timeout`` replaces a worker that still runs but is stuck: for so
     many seconds its event loop did not turn, or ``def`` handlers waited and
-    none of them got a thread. It is ended as on shutdown, and that counts as
+    none of them got a thread. It gets SIGTERM, and SIGKILL as on shutdown or,
+    if its event loop is blocked, ``kill_after`` seconds later. That counts as
     a failure of its slot. Off by default (``None``): it also ends a worker
     whose handlers block for that long on purpose.
     """

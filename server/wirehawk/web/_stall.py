@@ -28,8 +28,8 @@ class Vital(IntEnum):
 
 _STUCK = {
     Vital.LOOP: "its event loop did not turn",
-    Vital.HANDLERS: "`def` handlers wait and none got a thread",
-    Vital.AWAITED_HANDLERS: "`def` handlers that the event loop waits for wait and none got a thread",
+    Vital.HANDLERS: "`def` handlers waited and none got a thread, or something kept the GIL",
+    Vital.AWAITED_HANDLERS: "`def` handlers that the event loop waits for did not get a thread",
 }
 
 
@@ -106,7 +106,7 @@ class Stall:
     seconds: float
 
     def __str__(self) -> str:
-        return f"{_STUCK[self.vital]} for {self.seconds:.1f} s"
+        return f"for {self.seconds:.1f} s, {_STUCK[self.vital]}"
 
 
 class StallWatch:
@@ -174,6 +174,6 @@ def stands_still(pid: int, proc: Path = Path("/proc")) -> bool:
         state = subprocess.run(
             ["/bin/ps", "-o", "state=", "-p", str(pid)], capture_output=True, text=True, timeout=5, check=False
         ).stdout
-    except (OSError, KeyError, subprocess.TimeoutExpired):  # it just ended, or nobody can tell
+    except (OSError, LookupError, ValueError, subprocess.TimeoutExpired):  # it just ended, or nobody can tell
         return False
     return state.startswith("T") or "X" in state

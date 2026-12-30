@@ -34,9 +34,11 @@ from wirehawk.web import (
     ServerTimeouts,
     SyncServer,
     WorkersConfig,
+    _stall,
 )
 from wirehawk.web import server as server_mod
 from wirehawk.web._sockets import WorkerSockets
+from wirehawk.web._stall import Vital
 from wirehawk.web.rate_limit import check_rate_limit
 from wirehawk.web.server import WorkerSupervisor
 
@@ -1057,3 +1059,87 @@ def test_supervisor_warns_that_each_worker_counts_requests(
     warnings = [r.getMessage() for r in caplog.records if "rate_limit" in r.getMessage()]
     assert len(warnings) == 1
     assert "each of the 3 worker processes" in warnings[0] and "up to 3 times each limit" in warnings[0]
+
+
+# ---------------------------------------------------------------- workers that are stuck
+class StuckWorkers(FakeOS):
+    """Two workers with a stall timeout of 4 s; that of slot 1 shows ``still`` once and gets nowhere from then on."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, still: Vital, events: list[Event], restart: bool) -> None:
+        super().__init__(monkeypatch, events)
+        monkeypatch.setattr(_stall, "stands_still", lambda pid: False)
+        self.signals: list[tuple[float, int, int]] = []
+        self.waits: list[float | None] = []
+        config = make_server().config
+        workers = WorkersConfig(processes=2, stall_timeout=4, kill_after=3, restart_on_crash=restart)
+        timeouts = ServerTimeouts(shutdown_grace=2)
+        self.sup = self.supervisor(SyncServer(Application(), replace(config, workers=workers, timeouts=timeouts)))
+        pause = self.sup.pause
+
+        def wait(timeout: float | None) -> None:
+            assert self.sup.stalls is not None
+            self.waits.append(timeout)
+            for vital in Vital:
+                self.sup.stalls.vitals.beat(0, vital, alive=True)
+                if vital is not still or self.sup.stalls.vitals.read(1)[vital] == 0:
+                    self.sup.stalls.vitals.beat(1, vital, alive=True)
+            pause(timeout)
+
+        self.sup.pause = wait
+
+    def kill(self, pid: int, sig: int) -> None:
+        super().kill(pid, sig)
+        self.signals.append((self.clock.now, pid, sig))
+
+
+def seconds_pass(count: int) -> list[Event]:
+    def second(fake: FakeOS) -> None:
+        fake.clock.now += 1
+
+    return [second] * count
+
+
+@main_thread_only
+@pytest.mark.parametrize(("still", "delay"), [(Vital.LOOP, 3), (Vital.HANDLERS, 5), (Vital.AWAITED_HANDLERS, 5)])
+def test_supervisor_ends_a_stuck_worker_and_starts_another(
+    monkeypatch: pytest.MonkeyPatch,
+    saved_signals: None,
+    caplog: pytest.LogCaptureFixture,
+    still: Vital,
+    delay: float,
+) -> None:
+    states: list[tuple[bool, float | None]] = []
+
+    def killed(fake: FakeOS) -> tuple[int, int]:
+        return fake.forked[1], signal.SIGKILL
+
+    def look_and_stop(fake: FakeOS) -> None:
+        state = stuck.sup.slots[1]
+        states.append((state.stuck, state.kill_at))
+        fake.deliver(signal.SIGTERM)
+
+    # 1 s to be seen, 5 s to be found, then the wait for its end, and some more: nothing is sent twice.
+    events = [*seconds_pass(6 + int(delay) + 3), killed, look_and_stop]
+    events += [lambda f: (f.forked[0], exited(0)), lambda f: (f.forked[2], exited(0))]
+    stuck = StuckWorkers(monkeypatch, still, events, restart=True)
+    with caplog.at_level(logging.WARNING, logger="wirehawk.web"):
+        stuck.sup.run()
+    (found, *first), (ended, *second), *shutdown = stuck.signals
+    assert (first, second) == ([1002, signal.SIGTERM], [1002, signal.SIGKILL])
+    assert ended - found == delay
+    assert [pid for _, pid, _ in shutdown] == [1001, 1003]
+    assert states == [(False, None)]  # the new one starts afresh
+    assert caplog.text.count("worker 1002 is stuck, ending it (WorkersConfig.stall_timeout): ") == 1
+    assert "for 5.0 s, " in caplog.text and "worker 1002 did not stop in time; killing it" in caplog.text
+    assert all(wait is not None and wait <= 1 for wait in stuck.waits[:10])  # it wakes up to look
+    assert stuck.sup.stalls is None
+
+
+@main_thread_only
+def test_a_stuck_worker_that_is_not_replaced_is_a_failure(monkeypatch: pytest.MonkeyPatch, saved_signals: None) -> None:
+    """Also if it stopped in the end, with exit code 0."""
+    events = [lambda f: (f.forked[0], exited(0)), *seconds_pass(6), lambda f: (f.forked[1], exited(0))]
+    stuck = StuckWorkers(monkeypatch, Vital.HANDLERS, events, restart=False)
+    with pytest.raises(RuntimeError, match="no worker process is left"):
+        stuck.sup.run()
+    assert [sig for _, _, sig in stuck.signals] == [signal.SIGTERM]

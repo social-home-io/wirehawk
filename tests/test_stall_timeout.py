@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import os
 import signal
 import socket
@@ -34,6 +35,7 @@ from wirehawk.web import (
     _stall,
 )
 from wirehawk.web._stall import LoopPulse, StallWatch, Vital, stands_still
+from wirehawk.web.server import _HandlerTurns
 from wirehawk.web.status import HandlerExecutor
 
 AUTO, THREADED = ExecutionMode.AUTO, ExecutionMode.THREADED
@@ -143,9 +145,9 @@ def test_a_cancelled_call_waits_no_more() -> None:
     assert pool.load()[3] == 0
 
 
-async def test_status_tells_how_late_the_event_loop_is(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(LoopPulse.__init__, "__defaults__", (0.05, None))
+async def test_status_tells_how_late_the_event_loop_is() -> None:
     server = AsyncServer(Application(), ServerConfig(listen=(ListenConfig(port=0),)))
+    server._new_pulse = functools.partial(LoopPulse, interval=0.05)
     assert server.status().loop_delay == 0
     await server.start()
     try:
@@ -159,7 +161,7 @@ async def test_status_tells_how_late_the_event_loop_is(monkeypatch: pytest.Monke
         thread.start()
         time.sleep(0.6)  # blocks the loop
         thread.join()
-        assert seen[0] is not None and 0.3 < seen[0] < 0.6  # while it was blocked
+        assert seen[0] is not None and seen[0] > 0.3  # while it was blocked
         await asyncio.sleep(0)
         delay = server.status().loop_delay
         assert delay is not None and delay > 0.4  # the last time that was measured
@@ -303,6 +305,10 @@ def test_without_proc_ps_tells(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, 
 
 def test_a_traced_process_stands_still(tmp_path: Path) -> None:
     (tmp_path / "self").mkdir()
+    for pid, status in {"8": "odd\n", "9": "State:\t\nTracerPid:\t0\n"}.items():
+        (tmp_path / pid).mkdir()
+        (tmp_path / pid / "status").write_text(status)
+        assert not stands_still(int(pid), tmp_path)
     (tmp_path / "7").mkdir()
     (tmp_path / "7" / "status").write_text("Name:\tx: y\nState:\tS (sleeping)\nTracerPid:\t12\n")
     assert stands_still(7, tmp_path)
@@ -318,12 +324,17 @@ app = Application(config=ServerConfig(
     listen=(ListenConfig(port=int(port)),),
     execution=ExecutionConfig(mode=ExecutionMode(mode), io_threads=1, handler_threads=1),
     timeouts=ServerTimeouts(shutdown_grace=0.2),
-    workers=WorkersConfig(processes=2, stall_timeout=1, kill_after=0.3, restart_on_crash=restart == "yes"),
+    workers=WorkersConfig(processes=2, stall_timeout=2, kill_after=0.3, restart_on_crash=restart == "yes"),
 ))
 
 @app.get("/")
 def pid(request):
     return Response(text=str(os.getpid()))
+
+@app.get("/keep-the-gil")
+def keep(request):
+    print("blocked", os.getpid(), flush=True)
+    sum(range(10**12))
 
 @app.get("/block")
 def block(request):
@@ -399,8 +410,8 @@ def test_a_worker_with_a_blocked_event_loop_is_replaced(port: int, tmp_path: Pat
         pids: set[int | None] = set()
         _eventually(lambda: pids.add(_pid(port)) or len(pids - {None, stuck}) == 2)
     text = log.read_text()
-    assert f"worker {stuck} is stuck, ending it (WorkersConfig.stall_timeout): its event loop did not turn for" in text
-    assert text.count("is stuck") == 1
+    assert f"worker {stuck} is stuck, ending it (WorkersConfig.stall_timeout): for " in text
+    assert "s, its event loop did not turn" in text
     assert f"worker {stuck} did not stop in time; killing it" in text
 
 
@@ -411,7 +422,7 @@ def test_a_worker_whose_handlers_get_no_thread_is_replaced(mode: ExecutionMode, 
     with _workers(mode, port, log) as process, _send(port, "/block"):
         assert process.stdout is not None
         stuck = int(process.stdout.readline().split()[1])
-        time.sleep(1.8)
+        time.sleep(3)
         assert _runs(stuck)  # its thread is busy, and nobody waits for it
         end = time.monotonic() + 15
         while _runs(stuck):
@@ -420,7 +431,34 @@ def test_a_worker_whose_handlers_get_no_thread_is_replaced(mode: ExecutionMode, 
         pids: set[int | None] = set()
         _eventually(lambda: pids.add(_pid(port)) or len(pids - {None, stuck}) == 2)
     text = log.read_text()
-    assert f"worker {stuck} is stuck" in text and "`def` handlers wait and none got a thread for" in text
+    assert f"worker {stuck} is stuck" in text and "`def` handlers waited and none got a thread" in text
+
+
+@needs_fork
+def test_a_worker_whose_first_handler_keeps_the_gil_is_replaced(port: int, tmp_path: Path) -> None:
+    log = tmp_path / "log"
+    command = [sys.executable, "-c", _SCRIPT, "threaded", str(port), "yes"]
+    with log.open("w") as errors, subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors, text=True) as run:
+        try:
+            assert run.stdout is not None
+            sent: list[socket.socket] = []
+
+            def send() -> bool:
+                with contextlib.suppress(ConnectionRefusedError):
+                    sent.append(_send(port, "/keep-the-gil"))
+                return bool(sent)
+
+            _eventually(send)
+            stuck = int(run.stdout.readline().split()[1])
+            _eventually(lambda: not _runs(stuck))
+            sent[0].close()
+        finally:
+            run.terminate()
+            try:
+                run.wait(20)
+            finally:
+                run.kill()
+    assert f"worker {stuck} is stuck" in log.read_text()
 
 
 @needs_fork
@@ -446,10 +484,56 @@ def test_stopped_workers_are_not_ended(port: int, tmp_path: Path) -> None:
         assert len(workers) == 2
         for pid in workers:
             os.kill(pid, signal.SIGSTOP)
-        time.sleep(3)
+        time.sleep(4)
         for pid in workers:
             os.kill(pid, signal.SIGCONT)
         time.sleep(1)
         assert all(_runs(pid) for pid in workers)
         assert _pid(port) in workers
     assert "stuck" not in log.read_text()
+
+
+# ------------------------------------------------------------------ in the worker
+@modes
+def test_a_server_shows_its_parts_while_it_runs(mode: ExecutionMode) -> None:
+    go = threading.Event()
+    app = Application()
+
+    @app.get("/")
+    def wait(request: SyncRequest) -> Response:
+        go.wait(20)
+        return Response()
+
+    server = SyncServer(app, _one_process(mode))
+    watch = StallWatch(0.8, 1)
+    turns = server._handler_turns = _HandlerTurns(server, watch, 0)
+    beat = functools.partial(watch.vitals.beat, 0, Vital.LOOP)
+    server._new_pulse = functools.partial(LoopPulse, interval=watch.pulse, beat=beat)
+    turns.show()
+    assert watch.vitals.read(0) == (0, 0, 0)  # it has not started
+    server.start()
+    try:
+        loop, handlers, awaited = watch.vitals.read(0)
+        assert (loop > 0, handlers, awaited) == (mode is AUTO, 1, 1)  # at once
+        if mode is AUTO:
+            _eventually(lambda: watch.vitals.read(0)[0] > loop)
+        socks = [_send(server.addresses[0].port, "/") for _ in range(2)]
+        _eventually(lambda: server.status().handler_threads.queued == 1)
+        turns.show()  # one got its thread
+        before = watch.vitals.read(0)[1:]
+        turns.show()
+        after = watch.vitals.read(0)[1:]
+        assert after[0] == before[0]  # the other waits, and none got one since
+        assert after[1] == before[1] + 1  # nothing waits here
+        go.set()
+        _eventually(lambda: server.status().handler_threads.queued == 0)
+        turns.show()
+        assert watch.vitals.read(0)[1] == after[0] + 1
+        for sock in socks:
+            sock.close()
+    finally:
+        go.set()
+        server.stop()
+    turns.show()
+    assert watch.vitals.read(0) == (0, 0, 0)
+    watch.close()

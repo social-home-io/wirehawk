@@ -1851,7 +1851,7 @@ of the listeners are of use to an attacker. Nothing in it is about a client or a
 | `io_threads` | [The threads for the network](io-threads): `configured`, `active`, `grown`, `shrunk` and the `scaling` that applies. That is `FIXED` as well where there is nothing to adapt, such as on other systems than Linux |
 | `handler_threads` | The threads for `def` handlers: `threads`, how many are `busy`, how many calls are `queued`, and for how many seconds the oldest of these has waited (`oldest_wait`) |
 | `awaited_handler_threads` | The same for the second pool of `AUTO` mode, see below. `None` in threaded mode |
-| `loop_delay` | By how many seconds the event loop is late, measured once a second. `None` in threaded mode |
+| `loop_delay` | By how many seconds the event loop is late, measured at least once a second. `None` in threaded mode |
 | `core` | The versions of `wirehawk` and of its libraries: `tls`, `http2`, `http3` and `quic` |
 
 `to_json()` has the same names. How to read the figures:
@@ -2049,9 +2049,12 @@ A worker counts as stuck if for so many seconds
 - its event loop did not turn (`AUTO` mode), as with `time.sleep()` or a deadlock in an `async def` handler, or
 - `def` handlers waited for a thread and none of them got one (both modes).
 
-The main process logs which worker it was and why, and ends it as on shutdown: SIGTERM, and SIGKILL if it still
-runs `shutdown_grace + kill_after` seconds later. Its other requests and WebSockets end with it. A new worker
-follows, after the pause for a failure as above. With `restart_on_crash=False` none does.
+The main process logs which worker it was and why, and sends it SIGTERM. If it still runs `shutdown_grace + kill_after`
+seconds later, or `kill_after` seconds if its event loop is blocked, it gets SIGKILL. A blocked worker accepts
+connections until then, so lower `kill_after` (10 by default) if that is too long. Its other requests and WebSockets end
+with it. A new worker follows, after the pause for a failure as above. With `restart_on_crash=False` none does. A worker
+that ran for more than `restart_reset_after` seconds isn't a quick failure: with the defaults, workers that get stuck
+again and again are replaced again and again.
 
 - It is off by default, because it can't tell a deadlock from work that takes long. Choose a time well above
   the longest that a handler keeps its thread or blocks the loop. For most applications that is a minute or more.
@@ -2059,8 +2062,9 @@ follows, after the pause for a failure as above. With `restart_on_crash=False` n
   requests wait, the worker counts as stuck. Set `handler_threads` higher than their number.
 - Many waiting requests alone are no reason: as long as one of them gets a thread now and then, the worker goes on.
 - It takes a few seconds longer than `stall_timeout` to notice.
-- The time in the startup and shutdown hooks doesn't count, nor the time in which the machine sleeps, or the worker is stopped
-  (SIGSTOP) or has a debugger such as `gdb` attached. `breakpoint()` does count: leave the option off while you debug.
+- A worker is watched while it serves, not in its startup and shutdown hooks: one that hangs there isn't replaced.
+- Time in which the machine sleeps, the worker is stopped (SIGSTOP) or a debugger such as `gdb` is attached to it
+  doesn't count. `breakpoint()` does count: leave the option off while you debug.
 - It needs `processes` above 1. With one process nobody could replace it, and the server logs a warning. There,
   watch `loop_delay` and `oldest_wait` of the [server status](server-status), or let a service manager or
   container runtime check a route of yours.

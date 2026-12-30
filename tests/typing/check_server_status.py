@@ -32,6 +32,8 @@ def read(server: Server) -> None:
     assert_type(status.connections.admitted, int | None)
     assert_type(status.io_threads.scaling, IoThreadScaling)
     assert_type(status.handler_threads, HandlerThreadStatus)
+    assert_type(status.handler_threads.oldest_wait, float)
+    assert_type(status.loop_delay, float | None)
     assert_type(status.awaited_handler_threads, HandlerThreadStatus | None)
     assert_type(status.core, CoreInfo)
     assert_type(status.to_json(), str)
