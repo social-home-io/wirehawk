@@ -38,6 +38,7 @@ class ServerState(StrEnum):
     STARTING = "starting"
     RUNNING = "running"
     #: It takes no more connections, finishes what runs, and its shutdown and cleanup hooks run.
+    #: The status doesn't show how much still runs.
     STOPPING = "stopping"
 
 
@@ -145,7 +146,7 @@ class ServerStatus:
     websockets: WebSocketStatus
     io_threads: IoThreadStatus
     #: The threads for ``def`` handlers. In ``ExecutionMode.AUTO`` without the calls in
-    #: :attr:`awaited_handler_threads`, and with the lookup of static files.
+    #: :attr:`awaited_handler_threads`, and without static files, which have threads of their own.
     handler_threads: HandlerThreadStatus
     #: ``ExecutionMode.AUTO`` only, otherwise ``None``: a second pool of the same size for ``def`` code whose
     #: end the event loop waits for: handlers behind a middleware, a login or some rate limits, and that login.
@@ -161,6 +162,7 @@ class HandlerExecutor(ThreadPoolExecutor):
     """The threads of :attr:`ServerStatus.awaited_handler_threads`: knows how many of them are busy."""
 
     def __init__(self, threads: int, initializer: Callable[[], None]) -> None:
+        self._threads_at_most = threads
         super().__init__(threads, thread_name_prefix="wirehawk-handler", initializer=initializer)
         self._threads_at_work: set[int] = set()  # each one adds and removes itself: needs no lock
 
@@ -177,4 +179,4 @@ class HandlerExecutor(ThreadPoolExecutor):
 
     def load(self) -> tuple[int, int, int]:
         """As ``_core.WorkerPool.load()``: the threads, the busy ones, and what waits."""
-        return self._max_workers, len(self._threads_at_work), self._work_queue.qsize()
+        return self._threads_at_most, len(self._threads_at_work), self._work_queue.qsize()

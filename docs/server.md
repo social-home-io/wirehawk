@@ -1804,7 +1804,7 @@ Neither blocks or waits, so both are the same for `AsyncServer` and `SyncServer`
 ```python
 from wirehawk.web import Application, AsyncRequest, NetworkList, Response
 
-ADMINS = NetworkList("127.0.0.0/8", "::1", "192.168.1.0/24")
+ADMINS = NetworkList(["127.0.0.0/8", "::1", "192.168.1.0/24"])
 app = Application()
 
 
@@ -1819,7 +1819,7 @@ async def status(request: AsyncRequest) -> Response:
 ```python
 from wirehawk.web import Application, NetworkList, Response, SyncRequest
 
-ADMINS = NetworkList("127.0.0.0/8", "::1", "192.168.1.0/24")
+ADMINS = NetworkList(["127.0.0.0/8", "::1", "192.168.1.0/24"])
 app = Application()
 
 
@@ -1856,11 +1856,12 @@ of the listeners are of use to an attacker. Nothing in it is about a client or a
   its thread busy all the time.
 - **There are two pools in `AUTO` mode**, each with `handler_threads` threads. A `def` handler runs in the second one,
   `awaited_handler_threads`, if the event loop has to wait for its end: behind a middleware, a login or some rate limits. `def`
-  functions of the login itself run there, too. Everything else, and the lookup of static files, is in `handler_threads`.
+  functions of the login itself run there, too. Every other `def` handler is in `handler_threads`.
+- **Static files are in neither** in `AUTO` mode: they have [threads of their own](file-responses), which the status doesn't show.
 - **`admitted` much higher than `open`:** many clients connect and then send nothing, or don't get further than the handshake.
 - The figures are read one after the other while the server goes on, so they need not match exactly.
-- Unless the server is `RUNNING`, the figures of what is going on are 0 and `listeners` is empty. `status()` works in
-  every state, and from any thread.
+- Unless the server is `RUNNING`, the figures of what is going on are 0 and `listeners` is empty. That includes
+  `STOPPING`, although requests may still end then. `status()` works in every state, and from any thread.
 - With several worker processes, each one tells its own. `pid` says which one answered.
 
 For metrics, take the figures that you need:
