@@ -322,7 +322,7 @@ from wirehawk.web import *
 
 mode, port, restart = sys.argv[1:]
 app = Application(config=ServerConfig(
-    listen=(ListenConfig(port=int(port)),),
+    listen=(ListenConfig(port=int(port), reuse_port=True),),
     execution=ExecutionConfig(mode=ExecutionMode(mode), io_threads=1, handler_threads=1),
     timeouts=ServerTimeouts(shutdown_grace=0.2),
     workers=WorkersConfig(processes=2, stall_timeout=2, kill_after=0.3, restart_on_crash=restart == "yes"),
@@ -350,13 +350,6 @@ if mode == "auto":
 
 app.run()
 """
-
-
-@pytest.fixture
-def port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 @contextlib.contextmanager
@@ -402,14 +395,14 @@ def _runs(pid: int) -> bool:
 
 
 @needs_fork
-def test_a_worker_with_a_blocked_event_loop_is_replaced(port: int, tmp_path: Path) -> None:
+def test_a_worker_with_a_blocked_event_loop_is_replaced(worker_port: int, tmp_path: Path) -> None:
     log = tmp_path / "log"
-    with _workers(AUTO, port, log) as process, _send(port, "/block-loop"):
+    with _workers(AUTO, worker_port, log) as process, _send(worker_port, "/block-loop"):
         assert process.stdout is not None
         stuck = int(process.stdout.readline().split()[1])
         _eventually(lambda: not _runs(stuck))
         pids: set[int | None] = set()
-        _eventually(lambda: pids.add(_pid(port)) or len(pids - {None, stuck}) == 2)
+        _eventually(lambda: pids.add(_pid(worker_port)) or len(pids - {None, stuck}) == 2)
     text = log.read_text()
     assert f"worker {stuck} is stuck, ending it (WorkersConfig.stall_timeout): for " in text
     assert "s, its event loop did not turn" in text
@@ -418,9 +411,11 @@ def test_a_worker_with_a_blocked_event_loop_is_replaced(port: int, tmp_path: Pat
 
 @needs_fork
 @modes
-def test_a_worker_whose_handlers_get_no_thread_is_replaced(mode: ExecutionMode, port: int, tmp_path: Path) -> None:
+def test_a_worker_whose_handlers_get_no_thread_is_replaced(
+    mode: ExecutionMode, worker_port: int, tmp_path: Path
+) -> None:
     log = tmp_path / "log"
-    with _workers(mode, port, log) as process, _send(port, "/block"):
+    with _workers(mode, worker_port, log) as process, _send(worker_port, "/block"):
         assert process.stdout is not None
         stuck = int(process.stdout.readline().split()[1])
         time.sleep(3)
@@ -428,17 +423,17 @@ def test_a_worker_whose_handlers_get_no_thread_is_replaced(mode: ExecutionMode, 
         end = time.monotonic() + 15
         while _runs(stuck):
             assert time.monotonic() < end
-            _pid(port)  # some of these go to that worker, and time out
+            _pid(worker_port)  # some of these go to that worker, and time out
         pids: set[int | None] = set()
-        _eventually(lambda: pids.add(_pid(port)) or len(pids - {None, stuck}) == 2)
+        _eventually(lambda: pids.add(_pid(worker_port)) or len(pids - {None, stuck}) == 2)
     text = log.read_text()
     assert f"worker {stuck} is stuck" in text and "`def` handlers waited and none got a thread" in text
 
 
 @needs_fork
-def test_a_worker_whose_first_handler_keeps_the_gil_is_replaced(port: int, tmp_path: Path) -> None:
+def test_a_worker_whose_first_handler_keeps_the_gil_is_replaced(worker_port: int, tmp_path: Path) -> None:
     log = tmp_path / "log"
-    command = [sys.executable, "-c", _SCRIPT, "threaded", str(port), "yes"]
+    command = [sys.executable, "-c", _SCRIPT, "threaded", str(worker_port), "yes"]
     with log.open("w") as errors, subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors, text=True) as run:
         try:
             assert run.stdout is not None
@@ -446,7 +441,7 @@ def test_a_worker_whose_first_handler_keeps_the_gil_is_replaced(port: int, tmp_p
 
             def send() -> bool:
                 with contextlib.suppress(ConnectionRefusedError):
-                    sent.append(_send(port, "/keep-the-gil"))
+                    sent.append(_send(worker_port, "/keep-the-gil"))
                 return bool(sent)
 
             _eventually(send)
@@ -463,12 +458,12 @@ def test_a_worker_whose_first_handler_keeps_the_gil_is_replaced(port: int, tmp_p
 
 
 @needs_fork
-def test_without_restart_the_place_of_a_stuck_worker_stays_empty(port: int, tmp_path: Path) -> None:
+def test_without_restart_the_place_of_a_stuck_worker_stays_empty(worker_port: int, tmp_path: Path) -> None:
     log = tmp_path / "log"
-    with _workers(AUTO, port, log, restart=False) as process:
+    with _workers(AUTO, worker_port, log, restart=False) as process:
         assert process.stdout is not None
         for _ in range(2):
-            with _send(port, "/block-loop"):
+            with _send(worker_port, "/block-loop"):
                 stuck = int(process.stdout.readline().split()[1])
                 _eventually(lambda pid=stuck: not _runs(pid))
         assert process.wait(10) == 1  # none is left
@@ -477,9 +472,9 @@ def test_without_restart_the_place_of_a_stuck_worker_stays_empty(port: int, tmp_
 
 @needs_fork
 @pytest.mark.skipif(sys.platform != "linux", reason="needs to find the workers of a process")
-def test_stopped_workers_are_not_ended(port: int, tmp_path: Path) -> None:
+def test_stopped_workers_are_not_ended(worker_port: int, tmp_path: Path) -> None:
     log = tmp_path / "log"
-    with _workers(AUTO, port, log) as process:
+    with _workers(AUTO, worker_port, log) as process:
         children = Path(f"/proc/{process.pid}/task/{process.pid}/children").read_text().split()
         workers = [int(pid) for pid in children]
         assert len(workers) == 2
@@ -490,7 +485,7 @@ def test_stopped_workers_are_not_ended(port: int, tmp_path: Path) -> None:
             os.kill(pid, signal.SIGCONT)
         time.sleep(1)
         assert all(_runs(pid) for pid in workers)
-        assert _pid(port) in workers
+        assert _pid(worker_port) in workers
     assert "stuck" not in log.read_text()
 
 
