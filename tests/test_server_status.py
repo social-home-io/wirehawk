@@ -7,9 +7,10 @@ import dataclasses
 import json
 import os
 import socket
+import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -113,9 +114,16 @@ async def test_the_life_of_an_async_server(mode) -> None:
 
 
 # ------------------------------------------------------------------ the figures
+@pytest.fixture
+def short_path() -> Iterator[Path]:
+    """For a socket file: tmp_path is too long for one on macOS."""
+    with tempfile.TemporaryDirectory(prefix="wh-") as directory:
+        yield Path(directory)
+
+
 @modes
-def test_listeners(serve, mode, tmp_path: Path) -> None:
-    path = str(tmp_path / "s")
+def test_listeners(serve, mode, short_path: Path) -> None:
+    path = str(short_path / "s")
     with serve(Application(), mode=mode) as srv:
         server: SyncServer | AsyncServer = srv.server
         (ip,) = server.status().listeners
