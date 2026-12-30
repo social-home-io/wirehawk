@@ -249,7 +249,7 @@ app.add_routes(public)
 :::
 ::::
 
-- A `RouteTableDef` takes every route option as a default: `permissions`, `networks`, `cross_site`, `cors`, `signed`, the
+- A `RouteTableDef` takes every route option as a default: `permissions`, `networks`, `plain_http`, `cross_site`, `cors`, `signed`, the
   limits and timeouts. A route's own value replaces it. `None` counts as a value, and stands for the application's or
   the server's setting: `auth=None` asks the application's config. If the application has none, that route is public.
 - **Only `permissions` add up:** a route needs those of its group and its own. With `RouteTableDef(permissions={"member"})`,
@@ -1240,6 +1240,7 @@ def setup(request: SyncRequest) -> Response:
   An IPv4 client of a `"::"` listener
   (`::ffff:192.0.2.1`) counts as IPv4. Devices in a LAN often use global IPv6
   addresses: add the prefix of your network for them, and `fe80::/10` for link-local ones.
+- To let other networks in, but only over HTTPS, use [`plain_http`](plain-http) instead.
 - Nothing is included by itself. For the machine the server runs on, add
   `127.0.0.0/8` and `::1`.
 - `None`, the default, is what the [application](application-networks) allows: any

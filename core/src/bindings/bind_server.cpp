@@ -3,6 +3,7 @@
 
 #include <fcntl.h>
 #include <nanobind/stl/optional.h>
+#include <algorithm>
 #include <optional>
 #include <utility>
 #include "connector/host.hpp"
@@ -11,6 +12,7 @@
 #include "proxy/forward.hpp"
 #include "server/file_send.hpp"
 #include "server/find_file.hpp"
+#include "server/forwarded.hpp"
 #include "server/server.hpp"
 #include "worker_pool.hpp"
 
@@ -793,6 +795,13 @@ void init_server(nb::module_& m) {
       .def_prop_ro(
           "headers", [](const wh::Exchange& e) { return headers_to_list(e.head.headers); },
           nb::for_getter(nb::sig("def headers(self, /) -> list[tuple[str, str]]")))
+      .def_prop_ro(
+          "has_forwarding_headers",
+          [](const wh::Exchange& e) {
+            return std::ranges::any_of(e.head.headers,
+                                       [](const auto& field) { return wh::forwarded::is_forwarding(field.first); });
+          },
+          "Whether there is a field that only a trusted proxy may send. Makes no list of the headers.")
       .def_prop_ro("empty_stream", &wh::Exchange::empty_stream)
       .def_prop_ro(
           "body_touched", [](const wh::Exchange& e) { return e.body_touched(); },

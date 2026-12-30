@@ -366,13 +366,14 @@ app = Application(
 | `AMBIGUOUS_PATH` | [`strict_paths`](strict-paths) refused the path |
 | `FORWARDING_HEADERS` | [`strict_forwarded`](strict-forwarded) refused the forwarding headers |
 | `WEBSOCKET_ORIGIN` | [`allowed_origins` or `require_origin`](websockets.md) refused the handshake |
+| `PLAIN_HTTP` | [`plain_http`](plain-http) of the route or application needs HTTPS, and the request was no `GET` or `HEAD` to redirect |
 | `WEBSOCKETS` | The server had [`ServerLimits.max_websockets`](server-websocket-limit) WebSockets already, whoever opened them |
 
 `client` is the `IPv4Network` or `IPv6Network` that `request.client_network` would be. It is
 `None` if the server can't tell who it was:
 
 - The peer is one of your `trusted_proxies`. The server refuses most of these requests before it
-  believes any header, so they count for the proxy. `AMBIGUOUS_PATH`, `WEBSOCKET_ORIGIN` and `WEBSOCKETS`
+  believes any header, so they count for the proxy. `AMBIGUOUS_PATH`, `WEBSOCKET_ORIGIN`, `PLAIN_HTTP` and `WEBSOCKETS`
   name the client behind it.
 - The connection came through a Unix domain socket.
 - A QUIC connection was refused before the client had proved its address.

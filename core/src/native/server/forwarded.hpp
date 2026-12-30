@@ -7,7 +7,15 @@
 #include <optional>
 #include <string_view>
 
+#include "base/common.hpp"
+
 namespace wh::forwarded {
+
+// A header field that only a trusted proxy may send.
+inline bool is_forwarding(std::string_view name) noexcept {
+  constexpr std::string_view prefix = "x-forwarded-";
+  return iequals(name.substr(0, prefix.size()), prefix) || iequals(name, "forwarded") || iequals(name, "x-real-ip");
+}
 
 // One address without its zone; an IPv4-mapped IPv6 address is IPv4.
 struct Address {

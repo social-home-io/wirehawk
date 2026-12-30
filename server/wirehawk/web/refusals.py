@@ -50,6 +50,9 @@ class RefusalReason(enum.StrEnum):
     #: ``WebSocketConfig.allowed_origins`` or ``require_origin`` refused the
     #: handshake. The client can be a visitor, as for ``UNKNOWN_HOST``.
     WEBSOCKET_ORIGIN = "websocket_origin"
+    #: ``plain_http`` of the route or the application needs HTTPS, and the
+    #: request was no ``GET`` or ``HEAD`` to redirect.
+    PLAIN_HTTP = "plain_http"
     #: The server had ``ServerLimits.max_websockets`` WebSockets already, whoever opened them.
     WEBSOCKETS = "websockets"
 

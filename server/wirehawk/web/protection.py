@@ -14,6 +14,7 @@ from .auth import AuthConfig, AuthPolicy, CheckedNetworks, NetworkList
 from .config import SecurityPolicy
 from .cors import CORSConfig
 from .cross_site import CrossSite, CrossSiteConfig
+from .plain_http import CheckedPlainHTTP, PlainHTTP
 from .rate_limit import RateLimit, RateLimitKey
 from .routing import DefaultLimit, Route
 from .signed_links import SignedLinks
@@ -57,6 +58,9 @@ class RouteProtection:
     #: Of the route, or else of the application. ``None``: every client. A :class:`NetworkList`
     #: is given with what it holds now.
     networks: tuple[IPv4Network | IPv6Network, ...] | None
+    #: What becomes of a request over plain HTTP. Networks (as they are now): their clients may use it, others are
+    #: redirected.
+    plain_http: PlainHTTP | tuple[IPv4Network | IPv6Network, ...]
     #: ``None``: no signature is needed.
     signed: SignatureKind | None
     #: ``ALLOW`` also where the application has no ``cross_site`` config, or the server only reports
@@ -145,6 +149,7 @@ def _entries(app: Application, config: ServerConfig, route: Route, others: Set[s
         # The routes for one method go before the view, and that for GET also answers HEAD.
         methods = implemented - others - ({"HEAD"} if "GET" in others else set())
     networks = route.networks if route.networks is not None else app.networks
+    plain_http = cast("CheckedPlainHTTP", app.plain_http if route.plain_http is None else route.plain_http)
     auth = None if route.auth_policy is AuthPolicy.PUBLIC else route.auth or app.auth
     limit = config.limits.max_body_size if route.max_body_size is None else route.max_body_size
     limits = app._limits if route._limits is DefaultLimit.APPLICATION else route._limits
@@ -159,6 +164,7 @@ def _entries(app: Application, config: ServerConfig, route: Route, others: Set[s
             auth=auth,
             permissions=tuple(sorted(route.permissions)),
             networks=None if networks is None else _networks(cast("CheckedNetworks", networks)),
+            plain_http=plain_http if isinstance(plain_http, PlainHTTP) else _networks(plain_http),
             signed=_signature(route),
             cross_site=CrossSite.ALLOW if _enforced_cross_site(app, config) is None else route.cross_site,
             cors=route.cors if route.cors is not None else app.cors,
@@ -189,6 +195,9 @@ def _route_data(route: RouteProtection) -> dict[str, Any]:
         "auth": None if route.auth is None else [_function_name(verify) for verify in route.auth._verifiers],
         "permissions": route.permissions,
         "networks": None if route.networks is None else [str(network) for network in route.networks],
+        "plain_http": route.plain_http
+        if isinstance(route.plain_http, PlainHTTP)
+        else [str(network) for network in route.plain_http],
         "signed": route.signed,
         "cross_site": route.cross_site,
         "cors": None if cors is None else _cors_data(cors),

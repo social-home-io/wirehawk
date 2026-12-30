@@ -18,6 +18,7 @@ from .decoys import Decoys
 from .keys import AppKey, AppState
 from .login import LoginProtection
 from .middleware import MiddlewareFunc
+from .plain_http import PlainHTTP, PlainHTTPOption, check_plain_http
 from .rate_limit import RateLimit, RateLimitOption, check_rate_limit
 from .refusals import RefusalConfig, check_refusals
 from .routing import Route, RouteMethods, Router, RouteUpdate
@@ -72,6 +73,7 @@ class Application(RouteMethods):
         cross_site: CrossSiteConfig | None = None,
         refusals: RefusalConfig | None = None,
         rate_limit: RateLimitOption = None,
+        plain_http: PlainHTTPOption = PlainHTTP.ALLOW,
     ) -> None:
         check_cors(cors)
         check_cross_site(cross_site)
@@ -92,6 +94,7 @@ class Application(RouteMethods):
         self._cross_site = cross_site
         self._auth = auth
         self._networks = check_networks(networks)
+        self._plain_http = check_plain_http(plain_http)
         self._login_protection = login_protection
         self._security_events = None if on_security_event is None else SecurityEvents(on_security_event)
         self._refusals = refusals
@@ -143,6 +146,15 @@ class Application(RouteMethods):
         where no route matches.
         """
         return self._networks
+
+    @property
+    def plain_http(self) -> PlainHTTP | NetworkList | tuple[IPv4Network | IPv6Network, ...]:
+        """What becomes of requests over plain HTTP, for the routes without ``plain_http`` of their own.
+
+        With networks, clients with a :attr:`Request.client_ip` in one of them may use it, and for
+        others it is ``PlainHTTP.REDIRECT``. That also holds where no route matches.
+        """
+        return self._plain_http
 
     @property
     def login_protection(self) -> LoginProtection | None:

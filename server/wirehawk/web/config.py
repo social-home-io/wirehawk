@@ -30,6 +30,7 @@ from wirehawk import _core
 from wirehawk._checks import check_duration, check_server_tls, check_type
 from wirehawk._files import DEFAULT_FILE_CHUNK_SIZE, validate_chunk_size
 from wirehawk._origin import canonical_origin, shown
+from wirehawk.http import URL
 from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
@@ -914,6 +915,13 @@ class ServerConfig:
     #: IDNA, no default port).
     public_origin: str | None = None
 
+    #: The port clients use for HTTPS, where a request over plain HTTP is
+    #: redirected (``plain_http`` of routes and applications). Set it if a router
+    #: or container maps the port. ``None``: that of ``public_origin`` if it is
+    #: https, else that of the listener with TLS, and 443 behind a proxy or
+    #: without such a listener.
+    https_port: int | None = None
+
     #: Take ``Request.public_origin`` and ``Request.public_url`` from the
     #: ``X-Forwarded-Proto`` and ``X-Forwarded-Host`` of ``trusted_proxies``.
     #: Only for proxies whose outermost one replaces both headers. With
@@ -990,6 +998,7 @@ class ServerConfig:
         if not isinstance(self.strict_forwarded, bool):
             raise TypeError(f"strict_forwarded must be a bool, not {type(self.strict_forwarded).__name__}")
         self._check_origin()
+        self._check_https_port()
         if self.allowed_hosts is not None:
             object.__setattr__(self, "allowed_hosts", _allowed_hosts(self.allowed_hosts))
         self._check_report_only()
@@ -1045,6 +1054,27 @@ class ServerConfig:
             object.__setattr__(self, "public_origin", parse_origin(self.public_origin))
         except ValueError as exc:
             raise ValueError(f"public_origin: {exc}") from None
+
+    def _check_https_port(self) -> None:
+        port, origin = self.https_port, self.public_origin
+        if port is None:
+            return
+        if isinstance(port, bool) or not isinstance(port, int):
+            raise TypeError(f"https_port must be an int or None, not {type(port).__name__}")
+        if not 1 <= port <= 65535:
+            raise ValueError(f"https_port must be 1-65535, got {port}")
+        if origin is not None and origin.startswith("https:") and URL.parse(origin).effective_port != port:
+            raise ValueError(
+                f"https_port and public_origin name different ports ({port}, {origin}): leave https_port out"
+            )
+
+    @property
+    def _https_unclear(self) -> bool:
+        """Whether nothing tells which of several ports clients use for HTTPS."""
+        if self.https_port is not None or (self.public_origin or "").startswith("https:"):
+            return False
+        ports = [spec.port for spec in self.listen if spec.tls is not None]
+        return len(set(ports)) > 1 or ports.count(0) > 1  # each 0 gets a port of its own
 
     def _check_versions(self, which: str, spec: ListenConfig) -> None:
         """Refuse a listener that would accept connections but serve no HTTP version on them."""

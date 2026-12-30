@@ -277,18 +277,19 @@ as they were, when
   `add_route()` returned, or by `app.router.named(name)`),
 - a route has `permissions` but its `AuthConfig` has no `authorize`,
 - a route has [`AuthPolicy.OPTIONAL`](optional-login) but its `AuthConfig` has no `identify`,
-- a route has an `AuthConfig` of its own with `identify`, but the application has no `login_protection`, or
+- a route has an `AuthConfig` of its own with `identify`, but the application has no `login_protection`,
+- a route has `plain_http` that redirects, but [nothing tells the port](plain-http), or
 - an `async def` handler, an `AsyncView` or a route whose own `AuthConfig` has `async def` functions is added to a
   server in threaded mode.
 
 The `AuthConfig` of a route is [its own](route-groups) if it has one, or else that of the application.
 
-The last four are the checks of a server start. The exception is the one the
+The last five are the checks of a server start. The exception is the one the
 start would raise, and it reaches the code that made the update: log it there.
 
 Removals are applied first, so one update can replace a route by another with the
 same method and path or the same name. To change the options of a route (`cors`,
-`auth_policy`, `permissions`, `networks`, `signed`, `cross_site`, limits), replace the route in one
+`auth_policy`, `permissions`, `networks`, `plain_http`, `signed`, `cross_site`, limits), replace the route in one
 update; there is no moment at which the path has no route or a route without
 its guard. Each request takes the published routes once and uses them for the
 CORS preflight check, the route and its guards. A request that already runs keeps
@@ -823,6 +824,146 @@ and a name stands for its IPv6 addresses. That holds for TCP and HTTP/3; if the
 system can't do it, the start fails with a `BindError`. If one of the addresses can't be
 bound, for example because the port is in use, the start fails. All of them get the same port, also with `port=0`, and
 `server.addresses` has one entry per `ListenConfig`.
+
+(plain-http)=
+### HTTP and HTTPS side by side
+
+A server can listen for HTTP and HTTPS at once. `plain_http` says which routes answer
+without TLS. In this example of a home server, everything needs HTTPS, but devices at home may
+call the API over HTTP, and any client may reach the certificate check:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.tls import TLSConfig
+from wirehawk.web import Application, AsyncRequest, ListenConfig, PlainHTTP, Response, ServerConfig
+
+HOME = ["192.168.0.0/16", "fd00::/8", "127.0.0.0/8", "::1"]
+
+app = Application(
+    plain_http=PlainHTTP.REDIRECT,
+    config=ServerConfig(
+        listen=[
+            ListenConfig(host="", port=80),
+            ListenConfig(host="", port=443, tls=TLSConfig(cert_file="server.pem", key_file="server.key")),
+        ],
+    ),
+)
+app.add_static("/.well-known/acme-challenge", "/var/lib/acme/challenges", plain_http=PlainHTTP.ALLOW)
+
+
+@app.get("/")
+async def index(request: AsyncRequest) -> Response:
+    return Response(text="only over HTTPS")
+
+
+@app.post("/api/webhook/{id}", plain_http=HOME)
+async def webhook(request: AsyncRequest) -> Response:
+    return Response(text="from home also over HTTP")
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.tls import TLSConfig
+from wirehawk.web import Application, ListenConfig, PlainHTTP, Response, ServerConfig, SyncRequest
+
+HOME = ["192.168.0.0/16", "fd00::/8", "127.0.0.0/8", "::1"]
+
+app = Application(
+    plain_http=PlainHTTP.REDIRECT,
+    config=ServerConfig(
+        listen=[
+            ListenConfig(host="", port=80),
+            ListenConfig(host="", port=443, tls=TLSConfig(cert_file="server.pem", key_file="server.key")),
+        ],
+    ),
+)
+app.add_static("/.well-known/acme-challenge", "/var/lib/acme/challenges", plain_http=PlainHTTP.ALLOW)
+
+
+@app.get("/")
+def index(request: SyncRequest) -> Response:
+    return Response(text="only over HTTPS")
+
+
+@app.post("/api/webhook/{id}", plain_http=HOME)
+def webhook(request: SyncRequest) -> Response:
+    return Response(text="from home also over HTTP")
+```
+
+:::
+::::
+
+| `plain_http` | A request over plain HTTP |
+| --- | --- |
+| `PlainHTTP.ALLOW` | is served. The default of an application |
+| `PlainHTTP.REDIRECT` | is sent to HTTPS |
+| networks, or a [`NetworkList`](route-networks) that can change at runtime | is served if [`request.client_ip`](behind-a-reverse-proxy) is in one of them, and sent to HTTPS otherwise |
+| `None`, for routes only | gets what the application says. The default of a route |
+
+Over HTTPS, `plain_http` refuses nobody. To keep other networks out altogether, use
+[`networks`](route-networks). Every way to register a route takes the option,
+[`RouteTableDef`](route-groups), WebSocket routes and `add_static()` too. Paths without a route get
+what the application says, so port 80 doesn't tell which paths exist.
+
+**What "sent to HTTPS" means:**
+
+- `GET` and `HEAD` get a 307 to the same path and query. It has `Cache-Control: no-store`, so clients
+  notice when you open a route later.
+- Other methods and WebSocket handshakes get a 403 whose text names HTTPS. Their content has crossed the network
+  unencrypted already. A redirect would work, and nobody would notice that the client has the wrong
+  URL. WebSocket clients don't follow redirects. [`Application(refusals=...)`](early-refusals)
+  counts these as `RefusalReason.PLAIN_HTTP`.
+- This comes [before](policy-order) middlewares, logins and rate limits: a password sent over plain HTTP isn't even looked at.
+
+**Where the redirect goes:** to `public_origin`, if that is an `https://` origin. Otherwise to the
+host that the client named, on the port of the listener with TLS. If clients use another port, because a container
+or router maps it, set it:
+
+```python
+ServerConfig(listen=[...], https_port=443)  # listens on 8443, published as 443
+```
+
+If listeners with TLS have different ports, the server doesn't start (`ValueError`) until `https_port` or
+`public_origin` says which one is meant. Without a listener with TLS, clients are sent to port 443. The server logs at the
+start where it sends them. The client chooses the host it names; [`allowed_hosts`](allowed-hosts) limits that.
+
+**Behind a reverse proxy**, the connection to your server tells nothing about the client's. The `X-Forwarded-Proto` of
+your `trusted_proxies` counts instead, also without `forwarded_origin`. So **a proxy that ends TLS must set
+`X-Forwarded-Proto`** to exactly one value and replace what clients send. Otherwise, or if the proxy isn't listed,
+its clients are redirected in circles. The server logs a warning, but it can't tell a proxy that isn't listed and sends no
+forwarding headers from any other client. The redirect goes to port 443 or `https_port`
+of the host in `X-Forwarded-Host`, or else in `Host`. Some proxies, such as nginx by default, write the upstream's
+name into `Host`, which clients can't reach: let the proxy pass on the client's `Host` or set `X-Forwarded-Host`, or set
+`public_origin`.
+
+:::{warning}
+With networks, **list every proxy and tunnel in `trusted_proxies`**. The clients of one that is missing all have its
+address. If that is one of your networks, the whole internet may use plain HTTP. Address translation has the same
+effect and can't be listed: behind some container setups and routers, every client has the address of the gateway. Look
+at `request.client_ip` for a client from outside before you rely on networks.
+:::
+
+What to consider:
+
+- **Cookies:** set them with `secure=True`. Browsers then don't send them to port 80.
+- **[HSTS](hsts):** a browser that has seen the header opens your host only over HTTPS, also the routes that are open for
+  HTTP. Other clients, such as devices and scripts, ignore it.
+- **Web pages:** a page opened over HTTP can only load scripts, styles and data from routes that are open as well, or
+  from `https://` URLs. A page opened over HTTPS can't load anything over HTTP.
+- **IPv6:** devices at home often use global addresses, which aren't in `fd00::/8`. Add the prefix of your network.
+- **Ports below 1024** need a privilege on most systems. For a systemd service that is
+  `AmbientCapabilities=CAP_NET_BIND_SERVICE`.
+- **[Unix domain sockets](unix-listeners) and [adopted connections](adopted-listeners)** don't count as plain HTTP:
+  behind them is a program of yours, not the network. Only a trusted proxy's `X-Forwarded-Proto: http` changes that.
+- **[CORS preflights](cors.md)** are answered over plain HTTP too. Browsers don't follow a redirect for them.
 
 (unix-listeners)=
 ### Unix domain sockets

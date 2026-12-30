@@ -988,6 +988,12 @@ class Exchange:
     def headers(self, /) -> list[tuple[str, str]]: ...
 
     @property
+    def has_forwarding_headers(self) -> bool:
+        """
+        Whether there is a field that only a trusted proxy may send. Makes no list of the headers.
+        """
+
+    @property
     def empty_stream(self) -> bool: ...
 
     @property

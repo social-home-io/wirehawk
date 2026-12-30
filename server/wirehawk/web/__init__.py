@@ -63,6 +63,7 @@ from .multipart import (
     SyncMultipartReader,
     parse_content_disposition,
 )
+from .plain_http import PlainHTTP
 from .protection import ProtectionReport, RouteProtection, SignatureKind
 from .proxy import ProxyCredentials, ProxyResponse
 from .rate_limit import RateLimit, RateLimitKey
@@ -156,6 +157,7 @@ __all__ = [
     "MultipartError",
     "MultipartReader",
     "NetworkList",
+    "PlainHTTP",
     "ProtectionReport",
     "ProxyCredentials",
     "ProxyResponse",
