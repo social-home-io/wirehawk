@@ -18,6 +18,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from wirehawk import _core
 from wirehawk.web import ExecutionMode, ServerLimits, _accept
 
 _SCRIPT = r"""
@@ -178,3 +179,12 @@ def test_without_a_connection_limit(caplog: pytest.LogCaptureFixture, monkeypatc
     with caplog.at_level(logging.WARNING, logger="wirehawk.web"):
         _accept.accept_failure_logger(ServerLimits(max_connections=0))(errno.EMFILE, 1)
     assert "raise its limit (`ulimit -n`), or set ServerLimits.max_connections well below it" in caplog.text
+
+
+def test_the_native_server_needs_a_loop_to_report_on() -> None:
+    engine = _core.new_engine(1)
+    try:
+        with pytest.raises(ValueError, match="on_accept_failure requires a bridge"):
+            _core.Server(engine, _core.ServerConfig(), print, None, on_accept_failure=print)
+    finally:
+        engine.stop()

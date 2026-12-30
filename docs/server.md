@@ -746,6 +746,8 @@ The server logs a warning to `wirehawk.web` when it can't accept connections, at
 most once a minute, and tries again 20 times a second.
 [`server.status().connections.accept_failures`](server-status) counts the
 attempts that failed.
+The warning comes from the server's event loop, in `THREADED` mode that of the
+lifecycle hooks: code that blocks this loop delays it, busy `def` handlers don't.
 
 (server-websocket-limit)=
 ### Open WebSockets
