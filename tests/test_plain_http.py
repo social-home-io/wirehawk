@@ -292,6 +292,9 @@ def test_an_unlisted_proxy_that_passes_is_reported(caplog: pytest.LogCaptureFixt
         ({}, "ha.local:8080", "/a%2Fb?q=%20", "https://ha.local/a%2Fb?q=%20"),
         ({}, "192.168.1.2:80", "//evil.example/x", "https://192.168.1.2//evil.example/x"),
         ({}, "[fd00::1]:8080", "/", "https://[fd00::1]/"),
+        ({}, "HA.Local:8080", "/", "https://ha.local/"),
+        ({}, "xn--bcher-kva.example", "/", "https://xn--bcher-kva.example/"),
+        ({}, "ha.local:65535", "/", "https://ha.local/"),
         ({"https_port": 8443}, "ha.local:8080", "/", "https://ha.local:8443/"),
         ({"https_port": 443}, "ha.local:8080", "/", "https://ha.local/"),
         ({"https_port": 8443}, "[fd00::1]", "/", "https://[fd00::1]:8443/"),
@@ -410,15 +413,45 @@ def test_a_proxy_that_does_not_tell_the_scheme_is_reported(caplog: pytest.LogCap
     assert "10.0.0.1" in record.getMessage()
 
 
-def test_a_proxy_that_is_not_listed_is_reported(caplog: pytest.LogCaptureFixture) -> None:
-    app = redirecting()
+@makers
+@pytest.mark.parametrize("trusted", [[], ["10.0.0.1"]])
+def test_a_proxy_that_is_not_listed_is_reported(
+    make: Any, trusted: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    app = redirecting(trusted_proxies=trusted)
     dispatcher = ThreadedDispatcher(app)
     for sent in ([], [("X-Forwarded-Proto", "https")], [("X-Forwarded-Proto", "https")]):
         assert "trusted_proxies" not in caplog.text or sent
-        request = make_mocked_sync_request("GET", "/", [("Host", "a"), *sent], app=app, remote="10.0.0.7")
+        request = make("GET", "/", [("Host", "a"), *sent], app=app, remote="10.0.0.7")
         assert dispatcher.barred(request, RouteMatch(None, {})) is not None
     (record,) = [r for r in caplog.records if "trusted_proxies" in r.getMessage()]  # once, not per request
     assert "10.0.0.7" in record.getMessage()
+
+
+@pytest.mark.parametrize("option", ["plain_http", "networks"])
+@pytest.mark.parametrize(
+    ("name", "found"),
+    [
+        ("Forwarded", True),
+        ("x-real-ip", True),
+        ("X-FORWARDED-Anything", True),
+        ("X-Forwarded-", True),
+        ("X-Forwarded", False),
+        ("Forwarded-X", False),
+        ("Via", False),
+    ],
+)
+def test_the_headers_that_only_proxies_send(
+    serve: Any, caplog: pytest.LogCaptureFixture, option: str, name: str, found: bool
+) -> None:
+    """Read in the core on a server, and by the mocked request: the same names."""
+    app = Application()
+    app.add_route("GET", "/", handler_of(False), **{option: LOCAL})
+    with serve(app) as server, SyncClient(ClientConfig(trust_env=False)) as client:
+        assert client.get(server.url(), headers={name: "x"}).status_code == 200
+    assert ("trusted_proxies" in caplog.text) is found
+    mocked = make_mocked_sync_request("GET", "/", {name: "x"})
+    assert mocked._channel.exchange.has_forwarding_headers is found
 
 
 # ------------------------------------------------------------------ other listeners

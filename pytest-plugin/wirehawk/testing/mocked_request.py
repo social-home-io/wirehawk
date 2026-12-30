@@ -60,6 +60,7 @@ class _MockExchange:
         "content_length",
         "disconnected",
         "ended",
+        "has_forwarding_headers",
         "headers",
         "keep_alive",
         "listener",
@@ -91,6 +92,9 @@ class _MockExchange:
         self.method = str.__str__(method)  # Match the plain str returned by a native exchange.
         self.target = target
         self.headers = headers
+        self.has_forwarding_headers = any(
+            name.startswith("x-forwarded-") or name in ("forwarded", "x-real-ip") for name in map(str.lower, h)
+        )
         self.scheme = scheme
         self.authority = h.get("host", "localhost")
         self.protocol = ""

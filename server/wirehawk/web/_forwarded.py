@@ -13,11 +13,11 @@ from wirehawk.exceptions import InvalidURL
 from wirehawk.http import URL, Headers
 
 __all__ = [
+    "PLAIN_HOST",
     "client_ip",
     "forwarded_host",
     "forwarded_scheme",
     "forwarding_error",
-    "has_forwarding_headers",
     "origin_of",
     "pack_networks",
     "parse_origin",
@@ -27,7 +27,7 @@ __all__ = [
 
 #: Those the URL parser never refuses or changes but for letter case: no IDNA
 #: label, no last label that could be a number (IPv4), and an ordinary port.
-_PLAIN_HOST = re.compile(
+PLAIN_HOST = re.compile(
     r"(?![^:]*xn--)(?:[a-z0-9_-]+\.)*[a-z][a-z0-9_-]*(?::[1-9][0-9]{0,3})?", re.IGNORECASE | re.ASCII
 )
 #: Some proxies name a WebSocket handshake's scheme ``ws`` or ``wss``.
@@ -75,11 +75,6 @@ def scan_client(
     return IPv4Address(address) if isinstance(address, int) else IPv6Address(address), refused and not believed
 
 
-def has_forwarding_headers(peer: str, headers: Headers) -> bool:
-    """Whether there are any of the headers that only a trusted proxy may send."""
-    return _core.scan_forwarded(headers.raw(), peer, b"", None, False)[3]
-
-
 def forwarded_scheme(values: Sequence[str]) -> str | None:
     """The scheme in the lines of ``X-Forwarded-Proto``; ``None`` unless they are one known scheme."""
     return _SCHEMES.get(values[0].lower()) if len(values) == 1 else None
@@ -92,7 +87,7 @@ def forwarded_host(values: Sequence[str]) -> str | None:
     """
     if len(values) != 1:
         return None
-    if _PLAIN_HOST.fullmatch(values[0]):
+    if PLAIN_HOST.fullmatch(values[0]):
         return values[0]
     if not HOST.fullmatch(values[0]):
         return None

@@ -13,10 +13,11 @@ from wirehawk.exceptions import InvalidRequestError
 from wirehawk.http import URL
 
 from ._error_log import ERROR_INTERVAL, _ErrorRateLimit
-from ._forwarded import forwarded_host, forwarded_scheme, has_forwarding_headers, origin_of
+from ._forwarded import PLAIN_HOST, forwarded_host, forwarded_scheme
 from .auth import CheckedNetworks, NetworkList, parse_networks
-from .exceptions import HTTPBadRequest, HTTPForbidden, HTTPTemporaryRedirect
+from .exceptions import HTTPBadRequest
 from .listener import ListenerKind
+from .response import Response
 from .websocket import WebSocketHandshake
 
 if TYPE_CHECKING:
@@ -28,6 +29,7 @@ __all__ = ["PlainHTTP"]
 log = logging.getLogger("wirehawk.web")
 
 HTTPS_PORT = 443
+_NO_STORE = {"Cache-Control": "no-store"}
 
 
 class PlainHTTP(StrEnum):
@@ -97,24 +99,23 @@ class ToHTTPS:
         # trusts with its requests, not the network.
         return request.scheme != "https" and request.listener.kind is ListenerKind.IP
 
-    def answer(self, request: Request) -> HTTPTemporaryRedirect | HTTPForbidden | HTTPBadRequest:
+    def answer(self, request: Request) -> Response:
         """What a plain HTTP request gets that isn't served."""
         proxied, hosts = False, list[str]()
         if self._config._trusted:
             proxied, protos, hosts = self._forwarded(request)
             if proxied and forwarded_scheme(protos) is None:
                 self._warn_silent(request)
-        if not proxied and has_forwarding_headers(request._channel.exchange.remote[0], request.headers):
+        if not proxied and request._channel.exchange.has_forwarding_headers:
             self._warn_unlisted(request)
         if request.method not in ("GET", "HEAD") or WebSocketHandshake.is_opening(request):
-            return HTTPForbidden(text="403: this needs HTTPS", headers={"Cache-Control": "no-store"})
+            return Response(status=403, text="403: this needs HTTPS", headers=_NO_STORE)
         try:
             location = self._location(request, proxied, hosts)
         except HTTPBadRequest as exc:
-            exc.headers["Cache-Control"] = "no-store"
-            return exc
+            return Response(status=400, body=exc.body, headers={**exc.headers, **_NO_STORE})
         # Not a permanent one, and not to keep: the route may be opened for plain HTTP later.
-        return HTTPTemporaryRedirect(location, headers={"Cache-Control": "no-store"})
+        return Response(status=307, headers={"Location": location, **_NO_STORE})
 
     def _location(self, request: Request, proxied: bool, hosts: list[str]) -> str:
         if self._origin is not None:
@@ -125,15 +126,20 @@ class ToHTTPS:
             if forwarded is None:
                 raise HTTPBadRequest(text="invalid X-Forwarded-Host")
             authority = forwarded
-        try:
-            host = URL._for_request("http", authority, "/").host
-        except InvalidRequestError as exc:
-            raise HTTPBadRequest(text="invalid Host or request target") from exc
-        if not host:  # HTTP/1.0, or an empty Host
-            raise HTTPBadRequest(text="no Host")
+        if PLAIN_HOST.fullmatch(authority):  # nearly all: the parser would only change letter case
+            host = authority.partition(":")[0].lower()
+        else:
+            try:
+                host = URL._for_request("http", authority, "/").host
+            except InvalidRequestError as exc:
+                raise HTTPBadRequest(text="invalid Host or request target") from exc
+            if not host:  # HTTP/1.0, or an empty Host
+                raise HTTPBadRequest(text="no Host")
+            if ":" in host:
+                host = f"[{host}]"
         # The clients of a proxy don't see the ports of this server.
         port = self.port if not proxied else self._config.https_port or HTTPS_PORT
-        return f"{origin_of(URL(scheme='https', host=host, port=port))}{request.path_qs}"
+        return f"https://{host}{'' if port == HTTPS_PORT else f':{port}'}{request.path_qs}"
 
     def _forwarded(self, request: Request) -> tuple[bool, list[str], list[str]]:
         """Whether a trusted proxy sent ``request``, and its ``X-Forwarded-Proto`` and ``X-Forwarded-Host``."""

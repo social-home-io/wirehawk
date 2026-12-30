@@ -22,7 +22,7 @@ from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 
 from ._channel import AsyncChannel, Cancellable, SyncChannel
 from ._error_log import ERROR_INTERVAL, _ErrorRateLimit
-from ._forwarded import forwarding_error, has_forwarding_headers, peer_ip, scan_client
+from ._forwarded import forwarding_error, peer_ip, scan_client
 from ._prepare import HookCancelled, ResponsePrepare
 from ._report_only import ReportOnly
 from ._running import RunningRequests
@@ -328,9 +328,9 @@ class _DispatchBase:
             self.decoys.note(request, request._routing_path())
         request.match_info = MatchInfo(match.route, match.params, match.allowed)  # its CORS config
         answer = self.to_https.answer(request)
-        if isinstance(answer, HTTPForbidden) and self.reports is not None and self.reports.refusals is not None:
+        if answer.status == 403 and self.reports is not None and self.reports.refusals is not None:
             self.reports.refusals.count(RefusalReason.PLAIN_HTTP, str(request.client_ip))
-        return answer.to_response()
+        return answer
 
     def guards(self, route: Route) -> bool:
         """Whether ``route`` needs a login. A link alone is checked where the handler runs."""
@@ -410,10 +410,13 @@ class _DispatchBase:
             ip = peer_ip(peer)
         if isinstance(networks, NetworkList):
             networks = networks.networks
-        if not any(ip in network for network in networks):
+        for network in networks:
+            if ip in network:
+                break
+        else:
             return False
         if unlisted is None and not self.strict_forwarded:  # which has refused such requests already
-            unlisted = has_forwarding_headers(peer, request.headers)
+            unlisted = request._channel.exchange.has_forwarding_headers
         if unlisted and (suppressed := self.unlisted_proxies.due()) is not None:
             # Nothing the client chose: header fields can hold addresses and secrets.
             log.warning(
