@@ -620,8 +620,8 @@ The server logs a warning when such a request has forwarding headers;
 
 **One list for your home:** pass the same `NetworkList` to these tiers, to [`networks`](route-networks) and to
 [`plain_http`](plain-http). `HOME.replace([...])` then changes all of them, from the next request on. Each worker process has a
-list of its own. Devices at home often use global IPv6 addresses, which aren't in `fd00::/8`: add the prefix of
-your network, and replace the list if the prefix changes.
+list of its own. Devices at home often use global IPv6 addresses, which aren't in `fd00::/8`.
+[`InterfaceNetworks`](interface-networks) is a `NetworkList` that adds the prefix of your network, and follows its changes.
 
 ### Failed logins and running requests
 

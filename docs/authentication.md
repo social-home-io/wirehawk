@@ -1401,6 +1401,103 @@ def change(request: SyncRequest) -> Response:
 - With several [worker processes](server.md), each one has its own copy. Tell all of them
   about a change.
 
+(interface-networks)=
+### The network that the server is in
+
+Devices at home often use global IPv6 addresses. Their prefix comes from the provider and can change at any time, so a
+fixed list misses them. `InterfaceNetworks` is a `NetworkList` that takes the networks from the network interfaces of
+the machine, and follows their changes:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import Application, AsyncRequest, InterfaceNetworks, PlainHTTP, Response
+
+# The home network, this machine itself, and a VPN.
+HOME = InterfaceNetworks(["127.0.0.0/8", "::1", "10.8.0.0/24"])
+app = Application(plain_http=PlainHTTP.REDIRECT)
+
+
+@app.post("/api/webhook/{id}", plain_http=HOME)
+async def webhook(request: AsyncRequest) -> Response:
+    return Response(text="from home also over HTTP")
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import Application, InterfaceNetworks, PlainHTTP, Response, SyncRequest
+
+# The home network, this machine itself, and a VPN.
+HOME = InterfaceNetworks(["127.0.0.0/8", "::1", "10.8.0.0/24"])
+app = Application(plain_http=PlainHTTP.REDIRECT)
+
+
+@app.post("/api/webhook/{id}", plain_http=HOME)
+def webhook(request: SyncRequest) -> Response:
+    return Response(text="from home also over HTTP")
+```
+
+:::
+::::
+
+It goes wherever a `NetworkList` goes: `networks`, [`plain_http`](plain-http) and the
+[tiers of a rate limit](rate-limit-tiers).
+
+:::{warning}
+It is for a server in a network whose devices you trust, such as at home. **In a data centre, in a cloud or directly on a provider's line the
+neighbours can be strangers**, also with private addresses: name the networks or the interface yourself there. And **list every proxy and tunnel in
+[`trusted_proxies`](behind-a-reverse-proxy)**: the clients of one that is missing all have its address, which is at home.
+:::
+
+By itself it takes a network only if all of this holds:
+
+| Condition | Leaves out |
+| --- | --- |
+| The interface has a default route | Container networks of this machine such as `docker0`, a second interface for other devices |
+| It is Ethernet or Wi-Fi, or a bridge, bond, team, VLAN, macvlan or ipvlan on it | VPNs, tunnels, dial-up connections, the inside of most containers |
+| The network is directly on the interface, not behind a router, and the machine has an address in it | Other VLANs and guest networks |
+| IPv4: it is private (`10.0.0.0/8`, `172.16.0.0/12` or `192.168.0.0/16`) | A public address in a data centre, the shared addresses of providers (`100.64.0.0/10`) |
+| IPv6: it is private (`fc00::/7`), or it is global and the interface has a private IPv4 network and no public IPv4 address | A public network in a data centre |
+| It is larger than two addresses, but no larger than a /8 (IPv4) or a /48 (IPv6) | Point-to-point links |
+
+Loopback and link-local addresses never count. Add those that you want yourself, but not `fe80::/10`: it fits the
+neighbours on every interface, also on the side of the internet.
+
+| Option | |
+| --- | --- |
+| `networks` | Networks that always count, whatever the interfaces have. `replace()` changes these |
+| `interfaces` | The names of the interfaces to look at, such as `["eth0"]`. The first two conditions don't apply to them. The default, `None`: by the conditions above |
+| `public` | `True`: public IPv4 networks count as well, and global IPv6 networks without a private IPv4 one. Only with `interfaces`. The default is `False` |
+
+`HOME.networks` has all networks that count now, `HOME.fixed` those you gave it, and `HOME.found` those of the interfaces,
+each with the name of its interface.
+
+- **Check what it found.** If there is nothing, it logs a warning with the reason for each interface. That is so in a
+  container with a network of its own: it can't see the network at home. Use the host's network, or
+  name the networks yourself. In a container that is bridged into your network (LXC), pass
+  `interfaces=["eth0"]`.
+- **Nothing found is no error**, as a machine can start before its network does. With `networks=HOME`, only the networks you
+  gave it may call the route until then.
+- **On a router, or a machine directly on the provider's line**, the default route is on the side of the internet. If its
+  address there is private, as behind a modem or with some providers, that network counts, and no warning says so. Name
+  the interface of your home: `interfaces=["br-lan"]`.
+- **Changes** count within a second, and a line in the log tells them. The server asks the kernel for them when a request needs the
+  list, which takes about a microsecond, and reads them again if there are any: well below a
+  millisecond at home, but about 100 ms with a routing table of 30,000 routes. `HOME.refresh()` reads them at once.
+- **If reading fails**, the server logs an error and keeps the last networks. Under systemd, `RestrictAddressFamilies=` must have
+  `AF_NETLINK`.
+- Each worker process looks for itself. `replace()` changes the list of its own process only.
+- **Only on Linux.** On other systems it logs a warning and has only the networks you gave it.
+- **In tests, use a `NetworkList`:** with `InterfaceNetworks` the
+  [protection report](protection-report) has the networks of the machine that runs the test.
+
 (ending-sessions)=
 ## Ending what a session still has open
 

@@ -40,6 +40,7 @@ from .cross_site import CrossSite, CrossSiteConfig
 from .exceptions import *  # noqa: F403
 from .exceptions import __all__ as _exceptions_all
 from .forms import FormData, UploadedFile
+from .interfaces import InterfaceNetwork, InterfaceNetworks
 from .keys import AppKey, RequestKey
 from .known_devices import KnownDevices
 from .listener import (
@@ -142,6 +143,8 @@ __all__ = [
     "Headers",
     "HostGroup",
     "Identity",
+    "InterfaceNetwork",
+    "InterfaceNetworks",
     "IoThreadScaling",
     "IoThreadStats",
     "KernelTLSConfig",
