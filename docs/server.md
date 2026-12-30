@@ -2849,7 +2849,8 @@ async def snapshot(request: AsyncRequest) -> Response:
   then, once, like every handler that is still running. Its cleanup is not
   interrupted by a second cancellation when the server closes the connection.
   A `def` handler that still waits for a thread is skipped then as well, unless
-  async middlewares are around it.
+  the event loop waits for it in `AUTO` mode: behind a middleware, a login, some
+  rate limits or an awaited body.
 - **What the server ends itself** leaves the handler nobody to answer either,
   so it is cancelled as well. The line and the message then say what happened,
   not that the client left:

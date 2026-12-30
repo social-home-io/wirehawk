@@ -91,7 +91,7 @@ With the default, and with `CANCEL` for a handler that answers at once, the
 throughput is the same as without the feature, within what two runs differ by
 (a few percent). So it is with `CANCEL` for an `async def` handler that waits:
 the engine watches without a message between threads, and Python only notes the
-task. And for `def` handlers in both modes, where a thread asks once before
+task. The same goes for `def` handlers in both modes: a thread asks once before
 it starts the handler. A `def` handler that reads `request.disconnected` without `CANCEL` sends
 one message to its I/O thread, which cost about 7% of the requests per second
 of a hello-world handler in threaded mode.
