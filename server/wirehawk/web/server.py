@@ -44,7 +44,7 @@ from .login import BanScope
 from .middleware import _is_async_middleware
 from .plain_http import PlainHTTP, ToHTTPS
 from .rate_limit import Limits
-from .routing import BodyDelivery
+from .routing import BodyDelivery, DefaultLimit
 from .throttle import BanMiddleware
 
 if TYPE_CHECKING:
@@ -492,7 +492,7 @@ class Server:
     def _check_route_auth(self, routes: Collection[Route]) -> None:
         """Each route against the config that is asked for it: its own, or else the application's."""
         default = self.app.auth
-        unchecked, undecided, uncounted, awaited = [], [], [], []
+        unchecked, undecided, uncounted, awaited, nobody = [], [], [], [], []
         for route in routes:
             auth, name = default if route.auth is None else route.auth, f"{route.method} {route.path}"
             if route.permissions and (auth is None or auth.authorize is None):  # nobody would check them
@@ -503,6 +503,14 @@ class Server:
                 uncounted.append(name)
             if route.auth is not None and route.auth._is_async:
                 awaited.append(name)
+            limits = self.app._limits if route._limits is DefaultLimit.APPLICATION else route._limits
+            if (
+                auth is None
+                and limits is not None
+                and limits.authenticated
+                and route.auth_policy is not AuthPolicy.PUBLIC
+            ):
+                nobody.append(name)
         if unchecked:
             raise ValueError(
                 f"routes with permissions: {', '.join(unchecked)}; "
@@ -518,6 +526,11 @@ class Server:
             raise ValueError(
                 f"routes with an AuthConfig that has identify: {', '.join(uncounted)}; they need "
                 "Application(login_protection=LoginProtection(...)): it counts the attempts"
+            )
+        if nobody:
+            raise ValueError(
+                f"routes with a rate limit tier for authenticated callers: {', '.join(nobody)}; they need "
+                "Application(auth=...), or an auth config of their own: without one nobody is ever authenticated"
             )
         if awaited and self.mode is ExecutionMode.THREADED:
             raise TypeError(f"{_ASYNC_AUTH}. Routes: {', '.join(awaited)}")

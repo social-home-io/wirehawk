@@ -66,7 +66,7 @@ from .multipart import (
 from .plain_http import PlainHTTP
 from .protection import ProtectionReport, RouteProtection, SignatureKind
 from .proxy import ProxyCredentials, ProxyResponse
-from .rate_limit import RateLimit, RateLimitKey
+from .rate_limit import RateLimit, RateLimitKey, RateLimitTier, RateLimitTiers
 from .refusals import RefusalConfig, RefusalReason, Refusals
 from .request import AsyncRequest, Request, SyncRequest
 from .response import (
@@ -163,6 +163,8 @@ __all__ = [
     "ProxyResponse",
     "RateLimit",
     "RateLimitKey",
+    "RateLimitTier",
+    "RateLimitTiers",
     "RateLimiter",
     "RefusalConfig",
     "RefusalReason",

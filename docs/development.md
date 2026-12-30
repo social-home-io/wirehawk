@@ -174,6 +174,9 @@ Run `python benchmarks/login_protection_bench.py` for `Application(login_protect
 the ban check of every request with and without bans, a login attempt, and
 a `RateLimiter` hit for several kinds of key.
 
+Run `python benchmarks/limits_bench.py` for what limits and bans take per request: a `rate_limit` by kind of key,
+[`RateLimitTiers`](rate-limit-tiers) by kind of caller, and the check of a `BanList`.
+
 Run `python benchmarks/login_bench.py` to measure `AuthConfig` with and without
 `identify`, next to a verifier that opens the login attempt by hand, and with a
 second credential source and an optional route.

@@ -15,7 +15,7 @@ from .config import SecurityPolicy
 from .cors import CORSConfig
 from .cross_site import CrossSite, CrossSiteConfig
 from .plain_http import CheckedPlainHTTP, PlainHTTP
-from .rate_limit import RateLimit, RateLimitKey
+from .rate_limit import RateLimit, RateLimitKey, RateLimitTiers
 from .routing import DefaultLimit, Route
 from .signed_links import SignedLinks
 
@@ -72,7 +72,7 @@ class RouteProtection:
     max_body_size: int | None
     #: Of the route, or else of the application, in the order in which they are asked. Empty: none, or the server
     #: only reports what they would refuse (``ServerConfig.report_only``).
-    rate_limits: tuple[RateLimit, ...]
+    rate_limits: tuple[RateLimit | RateLimitTiers, ...]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -206,7 +206,21 @@ def _route_data(route: RouteProtection) -> dict[str, Any]:
     }
 
 
-def _rate_limit_data(limit: RateLimit) -> dict[str, Any]:
+def _rate_limit_data(limit: RateLimit | RateLimitTiers | None) -> dict[str, Any] | None:
+    if limit is None:
+        return None
+    if isinstance(limit, RateLimitTiers):
+        return {
+            "tiers": [
+                {
+                    "networks": None if networks is None else [str(network) for network in _networks(networks)],
+                    "authenticated": authenticated,
+                    "limit": _rate_limit_data(own),
+                }
+                for networks, authenticated, own in limit._rules
+            ],
+            "default": _rate_limit_data(limit.default),
+        }
     return {
         "limit": _function_name(limit.limit) if callable(limit.limit) else limit.limit,
         "window": limit.window,

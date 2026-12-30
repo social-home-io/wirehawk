@@ -19,7 +19,7 @@ from .keys import AppKey, AppState
 from .login import LoginProtection
 from .middleware import MiddlewareFunc
 from .plain_http import PlainHTTP, PlainHTTPOption, check_plain_http
-from .rate_limit import RateLimit, RateLimitOption, check_rate_limit
+from .rate_limit import RateLimit, RateLimitOption, RateLimitTiers, check_rate_limit
 from .refusals import RefusalConfig, check_refusals
 from .routing import Route, RouteMethods, Router, RouteUpdate
 from .security import SecurityEvent, SecurityEvents
@@ -183,7 +183,7 @@ class Application(RouteMethods):
         return self._refusals
 
     @property
-    def rate_limit(self) -> tuple[RateLimit, ...]:
+    def rate_limit(self) -> tuple[RateLimit | RateLimitTiers, ...]:
         """The limits of the routes that have no ``rate_limit`` of their own, which share their counts (empty: none).
 
         A route's ``rate_limit`` replaces them: ``None`` for no limit.

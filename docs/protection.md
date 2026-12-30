@@ -528,7 +528,8 @@ def health(request: SyncRequest) -> Response: ...
 - **Several limits** count together: a request that one of them refuses takes nothing from those counted at the same time.
   `Retry-After` is the longest of their waits. One with `RateLimitKey.CLIENT` is counted first, and keeps the request if
   the login or a later limit refuses it. If it refuses the request itself, the others aren't asked: after its wait, one of
-  them can still refuse the next request.
+  them can still refuse the next request. For one that depends on who is calling, there are
+  [`RateLimitTiers`](rate-limit-tiers).
 - **A limit that changes:** `limit` can be a function without arguments, such as `lambda: max(1, 600 // live_nodes())`. It is
   called for each request, and the requests counted before stay.
 - **The answer:** `refusal(request, retry_after)` returns another one, for example an HTML page on public pages. It is
@@ -545,6 +546,84 @@ def health(request: SyncRequest) -> Response: ...
 - A refusal is a [security event](security-events.md) (`RATE_LIMIT`), and
   [`protection_report()`](protection-report) lists the limits of each route. To find a limit that is too tight,
   put `SecurityPolicy.RATE_LIMIT` into [`report_only`](report-only) first.
+
+(rate-limit-tiers)=
+### Different limits for different callers
+
+`RateLimitTiers` picks the limit by where the client is and whether it is authenticated. This home server is
+generous at home, gives each user 600 requests a minute from outside, and strangers 60:
+
+```python
+from wirehawk.web import Application, NetworkList, RateLimit, RateLimitTier, RateLimitTiers
+
+HOME = NetworkList(["192.168.0.0/16", "fd00::/8", "fe80::/10"])
+
+app = Application(
+    auth=auth,
+    rate_limit=RateLimitTiers(
+        [
+            RateLimitTier(RateLimit(6000, 60), networks=HOME),
+            RateLimitTier(RateLimit(600, 60), authenticated=True),
+        ],
+        default=RateLimit(60, 60),
+    ),
+)
+```
+
+It goes wherever a `RateLimit` goes, and works the same for `async def` and `def` handlers.
+
+- **The first tier that fits counts**, and no other: above, a user at home gets the limit of the home. All others get
+  `default`. A tier with both `networks` and `authenticated=True` is for authenticated callers in one of the networks.
+- **`None` instead of a limit** means that these callers have none.
+- **Each limit is a `RateLimit` of its own**, with its own count, `key` and `refusal`. So a user who comes home or logs in
+  starts with a new count. With the default `key`, callers with a principal count by that, others by client network.
+- **Other limits beside it** count for everybody, for example a total:
+
+  ```python
+  browse = RateLimitTiers([RateLimitTier(RateLimit(600, 60), authenticated=True)], default=RateLimit(60, 60))
+  total = RateLimit(5000, 60, key=lambda request: "all")
+
+
+  @app.get("/search", auth_policy=AuthPolicy.OPTIONAL, rate_limit=[browse, total])
+  async def search(request: AsyncRequest) -> Response: ...
+  ```
+
+`authenticated=True` means that the route's `AuthConfig` has verified a principal, such as a user who has logged in or a
+device with an API key. A made-up token doesn't count as that:
+
+| Route | At home | Elsewhere, authenticated | Elsewhere, without or with wrong credentials |
+| --- | --- | --- | --- |
+| [`AuthPolicy.OPTIONAL`](optional-login) | 6000 | 600 | 60 |
+| `AuthPolicy.REQUIRED` | 6000. Without a login a 401, which doesn't count | 600 | A 401, which doesn't count |
+| `AuthPolicy.PUBLIC` | 6000 | 60: nobody is asked who they are | 60 |
+
+**Before the login:** these limits count after `verify`, so they don't limit how often it is called. For that, use
+[`LoginProtection`](login-protection), or limits with `RateLimitKey.CLIENT`. Tiers by network can have those too. This one
+limits everybody but the devices at home before their login is checked:
+
+```python
+RateLimitTiers([RateLimitTier(None, networks=HOME)], default=RateLimit(300, 60, key=RateLimitKey.CLIENT))
+```
+
+Either all limits in one `RateLimitTiers` have `RateLimitKey.CLIENT` or none has, and none can beside `authenticated=True`.
+Pass two of them if you need both.
+
+**Refused when you create it:** a mixture as above, and a tier that can never apply because one before it fits all its
+callers. The server doesn't start if a route that isn't public has an `authenticated=True` tier and no `AuthConfig`.
+
+:::{warning}
+Networks are compared with [`request.client_ip`](behind-a-reverse-proxy). **List every proxy and tunnel in
+`trusted_proxies`**: the clients of one that is missing all have its address, and get the limit of your home if it is there.
+The server logs a warning when such a request has forwarding headers;
+[`strict_forwarded`](strict-forwarded) refuses it.
+:::
+
+**One list for your home:** pass the same `NetworkList` to these tiers, to [`networks`](route-networks) and to
+[`plain_http`](plain-http). `HOME.replace([...])` then changes all of them, from the next request on. Each worker process has a
+list of its own. Devices at home often use global IPv6 addresses, which aren't in `fd00::/8`: add the prefix of
+your network, and replace the list if the prefix changes.
+
+### Failed logins and running requests
 
 For failed logins, use [`LoginProtection`](login-protection) instead: it counts by account and takes back what succeeded.
 `max_requests_per_client` [limits what runs at the same time](requests-per-client), not how often.

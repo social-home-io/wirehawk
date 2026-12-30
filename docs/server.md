@@ -909,7 +909,8 @@ def webhook(request: SyncRequest) -> Response:
 | `None`, for routes only | gets what the application says. The default of a route |
 
 Over HTTPS, `plain_http` refuses nobody. To keep other networks out altogether, use
-[`networks`](route-networks). Every way to register a route takes the option,
+[`networks`](route-networks). The same `NetworkList` can also give your home
+[another rate limit](rate-limit-tiers). Every way to register a route takes the option,
 [`RouteTableDef`](route-groups), WebSocket routes and `add_static()` too. Paths without a route get
 what the application says, so port 80 doesn't tell which paths exist.
 
