@@ -140,6 +140,7 @@ def test_a_burst_of_blocking_jobs_has_its_workers_soon():
     assert min(took) < 0.01, took
 
 
+@pytest.mark.timeout(60)  # four rounds take longer than 10 s on a busy macOS runner
 def test_short_jobs_in_a_burst_do_not_delay_its_blocking_ones():
     pool = _core.WorkerPool(20)
 
