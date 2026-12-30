@@ -718,6 +718,8 @@ class AsyncDispatcher(_DispatchBase):
             result = await self.loop.run_in_executor(self.executor, ctx.run, function, sreq)
         except _NotStarted as exc:
             # As if this task was cancelled while it waited: nothing runs that its middlewares have to wait for.
+            # Once: the engine may be about to report the same client.
+            self.cancellable.forget(request._channel.exchange)
             raise asyncio.CancelledError(*exc.args) from None
         except Exception:
             take_over(ctx)

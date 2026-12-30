@@ -2907,7 +2907,7 @@ which is usually what you want. Handlers that ran under aiohttp without
 
 | | Reported when |
 | --- | --- |
-| HTTP/1.1 | The client closes or resets the connection, **or closes only its sending side** (a TCP half-close, or a TLS `close_notify`), as in aiohttp. A response the handler still returns is sent to a client that only half-closed. |
+| HTTP/1.1 | The client closes or resets the connection, **or closes only its sending side** (a TCP half-close, or a TLS `close_notify`), as in aiohttp. A response the handler still returns is sent to a client that only half-closed. With `ClientDisconnect.CANCEL` such a client rarely gets one: an `async def` handler is cancelled where it waits, and a `def` handler isn't even started. Don't use `CANCEL` with clients that do this, such as `nc -N`. |
 | HTTP/2 | The client resets the stream (`RST_STREAM`), or the connection ends. Other streams of the connection go on. |
 | HTTP/3 | The client resets the request stream, or the connection ends (closed, or idle for `HTTP3Config.idle_timeout`). |
 

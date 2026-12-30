@@ -25,6 +25,7 @@ from wirehawk.web import (
     RequestKey,
     Response,
     ServerConfig,
+    ServerState,
     ServerTimeouts,
     SyncRequest,
 )
@@ -71,6 +72,7 @@ class Work:
         app.get("/work/{name}")(work)
         app.post("/complete/{name}", body=BodyDelivery.COMPLETE)(work)
         app.get("/login/{name}", auth=login)(work)
+        app.post("/upload/{name}", auth=login, body=BodyDelivery.COMPLETE)(work)
 
     def _verify(self, request: Request, *_: Any) -> str:
         self.seen.append("login")
@@ -91,7 +93,7 @@ class Work:
 
 
 def _request(path: str, body: bytes = b"") -> bytes:
-    method = b"POST" if path.startswith("/complete") else b"GET"
+    method = b"POST" if path.startswith(("/complete", "/upload")) else b"GET"
     return b"%s %s HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (method, path.encode(), len(body), body)
 
 
@@ -214,9 +216,52 @@ def test_streams_are_told_apart(serve: Any, lines: Any, mode: ExecutionMode) -> 
 
 @MODES
 @pytest.mark.parametrize("wrapped", [False, True], ids=["plain", "middleware"])
+def test_after_a_body_that_was_awaited(serve: Any, lines: Any, mode: ExecutionMode, wrapped: bool) -> None:
+    """The login is over, the thread was given back until the body is there, and then the client leaves."""
+    if wrapped and mode is ExecutionMode.THREADED:
+        pytest.skip("the middleware's thread waits for the body: there is no second wait for a thread")
+    work = Work(CANCEL, mode, wrapped)
+    request = _request("/upload/0", b"x" * 600_000)  # more than arrives with the request
+    with serve(work.app, mode=mode, handler_threads=1, io_threads=1) as srv:
+        with _connect(srv) as first, _connect(srv) as upload:
+            upload.sendall(request[:300_000])
+            _wait(lambda: work.seen == ["login"])
+            first.sendall(_request("/block-login"))
+            assert work.blocked.wait(5)
+            assert _queued(srv) == 0
+            upload.sendall(request[300_000:])
+            _wait(lambda: _queued(srv) == 1)
+            upload.close()
+            _io_thread_is_done(srv)
+            work.go.set()
+            assert b"block" in first.recv(65536)
+        _wait(lambda: len(lines("wirehawk.access")) == 2)
+    assert work.ran == []
+    assert "Cancelled POST /upload/{name}: client disconnected" in lines("wirehawk.web")
+
+
+@MODES
+def test_a_client_that_closes_its_sending_side_has_left(serve: Any, lines: Any, mode: ExecutionMode) -> None:
+    """It can't be told from one that is gone; see "What counts as a disconnect" in the docs."""
+    work = Work(CANCEL, mode, wrapped=False)
+    with serve(work.app, mode=mode, handler_threads=1, io_threads=1) as srv:
+        with _connect(srv) as first, _connect(srv) as half:
+            first.sendall(_request("/block"))
+            assert work.blocked.wait(5)
+            half.sendall(_request("/work/0"))
+            half.shutdown(socket.SHUT_WR)
+            _wait(lambda: _queued(srv) == 1)
+            _io_thread_is_done(srv)
+            work.go.set()
+            assert half.recv(65536) == b""
+    assert work.ran == []
+
+
+@MODES
+@pytest.mark.parametrize("wrapped", [False, True], ids=["plain", "middleware"])
 def test_while_the_server_stops(serve: Any, lines: Any, mode: ExecutionMode, wrapped: bool) -> None:
-    """Middlewares are cancelled once, by the shutdown: their cleanup is not interrupted."""
-    work = Work(CANCEL, mode, wrapped, grace=1.0)
+    """Behind async middlewares it still runs: the shutdown alone cancels those, once."""
+    work = Work(CANCEL, mode, wrapped, grace=5.0)
     with serve(work.app, mode=mode, handler_threads=1, io_threads=1) as srv:
         with _connect(srv) as first:
             first.sendall(_request("/block"))
@@ -226,11 +271,12 @@ def test_while_the_server_stops(serve: Any, lines: Any, mode: ExecutionMode, wra
                 _wait(lambda: _queued(srv) == 1)
                 stopper = threading.Thread(target=srv.server.stop)
                 stopper.start()
-                time.sleep(0.1)
-            time.sleep(0.1)
+                _wait(lambda: srv.server.status().state is ServerState.STOPPING)
+                time.sleep(0.2)  # until it waits for the handlers
+            time.sleep(0.3)  # until it has seen the client leave: it accepts none that could tell
             work.go.set()
             stopper.join(20)
             assert not stopper.is_alive()
-    assert len([s for s in work.seen if s.startswith("cancelled")]) <= 1
-    if not wrapped or mode is ExecutionMode.THREADED:
-        assert work.ran == []
+    behind_async = wrapped and mode is ExecutionMode.AUTO
+    assert work.ran == (["0"] if behind_async else [])
+    assert not [seen for seen in work.seen if seen.startswith("cancelled")]
