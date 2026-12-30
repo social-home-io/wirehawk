@@ -444,10 +444,11 @@ It works for `async def` and `def` handlers and in both execution modes. The
 CPU time of Python is that of the event loop's thread and of the
 `handler_threads`. Other threads don't count: those of `asyncio.to_thread()`
 and `run_in_executor()`, and in the default mode those of `def` handlers behind
-an `AsyncMiddleware`. If they do most of the Python work, threads may be added
-earlier than with others. For large responses over TLS that is the better choice;
-if you measure that it isn't for your load, use `FIXED`. With several worker
-processes, each one decides and counts for itself.
+an `AsyncMiddleware`. If they do most of the Python work, threads may be added,
+and kept, although Python is the limit. For large responses over TLS that is
+usually still faster. If you measure that it isn't for your load, use `FIXED`
+with fewer `io_threads`, such as two. With several worker processes, each one
+decides and counts for itself.
 
 Requests share the loop with your own timers and tasks. Under a steady load the
 server starts new `async def` handlers for about 0.1 ms, or as long as the ones
