@@ -15,6 +15,7 @@ from wirehawk.testing import make_mocked_sync_request
 from wirehawk.web import (
     Application,
     CrossSiteConfig,
+    InterfaceNetworks,
     NetworkList,
     PlainHTTP,
     Request,
@@ -39,6 +40,7 @@ CASES: dict[str, tuple[dict[str, Any], Any, Any, str, str | None]] = {
     "route list": ({}, None, LAN, CLIENT, None),
     "route list, strict_forwarded": ({"strict_forwarded": True}, None, LAN, CLIENT, None),
     "NetworkList": ({}, None, NetworkList(LAN), CLIENT, None),
+    "InterfaceNetworks": ({}, None, InterfaceNetworks(LAN), CLIENT, None),
     "application default": ({}, LAN, None, CLIENT, None),
     "opened route": ({}, LAN, ["0.0.0.0/0", "::/0"], OUTSIDE, None),
     "trusted proxy": ({"trusted_proxies": [PROXY]}, None, LAN, PROXY, CLIENT),

@@ -67,6 +67,11 @@ jobs:
         run: |
           sudo modprobe tls
           echo WIREHAWK_REQUIRE_KERNEL_TLS=1 >> "$GITHUB_ENV"
+      - name: Network namespaces (a test of InterfaceNetworks skips without them, and fails with this variable)
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.python == '3.14' }}
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          echo WIREHAWK_REQUIRE_NETNS=1 >> "$GITHUB_ENV"
       - name: Test
         if: ${{ !(matrix.os == 'ubuntu-latest' && matrix.python == '3.14') }}
         run: python -m pytest -q -n 4
