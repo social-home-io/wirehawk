@@ -1451,8 +1451,8 @@ It goes wherever a `NetworkList` goes: `networks`, [`plain_http`](plain-http) an
 [tiers of a rate limit](rate-limit-tiers).
 
 :::{warning}
-It is for a server in a network whose devices you trust, such as at home. **In a data centre or a cloud the neighbours can be
-strangers**, also with private addresses: name the networks yourself there. And **list every proxy and tunnel in
+It is for a server in a network whose devices you trust, such as at home. **In a data centre, in a cloud or directly on a provider's line the
+neighbours can be strangers**, also with private addresses: name the networks or the interface yourself there. And **list every proxy and tunnel in
 [`trusted_proxies`](behind-a-reverse-proxy)**: the clients of one that is missing all have its address, which is at home.
 :::
 
@@ -1485,9 +1485,12 @@ each with the name of its interface.
   `interfaces=["eth0"]`.
 - **Nothing found is no error**, as a machine can start before its network does. With `networks=HOME`, only the networks you
   gave it may call the route until then.
-- **On a router**, the default route is on the side of the internet. Name the interface of your home.
+- **On a router, or a machine directly on the provider's line**, the default route is on the side of the internet. If its
+  address there is private, as behind a modem or with some providers, that network counts, and no warning says so. Name
+  the interface of your home: `interfaces=["br-lan"]`.
 - **Changes** count within a second, and a line in the log tells them. The server asks the kernel for them when a request needs the
-  list, which takes about a microsecond. `HOME.refresh()` reads the interfaces at once.
+  list, which takes about a microsecond, and reads them again if there are any: well below a
+  millisecond at home, but about 100 ms with a routing table of 30,000 routes. `HOME.refresh()` reads them at once.
 - **If reading fails**, the server logs an error and keeps the last networks. Under systemd, `RestrictAddressFamilies=` must have
   `AF_NETLINK`.
 - Each worker process looks for itself. `replace()` changes the list of its own process only.

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import errno
 import logging
 import os
+import pickle
 import re
 import socket
 import struct
@@ -12,6 +14,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from ipaddress import ip_address, ip_network
 from typing import Any
@@ -103,7 +106,7 @@ def test_several_prefixes_and_interfaces_count() -> None:
 def test_what_does_not_count_by_itself(link: Any, reason: str) -> None:
     found, reasons = select(machine(link))
     assert found == ()
-    (text,) = reasons
+    (text,) = map(str, reasons)
     assert text.startswith(link[0] + ": ")
     assert re.search(reason, text)
 
@@ -154,11 +157,11 @@ def test_named_interfaces() -> None:
     assert chosen(seen, {"wan"}, public=True) == ["203.0.113.0/24", "2001:db8:5::/64"]
     found, reasons = select(seen, frozenset({"wg0", "eth7"}))
     assert [str(entry) for entry in found] == ["10.8.0.0/24 (wg0)"]
-    assert reasons == ("eth7: no such interface",)
+    assert [str(reason) for reason in reasons] == ["eth7: no such interface"]
 
 
 def test_no_interface_at_all() -> None:
-    assert select(machine(("lo", None, ["127.0.0.1/8"], False))) == ((), ("there is none",))
+    assert select(machine(("lo", None, ["127.0.0.1/8"], False))) == ((), ())
 
 
 # ---------------------------------------------------------------- the list
@@ -309,6 +312,47 @@ def test_nothing_found_is_a_warning_with_the_reasons(kernel: Kernel, clock: list
     assert texts(home) == HOME_NETWORKS and len(caplog.records) == 1  # eth1 needn't have any
 
 
+def test_containers_that_come_and_go_are_no_news(kernel: Kernel, clock: list[float], caplog: Any) -> None:
+    def seen(count: int, kind: str = "veth") -> Interfaces:
+        containers = [(f"veth{n}", "veth", ["fe80::1/64"], False) for n in range(count)]
+        return machine(("eth0", kind, ["172.17.0.2/16"], True), ("docker0", "bridge", [], False), *containers)
+
+    kernel.seen = seen(300)
+    home = InterfaceNetworks()
+    (record,) = caplog.records
+    assert "eth0: " in record.message and record.message.count("(veth)") == 7 and "; and 294 more" in record.message
+    for count in (0, 5):
+        kernel.set(seen(count))
+        clock[0] += 2
+        assert home.networks == () and len(caplog.records) == 1
+    kernel.set(seen(5, "tun"))  # the interface that matters
+    clock[0] += 2
+    assert home.networks == () and len(caplog.records) == 2
+
+
+def test_the_warning_comes_again_after_a_network_was_lost(kernel: Kernel, clock: list[float], caplog: Any) -> None:
+    home = InterfaceNetworks()
+    for lost in (True, False, True):
+        kernel.set(machine(("eth0", None, [] if lost else HOME, True)))
+        clock[0] += 2
+        assert (home.networks == ()) is lost
+    assert len(caplog.records) == 2
+
+
+def test_no_interface_is_a_warning_too(kernel: Kernel, caplog: Any) -> None:
+    kernel.seen = machine(("lo", None, ["127.0.0.1/8"], False))
+    InterfaceNetworks()
+    (record,) = caplog.records
+    assert "found no network (there is no interface)" in record.message
+
+
+def test_it_cannot_be_copied(kernel: Kernel) -> None:
+    home = InterfaceNetworks()
+    for copying in (copy.copy, copy.deepcopy, pickle.dumps):
+        with pytest.raises(TypeError, match="cannot be copied or pickled"):
+            copying(home)
+
+
 def test_a_named_interface_without_a_network_is_a_warning(kernel: Kernel, caplog: Any) -> None:
     home = InterfaceNetworks(interfaces=["eth0", "eth9"])
     assert texts(home) == HOME_NETWORKS
@@ -368,8 +412,10 @@ def test_checks_go_on_while_a_thread_reads(kernel: Kernel, clock: list[float], m
 
 # ---------------------------------------------------------------- on the server
 @pytest.mark.parametrize("form", ["async", "sync", "threaded"])
-def test_routes_follow_the_interfaces(serve: Any, kernel: Kernel, form: str) -> None:
-    """The client is on loopback, so that plays the network of the interface here."""
+def test_routes_follow_the_interfaces(serve: Any, kernel: Kernel, form: str, monkeypatch: Any) -> None:
+    """The client is on loopback, which never counts: so the rules are told that it is an ordinary network."""
+    monkeypatch.setattr(interfaces, "_PRIVATE_4", (ip_network("127.0.0.0/8"), *interfaces._PRIVATE_4))
+    near = machine(("eth0", None, ["127.0.0.1/8"], True))
     home = InterfaceNetworks()
 
     async def awaiting(request: AsyncRequest) -> Response:
@@ -389,6 +435,14 @@ def test_routes_follow_the_interfaces(serve: Any, kernel: Kernel, form: str) -> 
         assert client.get(srv.url() + "/").status_code == 200
         home.replace([])
         assert client.get(srv.url() + "/").status_code == 403
+        kernel.seen = near
+        home.refresh()
+        assert client.get(srv.url() + "/").status_code == 200
+        kernel.set(machine(("eth0", None, HOME, True)))
+        end = time.monotonic() + 5
+        while client.get(srv.url() + "/").status_code == 200:  # by itself, within a second
+            assert time.monotonic() < end
+            time.sleep(0.05)
 
 
 async def test_as_a_tier_and_for_plain_http(serve: Any, kernel: Kernel) -> None:
@@ -436,6 +490,19 @@ def test_parse_links() -> None:
     assert _netlink.parse_link(memoryview(link_body(2, "eth0"))) == Link(index=2, name="eth0", type=1)
 
 
+def test_a_name_cannot_forge_log_lines() -> None:
+    assert _netlink.parse_link(memoryview(link_body(2, "a\x1b[2J\n"))).name == "a?[2J?"
+
+
+def test_only_the_kernel_is_believed(monkeypatch: pytest.MonkeyPatch) -> None:
+    sock = FakeSocket([message(16, link_body(1, "eth0")) + message(3, number(0))])
+    forged = [(message(2, number(-1)), [], 0, (4711, 0))]
+    real = sock.recvmsg
+    sock.recvmsg = lambda size: forged.pop() if forged else real(size)  # type: ignore[method-assign]
+    monkeypatch.setattr(_netlink, "_open", lambda: sock)
+    assert [link.name for link in _netlink.read_interfaces().links] == ["eth0"]
+
+
 def test_parse_addresses() -> None:
     head = struct.pack("=BBBBI", socket.AF_INET, 24, 0, 0, 2)
     peer = head + attribute(1, packed("10.0.0.9")) + attribute(2, packed("10.0.0.1"))
@@ -456,6 +523,8 @@ def test_parse_routes() -> None:
     assert parse(default) == Route(network=ip_network("::/0"), links=(2,), routed=True)
     via = route_body(0, attribute(18, b"\0" * 18), attribute(4, number(2)))
     assert parse(via) == Route(network=ip_network("0.0.0.0/0"), links=(2,), routed=True)
+    tunnel = route_body(24, attribute(1, packed("10.0.0.0")), attribute(4, number(2)), attribute(22, b"\0" * 4))
+    assert parse(tunnel) == Route(network=ip_network("10.0.0.0/24"), links=(2,), routed=True)
     hops = b"".join(struct.pack("=HBBi", 16, 0, 0, i) + attribute(5, packed("10.0.0.1")) for i in (2, 3))
     assert parse(route_body(0, attribute(9, hops))) == Route(network=ip_network("0.0.0.0/0"), links=(2, 3), routed=True)
     assert parse(route_body(0, attribute(15, number(52)))) is None  # another table
@@ -470,6 +539,7 @@ class FakeSocket:
     """Answers each request with the next list of datagrams."""
 
     def __init__(self, *answers: list[bytes]) -> None:
+        self.sender = 0  # the kernel
         self.answers, self.queue, self.asked = list(answers), list[bytes](), 0
 
     def __enter__(self) -> FakeSocket:
@@ -485,8 +555,8 @@ class FakeSocket:
         self.asked += 1
         self.queue += self.answers.pop(0) if self.answers else [message(3, number(0), self.asked)]
 
-    def recvmsg(self, size: int) -> tuple[bytes, list[Any], int, None]:
-        return self.queue.pop(0), [], 0, None
+    def recvmsg(self, size: int) -> tuple[bytes, list[Any], int, tuple[int, int]]:
+        return self.queue.pop(0), [], 0, (self.sender, 0)
 
 
 def read(monkeypatch: pytest.MonkeyPatch, *answers: list[bytes]) -> Interfaces:

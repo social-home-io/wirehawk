@@ -27,7 +27,7 @@ _RTM_NEWADDR, _RTM_GETADDR = 20, 22
 _RTM_NEWROUTE, _RTM_GETROUTE = 24, 26
 _IFLA_IFNAME, _IFLA_LINKINFO, _IFLA_INFO_KIND = 3, 18, 1
 _IFA_ADDRESS, _IFA_LOCAL = 1, 2
-_RTA_DST, _RTA_OIF, _RTA_GATEWAY, _RTA_MULTIPATH, _RTA_TABLE, _RTA_VIA = 1, 4, 5, 9, 15, 18
+_RTA_DST, _RTA_OIF, _RTA_GATEWAY, _RTA_MULTIPATH, _RTA_TABLE, _RTA_VIA, _RTA_ENCAP = 1, 4, 5, 9, 15, 18, 22
 _RT_TABLE_MAIN: Final = 254
 _RTN_UNICAST: Final = 1
 #: RTMGRP_LINK, _IPV4_IFADDR, _IPV4_ROUTE, _IPV6_IFADDR and _IPV6_ROUTE.
@@ -106,7 +106,8 @@ def _attributes(data: memoryview) -> dict[int, memoryview]:
 
 
 def _text(data: memoryview) -> str:
-    return bytes(data).rstrip(b"\0").decode("utf-8", "replace")
+    text = bytes(data).rstrip(b"\0").decode("utf-8", "replace")
+    return "".join(c if c.isprintable() else "?" for c in text)  # it goes into the log
 
 
 def _messages(data: bytes) -> Iterator[tuple[int, int, int, memoryview]]:
@@ -152,7 +153,7 @@ def parse_route(body: memoryview) -> Route | None:
         (table,) = _INT.unpack(attributes[_RTA_TABLE])
     if table != _RT_TABLE_MAIN:
         return None
-    routed = _RTA_GATEWAY in attributes or _RTA_VIA in attributes
+    routed = not attributes.keys().isdisjoint((_RTA_GATEWAY, _RTA_VIA, _RTA_ENCAP))  # the last: into a tunnel
     links = [*_INT.unpack(attributes[_RTA_OIF])] if _RTA_OIF in attributes else []
     if _RTA_MULTIPATH in attributes:
         hops, at = attributes[_RTA_MULTIPATH], 0
@@ -175,7 +176,9 @@ def _dump(sock: socket.socket, request: int, answer: int, sequence: int) -> list
     bodies: list[memoryview] = []
     whole = True
     while True:
-        data, _, flags, _ = sock.recvmsg(1 << 16)
+        data, _, flags, sender = sock.recvmsg(1 << 16)
+        if sender[0] != 0:
+            continue  # not from the kernel
         if flags & socket.MSG_TRUNC or not data:
             raise _bad()
         for kind, message_flags, number, content in _messages(data):

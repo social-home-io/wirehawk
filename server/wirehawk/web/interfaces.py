@@ -10,7 +10,7 @@ import weakref
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from ipaddress import IPv4Network, IPv6Network
-from typing import Final
+from typing import Final, NoReturn
 
 from wirehawk._runtime.engine import on_fork_child
 
@@ -26,6 +26,9 @@ log = logging.getLogger("wirehawk.web")
 _LOOK: Final = 1.0
 #: Seconds after which everything is read again without a sign of a change, in case one got lost.
 _READ: Final = 600.0
+
+#: How many interfaces a warning lists.
+_LISTED: Final = 8
 
 _ETHERNET: Final = 1  # ARPHRD_ETHER, also of Wi-Fi
 #: The virtual interfaces that are on a real network. Others are tunnels, or end in this machine.
@@ -51,6 +54,19 @@ class InterfaceNetwork:
 
     def __str__(self) -> str:
         return f"{self.network} ({self.interface})"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Reason:
+    """Why an interface has no network that counts."""
+
+    interface: str
+    text: str
+    #: Of an interface that could be the one at home. Others come and go with each container.
+    matters: bool = True
+
+    def __str__(self) -> str:
+        return f"{self.interface}: {self.text}"
 
 
 def _is_private(network: IPv4Network | IPv6Network) -> bool:
@@ -93,13 +109,13 @@ def _networks_of(link: Link, seen: Interfaces, public: bool) -> tuple[set[IPv4Ne
 
 def select(
     seen: Interfaces, names: frozenset[str] | None = None, public: bool = False
-) -> tuple[tuple[InterfaceNetwork, ...], tuple[str, ...]]:
-    """The networks that count, and for each interface without one the reason.
+) -> tuple[tuple[InterfaceNetwork, ...], tuple[Reason, ...]]:
+    """The networks that count, and for each interface without one the reason: first those that matter.
 
     Without ``names``: of the interfaces with a default route that are on a real network.
     """
     found: list[InterfaceNetwork] = []
-    reasons: list[str] = []
+    reasons: list[Reason] = []
     default = {index for route in seen.routes if route.network.prefixlen == 0 for index in route.links}
     for link in sorted(seen.links, key=lambda link: link.name):
         if names is not None:
@@ -108,21 +124,21 @@ def select(
         elif link.name == "lo":
             continue
         elif link.type != _ETHERNET or link.kind not in _KINDS:
-            reasons.append(f"{link.name}: a virtual interface or tunnel ({link.kind or f'type {link.type}'})")
+            text = f"a virtual interface or tunnel ({link.kind or f'type {link.type}'})"
+            reasons.append(Reason(interface=link.name, text=text, matters=link.index in default))
             continue
         elif link.index not in default:
-            reasons.append(f"{link.name}: it has no default route")
+            reasons.append(Reason(interface=link.name, text="it has no default route", matters=link.kind is None))
             continue
         networks, reason = _networks_of(link, seen, public)
         if not networks:
-            reasons.append(f"{link.name}: {reason}")
+            reasons.append(Reason(interface=link.name, text=reason))
         ordered = sorted(networks, key=lambda n: (n.version, int(n.network_address), n.prefixlen))
         found += [InterfaceNetwork(interface=link.name, network=network) for network in ordered]
     if names is not None:
-        reasons += [f"{name}: no such interface" for name in sorted(names - {link.name for link in seen.links})]
-    if not found and not reasons:
-        reasons.append("there is none")
-    return tuple(found), tuple(reasons)
+        missing = names - {link.name for link in seen.links}
+        reasons += [Reason(interface=name, text="no such interface") for name in sorted(missing)]
+    return tuple(found), tuple(sorted(reasons, key=lambda reason: not reason.matters))
 
 
 #: All that exist, for a fork() child.
@@ -202,8 +218,8 @@ class InterfaceNetworks(NetworkList):
         self._names = None if interfaces is None else frozenset(interfaces)
         self._public = public
         self._found: tuple[InterfaceNetwork, ...] = ()
-        #: What the last warning said.
-        self._reasons: tuple[str, ...] = ()
+        #: What the last warning said that matters; ``None``: there is nothing to warn about.
+        self._reasons: tuple[Reason, ...] | None = None
         #: The last read failed, and that is logged.
         self._failed = False
         self._watch: Watch | None = None
@@ -289,17 +305,26 @@ class InterfaceNetworks(NetworkList):
             self._found = found
             self._join()
             log.info("networks of the interfaces: added %s, removed %s", _listed(now - before), _listed(before - now))
-        if found and self._names is None:
-            reasons = ()  # the others needn't have any
-        if reasons != self._reasons:
-            self._reasons = reasons
-            if reasons:
-                log.warning(
-                    "InterfaceNetworks %s (%s). If one of them is in your network, pass interfaces=[...]; or add "
-                    "the networks themselves",
-                    "found a network, but not on every interface" if found else "found no network",
-                    "; ".join(reasons),
-                )
+        self._warn(reasons)
+
+    def _warn(self, reasons: tuple[Reason, ...]) -> None:
+        """If an interface that should have a network has none. Once, until something changes that matters."""
+        if self._found and (self._names is None or not reasons):  # chosen ones needn't all have a network
+            self._reasons = None
+            return
+        telling = tuple(reason for reason in reasons if reason.matters)
+        if telling == self._reasons:
+            return
+        self._reasons = telling
+        listed = "; ".join(map(str, reasons[:_LISTED])) or "there is no interface"
+        if len(reasons) > _LISTED:
+            listed += f"; and {len(reasons) - _LISTED} more"
+        log.warning(
+            "InterfaceNetworks found %s (%s). If one of them is in your network, pass interfaces=[...]; or add the "
+            "networks themselves",
+            "a network, but not on every interface" if self._found else "no network",
+            listed,
+        )
 
     def _join(self) -> None:
         """With the lock. One assignment: nobody sees a part of it."""
@@ -316,6 +341,10 @@ class InterfaceNetworks(NetworkList):
         self._drop_watch()
         if sys.platform == "linux":
             self._due = float("-inf")
+
+    def __reduce__(self) -> NoReturn:
+        """A copy would share the lock and the socket."""
+        raise TypeError("InterfaceNetworks cannot be copied or pickled: pass the same object, or make another one")
 
     def __repr__(self) -> str:
         return f"InterfaceNetworks({[str(network) for network in self._fixed]}, found: {_listed(self._found)})"
