@@ -27,6 +27,7 @@ from wirehawk._runtime.engine import EngineProvider, abandon_after_fork, on_fork
 from wirehawk.exceptions import ConnectionClosedError
 from wirehawk.http import Address
 
+from ._accept import accept_failure_logger
 from ._dispatch import AsyncDispatcher, ThreadedDispatcher, _handler_thread
 from ._reports import Reports
 from .auth import AuthPolicy
@@ -298,11 +299,11 @@ class Server:
         config = self.config
         execution, limits = config.execution, config.limits
         threads = execution.resolved_handler_threads
-        connections = admitted = websockets = active = grown = shrunk = 0
+        connections = admitted = websockets = active = grown = shrunk = failed = 0
         handlers = awaited = (threads, 0, 0)
         if native is not None:
             state = ServerState.RUNNING
-            connections, admitted, websockets, active, grown, shrunk = native.load()
+            connections, admitted, websockets, active, grown, shrunk, failed = native.load()
             if (pool := workers or native.workers) is not None:
                 handlers = pool.load()
             if executor is not None:
@@ -322,6 +323,7 @@ class Server:
                 open=connections,
                 admitted=admitted if limits.max_connections else None,
                 limit=limits.max_connections or None,
+                accept_failures=failed,
             ),
             websockets=WebSocketStatus(open=websockets, limit=limits.max_websockets or None),
             io_threads=IoThreadStatus(
@@ -976,6 +978,7 @@ class Server:
                 self._dispatcher,
                 self._bridge.native,
                 on_disconnect=self._dispatcher.gone,
+                on_accept_failure=accept_failure_logger(self.config.limits),
             )
             dispatcher.set_websockets(native.websockets)
             self._listen(native)
@@ -1141,6 +1144,7 @@ class Server:
                 self._dispatcher,
                 None,
                 self.config.execution.resolved_handler_threads,
+                on_accept_failure=accept_failure_logger(self.config.limits),
             )
             self._dispatcher.workers = native.workers
             engine.count_python(native.workers, this_thread=False)

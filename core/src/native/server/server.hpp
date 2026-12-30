@@ -137,7 +137,8 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
         connections(std::make_shared<ConnectionLimiter>(config.limits.max_connections)),
         clients(std::make_shared<ClientLimiter>(config.limits)),
         websockets(
-            std::make_shared<WebSocketLimit>(config.limits.max_websockets ? config.limits.max_websockets : SIZE_MAX)) {}
+            std::make_shared<WebSocketLimit>(config.limits.max_websockets ? config.limits.max_websockets : SIZE_MAX)),
+        accept_failures(config.on_accept_failure) {}
   ~ServerCore() {
     for (auto& ticket : parked_) ticket.release();
   }
@@ -151,8 +152,16 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   const std::shared_ptr<ClientLimiter> clients;
   // Counts them without a limit, too.
   const std::shared_ptr<WebSocketLimit> websockets;
+  AcceptFailures accept_failures;
   void refused(RefusalReason reason, const asio::ip::address& peer) const {
     if (config.refusals) config.refusals->count(reason, peer);
+  }
+  // Never throws: the listener has to go on.
+  void accept_failed(const std::error_code& ec) noexcept {
+    try {
+      accept_failures.failed(ec.value());
+    } catch (...) {  // out of memory: the report is lost, the failure is counted
+    }
   }
   // Set when the server's stop begins, and never cleared.
   std::atomic<bool> draining{false};

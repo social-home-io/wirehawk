@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "base/common.hpp"
+#include "server/accept_failures.hpp"
 #include "server/host_list.hpp"
 #include "server/refusals.hpp"
 
@@ -93,6 +94,8 @@ struct ServerConfig {
   Headers error_headers;
   // Counts what the server refuses by itself. Null: nothing is counted.
   std::shared_ptr<RefusalCounter> refusals;
+  // Hears of connections that could not be accepted. May be empty.
+  AcceptFailures::Report on_accept_failure;
 };
 
 }  // namespace wh

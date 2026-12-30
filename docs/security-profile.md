@@ -61,6 +61,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Links that end with a session](signed-link-subject) | A link works until it expires, also after a logout | `sign(..., subject=...)` and `SignedLinks(check_subject=...)` |
 | [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |
 | [Running requests per client](requests-per-client) | **One client can keep all handler threads busy** | `limits.max_requests_per_client` |
+| [Open files](open-files) | **The system's limit of 1024, on many systems, is reached long before `max_connections`**, and new connections wait | The limit of the process (`LimitNOFILE=`, `ulimit -n`), above `limits.max_connections` |
 | [Open WebSockets](server-websocket-limit) | **They can take all of `max_connections`**, and over HTTP/2 and HTTP/3 there is no limit at all | `limits.max_websockets`; the right number depends on the memory each one takes and the room you keep for other requests |
 | [Rate limits](route-rate-limits) | A client or user can call a route as often as it likes | `Application(rate_limit=...)`, `rate_limit=...` on the route |
 | [More security headers](security-headers) | No `Content-Security-Policy` or `Permissions-Policy`: they depend on what your pages load and use | `security_headers=SecurityHeadersConfig(content_security_policy=..., permissions_policy=...)` |

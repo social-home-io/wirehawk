@@ -114,16 +114,25 @@ struct DisconnectHook {
 class PyServer {
  public:
   PyServer(std::shared_ptr<wh::Engine> engine, wh::ServerConfig cfg, nb::object handler, std::shared_ptr<Bridge> bridge,
-           unsigned workers, const DisconnectHook* on_disconnect)
-      : bridge_(std::move(bridge)), handler_(ref(handler)) {
+           unsigned workers, const DisconnectHook* on_disconnect, nb::object on_accept_failure)
+      : bridge_(std::move(bridge)),
+        handler_(ref(handler)),
+        on_accept_failure_(on_accept_failure.is_none() ? nullptr : ref(on_accept_failure)) {
     if (on_disconnect && !bridge_) throw nb::value_error("on_disconnect requires a bridge");
     // Weak: a WebSocket or request that the application keeps holds the native
     // server, and that would hold the application, in a cycle that Python's
     // garbage collector can't see. This object goes when the server has stopped.
     std::weak_ptr<PyHandle> weak = handler_;
     wh::RequestHandler native;
+    // Where the handler runs, too: what it does (logging) may block, which an I/O thread must not.
+    std::function<void(int, uint64_t)> report;
+    std::weak_ptr<PyHandle> failed = on_accept_failure_;  // as the handler
     if (bridge_) {
       auto b = bridge_;
+      report = [b, failed](int code, uint64_t count) {
+        auto fn = failed.lock();
+        if (fn && !b->closed()) b->post([fn = std::move(fn), code, count] { fn->get()(code, count); });
+      };
       auto gone = on_disconnect ? on_disconnect->state : nullptr;
       native = [b, weak, gone](ExPtr ex) {
         auto h = weak.lock();
@@ -147,11 +156,23 @@ class PyServer {
       pool_ = WorkerPool::create(workers ? workers : 1);
       register_pool(pool_);
       auto p = pool_;
+      report = [p, failed](int code, uint64_t count) {
+        auto fn = failed.lock();
+        if (!fn) return;
+        p->push([fn = std::move(fn), code, count] {
+          try {
+            call_python([&] { fn->get()(code, count); });
+          } catch (nb::python_error& e) {
+            write_unraisable(e, "wirehawk accept failure");
+          }
+        });
+      };
       native = [p, weak](ExPtr ex) {
         auto h = weak.lock();
         if (!h || !p->push(handler_job(std::move(h), ex))) ex->abort();  // stopped: the job would never run
       };
     }
+    if (on_accept_failure_) cfg.on_accept_failure = std::move(report);
     srv_ = std::make_unique<wh::Server>(std::move(engine), std::move(cfg), std::move(native));
   }
   ~PyServer() {
@@ -216,7 +237,7 @@ class PyServer {
     const auto& core = *srv_->core();
     const auto t = core.engine->serving();
     return nb::make_tuple(srv_->connection_count(), core.connections->count(), core.websockets->sessions(), t.active,
-                          t.grown, t.shrunk);
+                          t.grown, t.shrunk, core.accept_failures.total());
   }
   const std::shared_ptr<wh::WebSocketLimit>& websockets() const { return srv_->core()->websockets; }
   std::shared_ptr<WorkerPool> workers() const { return pool_; }
@@ -324,6 +345,7 @@ class PyServer {
  private:
   std::shared_ptr<Bridge> bridge_;
   PyRef handler_;
+  PyRef on_accept_failure_;  // may be null
   std::shared_ptr<WorkerPool> pool_;
   std::unique_ptr<wh::Server> srv_;
 };
@@ -708,13 +730,16 @@ void init_server(nb::module_& m) {
 
   nb::class_<PyServer>(m, "Server")
       .def(nb::init<std::shared_ptr<wh::Engine>, wh::ServerConfig, nb::object, std::shared_ptr<Bridge>, unsigned,
-                    const DisconnectHook*>(),
+                    const DisconnectHook*, nb::object>(),
            nb::arg("engine"), nb::arg("config"), nb::arg("handler"), nb::arg("bridge").none(), nb::arg("workers") = 0,
-           nb::arg("on_disconnect").none() = nb::none(),
+           nb::arg("on_disconnect").none() = nb::none(), nb::arg("on_accept_failure") = nb::none(),
            nb::sig("def __init__(self, engine: Engine, config: ServerConfig, "
                    "handler: collections.abc.Callable[[Exchange], object], bridge: Bridge | None, "
-                   "workers: int = 0, on_disconnect: DisconnectHook | None = None) -> None"),
-           "With `on_disconnect` (and a bridge), every exchange is watched from its dispatch on.")
+                   "workers: int = 0, on_disconnect: DisconnectHook | None = None, "
+                   "on_accept_failure: collections.abc.Callable[[int, int], object] | None = None) -> None"),
+           "With `on_disconnect` (and a bridge), every exchange is watched from its dispatch on. "
+           "`on_accept_failure(errno, count)` hears of connections that could not be accepted, at most once a "
+           "minute, where the handler runs: `count` is how many there were since it was called last.")
       .def("listen", &PyServer::listen, nb::arg("addresses"), nb::arg("port"), nb::arg("tls").none(),
            nb::arg("reuse_port") = false, nb::arg("backlog") = 1024, nb::arg("http3") = false,
            nb::arg("quic_tls").none() = nb::none(), nb::arg("ipv6_only") = false)
@@ -730,10 +755,10 @@ void init_server(nb::module_& m) {
            nb::sig("def stop(self, grace: float, bridge: Bridge, future: " WH_FUTURE("None") ") -> None"))
       .def("stop_sync", &PyServer::stop_sync, nb::arg("grace"))
       .def_prop_ro("connection_count", &PyServer::connection_count)
-      .def("load", &PyServer::load, nb::sig("def load(self) -> tuple[int, int, int, int, int, int]"),
+      .def("load", &PyServer::load, nb::sig("def load(self) -> tuple[int, int, int, int, int, int, int]"),
            "What it is doing now: connections that it serves, those that count against max_connections (0 without "
            "that limit), open WebSockets; and of its engine the I/O threads that serve, how often one was added "
-           "and how often one was taken away.")
+           "and how often one was taken away; and how often it could not accept a connection.")
       .def_prop_ro("websockets", &PyServer::websockets, "Counts the open WebSockets, also without a limit.")
       .def_prop_ro("workers", &PyServer::workers, nb::sig("def workers(self) -> WorkerPool | None"),
                    "The threads that run the handler; ``None`` with a bridge.")
