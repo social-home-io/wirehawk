@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import random
 import signal
 import socket
 import subprocess
@@ -58,12 +59,12 @@ app.run()
 
 
 def _free_port() -> int:
-    """For TCP and UDP."""
+    """For TCP and UDP. Not one that the system gives to outgoing connections: those of other tests could take it."""
     while True:
         with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
-            tcp.bind(("127.0.0.1", 0))
-            port = int(tcp.getsockname()[1])
+            port = random.randrange(20_000, 32_000)
             with contextlib.suppress(OSError):
+                tcp.bind(("127.0.0.1", port))
                 udp.bind(("127.0.0.1", port))
                 return port
 
@@ -184,7 +185,8 @@ def _workers(pki: Any, port: int = 0) -> Iterator[tuple[subprocess.Popen[str], i
 class _Clients:
     """Many clients with one HTTP/3 connection each, and the worker that each one talks to."""
 
-    def __init__(self, pki: Any, port: int) -> None:
+    def __init__(self, pki: Any, port: int, server: subprocess.Popen[str]) -> None:
+        self.server = server
         self.url = f"https://127.0.0.1:{port}/"
         self.config = ClientConfig(
             trust_env=False, tls=pki.client_tls(), http3=True, http_version=HTTPVersion.HTTP_3, timeout=Timeout(total=3)
@@ -201,6 +203,9 @@ class _Clients:
                 self.of[client] = int(client.get(self.url).text)
             except Exception:
                 client.close()
+                if self.server.poll() is not None:
+                    assert self.server.stderr is not None
+                    pytest.fail(f"the server ended: {self.server.stderr.read()}")
                 assert time.monotonic() < deadline
         return set(self.of.values())
 
@@ -224,7 +229,7 @@ class _Clients:
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="only Linux spreads datagrams over the workers")
 def test_a_restarted_worker_leaves_the_others_their_http3_connections(pki: Any) -> None:
     """Whichever it is: the kernel used to give the place of a closed socket to another one."""
-    with _workers(pki) as (_, port), contextlib.closing(_Clients(pki, port)) as clients:
+    with _workers(pki) as (proc, port), contextlib.closing(_Clients(pki, port, proc)) as clients:
         clients.spread(1)
         for _ in range(2):
             pids = clients.spread()
@@ -237,7 +242,7 @@ def test_a_restarted_worker_leaves_the_others_their_http3_connections(pki: Any) 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="only Linux spreads datagrams over the workers")
 def test_a_new_start_while_the_workers_of_a_killed_supervisor_finish(pki: Any) -> None:
-    with _workers(pki) as (proc, port), contextlib.closing(_Clients(pki, port)) as clients:
+    with _workers(pki) as (proc, port), contextlib.closing(_Clients(pki, port, proc)) as clients:
         clients.spread(1)
         ((client, old),) = clients.of.items()
         with ThreadPoolExecutor(1) as pool:
