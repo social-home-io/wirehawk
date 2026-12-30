@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import errno
 import functools
+import itertools
 import logging
 import math
 import os
@@ -1640,6 +1641,8 @@ class SyncServer(Server):
     def _after_fork(self) -> None:
         super()._after_fork()
         self._lock = threading.Lock()  # another thread may have held it
+        if self._supervisor is not None:
+            self._supervisor.let_go()
         abandon_after_fork(self._run_stopped, self._run_wake)
         self._run_stopped = self._run_wake = None
 
@@ -2197,12 +2200,13 @@ class _SlotState:
 
 
 def _kill_delay(grace: float, kill_after: float) -> float:
-    """Seconds until the workers left get SIGKILL: at most what can be slept (both may be huge)."""
+    """Seconds until the workers left get SIGKILL: at most what a lock can wait (both may be huge)."""
     return min(grace + kill_after, threading.TIMEOUT_MAX)
 
 
-#: The longest single wait of the supervisor in seconds (poll() takes an int of milliseconds).
-_MAX_PAUSE = 3600.0
+#: The longest single wait of the supervisor in seconds. A signal ends it at once: this is for a SIGCHLD that
+#: never comes, because code of the application blocked it.
+_MAX_PAUSE = 5.0
 
 
 @dataclass(slots=True)
@@ -2252,13 +2256,17 @@ class WorkerSupervisor:
     pipes: list[tuple[int, int]] = field(init=False, default_factory=list)
     #: Keeps the pipes open while a ``reload_tls()`` call writes to them.
     pipes_lock: threading.Lock = field(init=False, default_factory=threading.Lock)
-    #: Only the supervisor keeps the write end open: its end closes it, which the workers see.
-    lifeline: tuple[int, int] | None = field(init=False, default=None)
+    #: The two ends of a pipe that nobody writes to. Only the supervisor keeps the write end open
+    #: (:meth:`let_go`): the workers see its end, however it came.
+    lifeline: int | None = field(init=False, default=None)
+    lifeline_write: int | None = field(init=False, default=None)
     #: Python writes to it when a signal arrives (:func:`signal.set_wakeup_fd`): none is missed by :attr:`pause`.
     wakeup: tuple[int, int] | None = field(init=False, default=None)
     #: The application's handlers of SIGHUP and SIGCHLD, which :meth:`run` replaced.
     hangup: signal._HANDLER = field(init=False, default=None)
     child_ended: signal._HANDLER = field(init=False, default=None)
+    #: The signals that were blocked before :meth:`run`: the workers start with them.
+    mask: set[int] = field(init=False, default_factory=set)
 
     def __post_init__(self) -> None:
         if not hasattr(os, "fork"):
@@ -2282,12 +2290,12 @@ class WorkerSupervisor:
                 self._schedule(slot)
                 return
             if pid == 0:
-                self._work(slot, mask)  # does not return
+                self._work(slot)  # does not return
             self.children[pid] = slot
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
-    def _work(self, slot: int, mask: Iterable[int]) -> None:
+    def _work(self, slot: int) -> None:
         """The worker process, from ``fork()`` to its exit."""
         code = 0
         try:
@@ -2297,10 +2305,10 @@ class WorkerSupervisor:
             signal.signal(signal.SIGCHLD, signal.SIG_DFL if self.child_ended is None else self.child_ended)
             # The application's own handler or, until the worker's is in place, none: it must not end here.
             signal.signal(signal.SIGHUP, self.hangup if callable(self.hangup) else signal.SIG_IGN)
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-            assert self.lifeline is not None
+            signal.pthread_sigmask(signal.SIG_SETMASK, self.mask)
+            self.let_go()
             assert self.wakeup is not None
-            for fd in (self.lifeline[1], *self.wakeup):  # the supervisor's alone
+            for fd in self.wakeup:
                 os.close(fd)
             self.pipes_lock = threading.Lock()  # a thread of the supervisor may have held it
             worker = SyncServer(self.server.app, self.config)
@@ -2320,7 +2328,7 @@ class WorkerSupervisor:
     def _watch_pipes(self, slot: int, worker: SyncServer) -> None:
         """In a worker: reload when asked to, and stop once the supervisor is gone."""
         assert self.lifeline is not None
-        lifeline, reload = self.lifeline[0], self.pipes[slot][0]
+        lifeline, reload = self.lifeline, self.pipes[slot][0]
         poll = select.poll()
         poll.register(lifeline, select.POLLIN)
         poll.register(reload, select.POLLIN)
@@ -2336,9 +2344,15 @@ class WorkerSupervisor:
         """In a worker whose supervisor is gone: stop as on its SIGTERM, and in the same time."""
         log.error("the supervisor process is gone: worker %d stops", os.getpid())
         os.kill(os.getpid(), signal.SIGTERM)
-        time.sleep(self._kill_delay())
+        threading.Event().wait(self._kill_delay())  # takes longer times than sleep()
         log.error("worker %d did not stop in time; ending it", os.getpid())
         os._exit(1)
+
+    def let_go(self) -> None:
+        """In any ``fork()`` child of the supervisor: it must not keep the workers from seeing its end."""
+        fd, self.lifeline_write = self.lifeline_write, None
+        if fd is not None:
+            os.close(fd)
 
     def reload_workers(self) -> None:
         """Ask every worker to reload its certificates (never blocks; for signal handlers, too)."""
@@ -2351,7 +2365,7 @@ class WorkerSupervisor:
         for _ in range(self.server.config.workers.processes):
             self.pipes.append(os.pipe())
             os.set_blocking(self.pipes[-1][1], False)
-        self.lifeline = os.pipe()
+        self.lifeline, self.lifeline_write = os.pipe()
         self.wakeup = os.pipe()
         for fd in self.wakeup:
             os.set_blocking(fd, False)
@@ -2359,10 +2373,12 @@ class WorkerSupervisor:
     def _close_pipes(self) -> None:
         with self.pipes_lock:
             pipes, self.pipes = self.pipes, []
-            for pipe in (*pipes, self.lifeline, self.wakeup):
-                for fd in pipe or ():
-                    os.close(fd)
+            for fd in itertools.chain(*pipes, self.wakeup or ()):
+                os.close(fd)
+            if self.lifeline is not None:
+                os.close(self.lifeline)
             self.lifeline = self.wakeup = None
+            self.let_go()
 
     def _wait_for_signal(self, timeout: float | None) -> None:
         """Wait until a signal arrived since the last call, or for ``timeout`` seconds."""
@@ -2392,9 +2408,12 @@ class WorkerSupervisor:
         assert self.wakeup is not None
         previous = {sig: signal.signal(sig, handler) for sig, handler in handlers.items()}
         wakeup = signal.set_wakeup_fd(self.wakeup[1], warn_on_full_buffer=False)
+        # It may be blocked from before, also by the process that started this one.
+        self.mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD})
         try:
             yield
         finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, self.mask)
             signal.set_wakeup_fd(wakeup)
             for sig, handler in previous.items():
                 if handler is not None:  # None: a handler not installed from Python (nothing to restore)

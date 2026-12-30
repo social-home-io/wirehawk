@@ -562,8 +562,9 @@ def test_child_branch_runs_single_server_and_exits(
     orphaned = threading.Event()
     monkeypatch.setattr(WorkerSupervisor, "_orphaned", lambda self: orphaned.set())
     sup._open_pipes()
-    assert sup.lifeline is not None and sup.wakeup is not None
-    supervisors_own = os.dup(sup.lifeline[1])  # the child closes its copy
+    assert sup.lifeline is not None and sup.lifeline_write is not None and sup.wakeup is not None
+    lifeline_write = sup.lifeline_write
+    supervisors_own = os.dup(lifeline_write)  # the child closes its copy
     wakeup = sup.wakeup
     with caplog.at_level(logging.ERROR, logger="wirehawk.web"), pytest.raises(_Exit) as info:
         sup._spawn(0)
@@ -574,10 +575,10 @@ def test_child_branch_runs_single_server_and_exits(
     os.close(supervisors_own)
     watcher.join(5)
     assert orphaned.is_set() and not watcher.is_alive()
-    for fd in (sup.lifeline[1], *wakeup):
+    for fd in (lifeline_write, *wakeup):
         with pytest.raises(OSError, match="Bad file descriptor"):
             os.fstat(fd)
-    for fd in (*itertools.chain.from_iterable(sup.pipes), sup.lifeline[0]):
+    for fd in (*itertools.chain.from_iterable(sup.pipes), sup.lifeline):
         os.close(fd)
     assert info.value.code == (1 if crash else 0)
     assert ("crashed" in caplog.text) is crash
@@ -704,7 +705,7 @@ def test_real_workers_share_port_restart_and_stop_on_sigterm(tmp_path: Path, wor
 
 
 _FAILURES_SCRIPT = r"""
-import os, signal, subprocess, sys, time
+import os, signal, subprocess, sys, threading, time, urllib.request
 from wirehawk.web import *
 
 app = Application()
@@ -724,8 +725,34 @@ async def crash(request):
 def fail(app):
     raise LookupError("no database")
 
-if sys.argv[2] == "fail":
+what = sys.argv[2]
+if what == "fail":
     app.on_startup.append(fail)
+if what == "blocked":  # as left by the process that started this one
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCHLD})
+    def tell(app):
+        assert signal.pthread_sigmask(signal.SIG_BLOCK, ()) == {signal.SIGCHLD}
+    app.on_startup.append(tell)
+if what == "fork":  # a process of the application's own, without exec()
+    def fork_later():
+        while urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/").status != 200:
+            pass
+        if os.fork() == 0:
+            time.sleep(60)
+            os._exit(0)
+        print("forked", flush=True)
+    def patiently():
+        while True:
+            try:
+                return fork_later()
+            except OSError:
+                time.sleep(0.02)
+    threading.Thread(target=patiently, daemon=True).start()
+if what == "slow":
+    def slow(app):
+        print("starting", flush=True)
+        time.sleep(30)
+    app.on_startup.append(slow)
 cfg = ServerConfig(
     listen=(ListenConfig(host="127.0.0.1", port=int(sys.argv[1])),),
     timeouts=ServerTimeouts(shutdown_grace=0.2),
@@ -798,6 +825,83 @@ def test_real_workers_stop_when_their_supervisor_is_killed(worker_port: int, blo
     assert err.count("did not stop in time; ending it") == blocked
     with socket.socket() as probe, pytest.raises(ConnectionRefusedError):
         probe.connect(("127.0.0.1", worker_port))
+
+
+def test_real_supervisor_hears_of_its_workers_with_sigchld_blocked(worker_port: int) -> None:
+    proc = _run_failures(worker_port, "blocked")
+    try:
+        seen: set[int] = set()
+        _wait_for_pids(worker_port, bool, seen)
+        first = set(seen)
+        for _ in range(2):  # the second one, too: nobody would serve
+            _get(worker_port, "/crash")
+        _wait_for_pids(worker_port, lambda s: bool(s - first), seen)
+        started = time.monotonic()
+        proc.terminate()
+        _, err = proc.communicate(timeout=20)
+        assert time.monotonic() - started < 0.5 + DEADLINE / 2  # not after the longest pause
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(DEADLINE)
+    assert proc.returncode == 0, err
+    assert "AssertionError" not in err  # the workers have the mask that the application set
+    assert "did not stop in time" not in err
+
+
+def test_real_workers_stop_although_another_child_of_their_supervisor_lives(worker_port: int) -> None:
+    proc = _run_failures(worker_port, "fork")
+    try:
+        assert proc.stdout is not None
+        assert "forked\n" in iter(proc.stdout.readline, "")
+        proc.kill()
+        end = time.monotonic() + DEADLINE
+        while _get(worker_port) is not None:
+            assert time.monotonic() < end, "the workers still serve"
+            time.sleep(0.02)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate(timeout=DEADLINE)
+
+
+def test_real_supervisor_stops_while_its_workers_start(worker_port: int) -> None:
+    proc = _run_failures(worker_port, "slow")
+    try:
+        assert proc.stdout is not None
+        assert "starting\n" in iter(proc.stdout.readline, "")
+        proc.terminate()
+        proc.communicate(timeout=DEADLINE)  # until every worker is gone, too
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(DEADLINE)
+    assert proc.returncode == 0
+
+
+def test_an_orphaned_worker_takes_every_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """time.sleep() refuses the longest one."""
+    waited: list[float] = []
+
+    class Event:
+        def wait(self, timeout: float) -> None:
+            waited.append(timeout)
+
+    class Ended(Exception):
+        pass
+
+    def end(code: int) -> None:
+        raise Ended
+
+    server = make_server()
+    server.config = replace(server.config, timeouts=ServerTimeouts(shutdown_grace=1e300))
+    sup = WorkerSupervisor(server)
+    monkeypatch.setattr(os, "kill", lambda pid, sig: None)
+    monkeypatch.setattr(os, "_exit", end)
+    monkeypatch.setattr(server_mod.threading, "Event", Event)
+    with pytest.raises(Ended):
+        sup._orphaned()
+    assert waited == [threading.TIMEOUT_MAX]
 
 
 def test_server_module_exports() -> None:
