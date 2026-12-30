@@ -26,11 +26,13 @@ int main() {
     ConnectionLimiter::SlotPtr a, b, c;
     CHECK(l->acquire(a) && a && !l->full());
     CHECK(l->acquire(b) && b && l->full());
+    CHECK(l->count() == 2);
     CHECK(!l->acquire(c) && !c);
     auto pending = a;  // handed from the handshake to the registry: still one slot
     a.reset();
     CHECK(l->full() && !l->acquire(c));
     pending.reset();
+    CHECK(l->count() == 1);
     CHECK(!l->full() && l->acquire(c) && l->full());
     std::weak_ptr<ConnectionLimiter> weak = l;
     l.reset();
@@ -43,6 +45,7 @@ int main() {
     auto l = std::make_shared<ConnectionLimiter>(0);
     ConnectionLimiter::SlotPtr s;
     for (int i = 0; i < 3; ++i) CHECK(l->acquire(s) && !s && !l->full());
+    CHECK(l->count() == 0);
   }
   {  // Threads that ask at once and keep what they get: exactly the limit gets in.
     constexpr size_t kThreads = 8, kLimit = 3;

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import weakref
 from collections.abc import AsyncIterator, Hashable, Iterator, Mapping, Sequence
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
@@ -41,6 +42,7 @@ from .websocket import WebSocketHandshake
 if TYPE_CHECKING:
     from .app import Application
     from .login import LoginAttempt
+    from .server import Server
 
 __all__ = ["AsyncRequest", "Request", "SyncRequest"]
 
@@ -84,6 +86,7 @@ class Request:
         "_query",
         "_query_string",
         "_raw_path",
+        "_server",
         "_state",
         "_url",
         "_websocket",
@@ -104,6 +107,8 @@ class Request:
         self._config = app.config
         #: What the server does to a response before its head is sent; None: nothing.
         self._prepare = app._response_prepare
+        #: The server, set by it like the config; None: there is none, or it is gone.
+        self._server: weakref.ref[Server] | None = None
         self.match_info = match_info
         #: Per-request storage (:attr:`state`), created on first write.
         self._state: dict[Any, Any] | None = None
@@ -483,6 +488,19 @@ class Request:
         return client_network(self.client_ip, self._config.limits.client_ipv6_prefix)
 
     @property
+    def server(self) -> Server:
+        """The server that the request came in on, such as for :meth:`Server.status` in a handler.
+
+        An application can have several servers at a time. ``RuntimeError`` for
+        a request that no server made, such as a mocked one, and once the
+        server is gone: the request doesn't keep it alive.
+        """
+        server = None if self._server is None else self._server()
+        if server is None:
+            raise RuntimeError("the request has no server: none made it (a mocked request), or it is gone")
+        return server
+
+    @property
     def listener(self) -> Listener:
         """The listener of the connection: a Unix domain socket or adopted one, or the one for TCP and QUIC.
 
@@ -819,7 +837,7 @@ class SyncRequest(Request):
         #: The async request that this is the blocking view of. They share the body.
         self._origin = origin
         if origin is not None:
-            self._config, self._prepare = origin._config, origin._prepare
+            self._config, self._prepare, self._server = origin._config, origin._prepare, origin._server
             self._state = origin.state  # created here so both share one dict
             self._body = origin._body
 

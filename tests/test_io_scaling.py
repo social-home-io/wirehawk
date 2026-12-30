@@ -1,4 +1,4 @@
-"""``ExecutionConfig.io_scaling`` and ``Server.io_threads``: how many I/O threads serve connections.
+"""``ExecutionConfig.io_scaling`` and ``Server.status().io_threads``: how many I/O threads serve connections.
 
 When a thread is added and when one goes is tested natively (``test_scaling.cpp``, ``test_carrier.cpp``).
 """
@@ -17,9 +17,9 @@ from wirehawk.web import (
     ExecutionMode,
     HardenedServerConfig,
     IoThreadScaling,
-    IoThreadStats,
     ListenConfig,
     Response,
+    Server,
     ServerConfig,
     SyncRequest,
     SyncServer,
@@ -29,6 +29,11 @@ from wirehawk.web import (
 
 ADAPTIVE, FIXED = IoThreadScaling.ADAPTIVE, IoThreadScaling.FIXED
 needs_scaling = pytest.mark.skipif(not _core.can_scale(), reason="I/O threads scale on Linux only")
+
+
+def figures(server: Server) -> tuple[int, int, int]:
+    threads = server.status().io_threads
+    return threads.active, threads.grown, threads.shrunk
 
 
 def make_app() -> Application:
@@ -110,24 +115,24 @@ def test_a_sync_server(many_cpus: None, mode: ExecutionMode, scaling: IoThreadSc
         app = Application()
         app.add_route("GET", "/sync", lambda request: Response(text="ok"))
     server = SyncServer(app, server_config(mode=mode, io_threads=4, io_scaling=scaling))
-    assert server.io_threads == IoThreadStats()
+    assert figures(server) == (0, 0, 0)
     for _ in range(2):  # each start has threads of its own
         server.start()
         try:
             with SyncClient(config=ClientConfig(trust_env=False)) as client:
                 url = f"http://127.0.0.1:{server.addresses[0].port}/sync"
                 assert [client.get(url).text for _ in range(20)] == ["ok"] * 20
-            assert server.io_threads == IoThreadStats(active=active)
+            assert figures(server) == (active, 0, 0)
         finally:
             server.stop()
-        assert server.io_threads == IoThreadStats()
+        assert figures(server) == (0, 0, 0)
 
 
 @needs_scaling
 @pytest.mark.parametrize(("scaling", "active"), [(ADAPTIVE, 2), (FIXED, 4)])
 async def test_an_async_server(many_cpus: None, scaling: IoThreadScaling, active: int) -> None:
     server = AsyncServer(make_app(), server_config(io_threads=4, io_scaling=scaling))
-    assert server.io_threads == IoThreadStats()
+    assert figures(server) == (0, 0, 0)
     for _ in range(2):
         await server.start()
         try:
@@ -135,10 +140,10 @@ async def test_an_async_server(many_cpus: None, scaling: IoThreadScaling, active
                 url = f"http://127.0.0.1:{server.addresses[0].port}/"
                 for path in ("async", "sync"):
                     assert [(await client.get(url + path)).text for _ in range(20)] == ["ok"] * 20
-            assert server.io_threads == IoThreadStats(active=active)
+            assert figures(server) == (active, 0, 0)
         finally:
             await server.stop()
-        assert server.io_threads == IoThreadStats()
+        assert figures(server) == (0, 0, 0)
 
 
 def test_the_worker_processes_share_the_cpus(monkeypatch: pytest.MonkeyPatch) -> None:

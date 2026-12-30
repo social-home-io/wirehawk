@@ -17,7 +17,6 @@ import threading
 import time
 import weakref
 from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterable, Iterator
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from ipaddress import IPv4Address, IPv6Address, ip_address
 from typing import TYPE_CHECKING, Any
@@ -31,7 +30,7 @@ from wirehawk.http import Address
 from ._dispatch import AsyncDispatcher, ThreadedDispatcher, _handler_thread
 from ._reports import Reports
 from .auth import AuthPolicy
-from .config import ExecutionMode, SecurityPolicy, ServerConfig, ip_version
+from .config import ExecutionMode, IoThreadScaling, SecurityPolicy, ServerConfig, ip_version
 from .listener import (
     AdoptedListenConfig,
     AsyncAdoptedStream,
@@ -45,6 +44,17 @@ from .middleware import _is_async_middleware
 from .plain_http import PlainHTTP, ToHTTPS
 from .rate_limit import Limits
 from .routing import BodyDelivery, DefaultLimit
+from .status import (
+    CORE,
+    ConnectionStatus,
+    HandlerExecutor,
+    HandlerThreadStatus,
+    IoThreadStatus,
+    ListenerStatus,
+    ServerState,
+    ServerStatus,
+    WebSocketStatus,
+)
 from .throttle import BanMiddleware
 
 if TYPE_CHECKING:
@@ -111,17 +121,6 @@ class _RunningListener:
     tls: TLSConfig | None = None
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class IoThreadStats:
-    """:attr:`Server.io_threads`: what became of ``ExecutionConfig.io_threads``."""
-
-    #: Those that serve connections now. The others sleep.
-    active: int = 0
-    #: How often one more was put to work since the server started, and how often one was sent to sleep.
-    grown: int = 0
-    shrunk: int = 0
-
-
 @dataclass(slots=True, eq=False)
 class _LoopRun:
     """What serves an application on an event loop (AUTO mode), from the start to the end of the stop."""
@@ -130,7 +129,7 @@ class _LoopRun:
     #: That of ``bridge`` while the loop is open.
     queue: _core.Bridge
     native: _core.Server
-    executor: ThreadPoolExecutor
+    executor: HandlerExecutor
     workers: _core.WorkerPool
     dispatcher: AsyncDispatcher
 
@@ -140,7 +139,7 @@ class Server:
 
     It holds what doesn't depend on the form: :attr:`app`, :attr:`config`,
     :attr:`addresses`, :attr:`unix_listeners`, :attr:`adopted_listeners`, :attr:`mode`, :attr:`running`,
-    :attr:`connection_count` and :meth:`request_stop`. Starting, stopping and
+    :attr:`connection_count`, :meth:`status` and :meth:`request_stop`. Starting, stopping and
     serving are awaited in ``AsyncServer`` and block in ``SyncServer``, so
     they live only there. Both forms serve every :class:`ExecutionMode`. Use
     ``Server`` in annotations that accept either form; it cannot be
@@ -159,9 +158,11 @@ class Server:
             app.config = config
         self.addresses: list[BoundAddress] = []
         self._native: _core.Server | None = None
+        #: When it began to run (``time.monotonic()``); set before ``_native``.
+        self._since = 0.0
         self._bridge: LoopBridge | None = None
         self._loop_run: _LoopRun | None = None
-        self._executor: ThreadPoolExecutor | None = None
+        self._executor: HandlerExecutor | None = None
         self._workers: _core.WorkerPool | None = None
         self._dispatcher: AsyncDispatcher | ThreadedDispatcher | None = None
         self._stop_event: asyncio.Event | threading.Event | None = None
@@ -283,17 +284,65 @@ class Server:
         native = self._native
         return native.websockets.sessions if native is not None else 0
 
-    @property
-    def io_threads(self) -> IoThreadStats:
-        """How many I/O threads serve connections now (``ExecutionConfig.io_scaling``); all 0 while not running.
+    def status(self) -> ServerStatus:
+        """What the server and its native core are doing now: listeners, connections, threads, versions.
 
-        With ``WorkersConfig(processes=...)``: those of this worker process.
+        For a status page, metrics or a look at a server that is slow. In a
+        handler, :attr:`Request.server` is the server. It neither blocks nor
+        waits, works in every state (see :attr:`ServerStatus.state`) and from
+        any thread, so it is the same in both forms. With
+        ``WorkersConfig(processes=...)`` each worker process tells its own.
         """
-        native = self._native
-        if native is None:
-            return IoThreadStats()
-        active, grown, shrunk = native.io_threads
-        return IoThreadStats(active=active, grown=grown, shrunk=shrunk)
+        # Read once each: the server may stop meanwhile.
+        native, executor, workers, since = self._native, self._executor, self._workers, self._since
+        config = self.config
+        execution, limits = config.execution, config.limits
+        threads = execution.resolved_handler_threads
+        connections = admitted = websockets = active = grown = shrunk = 0
+        handlers = awaited = (threads, 0, 0)
+        if native is not None:
+            state = ServerState.RUNNING
+            connections, admitted, websockets, active, grown, shrunk = native.load()
+            if (pool := workers or native.workers) is not None:
+                handlers = pool.load()
+            if executor is not None:
+                awaited = executor.load()
+        elif self._stopping:
+            state = ServerState.STOPPING
+        else:
+            state = ServerState.STARTING if self._starting else ServerState.STOPPED
+        scales = execution._io_scale(config.workers.processes) is not None
+        return ServerStatus(
+            state=state,
+            mode=execution.mode,
+            pid=os.getpid(),
+            uptime=None if native is None else time.monotonic() - since,
+            listeners=() if native is None else self._listener_status(),
+            connections=ConnectionStatus(
+                open=connections,
+                admitted=admitted if limits.max_connections else None,
+                limit=limits.max_connections or None,
+            ),
+            websockets=WebSocketStatus(open=websockets, limit=limits.max_websockets or None),
+            io_threads=IoThreadStatus(
+                configured=execution.resolved_io_threads,
+                active=active,
+                grown=grown,
+                shrunk=shrunk,
+                scaling=IoThreadScaling.ADAPTIVE if scales else IoThreadScaling.FIXED,
+            ),
+            handler_threads=_handler_threads(handlers),
+            awaited_handler_threads=None if execution.mode is ExecutionMode.THREADED else _handler_threads(awaited),
+            core=CORE,
+        )
+
+    def _listener_status(self) -> tuple[ListenerStatus, ...]:
+        with self._listeners_lock:
+            others = [entry.listener for entry in self._listeners.values()]
+        return (
+            *(ListenerStatus(kind=ListenerKind.IP, address=a.url, http3=a.http3) for a in list(self.addresses)),
+            *(ListenerStatus(kind=listener.kind, address=str(listener)) for listener in others),
+        )
 
     def request_stop(self) -> None:
         """Ask a running ``serve_forever()`` / ``run()`` to stop (thread- and signal-safe, never blocks).
@@ -908,17 +957,16 @@ class Server:
         """Run startup hooks, bind the listeners and start accepting (AUTO mode, on the running loop)."""
         self._claim_routes()
         loop = asyncio.get_running_loop()
-        executor: ThreadPoolExecutor | None = None
+        executor: HandlerExecutor | None = None
         workers: _core.WorkerPool | None = None
         try:
             await self.app.startup()
             self._bridge = LoopBridge.for_loop(loop)
             threads = self.config.execution.resolved_handler_threads
-            executor = self._executor = ThreadPoolExecutor(
-                threads, thread_name_prefix="wirehawk-handler", initializer=self._mark_handler_thread
-            )
+            executor = self._executor = HandlerExecutor(threads, self._mark_handler_thread)
             workers = self._workers = _core.WorkerPool(threads)
             dispatcher = self._dispatcher = AsyncDispatcher(self.app, self._bridge, executor, workers, self.config)
+            dispatcher.server = weakref.ref(self)
             reports = dispatcher.reports = self._new_reports(loop)
             engine = self._engine()
             engine.count_python(workers, this_thread=True)
@@ -952,6 +1000,7 @@ class Server:
                     self._stopping = False
                     self._release_routes()
             raise
+        self._since = time.monotonic()
         self._native = native
         self._loop_run = _LoopRun(self._bridge, self._bridge.native, native, executor, workers, dispatcher)
         self._bridge.users.add(self)
@@ -1083,6 +1132,7 @@ class Server:
             # Async on_response_prepare hooks run on the lifecycle hook loop.
             self._dispatcher = ThreadedDispatcher(self.app, hooks.loop, self.config)
             self._dispatcher.log_bridge = log_bridge
+            self._dispatcher.server = weakref.ref(self)
             reports = self._dispatcher.reports = self._new_reports(hooks.loop)
             engine = self._engine()
             native = _core.Server(
@@ -1111,6 +1161,7 @@ class Server:
                 self._release_routes()
                 self._close_loop_thread()
             raise
+        self._since = time.monotonic()
         self._native = native
         for addr in self.addresses:
             log.info("listening on %s (threaded)", addr.url)
@@ -1152,6 +1203,11 @@ class Server:
         loop_thread, self._loop_thread = self._loop_thread, None
         if loop_thread is not None:
             loop_thread.close()
+
+
+def _handler_threads(load: tuple[int, int, int]) -> HandlerThreadStatus:
+    threads, busy, queued = load
+    return HandlerThreadStatus(threads=threads, busy=busy, queued=queued)
 
 
 class AsyncServer(Server):

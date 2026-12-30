@@ -81,10 +81,20 @@ from .response import (
 )
 from .routing import BodyDelivery, DefaultLimit, MatchInfo, Route, Router, RouteTableDef, RouteUpdate
 from .security import SecurityEvent, SecurityEventKind, SecurityEventOutcome, SecurityEventReason
-from .server import AsyncServer, BoundAddress, IoThreadStats, Server, SyncServer, run_app
+from .server import AsyncServer, BoundAddress, Server, SyncServer, run_app
 from .signed_links import SignedLinks
 from .signed_requests import SignatureEncoding, SignedRequests
 from .static import StaticFiles
+from .status import (
+    ConnectionStatus,
+    CoreInfo,
+    HandlerThreadStatus,
+    IoThreadStatus,
+    ListenerStatus,
+    ServerState,
+    ServerStatus,
+    WebSocketStatus,
+)
 from .streams import AsyncBodyReader, BodyReader, SyncBodyReader
 from .throttle import AsyncBanMiddleware, BanList, BanMiddleware, RateLimiter, SyncBanMiddleware, WhenFull, WiderBan
 from .view import AsyncView, SyncView, View
@@ -124,6 +134,8 @@ __all__ = [
     "ClientAuth",
     "ClientDisconnect",
     "CompressionConfig",
+    "ConnectionStatus",
+    "CoreInfo",
     "CredentialSource",
     "CredentialStatus",
     "EventSourceResponse",
@@ -138,15 +150,17 @@ __all__ = [
     "HTTP3Config",
     "HTTPMethod",
     "HTTPStatus",
+    "HandlerThreadStatus",
     "HardenedServerConfig",
     "Headers",
     "HostGroup",
     "Identity",
     "IoThreadScaling",
-    "IoThreadStats",
+    "IoThreadStatus",
     "KernelTLSConfig",
     "ListenConfig",
     "Listener",
+    "ListenerStatus",
     "ListenerKind",
     "KnownDevices",
     "LoginAttempt",
@@ -189,6 +203,8 @@ __all__ = [
     "ServerConfig",
     "ServerLimits",
     "ServerSentEvent",
+    "ServerState",
+    "ServerStatus",
     "ServerTimeouts",
     "SignatureEncoding",
     "SignatureKind",
@@ -216,6 +232,7 @@ __all__ = [
     "WSMsgType",
     "WebSocket",
     "WebSocketConfig",
+    "WebSocketStatus",
     "WhenFull",
     "WiderBan",
     "WorkersConfig",

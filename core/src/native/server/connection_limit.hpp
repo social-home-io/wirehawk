@@ -49,6 +49,9 @@ class ConnectionLimiter : public std::enable_shared_from_this<ConnectionLimiter>
   // A hint, to refuse early: only acquire() decides.
   bool full() const noexcept { return limit_ && count_.load(std::memory_order_relaxed) >= limit_; }
 
+  // The slots that are taken; always 0 without a limit.
+  size_t count() const noexcept { return count_.load(std::memory_order_relaxed); }
+
  private:
   void release() noexcept { count_.fetch_sub(1, std::memory_order_relaxed); }
 

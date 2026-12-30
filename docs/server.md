@@ -427,21 +427,12 @@ app = Application(config=ServerConfig(execution=ExecutionConfig(io_threads=8)))
 - `FIXED` is for a load that you know, and for measurements that have to be
   alike from the first second on.
 
-`server.io_threads` tells for both forms, `AsyncServer` and `SyncServer`, how
-many threads serve now (`active`), and how often one was added (`grown`) and
-taken away (`shrunk`) since the start. If `active` stays at `io_threads` and
-Python has time left, a higher `io_threads` may help:
+[`server.status().io_threads`](server-status) tells how many threads serve now
+(`active`), and how often one was added (`grown`) and taken away (`shrunk`)
+since the start. If `active` stays at `configured` and Python has time left, a
+higher `io_threads` may help.
 
-```python
-from wirehawk.web import AsyncServer, SyncServer
-
-
-def metrics(server: AsyncServer | SyncServer) -> dict[str, int]:
-    threads = server.io_threads
-    return {"io_threads": threads.active, "io_threads_grown": threads.grown}
-```
-
-It works for `async def` and `def` handlers and in both execution modes. The
+The adaptive setting works for `async def` and `def` handlers and in both execution modes. The
 CPU time of Python is that of the event loop's thread and of the
 `handler_threads`. Other threads don't count: those of `asyncio.to_thread()`
 and `run_in_executor()`, and in the default mode those of `def` handlers behind
@@ -1773,7 +1764,7 @@ return, including `SIG_IGN` and (`AsyncServer`) a handler the loop had for
 the signal.
 
 `Server` is their common base: `app`, `config`, `addresses`, `mode`,
-`running`, `connection_count`, `websocket_count`, `io_threads` and `request_stop()` (thread- and
+`running`, `connection_count`, `websocket_count`, [`status()`](server-status) and `request_stop()` (thread- and
 signal-safe; a request made before or during startup is honoured once the
 server serves). Use it in annotations that accept either form;
 `Server(app)` raises `TypeError`.
@@ -1799,6 +1790,97 @@ clients: `SyncServer(app, config)` for each. A request goes by the config of the
 server that exists. Each server runs the lifecycle hooks when it starts and
 stops. So `on_startup` can run while the application serves already, and `on_cleanup` while another server still
 does: count the servers if a hook opens or closes something they share, such as a database pool. With `Application(runtime_routes=True)`, only one can run at a time.
+
+(server-status)=
+### Server status
+
+`server.status()` tells what a server is doing now: its listeners, its connections and its threads, and which
+versions of the native libraries are in it. In a handler, `request.server` is the server that the request came in on.
+Neither blocks or waits, so both are the same for `AsyncServer` and `SyncServer`, and for `async def` and `def` handlers.
+
+::::{tab-set}
+:::{tab-item} async
+
+```python
+from wirehawk.web import Application, AsyncRequest, NetworkList, Response
+
+ADMINS = NetworkList("127.0.0.0/8", "::1", "192.168.1.0/24")
+app = Application()
+
+
+@app.get("/status", networks=ADMINS)
+async def status(request: AsyncRequest) -> Response:
+    return Response(text=request.server.status().to_json(), content_type="application/json")
+```
+
+:::
+:::{tab-item} sync
+
+```python
+from wirehawk.web import Application, NetworkList, Response, SyncRequest
+
+ADMINS = NetworkList("127.0.0.0/8", "::1", "192.168.1.0/24")
+app = Application()
+
+
+@app.get("/status", networks=ADMINS)
+def status(request: SyncRequest) -> Response:
+    return Response(text=request.server.status().to_json(), content_type="application/json")
+```
+
+:::
+::::
+
+Protect such a route by [networks](route-networks) or a [login](authentication.md): the versions and the addresses
+of the listeners are of use to an attacker. Nothing in it is about a client or a request. A route like this one with
+`def` needs a free handler thread to answer, so use `async def` if you want to see from outside that all are taken.
+
+| `ServerStatus` | |
+| --- | --- |
+| `state` | A `ServerState`: `STOPPED`, `STARTING`, `RUNNING` or `STOPPING` |
+| `mode` | The `ExecutionMode` |
+| `pid` | The process that answers |
+| `uptime` | Seconds since the server runs, `None` unless it is `RUNNING` |
+| `listeners` | `kind` (a `ListenerKind`), `address` (`https://127.0.0.1:8443`, `unix:/run/app.sock` or `adopted:name`) and `http3` of each |
+| `connections` | `open`: those that are served. `limit`: `ServerLimits.max_connections`. `admitted`: those that count against it, also the ones that wait, are in their TLS handshake or have sent nothing yet. The last two are `None` without a limit |
+| `websockets` | `open`, and `limit`: [`ServerLimits.max_websockets`](server-websocket-limit) or `None` |
+| `io_threads` | [The threads for the network](io-threads): `configured`, `active`, `grown`, `shrunk` and the `scaling` that applies. That is `FIXED` as well where there is nothing to adapt, such as on other systems than Linux |
+| `handler_threads` | The threads for `def` handlers: `threads`, how many are `busy`, and how many calls are `queued` |
+| `awaited_handler_threads` | The same for the second pool of `AUTO` mode, see below. `None` in threaded mode |
+| `core` | The versions of `wirehawk` and of its libraries: `tls`, `http2`, `http3` and `quic` |
+
+`to_json()` has the same names. How to read the figures:
+
+- **All handler threads `busy` and calls `queued`:** the `def` handlers wait for something slow, or are too many for the
+  threads. Raise `handler_threads`, or find out what they wait for. A `def` handler with an open WebSocket keeps
+  its thread busy all the time.
+- **There are two pools in `AUTO` mode**, each with `handler_threads` threads. A `def` handler runs in the second one,
+  `awaited_handler_threads`, if the event loop has to wait for its end: behind a middleware, a login or some rate limits. `def`
+  functions of the login itself run there, too. Everything else, and the lookup of static files, is in `handler_threads`.
+- **`admitted` much higher than `open`:** many clients connect and then send nothing, or don't get further than the handshake.
+- The figures are read one after the other while the server goes on, so they need not match exactly.
+- Unless the server is `RUNNING`, the figures of what is going on are 0 and `listeners` is empty. `status()` works in
+  every state, and from any thread.
+- With several worker processes, each one tells its own. `pid` says which one answered.
+
+For metrics, take the figures that you need:
+
+```python
+from wirehawk.web import Server
+
+
+def metrics(server: Server) -> dict[str, int]:
+    status = server.status()
+    return {
+        "connections": status.connections.open,
+        "websockets": status.websockets.open,
+        "io_threads": status.io_threads.active,
+        "handlers_busy": status.handler_threads.busy,
+        "handlers_queued": status.handler_threads.queued,
+    }
+```
+
+What protects each route is in another report, [`app.protection_report()`](protection-report).
 
 (shutdown-in-containers)=
 ### Shutdown in containers and services

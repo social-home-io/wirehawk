@@ -212,9 +212,11 @@ class PyServer {
     }
   }
   size_t connection_count() { return srv_->connection_count(); }
-  nb::tuple io_threads() const {
-    const auto t = srv_->core()->engine->serving();
-    return nb::make_tuple(t.active, t.grown, t.shrunk);
+  nb::tuple load() const {
+    const auto& core = *srv_->core();
+    const auto t = core.engine->serving();
+    return nb::make_tuple(srv_->connection_count(), core.connections->count(), core.websockets->sessions(), t.active,
+                          t.grown, t.shrunk);
   }
   const std::shared_ptr<wh::WebSocketLimit>& websockets() const { return srv_->core()->websockets; }
   std::shared_ptr<WorkerPool> workers() const { return pool_; }
@@ -677,6 +679,14 @@ void init_server(nb::module_& m) {
           },
           nb::arg("fn"), nb::arg("args"),
           nb::sig("def submit(self, fn: collections.abc.Callable[..., object], /, *args: object) -> None"))
+      .def(
+          "load",
+          [](WorkerPool& p) {
+            const auto l = p.load();
+            return nb::make_tuple(l.threads, l.busy, l.queued);
+          },
+          nb::sig("def load(self) -> tuple[int, int, int]"),
+          "Its threads, those that are at a job, and the jobs that wait for one.")
       .def("stop", [](WorkerPool& p) {
         GilRelease r;
         p.stop();
@@ -720,8 +730,10 @@ void init_server(nb::module_& m) {
            nb::sig("def stop(self, grace: float, bridge: Bridge, future: " WH_FUTURE("None") ") -> None"))
       .def("stop_sync", &PyServer::stop_sync, nb::arg("grace"))
       .def_prop_ro("connection_count", &PyServer::connection_count)
-      .def_prop_ro("io_threads", &PyServer::io_threads, nb::sig("def io_threads(self) -> tuple[int, int, int]"),
-                   "Engine.serving of its engine.")
+      .def("load", &PyServer::load, nb::sig("def load(self) -> tuple[int, int, int, int, int, int]"),
+           "What it is doing now: connections that it serves, those that count against max_connections (0 without "
+           "that limit), open WebSockets; and of its engine the I/O threads that serve, how often one was added "
+           "and how often one was taken away.")
       .def_prop_ro("websockets", &PyServer::websockets, "Counts the open WebSockets, also without a limit.")
       .def_prop_ro("workers", &PyServer::workers, nb::sig("def workers(self) -> WorkerPool | None"),
                    "The threads that run the handler; ``None`` with a bridge.")
