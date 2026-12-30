@@ -937,12 +937,17 @@ start where it sends them. The client chooses the host it names; [`allowed_hosts
 
 **Behind a reverse proxy**, the connection to your server tells nothing about the client's. The `X-Forwarded-Proto` of
 your `trusted_proxies` counts instead, also without `forwarded_origin`. So **a proxy that ends TLS must set
-`X-Forwarded-Proto`** and replace what clients send. Otherwise its clients are redirected in circles, and the server logs a
-warning. The redirect then goes to the host in `X-Forwarded-Host`, if there is one, and to port 443 or `https_port`.
+`X-Forwarded-Proto`** to exactly one value and replace what clients send. Otherwise, or if the proxy isn't listed,
+its clients are redirected in circles, and the server logs a warning. The redirect goes to port 443 or `https_port`
+of the host in `X-Forwarded-Host`, or else in `Host`. Some proxies, such as nginx by default, write the upstream's
+name into `Host`, which clients can't reach: let the proxy pass on the client's `Host` or set `X-Forwarded-Host`, or set
+`public_origin`.
 
 :::{warning}
 With networks, **list every proxy and tunnel in `trusted_proxies`**. The clients of one that is missing all have its
-address. If that is one of your networks, the whole internet may use plain HTTP.
+address. If that is one of your networks, the whole internet may use plain HTTP. Address translation has the same
+effect and can't be listed: behind some container setups and routers, every client has the address of the gateway. Look
+at `request.client_ip` for a client from outside before you rely on networks.
 :::
 
 What to consider:

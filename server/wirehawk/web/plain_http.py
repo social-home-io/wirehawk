@@ -13,7 +13,7 @@ from wirehawk.exceptions import InvalidRequestError
 from wirehawk.http import URL
 
 from ._error_log import ERROR_INTERVAL, _ErrorRateLimit
-from ._forwarded import forwarded_host, forwarded_scheme, origin_of
+from ._forwarded import forwarded_host, forwarded_scheme, has_forwarding_headers, origin_of
 from .auth import CheckedNetworks, NetworkList, parse_networks
 from .exceptions import HTTPBadRequest, HTTPForbidden, HTTPTemporaryRedirect
 from .listener import ListenerKind
@@ -71,7 +71,7 @@ def check_route_plain_http(option: object) -> CheckedPlainHTTP | None:
 class ToHTTPS:
     """Tells the plain HTTP requests of one server, and sends their clients to HTTPS."""
 
-    __slots__ = ("_config", "_origin", "_silent_proxies", "port")
+    __slots__ = ("_config", "_origin", "_silent_proxies", "_unlisted_proxies", "port")
 
     def __init__(self, config: ServerConfig) -> None:
         self._config = config
@@ -80,6 +80,7 @@ class ToHTTPS:
         #: The port clients use for HTTPS. The server sets that of its listener once it is bound.
         self.port = config.https_port or HTTPS_PORT
         self._silent_proxies = _ErrorRateLimit(ERROR_INTERVAL)
+        self._unlisted_proxies = _ErrorRateLimit(ERROR_INTERVAL)
 
     @property
     def target(self) -> str:
@@ -102,12 +103,15 @@ class ToHTTPS:
         if self._config._trusted:
             proxied, protos, hosts = self._forwarded(request)
             if proxied and forwarded_scheme(protos) is None:
-                self._warn(request)
+                self._warn_silent(request)
+        if not proxied and has_forwarding_headers(request._channel.exchange.remote[0], request.headers):
+            self._warn_unlisted(request)
         if request.method not in ("GET", "HEAD") or WebSocketHandshake.is_opening(request):
             return HTTPForbidden(text="403: this needs HTTPS", headers={"Cache-Control": "no-store"})
         try:
             location = self._location(request, proxied, hosts)
         except HTTPBadRequest as exc:
+            exc.headers["Cache-Control"] = "no-store"
             return exc
         # Not a permanent one, and not to keep: the route may be opened for plain HTTP later.
         return HTTPTemporaryRedirect(location, headers={"Cache-Control": "no-store"})
@@ -144,13 +148,23 @@ class ToHTTPS:
             return True, [], []
         return True, protos, hosts
 
-    def _warn(self, request: Request) -> None:
+    def _warn_silent(self, request: Request) -> None:
         if (suppressed := self._silent_proxies.due()) is not None:
             # Nothing the client chose: header fields can hold addresses and secrets.
             log.warning(
                 "Took a request from the trusted proxy %s for plain HTTP, as it has no X-Forwarded-Proto that counts, "
                 "and didn't serve it (plain_http). If the proxy ends TLS, its clients are redirected in circles: let "
                 "it set the header to the one scheme they use%s",
+                request._channel.exchange.remote[0],
+                f" ({suppressed} more suppressed)" if suppressed else "",
+            )
+
+    def _warn_unlisted(self, request: Request) -> None:
+        if (suppressed := self._unlisted_proxies.due()) is not None:
+            log.warning(
+                "Didn't serve a request from %s, as it came over plain HTTP (plain_http). It has forwarding headers, "
+                "but that peer is not in trusted_proxies. If it is a reverse proxy that ends TLS, its clients are "
+                "redirected in circles: add it to ServerConfig.trusted_proxies%s",
                 request._channel.exchange.remote[0],
                 f" ({suppressed} more suppressed)" if suppressed else "",
             )

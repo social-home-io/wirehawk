@@ -14,6 +14,7 @@ import pytest
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient, SyncResponse
 from wirehawk.testing import AsyncTestServer, SyncTestServer, make_mocked_async_request, make_mocked_sync_request
 from wirehawk.web import (
+    AdoptedListenConfig,
     Application,
     AsyncRequest,
     AsyncServer,
@@ -311,6 +312,7 @@ def test_without_a_valid_host_there_is_nowhere_to_go(make: Any, headers: Any) ->
     answer = ThreadedDispatcher(app).barred(make("GET", "/", headers, app=app), RouteMatch(None, {}))
     assert answer is not None
     assert (answer.status, "Location" in answer.headers) == (400, False)
+    assert answer.headers["Cache-Control"] == "no-store"
 
 
 @forms
@@ -408,6 +410,17 @@ def test_a_proxy_that_does_not_tell_the_scheme_is_reported(caplog: pytest.LogCap
     assert "10.0.0.1" in record.getMessage()
 
 
+def test_a_proxy_that_is_not_listed_is_reported(caplog: pytest.LogCaptureFixture) -> None:
+    app = redirecting()
+    dispatcher = ThreadedDispatcher(app)
+    for sent in ([], [("X-Forwarded-Proto", "https")], [("X-Forwarded-Proto", "https")]):
+        assert "trusted_proxies" not in caplog.text or sent
+        request = make_mocked_sync_request("GET", "/", [("Host", "a"), *sent], app=app, remote="10.0.0.7")
+        assert dispatcher.barred(request, RouteMatch(None, {})) is not None
+    (record,) = [r for r in caplog.records if "trusted_proxies" in r.getMessage()]  # once, not per request
+    assert "10.0.0.7" in record.getMessage()
+
+
 # ------------------------------------------------------------------ other listeners
 @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs Unix domain sockets")
 @pytest.mark.parametrize("trusted", [False, True])
@@ -429,7 +442,38 @@ def test_a_unix_socket_is_not_plain_http(tmp_path: Path, trusted: bool) -> None:
         assert b" 200 " in ask()
         assert b" 200 " in ask(b"X-Forwarded-Proto: https\r\n")
         answer = ask(b"X-Forwarded-Proto: http\r\n")
-        assert (b" 307 " in answer and b"https://home.example/" in answer) if trusted else b" 200 " in answer
+        if trusted:
+            assert b" 307 " in answer
+            assert b"Location: https://home.example/" in answer.split(b"\r\n")
+        else:
+            assert b" 200 " in answer
+
+
+@pytest.mark.skipif(not hasattr(socket, "socketpair"), reason="needs socket pairs")
+@pytest.mark.parametrize("policy", [REDIRECT, HOME])
+@pytest.mark.parametrize("mode", [AUTO, THREADED])
+def test_an_adopted_connection_is_not_plain_http(mode: ExecutionMode, policy: Any) -> None:
+    app = Application(plain_http=policy)
+    app.add_route("GET", "/", handler_of(False))
+    config = ServerConfig(
+        listen=[ListenConfig(host="127.0.0.1", port=0)],
+        execution=ExecutionConfig(mode=mode),
+        trusted_proxies=["10.0.0.1"],
+    )
+    with running(app, config) as server:
+        listener = server.start_adopted_listener(AdoptedListenConfig(name="tunnel"))
+
+        def ask(address: str, headers: bytes = b"") -> bytes:
+            ours, theirs = socket.socketpair()
+            with ours:
+                ours.settimeout(5)
+                server.adopt_connection(listener, theirs, remote_address=address)
+                ours.sendall(b"GET / HTTP/1.1\r\nHost: home.example\r\n" + headers + b"\r\n")
+                return ours.recv(4096)
+
+        assert b" 200 " in ask("203.0.113.5")  # wherever the client is
+        assert b" 200 " in ask("203.0.113.5", b"X-Forwarded-Proto: http\r\n")  # nobody believes that one
+        assert b" 307 " in ask("10.0.0.1", b"X-Forwarded-For: 203.0.113.5\r\nX-Forwarded-Proto: http\r\n")
 
 
 # ------------------------------------------------------------------ WebSockets
@@ -645,7 +689,8 @@ def test_the_start_tells_where_clients_go(mode: ExecutionMode, caplog: pytest.Lo
     assert start(Application()) == ""
     assert "port 443" in start(Application(plain_http=REDIRECT))
     assert "port 8443" in start(Application(plain_http=HOME), https_port=8443)
-    assert "https://home.example" in start(Application(plain_http=REDIRECT), public_origin="https://home.example")
+    message = start(Application(plain_http=REDIRECT), public_origin="https://home.example")
+    assert message == "plain HTTP is redirected to https://home.example where plain_http doesn't allow it"
 
 
 # ------------------------------------------------------------------ the testing helpers
