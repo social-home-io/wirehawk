@@ -317,9 +317,11 @@ def test_a_traced_process_stands_still(tmp_path: Path) -> None:
 
 # ------------------------------------------------------------------ real workers
 _SCRIPT = r"""
-import os, sys, threading, time
+import logging, os, sys, threading, time
 from wirehawk.web import *
 
+logging.basicConfig(format="%(process)d %(message)s")
+logging.getLogger("wirehawk.web").setLevel(logging.INFO)
 mode, port, restart = sys.argv[1:]
 app = Application(config=ServerConfig(
     listen=(ListenConfig(port=int(port), reuse_port=True),),
@@ -360,7 +362,8 @@ def _workers(mode: ExecutionMode, port: int, log: Path, restart: bool = True) ->
         subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors, text=True) as process,
     ):
         try:
-            _eventually(lambda: _pid(port) is not None)
+            # Both: where the newest one gets all connections, the other would take them from a stuck one.
+            _eventually(lambda: len(_listening(log)) == 2 and _pid(port) is not None)
             yield process
         finally:
             process.terminate()
@@ -368,6 +371,11 @@ def _workers(mode: ExecutionMode, port: int, log: Path, restart: bool = True) ->
                 process.wait(20)
             finally:
                 process.kill()
+
+
+def _listening(log: Path) -> set[int]:
+    """The workers that have listened so far."""
+    return {int(line.split()[0]) for line in log.read_text().splitlines() if " listening on " in line}
 
 
 def _pid(port: int) -> int | None:
@@ -399,10 +407,12 @@ def test_a_worker_with_a_blocked_event_loop_is_replaced(worker_port: int, tmp_pa
     log = tmp_path / "log"
     with _workers(AUTO, worker_port, log) as process, _send(worker_port, "/block-loop"):
         assert process.stdout is not None
+        first = _listening(log)
         stuck = int(process.stdout.readline().split()[1])
         _eventually(lambda: not _runs(stuck))
-        pids: set[int | None] = set()
-        _eventually(lambda: pids.add(_pid(worker_port)) or len(pids - {None, stuck}) == 2)
+        # Only Linux spreads the connections. On macOS the worker that listens last gets them all, so the
+        # one that was left may never answer.
+        _eventually(lambda: _pid(worker_port) not in {None, *first})
     text = log.read_text()
     assert f"worker {stuck} is stuck, ending it (WorkersConfig.stall_timeout): for " in text
     assert "s, its event loop did not turn" in text
@@ -410,6 +420,7 @@ def test_a_worker_with_a_blocked_event_loop_is_replaced(worker_port: int, tmp_pa
 
 
 @needs_fork
+@pytest.mark.timeout(30)  # its waits alone take 6 s
 @modes
 def test_a_worker_whose_handlers_get_no_thread_is_replaced(
     mode: ExecutionMode, worker_port: int, tmp_path: Path
@@ -417,6 +428,7 @@ def test_a_worker_whose_handlers_get_no_thread_is_replaced(
     log = tmp_path / "log"
     with _workers(mode, worker_port, log) as process, _send(worker_port, "/block"):
         assert process.stdout is not None
+        first = _listening(log)
         stuck = int(process.stdout.readline().split()[1])
         time.sleep(3)
         assert _runs(stuck)  # its thread is busy, and nobody waits for it
@@ -424,8 +436,9 @@ def test_a_worker_whose_handlers_get_no_thread_is_replaced(
         while _runs(stuck):
             assert time.monotonic() < end
             _pid(worker_port)  # some of these go to that worker, and time out
-        pids: set[int | None] = set()
-        _eventually(lambda: pids.add(_pid(worker_port)) or len(pids - {None, stuck}) == 2)
+        # Only Linux spreads the connections. On macOS the worker that listens last gets them all, so the
+        # one that was left may never answer.
+        _eventually(lambda: _pid(worker_port) not in {None, *first})
     text = log.read_text()
     assert f"worker {stuck} is stuck" in text and "`def` handlers waited and none got a thread" in text
 
@@ -458,6 +471,7 @@ def test_a_worker_whose_first_handler_keeps_the_gil_is_replaced(worker_port: int
 
 
 @needs_fork
+@pytest.mark.timeout(30)  # its waits alone take 6 s
 def test_without_restart_the_place_of_a_stuck_worker_stays_empty(worker_port: int, tmp_path: Path) -> None:
     log = tmp_path / "log"
     with _workers(AUTO, worker_port, log, restart=False) as process:
