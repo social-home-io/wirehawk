@@ -194,7 +194,7 @@ def test_an_interrupted_stop_of_a_threaded_server_still_ends_it(monkeypatch) -> 
     run_hooks = _LoopThread.run
 
     def interrupted(self: _LoopThread, hooks: Any, timeout: float | None = None) -> None:
-        if hooks.__name__ != "shutdown":
+        if hooks.__name__ != "shutdown":  # the coroutine function in Server._stop_threaded()
             return run_hooks(self, hooks, timeout)
         asyncio.run_coroutine_threadsafe(hooks(), self.loop)
         assert begun.wait(5)
@@ -207,6 +207,7 @@ def test_an_interrupted_stop_of_a_threaded_server_still_ends_it(monkeypatch) -> 
     def handler(request: SyncRequest) -> Response:
         assert begun.wait(5)
         time.sleep(0.2)
+        calls.append("handled")
         return Response(text="done")
 
     app = Application()
@@ -224,5 +225,5 @@ def test_an_interrupted_stop_of_a_threaded_server_still_ends_it(monkeypatch) -> 
         with pytest.raises(KeyboardInterrupt):
             server.stop()
         assert b"done" in sock.recv(4096)
-    assert calls == ["cleanup"]
+    assert calls == ["handled", "cleanup"]
     assert server.status().state is ServerState.STOPPED and refused(port)
