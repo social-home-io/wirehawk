@@ -183,6 +183,12 @@ def test_ranges_are_of_the_compressed_bytes(srv):
     assert (status, headers["vary"], "content-encoding" in headers) == (416, "Accept-Encoding", False)
 
 
+def test_several_ranges_get_the_whole_compressed_file(srv):
+    """The coding would be that of the multipart body."""
+    status, headers, body = get(srv, "/s/app.js", Accept_Encoding="gzip", Range="bytes=2-5,8-9")
+    assert (status, headers["content-encoding"], body) == (200, "gzip", GZ)
+
+
 def test_a_large_variant(srv):
     status, headers, body = get(srv, "/s/large.js", Accept_Encoding="gzip")
     assert (status, headers["content-encoding"], body == LARGE) == (200, "gzip", True)

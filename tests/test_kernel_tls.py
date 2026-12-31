@@ -244,6 +244,21 @@ def test_the_size_that_counts_is_what_is_sent(serve, pki, folder, files) -> None
 
 
 @needs_kernel
+def test_several_ranges(serve, pki, folder, files) -> None:
+    """They don't change the connection, and work on one that was changed."""
+    with (
+        serve(make_app(folder), tls=pki.server_tls(), kernel_tls=KernelTLSConfig()) as srv,
+        Peer(port_of(srv), pki.ca) as peer,
+    ):
+        for in_kernel in (False, True):
+            status, body = peer.get("/static/big", f"Range: bytes=0-{MIN},{2 * MIN}-{4 * MIN}")
+            assert (status, peer.in_kernel) == (206, in_kernel)
+            assert files["big"][: MIN + 1] in body
+            assert files["big"][2 * MIN : 4 * MIN + 1] in body
+            assert peer.get("/static/big") == (200, files["big"])
+
+
+@needs_kernel
 def test_a_resumed_session(serve, pki, folder, files) -> None:
     """Its keys come from another place in the handshake."""
     with serve(make_app(folder), tls=pki.server_tls(), kernel_tls=KernelTLSConfig()) as srv:
