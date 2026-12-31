@@ -2280,7 +2280,7 @@ class _HandlerTurns:
                     self._vitals.beat(self._slot, vital, alive=False)
             return
         self._shown = True
-        for i, (_, _, queued, _, taken) in enumerate(self._worker._pool_loads(native)):
+        for i, (_, _, queued, _, taken) in enumerate(self._worker._pool_loads(native, _idle(0))):
             if not queued or taken != self._taken[i]:
                 self._taken[i] = taken
                 self._vitals.beat(self._slot, (Vital.HANDLERS, Vital.AWAITED_HANDLERS)[i], alive=True)
