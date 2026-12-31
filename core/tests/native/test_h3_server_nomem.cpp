@@ -351,13 +351,14 @@ bool run_one(const TempCert& cert, Kind kind, size_t nth, bool stays, Trouble& t
     if (!stays && answer.valid()) answer.wait_for(std::chrono::seconds(5));
     hit = disarm();
   }
-  bool answered = false;
+  bool unharmed = false;  // the connection under test: what failed was not its allocation, or it got over it
   if (answer.valid() && kind != Kind::write_timeout) {
     if (answer.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
       trouble.emplace_back("the client hears nothing", nth);
     } else {
       auto r = answer.get();
-      answered = !r.err;
+      // The server names the reason for a close unless it had no memory for it.
+      unharmed = kind == Kind::close ? r.err && r.err.message.ends_with(": aborted") : !r.err;
       if (!r.err && kind == Kind::large && r.resp->body != kLarge)
         trouble.emplace_back("a part of the answer is missing", nth);
       if (!r.err && kind == Kind::streamed && r.resp->body.size() != 3 * kLarge.size())
@@ -371,10 +372,15 @@ bool run_one(const TempCert& cert, Kind kind, size_t nth, bool stays, Trouble& t
       }
     }
   }
+  if (hit && !stays && (kind == Kind::reset || kind == Kind::write_timeout)) {
+    // The answer says nothing about the connection here: does it serve another request?
+    auto next = request_async(mine, conn.conn, make_req(srv.port, "GET", "/"));
+    unharmed = next.wait_for(std::chrono::seconds(5)) == std::future_status::ready && !next.get().err;
+  }
   if (!alone) {
     own = false;
     // A late timer of this one may need memory, too. If that was the allocation that failed, the other goes on.
-    if (!served(others, older.conn, srv.port, stays || (hit && answered)))
+    if (!served(others, older.conn, srv.port, stays || (hit && unharmed)))
       trouble.emplace_back("the older connection is not served", nth);
     auto newer = connect(others, srv.port, tls, std::make_shared<Owner>());
     if (!served(others, newer.conn, srv.port)) trouble.emplace_back("a new connection is not served", nth);
