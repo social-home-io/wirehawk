@@ -480,19 +480,26 @@ def test_http2_head_behind_a_stalled_connection_times_out_in_prepare(serve, sync
     def get(path: str) -> None:
         head = [(":method", "GET"), (":scheme", "http"), (":authority", "x"), (":path", path)]
         conn.send_headers(conn.get_next_available_stream_id(), head, end_stream=True)
-        s.sendall(conn.data_to_send())  # defer reads until both short responses have timed out
+        s.sendall(conn.data_to_send())  # defer reads until the short responses have timed out
 
     with serve(app, mode=mode, timeouts=ServerTimeouts(write=1)) as srv:
-        with socket.create_connection(("127.0.0.1", int(srv.url().rsplit(":", 1)[1]))) as s:
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)  # a fixed size: the system doesn't enlarge it
+            s.connect(("127.0.0.1", int(srv.url().rsplit(":", 1)[1])))
             get("/patient")
             assert prepared.wait(5)
             get("/short")
-            # The first timeout establishes that the socket is full. The next response must stall in prepare().
             assert ended.get(timeout=10)[0] == "/short"
-            get("/short")
-            path, step, took = ended.get(timeout=10)
-            assert (path, step) == ("/short", "prepare")
-            assert 0.9 < took < 4.5
+            # The socket is full now, so a head must stall in prepare(). The system may still make room for one
+            # afterwards (macOS enlarges the send buffer): that response fills it again, and times out in write().
+            for _ in range(4):
+                get("/short")
+                path, step, took = ended.get(timeout=10)
+                assert path == "/short"
+                assert 0.9 < took < 4.5
+                if step == "prepare":
+                    break
+            assert step == "prepare"
             # Read past the socket buffers to verify that the patient response is still making progress.
             left = SIZE
             s.settimeout(5)
