@@ -1952,10 +1952,6 @@ threading.Thread(target=watch_the_stop, args=(server,), daemon=True).start()
 
 `AsyncServer` works the same: start the thread after `await server.start()`.
 
-In `ExecutionMode.THREADED`, the server runs the `on_shutdown` hooks before it closes anything, and `shutdown_grace`
-begins after them. Until they are done, the figures are those of a server that still serves. After that, and in `AUTO`
-mode from the start of the stop:
-
 - **WebSockets are left:** the server has sent each a close frame (1001) already. These clients don't answer it. It
   closes them after `shutdown_grace`.
 - **Other connections are left:** requests still run, or their responses are still sent. The server waits for them up to
@@ -1975,6 +1971,9 @@ again, and a second `stop()` returns once the server is stopped.
 `stop_adopted_listener()` is still closing. The two share that listener's
 wait: it ends when the shorter of the two grace periods is over, and both calls
 return once its connections are gone.
+A stop closes the listeners first, and the grace period begins. Then the `on_shutdown` hooks run, while requests still
+finish: end long streams there, but close what handlers use, such as a database pool, in `on_cleanup`. Those hooks run
+after the last request, in both execution modes.
 `stop()` closes connections without a request at once: idle ones, and those
 that are still in the TLS handshake or have not sent enough to tell HTTP/2 from
 HTTP/1.1. Running requests, their streamed responses and WebSockets get the
