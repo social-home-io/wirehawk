@@ -1247,8 +1247,8 @@ bool inherited(const ServerCore& core, std::function<void()>& done) {
 }  // namespace
 
 // One address and port, for TCP and (HTTP/3) UDP.
-Error Server::bind(const ListenSpec& spec, const asio::ip::address& addr, uint16_t port, IoThread& io, bool v6_only,
-                   std::shared_ptr<TcpListener>& out) {
+Error Server::bind(const ListenSpec& spec, const asio::ip::address& addr, uint16_t port, int udp, IoThread& io,
+                   bool v6_only, std::shared_ptr<TcpListener>& out) {
   asio::error_code ec, ignored;
   const std::string where = addr.to_string() + ":" + std::to_string(port);
   auto l = std::make_shared<TcpListener>(io, core_, spec.tls);
@@ -1271,7 +1271,7 @@ Error Server::bind(const ListenSpec& spec, const asio::ip::address& addr, uint16
   if (ec) return Error::make_bind("listen " + where, ec);
   if (spec.http3) {
     if (Error e = Http3Listener::create(core_, io, addr.to_string(), l->acceptor.local_endpoint().port(), spec.quic_tls,
-                                        spec.reuse_port, v6_only, l->h3))
+                                        spec.reuse_port, v6_only, udp, l->h3))
       return e;
   }
   out = std::move(l);
@@ -1280,11 +1280,16 @@ Error Server::bind(const ListenSpec& spec, const asio::ip::address& addr, uint16
 
 Error Server::listen(const ListenSpec& spec, uint16_t& bound, std::vector<std::string>* skipped) {
   asio::error_code ec;
+  if (!spec.udp_sockets.empty() && spec.udp_sockets.size() != spec.addresses.size())
+    return Error::make(ErrorKind::invalid, "udp_sockets needs one entry per address");
   std::vector<asio::ip::address> addrs;
-  for (auto& a : spec.addresses) {
-    auto addr = asio::ip::make_address(a, ec);
-    if (ec) return Error::make(ErrorKind::invalid, "not an IP address to listen on: " + a);
-    if (std::find(addrs.begin(), addrs.end(), addr) == addrs.end()) addrs.push_back(addr);
+  std::vector<int> udp;  // of each
+  for (size_t i = 0; i < spec.addresses.size(); ++i) {
+    auto addr = asio::ip::make_address(spec.addresses[i], ec);
+    if (ec) return Error::make(ErrorKind::invalid, "not an IP address to listen on: " + spec.addresses[i]);
+    if (std::find(addrs.begin(), addrs.end(), addr) != addrs.end()) continue;
+    addrs.push_back(addr);
+    udp.push_back(spec.udp_sockets.empty() ? -1 : spec.udp_sockets[i]);
   }
   if (addrs.empty()) return Error::make(ErrorKind::invalid, "no address to listen on");
   // Also for what IoThread::drop_waiting() asks: no socket is opened on a loop that was emptied.
@@ -1304,9 +1309,10 @@ Error Server::listen(const ListenSpec& spec, uint16_t& bound, std::vector<std::s
     if (skipped) skipped->clear();
     uint16_t port = spec.port;
     bool busy = false;
-    for (auto& addr : addrs) {
+    for (size_t i = 0; i < addrs.size(); ++i) {
+      const auto& addr = addrs[i];
       std::shared_ptr<TcpListener> l;
-      Error e = bind(spec, addr, port, core_->engine->at(listeners_.size() + group.size()), v6_only, l);
+      Error e = bind(spec, addr, port, udp[i], core_->engine->at(listeners_.size() + group.size()), v6_only, l);
       if (!e) {
         port = l->acceptor.local_endpoint().port();
         group.push_back(std::move(l));

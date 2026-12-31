@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import errno
 import functools
 import itertools
 import logging
@@ -22,7 +21,7 @@ from dataclasses import dataclass, field, replace
 from ipaddress import IPv4Address, IPv6Address, ip_address
 from typing import TYPE_CHECKING, Any
 
-from wirehawk import BindError, _core
+from wirehawk import _core
 from wirehawk._runtime.bridge import LoopBridge
 from wirehawk._runtime.engine import EngineProvider, abandon_after_fork, on_fork_child
 from wirehawk.exceptions import ConnectionClosedError
@@ -31,8 +30,9 @@ from wirehawk.http import Address
 from ._accept import accept_failure_logger
 from ._dispatch import AsyncDispatcher, ThreadedDispatcher, _handler_thread
 from ._reports import Reports
+from ._sockets import WorkerSockets, listen_addresses
 from .auth import AuthPolicy
-from .config import ExecutionMode, IoThreadScaling, SecurityPolicy, ServerConfig, ip_version
+from .config import ExecutionMode, IoThreadScaling, SecurityPolicy, ServerConfig
 from .listener import (
     AdoptedListenConfig,
     AsyncAdoptedStream,
@@ -73,21 +73,6 @@ log = logging.getLogger("wirehawk.web")
 
 _ASYNC_AUTH = "threaded mode needs an AuthConfig with plain def functions; async def needs ExecutionMode.AUTO"
 _ASYNC_REFUSAL = "threaded mode needs a RateLimit with a plain def refusal; async def needs ExecutionMode.AUTO"
-
-
-def _listen_addresses(host: str, *, ipv6_only: bool) -> list[str]:
-    """The IP addresses of a :attr:`ListenConfig.host`: itself, all interfaces, or all a name resolves to."""
-    if not host:
-        return ["::"] if ipv6_only else ["::", "0.0.0.0"]
-    if ip_version(host):
-        return [host]
-    family = socket.AF_INET6 if ipv6_only else socket.AF_UNSPEC
-    try:
-        found = socket.getaddrinfo(host, None, family, socket.SOCK_STREAM)
-    except (OSError, UnicodeError) as exc:  # UnicodeError: not a host name at all
-        # The resolver's own codes (EAI_*) are no errno values and share numbers with them.
-        raise BindError(errno.EADDRNOTAVAIL, f"cannot resolve listen host {host}: {exc}") from exc
-    return [str(sockaddr[0]) for *_, sockaddr in found]
 
 
 #: Live servers, reset in a fork() child (see Server._after_fork).
@@ -168,6 +153,9 @@ class Server:
             app.config = config
         self.addresses: list[BoundAddress] = []
         self._native: _core.Server | None = None
+        #: The native server of a stop() in progress, for what still runs in it. Set before ``_native`` is
+        #: cleared, so whoever reads ``_native`` first and then this misses neither.
+        self._draining: _core.Server | None = None
         #: When it began to run (``time.monotonic()``); set before ``_native``.
         self._since = 0.0
         self._bridge: LoopBridge | None = None
@@ -227,6 +215,7 @@ class Server:
         """
         abandon_after_fork(
             self._native,
+            self._draining,
             self._bridge,
             self._executor,
             self._workers,
@@ -240,7 +229,8 @@ class Server:
             self._reports,
         )
         self._reports = None
-        self._native = self._bridge = self._executor = self._workers = self._dispatcher = None
+        self._native = self._draining = None
+        self._bridge = self._executor = self._workers = self._dispatcher = None
         self._loop_thread = self._stop_event = self._stop_loop = None
         self._stop_requested = self._starting = self._stopping = False
         self._start_loop = None
@@ -277,23 +267,24 @@ class Server:
 
     @property
     def connection_count(self) -> int:
-        """The connections the server is serving now; 0 while it is not running.
+        """The connections the server is serving now, also those that a ``stop()`` waits for; 0 once it is stopped.
 
         TCP connections that wait for a busy I/O thread, are still in their
         TLS handshake or have not shown yet whether they speak HTTP/2 or
         HTTP/1.1 (``HTTP2Config.cleartext``) are left out, although they count
         against ``ServerLimits.max_connections``.
         """
-        return self._native.connection_count if self._native else 0
+        native = self._native or self._draining
+        return native.connection_count if native is not None else 0
 
     @property
     def websocket_count(self) -> int:
-        """The WebSockets that are open now, over all versions of HTTP; 0 while the server is not running.
+        """The WebSockets that are open now, over all versions of HTTP; 0 once the server is stopped.
 
         Also without ``ServerLimits.max_websockets``. Those still in their
         handshake are left out, although they count against that limit.
         """
-        native = self._native
+        native = self._native or self._draining
         return native.websockets.sessions if native is not None else 0
 
     def status(self) -> ServerStatus:
@@ -305,8 +296,9 @@ class Server:
         any thread, so it is the same in both forms. With
         ``WorkersConfig(processes=...)`` each worker process tells its own.
         """
-        # Read once each: the server may stop meanwhile.
-        native, executor, workers, since = self._native, self._executor, self._workers, self._since
+        # Read once each, and _native before _draining: the server may stop meanwhile.
+        running, executor, workers, since = self._native, self._executor, self._workers, self._since
+        native = running or self._draining
         config = self.config
         execution, limits = config.execution, config.limits
         # As they were at the start: the defaults follow the CPUs, which can change, also from thread to thread.
@@ -314,7 +306,7 @@ class Server:
         connections = admitted = websockets = active = grown = shrunk = failed = 0
         handlers = awaited = (counts.handlers, 0, 0)
         if native is not None:
-            state = ServerState.RUNNING
+            state = ServerState.STOPPING if running is None else ServerState.RUNNING
             connections, admitted, websockets, active, grown, shrunk, failed = native.load()
             if (pool := workers or native.workers) is not None:
                 handlers = pool.load()
@@ -328,8 +320,8 @@ class Server:
             state=state,
             mode=execution.mode,
             pid=os.getpid(),
-            uptime=None if native is None else time.monotonic() - since,
-            listeners=() if native is None else self._listener_status(),
+            uptime=None if running is None else time.monotonic() - since,
+            listeners=() if running is None else self._listener_status(),
             connections=ConnectionStatus(
                 open=connections,
                 admitted=admitted if limits.max_connections else None,
@@ -678,10 +670,11 @@ class Server:
     def _listen(self, native: _core.Server) -> None:
         self.addresses.clear()
         self._tls_reload_pending = False  # the files are read from here on
-        for spec in self.config.listen:
+        for index, spec in enumerate(self.config.listen):
             tls = self.config.build_tls(spec)
+            addresses, udp_sockets = self._worker_sockets(index)
             port, skipped = native.listen(
-                _listen_addresses(spec.host, ipv6_only=spec.ipv6_only),
+                addresses or listen_addresses(spec.host, ipv6_only=spec.ipv6_only),
                 spec.port,
                 tls.tcp,
                 reuse_port=spec.reuse_port,
@@ -689,12 +682,21 @@ class Server:
                 http3=spec.http3,
                 quic_tls=tls.quic,
                 ipv6_only=spec.ipv6_only,
+                udp_sockets=udp_sockets,
             )
             host = spec.host or ("0.0.0.0" if "::" in skipped else "::")
             if spec.host:  # without a host, a machine without IPv6 is fine
                 for address in skipped:
                     log.warning("not listening on %s (%s): this machine does not have the address", address, host)
             self.addresses.append(BoundAddress(host, port, scheme=spec.scheme, http3=spec.http3))
+        self._close_worker_sockets()
+
+    def _worker_sockets(self, index: int) -> tuple[list[str], list[int]]:
+        """What the supervisor opened for this listener: see :meth:`WorkerSockets.of`."""
+        return [], []
+
+    def _close_worker_sockets(self) -> None:
+        """The native server has duplicates, and closes them when it stops."""
 
     def _set_https_port(self, to_https: ToHTTPS) -> None:
         """Once the listeners are bound and before they accept: where clients of plain HTTP are sent."""
@@ -1039,7 +1041,8 @@ class Server:
         may run again when the rest of this is called, by the garbage collector and on any thread:
         it does nothing any more.
         """
-        run, self._native = self._loop_run, None
+        run = self._loop_run
+        self._draining, self._native = self._native, None
         if run is None:  # pragma: no cover - both callers check first (no await in between, or a lock)
             return
         reports, self._reports = self._reports, None
@@ -1077,7 +1080,7 @@ class Server:
                 finally:
                     if not bridge.closed:
                         bridge.users.discard(self)
-                        self._loop_run = None
+                        self._loop_run = self._draining = None
                         self._release_routes()
                         self._wake()  # a serve_forever() waiting for a stop request: the server is stopped
 
@@ -1101,7 +1104,7 @@ class Server:
             ending.start()
             self._ending = ending
             bridge.users.discard(self)
-            self._loop_run = self._native = self._bridge = None
+            self._loop_run = self._native = self._draining = self._bridge = None
             self._executor = self._workers = self._dispatcher = self._reports = None
             self._listeners.clear()
             self._stop_requested = False
@@ -1195,7 +1198,8 @@ class Server:
 
     def _stop_threaded(self) -> None:
         """Run shutdown hooks, stop (waiting up to ``shutdown_grace``), run cleanup hooks (THREADED mode; blocks)."""
-        native, self._native = self._native, None
+        native = self._draining = self._native
+        self._native = None
         if native is None:  # pragma: no cover - every caller checks first, holding the lifecycle lock
             return
         reports, self._reports = self._reports, None
@@ -1221,6 +1225,7 @@ class Server:
             try:
                 hooks.run(lambda: _clean_up(self.app, reports, grace))
             finally:
+                self._draining = None
                 self._release_routes()
                 self._close_loop_thread()
                 self._wake()  # a serve_forever() waiting for a stop request: the server is stopped
@@ -1662,6 +1667,18 @@ class SyncServer(Server):
         self._run_wake: Callable[[], None] | None = None
         #: While run() forks workers: their supervisor (set in the supervisor process and in the workers).
         self._supervisor: WorkerSupervisor | None = None
+        #: In a worker: its slot.
+        self._slot: int | None = None
+
+    def _worker_sockets(self, index: int) -> tuple[list[str], list[int]]:
+        if self._slot is None:
+            return [], []
+        assert self._supervisor is not None and self._supervisor.sockets is not None
+        return self._supervisor.sockets.of(self._slot, index)
+
+    def _close_worker_sockets(self) -> None:
+        if self._slot is not None and self._supervisor is not None and self._supervisor.sockets is not None:
+            self._supervisor.sockets.close()
 
     def _after_fork(self) -> None:
         super()._after_fork()
@@ -2236,7 +2253,9 @@ _MAX_PAUSE = 5.0
 
 @dataclass(slots=True)
 class WorkerSupervisor:
-    """Forks ``processes`` workers that share the listening ports via SO_REUSEPORT.
+    """Forks ``processes`` workers that share the listening ports via SO_REUSEPORT (see :class:`WorkerSockets`).
+
+    :meth:`run` raises :class:`~wirehawk.BindError` before the first fork if a port can't be used.
 
     Exited workers are restarted with exponential backoff (see
     :class:`~wirehawk.web.WorkersConfig`), each slot in its own time; a slot
@@ -2287,6 +2306,8 @@ class WorkerSupervisor:
     lifeline_write: int | None = field(init=False, default=None)
     #: Python writes to it when a signal arrives (:func:`signal.set_wakeup_fd`): none is missed by :attr:`pause`.
     wakeup: tuple[int, int] | None = field(init=False, default=None)
+    #: What the workers use of sockets that this process opened.
+    sockets: WorkerSockets | None = field(init=False, default=None)
     #: The application's handlers of SIGHUP and SIGCHLD, which :meth:`run` replaced.
     hangup: signal._HANDLER = field(init=False, default=None)
     child_ended: signal._HANDLER = field(init=False, default=None)
@@ -2337,7 +2358,9 @@ class WorkerSupervisor:
                 os.close(fd)
             self.pipes_lock = threading.Lock()  # a thread of the supervisor may have held it
             worker = SyncServer(self.server.app, self.config)
-            worker._supervisor = self
+            worker._supervisor, worker._slot = self, slot
+            if self.sockets is not None:
+                self.sockets.keep_only(slot)
             threading.Thread(
                 target=self._watch_pipes, args=(slot, worker), name="wirehawk-supervisor-watch", daemon=True
             ).start()
@@ -2471,8 +2494,14 @@ class WorkerSupervisor:
         delay = self._restart_delay(slot)
         if delay is None:
             log.error("worker slot %d failed %d times in a row; not restarting it", slot, self.slots[slot].failures)
+            self._leave_empty(slot)
         else:
             self.due[slot] = self.clock() + delay
+
+    def _leave_empty(self, slot: int) -> None:
+        """No worker follows: the kernel must not give the sockets of ``slot`` any more datagrams."""
+        if self.sockets is not None:
+            self.sockets.close_slot(slot)
 
     def _reap(self) -> None:
         """Take note of the workers that ended."""
@@ -2493,6 +2522,7 @@ class WorkerSupervisor:
                 self._schedule(slot)
             else:
                 self.failed = code != 0
+                self._leave_empty(slot)
 
     def _start_due(self) -> None:
         for slot, due in list(self.due.items()):
@@ -2534,6 +2564,7 @@ class WorkerSupervisor:
     def run(self) -> None:
         self.server._check_report_only()  # here: a worker that fails is started again and again
         self._warn_about_counters()
+        self.sockets = WorkerSockets(self.server.config)
         try:
             self._open_pipes()
             with self._signal_handlers():
@@ -2549,6 +2580,7 @@ class WorkerSupervisor:
                     self._signal_children(signal.SIGKILL)  # none is left, unless stopping them failed, too
                     self.server._supervisor = None
         finally:
+            self.sockets.close()
             self._close_pipes()  # after the SIGHUP handler, which writes to them, is gone
         if self.failed and not self.stopping:
             raise RuntimeError("no worker process is left: each one failed, see the log for the reasons")

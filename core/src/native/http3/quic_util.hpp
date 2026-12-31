@@ -148,6 +148,8 @@ class UdpSocket {
   UdpSocket& operator=(const UdpSocket&) = delete;
 
   Error open_bind(const asio::ip::udp::endpoint& ep, bool reuse_port, bool v6_only);
+  // Use a duplicate of `socket`, which is bound already.
+  Error open_inherited(int socket);
   Error open_connect(const asio::ip::udp::endpoint& remote);
 
   // Read up to kBatch datagrams without blocking. Returns the number read;

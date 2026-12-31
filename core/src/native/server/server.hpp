@@ -446,6 +446,9 @@ struct ListenSpec {
   int backlog = 1024;
   bool http3 = false;  // also listen on UDP (QUIC)
   std::shared_ptr<TlsContext> quic_tls;
+  // For HTTP/3, one per entry of `addresses` or none at all: a UDP socket that is bound to it already, of which the
+  // server takes a duplicate; -1: it opens one. For worker processes, see WorkerSupervisor in server.py.
+  std::vector<int> udp_sockets;
 };
 
 // A Unix domain socket to listen on, for plaintext HTTP/1.1 and (if
@@ -557,7 +560,8 @@ class Server {
  private:
   struct TcpListener;
   struct UnixListener;
-  Error bind(const ListenSpec& spec, const asio::ip::address& addr, uint16_t port, IoThread& io, bool v6_only,
+  // `udp`: an entry of ListenSpec::udp_sockets.
+  Error bind(const ListenSpec& spec, const asio::ip::address& addr, uint16_t port, int udp, IoThread& io, bool v6_only,
              std::shared_ptr<TcpListener>& out);
   std::shared_ptr<ServerCore> core_;
   std::vector<std::shared_ptr<TcpListener>> listeners_;

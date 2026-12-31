@@ -492,10 +492,11 @@ def test_restarted_worker_reloads_too(files, pki, worker_port):
 
 @needs_sighup
 @pytest.mark.parametrize("own", [signal.SIG_DFL, signal.SIG_IGN, None, "callable"])
-def test_supervisor_tells_the_workers(files, monkeypatch, own):
+def test_supervisor_tells_the_workers(files, monkeypatch, worker_port, own):
     """The supervisor's side, without processes."""
     config = ServerConfig(
-        listen=(replace(listen(files.tls()), port=1),), workers=WorkersConfig(processes=2, restart_on_crash=False)
+        listen=(replace(listen(files.tls()), port=worker_port, reuse_port=True),),
+        workers=WorkersConfig(processes=2, restart_on_crash=False),
     )
     server = SyncServer(make_app(), config)
     called: list[int] = []

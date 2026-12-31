@@ -555,6 +555,9 @@ class ExecutionConfig:
 class WorkersConfig:
     """Multi-process serving: ``processes`` > 1 forks workers sharing the ports via SO_REUSEPORT.
 
+    ``run()`` raises :class:`~wirehawk.BindError` if a port is in use, for TCP
+    also by a program that would share it: ``ListenConfig(reuse_port=True)`` allows that.
+
     Connections are spread over the workers by the kernel on Linux only; on
     macOS and other BSDs one worker receives all new connections, so extra
     processes add restart resilience there but not throughput.

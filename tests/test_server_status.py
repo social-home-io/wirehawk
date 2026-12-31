@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import json
 import os
@@ -31,6 +32,7 @@ from wirehawk.web import (
     ListenerKind,
     Request,
     Response,
+    Server,
     ServerConfig,
     ServerLimits,
     ServerState,
@@ -111,6 +113,165 @@ async def test_the_life_of_an_async_server(mode) -> None:
     finally:
         await server.stop()
     check_stopped(server.status())
+
+
+# ------------------------------------------------------------------ while it stops
+def held(status: ServerStatus) -> tuple[int, int, int]:
+    pool = status.awaited_handler_threads or status.handler_threads
+    return status.connections.open, status.websockets.open, pool.busy
+
+
+@contextlib.contextmanager
+def silent_websocket(port: int) -> Iterator[socket.socket]:
+    """A client that doesn't answer the close frame of the server: only its leaving ends the WebSocket."""
+    with socket.create_connection(("127.0.0.1", port)) as sock:
+        sock.sendall(
+            b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+            b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+        assert b" 101 " in sock.recv(4096)
+        yield sock
+
+
+def stopping_app(gate: Gate, mode: ExecutionMode, seen: list[ServerStatus]) -> Application:
+    """``/`` holds a thread, ``/ws`` a WebSocket; the hooks note the status."""
+
+    async def middleware(request: AsyncRequest, handler: Any) -> Any:
+        return await handler(request)
+
+    async def awaiting(request: AsyncRequest) -> None:
+        await (await request.websocket()).receive()
+
+    def blocking(request: SyncRequest) -> None:
+        request.websocket().receive()
+
+    app = Application(middlewares=[middleware] if mode is AUTO else [])
+    app.add_route("GET", "/", gate)
+    app.websocket("/ws")(blocking if mode is THREADED else awaiting)
+    app.on_shutdown.append(lambda app: seen.append(app["server"].status()))
+    app.on_cleanup.append(lambda app: seen.append(app["server"].status()))
+    return app
+
+
+def stop_while_something_runs(server: Server, gate: Gate, seen: list[ServerStatus], stop: Callable[[], Any]) -> None:
+    """Blocks: a request and a WebSocket run when ``stop`` begins, then the WebSocket ends, then the request."""
+    port = server.addresses[0].port
+    with SyncClient(config=ClientConfig(trust_env=False)) as client, ThreadPoolExecutor(1) as pool:
+        try:
+            with silent_websocket(port):
+                asked = pool.submit(client.get, f"http://127.0.0.1:{port}/")
+                eventually(lambda: held(server.status())[:2] == (2, 1) and held(server.status())[2] >= 1)
+                stop()
+                eventually(lambda: server.status().state is ServerState.STOPPING)
+                status = server.status()
+                assert held(status)[:2] == (2, 1)
+                assert (server.running, server.connection_count, server.websocket_count) == (False, 2, 1)
+                assert (status.connections.admitted, status.connections.limit) == (2, 10_000)
+                assert (status.uptime, status.listeners) == (None, ())
+                assert status.io_threads.active > 0
+                assert status.handler_threads.threads == 3
+                eventually(lambda: len(seen) == 1)  # the shutdown hook has looked
+            eventually(lambda: held(server.status()) == (1, 0, 1))
+            assert server.status().state is ServerState.STOPPING
+        finally:
+            gate.opened.set()
+        assert asked.result().text == "ok"
+
+
+def check_seen(seen: list[ServerStatus]) -> None:
+    """By the shutdown hook, which runs first, and by the cleanup hook, which runs last."""
+    assert [(status.state, held(status)) for status in seen[1:]] == [(ServerState.STOPPING, (0, 0, 0))]
+    assert (seen[0].state, held(seen[0])[:2]) == (ServerState.STOPPING, (2, 1))
+    seen.clear()
+
+
+@modes
+def test_a_sync_server_that_stops_shows_what_still_runs(mode) -> None:
+    gate, seen = Gate(), list[ServerStatus]()
+    app = stopping_app(gate, mode, seen)
+    server = app["server"] = SyncServer(app, server_config(mode, handler_threads=3))
+    for _ in range(2):  # a second run is like the first
+        gate.opened.clear()
+        server.start()
+        stopping = threading.Thread(target=server.stop)
+        try:
+            stop_while_something_runs(server, gate, seen, stopping.start)
+        finally:
+            server.stop()
+        stopping.join()
+        check_idle(server)
+        check_seen(seen)
+
+
+@modes
+async def test_an_async_server_that_stops_shows_what_still_runs(mode) -> None:
+    gate, seen = Gate(), list[ServerStatus]()
+    app = stopping_app(gate, mode, seen)
+    server = app["server"] = AsyncServer(app, server_config(mode, handler_threads=3))
+    await server.start()
+    loop = asyncio.get_running_loop()
+    stopping: list[Any] = []
+
+    def stop() -> None:
+        stopping.append(asyncio.run_coroutine_threadsafe(server.stop(), loop))
+
+    try:  # on a thread: it looks while the loop is at the stop
+        await asyncio.to_thread(stop_while_something_runs, server, gate, seen, stop)
+    finally:
+        await server.stop()
+    await asyncio.wrap_future(stopping[0])
+    check_idle(server)
+    check_seen(seen)
+
+
+def check_idle(server: Server) -> None:
+    status = server.status()
+    assert (status.state, held(status), status.io_threads.active) == (ServerState.STOPPED, (0, 0, 0), 0)
+    assert (server.connection_count, server.websocket_count) == (0, 0)
+
+
+@modes
+def test_a_stop_whose_hook_fails_leaves_nothing_behind(mode) -> None:
+    def fail(app: Application) -> None:
+        raise ValueError("no")
+
+    app = Application()
+    app.on_cleanup.append(fail)
+    server = SyncServer(app, server_config(mode))
+    server.start()
+    with pytest.raises(ValueError, match="no"):
+        server.stop()
+    check_idle(server)
+
+
+def test_a_stop_that_a_closed_loop_cuts_short_leaves_nothing_behind() -> None:
+    """The next start gives up the first run; the figures are then those of the second one."""
+    entered = threading.Event()
+
+    async def shutdown(app: Application) -> None:
+        if not entered.is_set():
+            entered.set()
+            await asyncio.sleep(60)
+
+    app = Application()
+    app.on_shutdown.append(shutdown)
+    server = AsyncServer(app, server_config())
+
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(server.start())
+    stopping = loop.create_task(server.stop())
+    loop.run_until_complete(asyncio.sleep(0.05))
+    assert entered.is_set() and server.status().state is ServerState.STOPPING
+    loop.close()
+
+    async def again() -> None:
+        await server.start()
+        assert server.status().state is ServerState.RUNNING
+        await server.stop()
+
+    asyncio.run(again())
+    check_idle(server)
+    del stopping
 
 
 # ------------------------------------------------------------------ the figures

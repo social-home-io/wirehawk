@@ -282,7 +282,7 @@ def refused_port() -> Iterator[int]:
 
 @pytest.fixture
 def worker_port() -> Iterator[int]:
-    # Only the workers (which also set SO_REUSEPORT) listen on this port.
+    # Only the workers listen on this port, with ListenConfig(reuse_port=True).
     # Before they start, connection probes should be refused immediately.
     yield from _reserved_tcp_port(reuse_port=True)
 
