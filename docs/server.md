@@ -1727,7 +1727,7 @@ async def main() -> None:
     await server.start()  # startup hooks, bind, accept
     print(server.addresses[0].url)
     ...
-    await server.stop()  # graceful: shutdown hooks, grace period, cleanup hooks
+    await server.stop()  # graceful: no new connections, shutdown hooks, running requests end, cleanup hooks
 
 
 asyncio.run(main())
@@ -1746,7 +1746,7 @@ server = SyncServer(app)  # or app.make_sync_server(config)
 server.start()  # startup hooks, bind, accept; returns once it accepts
 print(server.addresses[0].url)
 ...
-server.stop()  # graceful: shutdown hooks, grace period, cleanup hooks
+server.stop()  # graceful: no new connections, shutdown hooks, running requests end, cleanup hooks
 
 # or: SyncServer(app).run()  serves until SIGINT/SIGTERM (what app.run() does)
 ```
@@ -1952,6 +1952,8 @@ threading.Thread(target=watch_the_stop, args=(server,), daemon=True).start()
 
 `AsyncServer` works the same: start the thread after `await server.start()`.
 
+What the figures tell:
+
 - **WebSockets are left:** the server has sent each a close frame (1001) already. These clients don't answer it. It
   closes them after `shutdown_grace`.
 - **Other connections are left:** requests still run, or their responses are still sent. The server waits for them up to
@@ -1964,6 +1966,10 @@ threading.Thread(target=watch_the_stop, args=(server,), daemon=True).start()
 
 ### Starting and stopping again
 
+A stop closes the listeners first, and the grace period begins. Then the `on_shutdown` hooks run, while requests still
+finish: end long streams there. The `on_cleanup` hooks run after the last request: close what handlers use there, such
+as a database pool. The time that `on_shutdown` hooks take is part of the grace period.
+
 `start()` and `stop()` run one at a time, in both classes: a `start()` made
 while a `stop()` runs waits for it to finish and then starts the server
 again, and a second `stop()` returns once the server is stopped.
@@ -1971,9 +1977,6 @@ again, and a second `stop()` returns once the server is stopped.
 `stop_adopted_listener()` is still closing. The two share that listener's
 wait: it ends when the shorter of the two grace periods is over, and both calls
 return once its connections are gone.
-A stop closes the listeners first, and the grace period begins. Then the `on_shutdown` hooks run, while requests still
-finish: end long streams there, but close what handlers use, such as a database pool, in `on_cleanup`. Those hooks run
-after the last request, in both execution modes.
 `stop()` closes connections without a request at once: idle ones, and those
 that are still in the TLS handshake or have not sent enough to tell HTTP/2 from
 HTTP/1.1. Running requests, their streamed responses and WebSockets get the

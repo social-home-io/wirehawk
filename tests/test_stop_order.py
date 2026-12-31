@@ -18,16 +18,16 @@ from wirehawk.web import (
     ListenConfig,
     Response,
     ServerConfig,
+    ServerState,
     ServerTimeouts,
     StreamResponse,
     SyncRequest,
     SyncServer,
 )
+from wirehawk.web.server import _LoopThread
 
-pytestmark = [
-    pytest.mark.parametrize("mode", list(ExecutionMode)),
-    pytest.mark.parametrize("form", ["async", "sync"]),
-]
+modes = pytest.mark.parametrize("mode", list(ExecutionMode))
+forms = pytest.mark.parametrize("form", ["async", "sync"])
 REQUEST = b"GET %s HTTP/1.1\r\nHost: a\r\n\r\n"
 
 
@@ -75,9 +75,13 @@ def refused(port: int) -> bool:
         socket.create_connection(("127.0.0.1", port), 2).close()
     except ConnectionRefusedError:
         return True
+    except OSError:  # reset: the listener closes at this moment
+        return False
     return False
 
 
+@modes
+@forms
 def test_no_new_connections_while_the_shutdown_hooks_run(form, mode) -> None:
     ports: list[int] = []
     seen: list[bool] = []
@@ -87,6 +91,8 @@ def test_no_new_connections_while_the_shutdown_hooks_run(form, mode) -> None:
     assert seen == [True]
 
 
+@modes
+@forms
 def test_an_idle_connection_ends_while_the_shutdown_hooks_run(form, mode) -> None:
     app = Application()
     app.add_route("GET", "/", lambda request: Response(text="ok"))
@@ -107,6 +113,8 @@ def test_an_idle_connection_ends_while_the_shutdown_hooks_run(form, mode) -> Non
     assert seen == [b""]
 
 
+@modes
+@forms
 def test_a_request_goes_on_during_the_hooks_and_can_be_ended_by_them(form, mode) -> None:
     """What a hook sets lets the handler finish, and its response still arrives."""
     begun, told = threading.Event(), threading.Event()
@@ -132,6 +140,8 @@ def test_a_request_goes_on_during_the_hooks_and_can_be_ended_by_them(form, mode)
         clients[0].close()
 
 
+@modes
+@forms
 @pytest.mark.parametrize("fails", [False, True])
 def test_the_grace_period_counts_from_the_start_of_the_stop(form, mode, fails) -> None:
     """A response that never ends is cut off while the hook still runs; the cleanup hooks run after that."""
@@ -176,3 +186,43 @@ def test_the_grace_period_counts_from_the_start_of_the_stop(form, mode, fails) -
     finally:
         clients[0].close()
     assert (closed, calls) == ([True], ["asked", "shutdown", "cleanup"])
+
+
+def test_an_interrupted_stop_of_a_threaded_server_still_ends_it(monkeypatch) -> None:
+    """Ctrl-C while the shutdown hooks run: requests get the rest of the grace period, and the cleanup hooks run."""
+    begun, calls = threading.Event(), list[str]()
+    run_hooks = _LoopThread.run
+
+    def interrupted(self: _LoopThread, hooks: Any, timeout: float | None = None) -> None:
+        if hooks.__name__ != "shutdown":
+            return run_hooks(self, hooks, timeout)
+        asyncio.run_coroutine_threadsafe(hooks(), self.loop)
+        assert begun.wait(5)
+        raise KeyboardInterrupt
+
+    async def shutdown(app: Application) -> None:
+        begun.set()
+        await asyncio.sleep(60)
+
+    def handler(request: SyncRequest) -> Response:
+        assert begun.wait(5)
+        time.sleep(0.2)
+        return Response(text="done")
+
+    app = Application()
+    app.add_route("GET", "/", handler)
+    app.on_shutdown.append(shutdown)
+    app.on_cleanup.append(lambda app: calls.append("cleanup"))
+    listen = (ListenConfig(host="127.0.0.1", port=0),)
+    server = SyncServer(app, ServerConfig(listen=listen, execution=ExecutionConfig(mode=ExecutionMode.THREADED)))
+    server.start()
+    port = server.addresses[0].port
+    monkeypatch.setattr(_LoopThread, "run", interrupted)
+    with socket.create_connection(("127.0.0.1", port), 5) as sock:
+        sock.sendall(REQUEST % b"/")
+        assert eventually(lambda: server.status().handler_threads.busy == 1)
+        with pytest.raises(KeyboardInterrupt):
+            server.stop()
+        assert b"done" in sock.recv(4096)
+    assert calls == ["cleanup"]
+    assert server.status().state is ServerState.STOPPED and refused(port)
