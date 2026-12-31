@@ -187,6 +187,19 @@ app.add_static("/assets", "dist/hashed", cache_control="public, max-age=31536000
 app.add_static("/local", "www", cache_control="private, no-cache")
 ```
 
+The `Content-Type` comes from Python's `mimetypes`, which also reads the tables of the system, such as
+`/etc/mime.types`. So it can differ between machines: `.ts` is a Qt translation file on Debian, not a video segment.
+Set `content_types` for the extensions that matter to you, in either server form:
+
+```python
+app.add_static("/hls", "segments", content_types={".ts": "video/mp2t", ".m3u8": "application/vnd.apple.mpegurl"})
+app.add_static("/docs", "site", content_types={".html": "text/html; charset=utf-8"})
+```
+
+The keys are single extensions with their dot, and match in upper and lower case. Extensions that aren't named
+keep the type of `mimetypes`. To change a type for the whole process, call `mimetypes.add_type()` at the start. For a single
+`FileResponse`, pass `content_type`.
+
 Use long public lifetimes only for public files whose URLs change with their
 contents. For user-specific files that must never be stored, use `no-store`.
 

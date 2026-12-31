@@ -1074,6 +1074,7 @@ class RouteMethods(RouteDecorators):
         index: str | None = "index.html",
         chunk_size: int | None = None,
         cache_control: str | None = None,
+        content_types: Mapping[str, str] | None = None,
         **options: Unpack[StaticOptions],
     ) -> Route:
         """Serve files below ``directory`` at ``prefix/...`` (options: see :class:`StaticFiles`).
@@ -1098,6 +1099,7 @@ class RouteMethods(RouteDecorators):
             index=index,
             chunk_size=chunk_size,
             cache_control=cache_control,
+            content_types=content_types,
         )
         return self._add(Route("GET", "/" + prefix.strip("/"), files, name, prefix=True, **given))
 
