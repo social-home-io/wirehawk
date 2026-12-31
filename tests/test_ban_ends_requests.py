@@ -170,6 +170,10 @@ def test_a_ban_ends_what_its_client_has_running(serve, probe, form, pool, scope)
         assert not other.done()
         with pytest.raises(TimeoutError):
             other_ws.receive(timeout=0.05)
+        deadline = time.monotonic() + 3  # the handler notices later than the client
+        while not probe.left and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert probe.left == [A]
         bans.ban("203.0.113.0/24")
         assert other.result(3) is None
         assert other_ws.receive().close_code == 1008
