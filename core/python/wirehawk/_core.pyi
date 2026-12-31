@@ -896,9 +896,9 @@ class DisconnectHook:
     def __init__(self, bridge: Bridge, callback: Callable[[Exchange], object]) -> None: ...
 
 class Server:
-    def __init__(self, engine: Engine, config: ServerConfig, handler: Callable[[Exchange], object], bridge: Bridge | None, workers: int = 0, on_disconnect: DisconnectHook | None = None) -> None:
+    def __init__(self, engine: Engine, config: ServerConfig, handler: Callable[[Exchange], object], bridge: Bridge | None, workers: int = 0, on_disconnect: DisconnectHook | None = None, on_accept_failure: Callable[[int, int], object] | None = None, failure_bridge: Bridge | None = None) -> None:
         """
-        With `on_disconnect` (and a bridge), every exchange is watched from its dispatch on.
+        With `on_disconnect` (and a bridge), every exchange is watched from its dispatch on. `on_accept_failure(errno, count)` hears of connections that could not be accepted, at most once a minute, on the loop of `failure_bridge` (by default `bridge`; one of them is needed): `count` is how many there were since it was called last.
         """
 
     def listen(self, addresses: Sequence[str], port: int, tls: TlsContext | None, reuse_port: bool = False, backlog: int = 1024, http3: bool = False, quic_tls: TlsContext | None = None, ipv6_only: bool = False, udp_sockets: Sequence[int] = ()) -> tuple[int, list[str]]:
@@ -920,9 +920,9 @@ class Server:
     @property
     def connection_count(self) -> int: ...
 
-    def load(self) -> tuple[int, int, int, int, int, int]:
+    def load(self) -> tuple[int, int, int, int, int, int, int]:
         """
-        What it is doing now: connections that it serves, those that count against max_connections (0 without that limit), open WebSockets; and of its engine the I/O threads that serve, how often one was added and how often one was taken away.
+        What it is doing now: connections that it serves, those that count against max_connections (0 without that limit), open WebSockets; and of its engine the I/O threads that serve, how often one was added and how often one was taken away; and how often it could not accept a connection.
         """
 
     @property

@@ -261,8 +261,9 @@ class ServerLimits:
     inline_body_limit: int = 256 * 1024  # bodies up to this size arrive with the request
     body_high_water: int = 1024 * 1024  # streamed-body backpressure threshold
     #: Open connections (incl. TLS/QUIC handshakes in progress) per server
-    #: process; more are refused until some close. 0 = unlimited (then only
-    #: the file descriptor limit applies).
+    #: process; more are refused until some close. 0 = unlimited. The limit of
+    #: open files of the process applies as well, and is often lower (1024):
+    #: at that one, new connections wait instead.
     max_connections: int = 10_000
     #: Open connections (counted as above) per client: one IPv4 address, or
     #: one IPv6 network of ``client_ipv6_prefix`` bits. More are refused

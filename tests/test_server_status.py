@@ -452,7 +452,7 @@ def test_json() -> None:
     data = json.loads(text)
     assert list(data) == [field.name for field in dataclasses.fields(ServerStatus)]
     assert (data["state"], data["mode"], data["uptime"]) == ("stopped", "auto", None)
-    assert data["connections"] == {"open": 0, "admitted": 0, "limit": 10_000}
+    assert data["connections"] == {"open": 0, "admitted": 0, "limit": 10_000, "accept_failures": 0}
     assert data["websockets"] == {"open": 0, "limit": None}
     assert data["io_threads"] == {"configured": 1, "active": 0, "grown": 0, "shrunk": 0, "scaling": "fixed"}
     assert set(data["core"]) == {"wirehawk", "tls", "http2", "http3", "quic"}

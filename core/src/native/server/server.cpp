@@ -946,6 +946,7 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
         // EMFILE/ENFILE/ENOBUFS/ENOMEM and anything unexpected: back off
         // briefly instead of spinning on a failing accept. A connection the
         // peer reset while queued (ECONNABORTED) is harmless: accept again.
+        self->core->accept_failed(ec);
         auto timer = std::make_shared<Timer>(self->io, std::chrono::milliseconds(50));
         timer->async_wait([weak, timer](const asio::error_code&) {
           if (auto l = weak.lock()) l->accept();
@@ -1028,6 +1029,7 @@ struct Server::UnixListener : std::enable_shared_from_this<UnixListener> {
         }
       }
       if (ec && ec != asio::error::connection_aborted) {
+        self->core->accept_failed(ec);
         auto timer = std::make_shared<Timer>(self->io, std::chrono::milliseconds(50));
         timer->async_wait([weak, timer](const asio::error_code&) {
           if (auto l = weak.lock()) l->accept();
