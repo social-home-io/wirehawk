@@ -7,9 +7,10 @@ import dataclasses
 import json
 import os
 import socket
+import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -113,9 +114,16 @@ async def test_the_life_of_an_async_server(mode) -> None:
 
 
 # ------------------------------------------------------------------ the figures
+@pytest.fixture
+def short_path() -> Iterator[Path]:
+    """For a socket file: tmp_path is too long for one on macOS."""
+    with tempfile.TemporaryDirectory(prefix="wh-") as directory:
+        yield Path(directory)
+
+
 @modes
-def test_listeners(serve, mode, tmp_path: Path) -> None:
-    path = str(tmp_path / "s")
+def test_listeners(serve, mode, short_path: Path) -> None:
+    path = str(short_path / "s")
     with serve(Application(), mode=mode) as srv:
         server: SyncServer | AsyncServer = srv.server
         (ip,) = server.status().listeners
@@ -251,7 +259,7 @@ async def test_a_handler_that_runs_on_after_its_task_is_cancelled_counts() -> No
 @pytest.mark.skipif(not _core.can_scale(), reason="I/O threads scale on Linux only")
 @pytest.mark.parametrize(("scaling", "active"), [(IoThreadScaling.ADAPTIVE, 2), (IoThreadScaling.FIXED, 4)])
 def test_io_threads(monkeypatch, scaling, active) -> None:
-    monkeypatch.setattr(config, "_usable_cpus", lambda: 16)
+    monkeypatch.setattr(config, "usable_cpus", lambda: 16)
     server = SyncServer(Application(), server_config(io_threads=4, io_scaling=scaling))
     server.start()
     try:

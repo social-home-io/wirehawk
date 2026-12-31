@@ -792,6 +792,15 @@ class ServerConfig:
     @refusals.setter
     def refusals(self, arg: RefusalCounter | None, /) -> None: ...
 
+    @property
+    def watch_clients(self) -> bool:
+        """
+        Without a bridge: whether every exchange is watched from its dispatch on, so that the first read of `Exchange.disconnected` tells. (With one, `on_disconnect` does that.)
+        """
+
+    @watch_clients.setter
+    def watch_clients(self, arg: bool, /) -> None: ...
+
 def kernel_tls_available() -> bool:
     """
     Whether this system has kernel TLS: Linux with its `tls` module loaded.

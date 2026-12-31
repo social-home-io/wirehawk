@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import socket
+import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from ipaddress import ip_network
@@ -455,13 +456,20 @@ def test_the_headers_that_only_proxies_send(
 
 
 # ------------------------------------------------------------------ other listeners
+@pytest.fixture
+def short_path() -> Iterator[Path]:
+    """For a socket file: tmp_path is too long for one on macOS."""
+    with tempfile.TemporaryDirectory(prefix="wh-") as directory:
+        yield Path(directory)
+
+
 @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs Unix domain sockets")
 @pytest.mark.parametrize("trusted", [False, True])
-def test_a_unix_socket_is_not_plain_http(tmp_path: Path, trusted: bool) -> None:
+def test_a_unix_socket_is_not_plain_http(short_path: Path, trusted: bool) -> None:
     app = Application(plain_http=REDIRECT)
     app.add_route("GET", "/", handler_of(False))
     config = ServerConfig(listen=[ListenConfig(host="127.0.0.1", port=0)], trusted_proxies=["::"] if trusted else [])
-    path = tmp_path / "s"
+    path = short_path / "s"
 
     def ask(headers: bytes = b"") -> bytes:
         with socket.socket(socket.AF_UNIX) as sock:
@@ -654,7 +662,8 @@ def test_refusals_are_counted_and_redirects_are_not(both: Any, mode: ExecutionMo
 
 # ------------------------------------------------------------------ start and changes at runtime
 def two_tls(pki: Any, *ports: int) -> list[ListenConfig]:
-    hosts = ["127.0.0.1", "127.0.0.2"]
+    same = ports[0] == ports[1] != 0
+    hosts = ["127.0.0.1", "127.0.0.2" if same else "127.0.0.1"]  # macOS has only the first one
     return [ListenConfig(host=h, port=p, tls=pki.server_tls()) for h, p in zip(hosts, ports, strict=True)]
 
 

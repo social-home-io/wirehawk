@@ -5,6 +5,8 @@ When a thread is added and when one goes is tested natively (``test_scaling.cpp`
 
 from __future__ import annotations
 
+import os
+
 import pytest
 from wirehawk import _core
 from wirehawk._runtime.engine import EngineProvider
@@ -26,6 +28,7 @@ from wirehawk.web import (
     WorkersConfig,
     config,
 )
+from wirehawk.web.server import WorkerSupervisor
 
 ADAPTIVE, FIXED = IoThreadScaling.ADAPTIVE, IoThreadScaling.FIXED
 needs_scaling = pytest.mark.skipif(not _core.can_scale(), reason="I/O threads scale on Linux only")
@@ -89,7 +92,7 @@ def test_the_number_of_threads_is_checked(value: int) -> None:
     ],
 )
 def test_the_range(monkeypatch: pytest.MonkeyPatch, threads: int, cpus: int, processes: int, expected: object) -> None:
-    monkeypatch.setattr(config, "_usable_cpus", lambda: cpus)
+    monkeypatch.setattr(config, "usable_cpus", lambda: cpus)
     monkeypatch.setattr(_core, "can_scale", lambda: True)
     assert ExecutionConfig(io_threads=threads)._io_scale(processes) == expected
     assert ExecutionConfig(io_threads=threads, io_scaling=FIXED)._io_scale(processes) is None
@@ -103,7 +106,7 @@ def test_other_systems_have_fixed_threads(monkeypatch: pytest.MonkeyPatch) -> No
 # ---------------------------------------------------------------- the server
 @pytest.fixture
 def many_cpus(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(config, "_usable_cpus", lambda: 16)
+    monkeypatch.setattr(config, "usable_cpus", lambda: 16)
 
 
 @needs_scaling
@@ -149,11 +152,26 @@ async def test_an_async_server(many_cpus: None, scaling: IoThreadScaling, active
 def test_the_worker_processes_share_the_cpus(monkeypatch: pytest.MonkeyPatch) -> None:
     asked: list[tuple[int, tuple[int, int] | None]] = []
     monkeypatch.setattr(EngineProvider, "dedicated", lambda threads, scale=None: asked.append((threads, scale)))
-    monkeypatch.setattr(config, "_usable_cpus", lambda: 12)
+    monkeypatch.setattr(config, "usable_cpus", lambda: 12)
     monkeypatch.setattr(_core, "can_scale", lambda: True)
     cfg = ServerConfig(execution=ExecutionConfig(io_threads=8), workers=WorkersConfig(processes=4))
-    SyncServer(Application(), cfg)._engine()
+    server = SyncServer(Application(), cfg)
+    server._engine(server._count_threads())
     assert asked == [(8, (2, 3))]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork()")
+def test_a_worker_process_knows_that_it_shares_the_cpus(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its configuration says processes=1, so that it forks no workers itself."""
+    monkeypatch.setattr(config, "usable_cpus", lambda: 4)
+    monkeypatch.setattr(_core, "can_scale", lambda: True)
+    listen = (ListenConfig(port=8123),)
+    supervisor = WorkerSupervisor(
+        SyncServer(Application(), ServerConfig(listen=listen, workers=WorkersConfig(processes=4)))
+    )
+    worker = SyncServer(Application(), supervisor.config)
+    worker._supervisor = supervisor
+    assert worker._count_threads().serving == (1, 1)
 
 
 # ---------------------------------------------------------------- the engine
