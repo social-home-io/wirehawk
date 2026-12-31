@@ -73,7 +73,7 @@ and iterate with `for`. See [request bodies and state](requests.md).
 | `OSError` when a port is taken | Same | `wirehawk.BindError` is an `OSError` with `errno` set. |
 | `app[key]`, `web.AppKey("db", Database)` | `app[key]`, `AppKey("db", Database)` | Reuse the same key object. `app.state` exposes the underlying mapping. |
 | `app.on_startup.append(open_db)` | Same | Hooks take the app and may be async or plain functions. |
-| `app.on_shutdown`, `app.on_cleanup` | Same lists of callbacks | Shutdown precedes draining. Cleanup runs in reverse registration order. |
+| `app.on_shutdown`, `app.on_cleanup` | Same lists of callbacks | When `on_shutdown` runs, the listeners are closed and the grace period counts: requests still finish meanwhile. Cleanup runs in reverse registration order. |
 | `app.on_response_prepare.append(hook)` | Same | Use `hook(request, response)` for headers that must also reach prepared streams and static files. |
 | `app.cleanup_ctx` | No direct equivalent | Split acquisition and release across startup and cleanup. Track which resources opened successfully and unwind partial setup on failure. |
 

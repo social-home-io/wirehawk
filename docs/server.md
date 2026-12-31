@@ -138,6 +138,21 @@ A static file that is replaced on disk after it was found is still sent whole, a
 with its own `ETag`. (Only for a request with `If-None-Match` or `If-Modified-Since` that needs the file after
 all, it is opened again.)
 
+`FileResponse` and static files answer conditional requests as RFC 9110 describes, in both server forms:
+
+- `If-None-Match` and `If-Modified-Since` get a 304 if the client's copy is current. `If-Match` and
+  `If-Unmodified-Since` get a 412 if the file is another one than the client expects.
+- `Range` selects a single part of the file for a GET request with status 200. Several ranges and malformed ones are
+  ignored: the client gets the whole file. `If-Range` needs the same strong `ETag` or exactly the same date.
+- An `ETag` or `Last-Modified` that you set on a `FileResponse` is sent and compared instead of that of the file. Change it
+  whenever the content changes, or clients keep the old file.
+- Conditions only apply to GET and HEAD, and to responses with a 2xx status: an error page sent with
+  `FileResponse("404.html", status=404)` always has its body.
+
+The `ETag`, the length and the content always belong to the same file, also if it is replaced while the
+response is prepared. To replace a file safely, write a new one and rename it: a file that is changed in place may be sent
+half old and half new.
+
 When an `on_response_prepare` hook changed `Content-Length`, `FileResponse` streams the file through the
 [regular-file reader](file-streaming) that client uploads use, too.
 It reads one chunk at a time and waits for the transport before requesting
@@ -152,6 +167,13 @@ memory, besides the send buffer of an HTTP/3 connection. Smaller chunks reduce
 the memory per response. With `sendfile()` the
 chunk size only limits a single system call.
 Responses of at most 256 KiB can be sent inline if they fit in one chunk.
+
+A request for a directory gets its index file (`index="index.html"` by default). Without a slash at the end of
+the URL, it is redirected with a 301 to the one with the slash first, and the query is kept: a relative link such as
+`href="style.css"` in the page would otherwise point to the directory above. The `Location` is relative
+(`./docs/`), so it also works behind a proxy that strips a prefix. Requests with a [signed link](signed-links.md) are not
+redirected, as the link is only valid for its own path. A directory without an index file is a 404, as is every
+directory with `index=None`. A subclass that overrides `resolve()` decides itself.
 
 Set `cache_control` on `app.add_static()`, `update.add_static()` or `StaticFiles`
 to send a `Cache-Control` header for a directory in either server form.
@@ -1760,7 +1782,7 @@ async def main() -> None:
     await server.start()  # startup hooks, bind, accept
     print(server.addresses[0].url)
     ...
-    await server.stop()  # graceful: shutdown hooks, grace period, cleanup hooks
+    await server.stop()  # graceful: no new connections, shutdown hooks, running requests end, cleanup hooks
 
 
 asyncio.run(main())
@@ -1779,7 +1801,7 @@ server = SyncServer(app)  # or app.make_sync_server(config)
 server.start()  # startup hooks, bind, accept; returns once it accepts
 print(server.addresses[0].url)
 ...
-server.stop()  # graceful: shutdown hooks, grace period, cleanup hooks
+server.stop()  # graceful: no new connections, shutdown hooks, running requests end, cleanup hooks
 
 # or: SyncServer(app).run()  serves until SIGINT/SIGTERM (what app.run() does)
 ```
@@ -1993,9 +2015,7 @@ threading.Thread(target=watch_the_stop, args=(server,), daemon=True).start()
 
 `AsyncServer` works the same: start the thread after `await server.start()`.
 
-In `ExecutionMode.THREADED`, the server runs the `on_shutdown` hooks before it closes anything, and `shutdown_grace`
-begins after them. Until they are done, the figures are those of a server that still serves. After that, and in `AUTO`
-mode from the start of the stop:
+What the figures tell:
 
 - **WebSockets are left:** the server has sent each a close frame (1001) already. These clients don't answer it. It
   closes them after `shutdown_grace`.
@@ -2008,6 +2028,10 @@ mode from the start of the stop:
   when it is cancelled. The server waits up to 5 seconds for such a handler.
 
 ### Starting and stopping again
+
+A stop closes the listeners first, and the grace period begins. Then the `on_shutdown` hooks run, while requests still
+finish: end long streams there. The `on_cleanup` hooks run after the last request: close what handlers use there, such
+as a database pool. The time that `on_shutdown` hooks take is part of the grace period.
 
 `start()` and `stop()` run one at a time, in both classes: a `start()` made
 while a `stop()` runs waits for it to finish and then starts the server

@@ -45,7 +45,7 @@ class ServerState(StrEnum):
     STARTING = "starting"
     RUNNING = "running"
     #: It closes its listeners, finishes what runs, and its shutdown and cleanup hooks run.
-    #: The figures are what is left. In ``ExecutionMode.THREADED`` the shutdown hooks come before all that.
+    #: The figures are what is left.
     STOPPING = "stopping"
 
 

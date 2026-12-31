@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import logging
+import os
 import socket
 import threading
 import time
@@ -331,11 +332,11 @@ def window_app(starter: str, gate: str, kind: str, path: Path, monkeypatch: pyte
     if gate == "plan":
         plan = FileResponse._plan
 
-        def gated_plan(self: FileResponse, request: Request) -> object:
+        def gated_plan(self: FileResponse, request: Request, st: os.stat_result) -> object:
             if self.status in GATED:
                 go.set()
                 assert started.wait(5)
-            return plan(self, request)
+            return plan(self, request, st)
 
         monkeypatch.setattr(FileResponse, "_plan", gated_plan)
 
