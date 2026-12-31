@@ -83,18 +83,16 @@ def big_file(tmp_path: Path) -> Path:
 async def test_cancel_during_file_operation_closes_after_it(big_file, monkeypatch, op):
     gate = Gate(op)
     opened: list[TrackedFile] = []
-    real_open = Path.open
+    real_reader = FileResponse._reader
 
-    def tracked_open(self: Path, *args: Any, **kwargs: Any) -> Any:
-        f = real_open(self, *args, **kwargs)
-        if self != big_file:
-            return f
+    def tracked_reader(fd: int, offset: int) -> Any:
+        f = real_reader(fd, offset)
         gate.hold("open")
         tracked = TrackedFile(f, gate)
         opened.append(tracked)
         return tracked
 
-    monkeypatch.setattr(Path, "open", tracked_open)
+    monkeypatch.setattr(FileResponse, "_reader", staticmethod(tracked_reader))
     request = SimpleNamespace(
         headers=Headers(),
         method="GET",

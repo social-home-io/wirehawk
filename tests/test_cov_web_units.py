@@ -568,8 +568,8 @@ def test_file_response_serves_compressed_files_as_archives(tmp_path, name, ctype
 
     (tmp_path / name).write_bytes(b"x")
     r = FileResponse(tmp_path / name)
-    request = SimpleNamespace(headers=Headers())
-    r._plan(request)  # type: ignore[arg-type]
+    request = SimpleNamespace(method="GET", headers=Headers())
+    r._plan(request, (tmp_path / name).stat())  # type: ignore[arg-type]
     headers = dict(r._wire_headers())
     assert headers["Content-Type"] == ctype and "Content-Encoding" not in headers
 
@@ -664,11 +664,13 @@ def test_byte_range_length():
 
 
 def test_if_range():
-    mtime = datetime(2025, 1, 1, tzinfo=UTC)
+    mtime = "Wed, 01 Jan 2025 00:00:00 GMT"
     assert _if_range_ok(None, '"e"', mtime)
     assert _if_range_ok(' "e" ', '"e"', mtime)
     assert not _if_range_ok('"other"', '"e"', mtime)
     assert _if_range_ok("Wed, 01 Jan 2025 00:00:00 GMT", '"e"', mtime)
+    assert _if_range_ok("Wed, 01 Jan 2025 01:00:00 +0100", '"e"', mtime)
+    assert not _if_range_ok("Thu, 02 Jan 2025 00:00:00 GMT", '"e"', mtime)
     assert not _if_range_ok("Tue, 31 Dec 2024 00:00:00 GMT", '"e"', mtime)
     assert not _if_range_ok("garbage", '"e"', mtime)
 

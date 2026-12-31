@@ -9,6 +9,7 @@ import inspect
 import io
 import mimetypes
 import os
+import re
 import stat
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Mapping
 from contextvars import ContextVar
@@ -29,7 +30,7 @@ from wirehawk.json import JSONCodec, default_codec
 
 from ._fields import check_timeout
 from .cors import cors_policy
-from .exceptions import HTTPNotFound, HTTPRequestRangeNotSatisfiable
+from .exceptions import HTTPNotFound, HTTPPreconditionFailed, HTTPRequestRangeNotSatisfiable
 from .multipart import _parse_content_type
 
 if TYPE_CHECKING:
@@ -728,7 +729,7 @@ class _FilePlan:
 class FileResponse(StreamResponse):
     """Send a file with Last-Modified/ETag validation and single-range support."""
 
-    __slots__ = ("_known", "chunk_size", "path")
+    __slots__ = ("_known", "_own", "chunk_size", "path")
 
     INLINE_LIMIT = 256 * 1024  # smaller files are sent in a single respond()
 
@@ -748,6 +749,8 @@ class FileResponse(StreamResponse):
         self.chunk_size = chunk_size
         #: For the next send: which ``path``, and what StaticFiles found there (see ``_read_ahead()``).
         self._known: tuple[Path, _core.FoundFile] | None = None
+        #: The ``ETag`` and ``Last-Modified`` of the file at the last send. Any others are the handler's.
+        self._own: tuple[str, str] | None = None
 
     @classmethod
     def _read_ahead(cls, request: Request, chunk_size: int | None) -> int:
@@ -760,49 +763,110 @@ class FileResponse(StreamResponse):
         rh = request.headers
         if (
             request.method != "GET"
-            or "if-none-match" in rh  # most likely a 304
-            or "if-modified-since" in rh
+            or rh.get("if-none-match") is not None  # most likely a 304
+            or rh.get("if-modified-since") is not None
         ):
             return -1
         return min(cls.INLINE_LIMIT, chunk_size or request._config.file_chunk_size)
 
-    def _plan(self, request: Request, st: _FileStat | None = None) -> _FilePlan:
-        if st is None:
-            try:
-                st = self.path.stat()
-            except OSError as exc:
-                raise HTTPNotFound() from exc
+    def _stat(self) -> os.stat_result:
+        try:
+            st = os.stat(self.path)
+        except OSError as exc:
+            raise HTTPNotFound() from exc
         if not stat.S_ISREG(st.st_mode):
             raise HTTPNotFound()
-        size = st.st_size
-        etag, mtime = _validators(st)
-        if "content-type" not in self.headers:
+        return st
+
+    def _open(self) -> int:
+        """A descriptor of the file. Its metadata and content come from there: the path may lead to another one soon."""
+        try:
+            return os.open(self.path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)  # a pipe would block
+        except OSError:
+            self._stat()  # there is no such file
+            return os.open(self.path, os.O_RDONLY | os.O_CLOEXEC)  # raises why, or waits for the end of a lease
+
+    def _set_validators(self, st: _FileStat) -> tuple[str, str]:
+        """Set the ``ETag`` and ``Last-Modified`` of the file, unless the handler set its own; returns what is sent."""
+        mtime = st.st_mtime_ns
+        etag, modified = f'"{mtime:x}-{st.st_size:x}"', _http_date(mtime // 10**9)
+        headers, own = self.headers, self._own
+        self._own = etag, modified
+        if own is not None:  # sent before: those are of the file as it was
+            for name, value in (("ETag", own[0]), ("Last-Modified", own[1])):
+                if headers.get(name) == value:
+                    del headers[name]
+        return headers.setdefault("ETag", etag), headers.setdefault("Last-Modified", modified)
+
+    def _precondition(self, request: Request, etag: str, modified: str) -> int | None:
+        """304 or 412 if that is the answer to a conditional request (RFC 9110, 13.2.2)."""
+        if not 200 <= self.status < 300 or request.method not in ("GET", "HEAD"):
+            return None  # an error page; or the handler did its work already
+        rh = request.headers
+        if (value := rh.get("if-match")) is not None:
+            if not _matches(value, etag, weak=False):
+                return 412
+        elif (value := rh.get("if-unmodified-since")) is not None and _newer(modified, value):
+            return 412
+        if (value := rh.get("if-none-match")) is not None:
+            return 304 if _matches(value, etag, weak=True) else None
+        if (value := rh.get("if-modified-since")) is not None and _newer(modified, value) is False:
+            return 304
+        return None
+
+    def _error_headers(self) -> HeaderList:
+        """The headers for an error instead of the file: without what describes the file, or how long to keep it."""
+        return [
+            (k, "no-store" if k.lower() == "cache-control" else v)
+            for k, v in self._wire_headers()
+            if k.lower() not in _FILE_HEADERS
+        ]
+
+    def _describe(self) -> None:
+        """Set the headers of the file that don't depend on its state."""
+        headers = self.headers
+        if "content-type" not in headers:
             ctype, enc = mimetypes.guess_type(self.path.name)
             # A compressed file (foo.json.gz) is served as the archive it is:
             # with Content-Encoding the client would transparently unpack it
             # and save / interpret the content under the .gz name.
-            self.headers["Content-Type"] = (
+            headers["Content-Type"] = (
                 _ARCHIVE_TYPES.get(enc, "application/octet-stream") if enc else ctype or "application/octet-stream"
             )
-        self.headers.setdefault("Last-Modified", _http_date(st.st_mtime_ns // 10**9))
-        self.headers.setdefault("ETag", etag)
-        self.headers.setdefault("Accept-Ranges", "bytes")
+        headers.setdefault("Accept-Ranges", "bytes")
 
-        rh = request.headers
-        if _not_modified(rh, etag, mtime):
+    def _unchanged(self, request: Request, st: _FileStat) -> _FilePlan | None:
+        """The plan if ``st`` of a regular file is all it takes, for a 304."""
+        if self._precondition(request, *self._set_validators(st)) != 304:
+            return None
+        self._describe()
+        return _FilePlan(304)
+
+    def _plan(self, request: Request, st: _FileStat) -> _FilePlan:
+        if not stat.S_ISREG(st.st_mode):
+            raise HTTPNotFound()
+        size, headers = st.st_size, self.headers
+        self._describe()
+        etag, modified = self._set_validators(st)
+        condition = self._precondition(request, etag, modified)
+        if condition == 304:
             return _FilePlan(304)
-        rng = rh.get("range")
-        if rng and self.status == 200 and _if_range_ok(rh.get("if-range"), etag, mtime):
+        if condition is not None:
+            raise HTTPPreconditionFailed(headers=self._error_headers())
+        rh = request.headers
+        if (
+            request.method == "GET"
+            and self.status == 200
+            and (rng := rh.get("range"))
+            and _if_range_ok(rh.get("if-range"), etag, modified)
+        ):
             try:
                 byte_range = ByteRange.parse(rng, size)
             except RangeNotSatisfiableError:
-                self.headers["Content-Range"] = f"bytes */{size}"
-                # The file's freshness lifetime must not apply to the range error.
-                if "cache-control" in self.headers:
-                    self.headers["Cache-Control"] = "no-store"
-                raise HTTPRequestRangeNotSatisfiable(headers=self._wire_headers()) from None
+                error = [*self._error_headers(), ("Content-Range", f"bytes */{size}")]
+                raise HTTPRequestRangeNotSatisfiable(headers=error) from None
             if byte_range is not None:
-                self.headers["Content-Range"] = f"bytes {byte_range.start}-{byte_range.end}/{size}"
+                headers["Content-Range"] = f"bytes {byte_range.start}-{byte_range.end}/{size}"
                 return self._sized(206, byte_range.start, byte_range.length)
         return self._sized(self.status, 0, size)
 
@@ -810,10 +874,12 @@ class FileResponse(StreamResponse):
         self.headers["Content-Length"] = str(length)
         return _FilePlan(status, offset, length)
 
-    def _read(self, offset: int, length: int) -> bytes:
-        with self.path.open("rb") as f:
-            f.seek(offset)
-            return f.read(length)
+    @staticmethod
+    def _read(fd: int, offset: int, length: int) -> bytes:
+        data = os.pread(fd, length, offset)
+        while len(data) < length and (more := os.pread(fd, length - len(data), offset + len(data))):
+            data += more
+        return data
 
     def _claim(self, request: Request) -> bool:
         """Right before the head goes out: ``False`` if another response started meanwhile (the plan,
@@ -842,10 +908,10 @@ class FileResponse(StreamResponse):
             if plan.status == 206:
                 content = content.part(plan.offset, plan.length)
             return plan, None if plan.status == 304 else content, None
-        if request.method == "HEAD" or _not_modified(request.headers, *_validators(st)):
+        if request.method == "HEAD":
             return self._plan(request, st), None, None
-        if not st.is_open:
-            return None
+        if not st.is_open:  # a conditional request, or an async handler asked for the file
+            return None if (unchanged := self._unchanged(request, st)) is None else (unchanged, None, None)
         try:
             return self._plan(request, st), None, st
         except BaseException:
@@ -863,10 +929,8 @@ class FileResponse(StreamResponse):
         return _core.FileRange(file.fileno(), plan.offset, plan.length, chunk_size)
 
     @staticmethod
-    def _open_found(found: _core.FoundFile, offset: int) -> BinaryIO:
-        """The open file that StaticFiles found, to read it here."""
-        fd = found.detach()
-        assert fd is not None
+    def _reader(fd: int, offset: int) -> BinaryIO:
+        """Takes the open file ``fd`` over, to read it here."""
         try:
             os.lseek(fd, offset, os.SEEK_SET)
             raw = io.FileIO(fd)
@@ -875,20 +939,40 @@ class FileResponse(StreamResponse):
             raise
         return io.BufferedReader(raw)  # closes it on an error
 
-    def _prepare_file(self, request: Request) -> tuple[_FilePlan, bytes | None, BinaryIO | None]:
-        """The plan with its small body read, or with the file opened at its offset (one trip to a worker thread)."""
-        plan = self._plan(request)
-        if plan.status == 304 or request.method == "HEAD":
-            return plan, None, None
-        if plan.length <= min(self.INLINE_LIMIT, self._chunk_size(request)):
-            return plan, self._read(plan.offset, plan.length), None
-        file = self.path.open("rb")
+    @classmethod
+    def _open_found(cls, found: _core.FoundFile, offset: int) -> BinaryIO:
+        """The open file that StaticFiles found, to read it here."""
+        fd = found.detach()
+        assert fd is not None
+        return cls._reader(fd, offset)
+
+    def _prepare_file(
+        self, request: Request, compared: bool = False
+    ) -> tuple[_FilePlan, bytes | None, BinaryIO | None]:
+        """The plan with its small body read, or with the file opened at its offset (one trip to a worker thread).
+
+        ``compared``: a conditional request needs the file, as StaticFiles found it."""
+        if request.method == "HEAD":
+            return self._plan(request, self._stat()), None, None
+        rh = request.headers
+        if (
+            not compared
+            and (rh.get("if-none-match") is not None or rh.get("if-modified-since") is not None)
+            and (unchanged := self._unchanged(request, self._stat())) is not None  # without opening the file
+        ):
+            return unchanged, None, None
+        fd = self._open()
         try:
-            file.seek(plan.offset)
+            plan = self._plan(request, os.fstat(fd))
+            large = plan.length > min(self.INLINE_LIMIT, self._chunk_size(request))
+            data = None if large or plan.status == 304 else self._read(fd, plan.offset, plan.length)
         except BaseException:
-            file.close()
+            os.close(fd)
             raise
-        return plan, None, file
+        if large:
+            return plan, None, self._reader(fd, plan.offset)
+        os.close(fd)
+        return plan, data, None
 
     @staticmethod
     def _sent_by_connection(ch: AsyncChannel | SyncChannel, status: int, headers: HeaderList, length: int) -> bool:
@@ -908,6 +992,7 @@ class FileResponse(StreamResponse):
         data: bytes | _core.Content | None
         file: _ExecutorFile | None = None
         found: _core.FoundFile | None = None
+        compared = self._known is not None
         if (known := self._at_hand(request)) is not None:
             plan, data, found = known
         else:
@@ -916,7 +1001,7 @@ class FileResponse(StreamResponse):
             loop = asyncio.get_running_loop()
 
             def prepare() -> tuple[_FilePlan, bytes | None, _ExecutorFile | None]:
-                plan, data, opened = self._prepare_file(request)
+                plan, data, opened = self._prepare_file(request, compared)
                 return plan, data, _ExecutorFile(loop, opened) if opened is not None else None
 
             preparing = loop.run_in_executor(None, prepare)
@@ -975,10 +1060,11 @@ class FileResponse(StreamResponse):
         data: bytes | _core.Content | None
         file: BinaryIO | None = None
         found: _core.FoundFile | None = None
+        compared = self._known is not None
         if (known := self._at_hand(request)) is not None:
             plan, data, found = known
         else:
-            plan, data, file = self._prepare_file(request)
+            plan, data, file = self._prepare_file(request, compared)
         try:
             self.status = plan.status
             prep = request._prepare
@@ -1030,19 +1116,45 @@ def _http_date(seconds: int) -> str:
     return format_datetime(datetime.fromtimestamp(seconds, UTC), usegmt=True)
 
 
-def _validators(st: _FileStat) -> tuple[str, datetime]:
-    """The ``ETag`` and the time of ``Last-Modified`` of a file."""
-    return f'"{st.st_mtime_ns:x}-{st.st_size:x}"', datetime.fromtimestamp(st.st_mtime_ns // 10**9, UTC)
+#: What describes the file, not the error that is sent instead.
+_FILE_HEADERS = frozenset(
+    {
+        "content-disposition",
+        "content-encoding",
+        "content-language",
+        "content-length",
+        "content-range",
+        "content-type",
+    }
+)
+_ETAG = re.compile(r'(?:W/)?"[^"]*"')
 
 
-def _not_modified(headers: Headers, etag: str, mtime: datetime) -> bool:
-    """Whether a conditional request gets a 304."""
-    if (inm := headers.get("if-none-match")) is not None:
-        return inm.strip() == "*" or etag in (t.strip().removeprefix("W/") for t in inm.split(","))
-    if (ims := headers.get("if-modified-since")) is not None:
-        with contextlib.suppress(TypeError, ValueError):
-            return mtime <= parsedate_to_datetime(ims)
-    return False
+def _matches(value: str, etag: str, *, weak: bool) -> bool:
+    """Whether ``If-Match`` or ``If-None-Match`` (compared weakly) names the file."""
+    if value == etag:  # what a client sends back
+        return weak or not etag.startswith("W/")
+    if value.strip() == "*":
+        return True
+    if weak:
+        return etag.removeprefix("W/") in (tag.removeprefix("W/") for tag in _ETAG.findall(value))
+    return not etag.startswith("W/") and etag in _ETAG.findall(value)
+
+
+def _parse_date(value: str) -> datetime | None:
+    try:
+        date = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    return date if date.tzinfo is not None else date.replace(tzinfo=UTC)
+
+
+def _newer(modified: str, value: str) -> bool | None:
+    """Whether the file was modified after the date ``value``; ``None`` if that is no date."""
+    if value == modified:
+        return False
+    date, since = _parse_date(modified), _parse_date(value)
+    return None if date is None or since is None else date > since
 
 
 def _close_quietly(f: BinaryIO | _core.FoundFile) -> None:
@@ -1126,16 +1238,17 @@ _ARCHIVE_TYPES = {
 }
 
 
-def _if_range_ok(value: str | None, etag: str, mtime: datetime) -> bool:
+def _if_range_ok(value: str | None, etag: str, modified: str) -> bool:
+    """Whether the client's part is of this very file: the same strong ETag, or the same date."""
     if value is None:
         return True
     value = value.strip()
     if value.startswith('"'):
         return value == etag
-    try:
-        return parsedate_to_datetime(value) >= mtime
-    except (TypeError, ValueError):
-        return False
+    return value == modified or ((date := _parse_date(value)) is not None and date == _parse_date(modified))
+
+
+_BYTE_RANGE = re.compile(r"([0-9]*)-([0-9]*)")
 
 
 class RangeNotSatisfiableError(ValueError):
@@ -1164,23 +1277,24 @@ class ByteRange:
         unit, _, spec = value.partition("=")
         if unit.strip().lower() != "bytes" or "," in spec:
             return None  # unsupported/multi-range: send the full file
-        first, sep, last = spec.strip().partition("-")
-        if not sep:
+        match = _BYTE_RANGE.fullmatch(spec.strip())
+        if match is None:
             return None
+        first, last = match.groups()
         try:
             start = int(first) if first else None
             end = int(last) if last else None
-        except ValueError:
+        except ValueError:  # too many digits
             return None
         if start is None:  # suffix range: the last `end` bytes
             if end is None:
                 return None  # "bytes=-": malformed
-            if end <= 0:
+            if end == 0:
                 raise RangeNotSatisfiableError(value)
             if size == 0:
                 return None  # nothing to slice: send the (empty) full body
             return cls(max(0, size - end), size - 1)
-        if start >= size or start < 0:
+        if start >= size:
             raise RangeNotSatisfiableError(value)
         if end is None:
             end = size - 1

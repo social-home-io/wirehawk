@@ -138,6 +138,21 @@ A static file that is replaced on disk after it was found is still sent whole, a
 with its own `ETag`. (Only for a request with `If-None-Match` or `If-Modified-Since` that needs the file after
 all, it is opened again.)
 
+`FileResponse` and static files answer conditional requests as RFC 9110 describes, in both server forms:
+
+- `If-None-Match` and `If-Modified-Since` get a 304 if the client's copy is current. `If-Match` and
+  `If-Unmodified-Since` get a 412 if the file is another one than the client expects.
+- `Range` selects a single part of the file for a GET request with status 200. Several ranges and malformed ones are
+  ignored: the client gets the whole file. `If-Range` needs the same strong `ETag` or exactly the same date.
+- An `ETag` or `Last-Modified` that you set on a `FileResponse` is sent and compared instead of that of the file. Change it
+  whenever the content changes, or clients keep the old file.
+- Conditions only apply to GET and HEAD, and to responses with a 2xx status: an error page sent with
+  `FileResponse("404.html", status=404)` always has its body.
+
+The `ETag`, the length and the content always belong to the same file, also if it is replaced while the
+response is prepared. To replace a file safely, write a new one and rename it: a file that is changed in place may be sent
+half old and half new.
+
 When an `on_response_prepare` hook changed `Content-Length`, `FileResponse` streams the file through the
 [regular-file reader](file-streaming) that client uploads use, too.
 It reads one chunk at a time and waits for the transport before requesting

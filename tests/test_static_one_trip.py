@@ -963,11 +963,11 @@ def test_an_async_handler_reads_nothing_on_its_loop(serve, tree, monkeypatch):
     limits = spy_on_the_reads(monkeypatch)
     loops: list[int] = []
 
-    def spy(self: FileResponse, *args: Any) -> bytes:
+    def spy(*args: Any) -> bytes:
         readers.append(threading.get_ident() in loops)
-        return read(self, *args)
+        return read(*args)
 
-    monkeypatch.setattr(FileResponse, "_read", spy)
+    monkeypatch.setattr(FileResponse, "_read", staticmethod(spy))
 
     async def handler(request: AsyncRequest) -> StreamResponse:
         loops.append(threading.get_ident())
