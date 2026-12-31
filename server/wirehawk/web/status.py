@@ -38,7 +38,7 @@ class ServerState(StrEnum):
     STARTING = "starting"
     RUNNING = "running"
     #: It takes no more connections, finishes what runs, and its shutdown and cleanup hooks run.
-    #: The status doesn't show how much still runs.
+    #: The figures are what is left.
     STOPPING = "stopping"
 
 
@@ -130,8 +130,9 @@ class ServerStatus:
 
     It does not change afterwards. The figures are those of one process, and
     are read one after the other while the server goes on, so they need not
-    match exactly. Unless the server is ``RUNNING``, those of what is going on
-    are 0 and there are no listeners.
+    match exactly. While it is ``STOPPING``, they tell what it still waits for.
+    Before it is ``RUNNING`` and once it is ``STOPPED``, those of what is going
+    on are 0.
     """
 
     state: ServerState
@@ -141,6 +142,7 @@ class ServerStatus:
     #: Seconds since it runs; ``None`` unless it is ``RUNNING``.
     uptime: float | None
     #: Those of ``ServerConfig.listen``, then the Unix and adopted ones in the order they were started.
+    #: Empty unless it is ``RUNNING``.
     listeners: tuple[ListenerStatus, ...]
     connections: ConnectionStatus
     websockets: WebSocketStatus
