@@ -1864,8 +1864,10 @@ of the listeners are of use to an attacker. Nothing in it is about a client or a
 - **Static files are in neither** in `AUTO` mode: they have [threads of their own](file-responses), which the status doesn't show.
 - **`admitted` much higher than `open`:** many clients connect and then send nothing, or don't get further than the handshake.
 - The figures are read one after the other while the server goes on, so they need not match exactly.
-- Unless the server is `RUNNING`, the figures of what is going on are 0 and `listeners` is empty. That includes
-  `STOPPING`, although requests may still end then. `status()` works in every state, and from any thread.
+- **`STOPPING`:** the figures tell what the server still waits for: open connections, WebSockets and busy handler
+  threads. See [a stop that takes long](slow-shutdown). Before the server runs and once it is stopped, they are 0.
+  `listeners` is empty unless the server is `RUNNING`.
+- `status()` works in every state, and from any thread.
 - With several worker processes, each one tells its own. `pid` says which one answered.
 
 For metrics, take the figures that you need:
@@ -1911,6 +1913,58 @@ app = Application(config=ServerConfig(timeouts=ServerTimeouts(shutdown_grace=5))
 With several worker processes, the main process kills a worker that still runs
 `shutdown_grace + WorkersConfig.kill_after` seconds (20 by default) after the
 signal.
+
+(slow-shutdown)=
+### A stop that takes long
+
+While a server stops, [`server.status()`](server-status) tells what it still waits for. Don't count on a
+status page then, as the server stops taking connections. Log it from a thread instead, which goes on whatever the
+server does:
+
+```python
+import logging
+import threading
+import time
+
+from wirehawk.web import Application, Server, ServerState, SyncServer
+
+log = logging.getLogger("app")
+
+
+def watch_the_stop(server: Server, every: float = 2.0) -> None:
+    while (status := server.status()).state is not ServerState.STOPPED:
+        if status.state is ServerState.STOPPING:
+            log.warning(
+                "still stopping: %d connections, %d WebSockets, %d def handlers",
+                status.connections.open,
+                status.websockets.open,
+                status.handler_threads.busy
+                + (status.awaited_handler_threads.busy if status.awaited_handler_threads else 0),
+            )
+        time.sleep(every)
+
+
+app = Application()
+server = SyncServer(app)
+server.start()
+threading.Thread(target=watch_the_stop, args=(server,), daemon=True).start()
+```
+
+`AsyncServer` works the same: start the thread after `await server.start()`.
+
+In `ExecutionMode.THREADED`, the server runs the `on_shutdown` hooks before it closes anything, and `shutdown_grace`
+begins after them. Until they are done, the figures are those of a server that still serves. After that, and in `AUTO`
+mode from the start of the stop:
+
+- **WebSockets are left:** the server has sent each a close frame (1001) already. These clients don't answer it. It
+  closes them after `shutdown_grace`.
+- **Other connections are left:** requests still run, or their responses are still sent. The server waits for them up to
+  `shutdown_grace`. End long streams in an `on_shutdown` hook.
+- **Only `def` handlers are left:** nothing can cancel these. The stop waits for those in `handler_threads` even after
+  the grace period. It gives up on those in `awaited_handler_threads`, but the process can't exit before they end.
+  Give what they wait for a timeout.
+- **Nothing is left:** an `on_shutdown` or `on_cleanup` hook takes the time, or an `async def` handler that doesn't end
+  when it is cancelled. The server waits up to 5 seconds for such a handler.
 
 ### Starting and stopping again
 
