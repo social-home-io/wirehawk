@@ -10,6 +10,7 @@ import itertools
 import logging
 import math
 import os
+import select
 import signal
 import socket
 import sys
@@ -1661,6 +1662,8 @@ class SyncServer(Server):
     def _after_fork(self) -> None:
         super()._after_fork()
         self._lock = threading.Lock()  # another thread may have held it
+        if self._supervisor is not None:
+            self._supervisor.let_go()
         abandon_after_fork(self._run_stopped, self._run_wake)
         self._run_stopped = self._run_wake = None
 
@@ -2218,8 +2221,13 @@ class _SlotState:
 
 
 def _kill_delay(grace: float, kill_after: float) -> float:
-    """Seconds until the workers left get SIGKILL: at most what a :class:`threading.Timer` can wait."""
+    """Seconds until the workers left get SIGKILL: at most what a lock can wait (both may be huge)."""
     return min(grace + kill_after, threading.TIMEOUT_MAX)
+
+
+#: The longest single wait of the supervisor in seconds. A signal ends it at once: this is for a SIGCHLD that
+#: never comes, because code of the application blocked it.
+_MAX_PAUSE = 5.0
 
 
 @dataclass(slots=True)
@@ -2227,67 +2235,145 @@ class WorkerSupervisor:
     """Forks ``processes`` workers that share the listening ports via SO_REUSEPORT.
 
     Exited workers are restarted with exponential backoff (see
-    :class:`~wirehawk.web.WorkersConfig`); a slot whose workers keep failing
-    quickly is given up after ``max_rapid_restarts`` attempts.
+    :class:`~wirehawk.web.WorkersConfig`), each slot in its own time; a slot
+    whose workers keep failing quickly is given up after
+    ``max_rapid_restarts`` attempts. A ``fork()`` that fails counts as such a
+    failure. Once no worker is left, :meth:`run` raises ``RuntimeError`` if
+    the last one failed.
 
     On SIGINT/SIGTERM the workers get SIGTERM; those still running
     ``shutdown_grace + WorkersConfig.kill_after`` seconds later get SIGKILL.
+    The same happens before :meth:`run` raises anything else. Workers whose
+    supervisor is gone without that (it was killed) stop by themselves.
+
     On SIGHUP all workers reload their TLS certificates. They are told
     through one pipe per slot, which every process of the server can write to
     and which outlives a worker: a reload asked for while a slot's worker is
     being replaced reaches the new one.
+
+    One thread does it all: it waits for signals (SIGCHLD tells of a worker
+    that ended), and the handlers only leave a note. It waits for its own
+    workers alone: other child processes are the application's.
     """
 
     server: SyncServer
     config: ServerConfig = field(init=False)
     children: dict[int, int] = field(init=False, default_factory=dict)  # pid -> slot
+    #: When to fork the worker of a slot that has none (slot -> time of :attr:`clock`).
+    due: dict[int, float] = field(init=False, default_factory=dict)
     stopping: bool = field(init=False, default=False)
     slots: dict[int, _SlotState] = field(init=False, default_factory=dict)
     #: Injectable for tests.
     clock: Callable[[], float] = field(init=False, default=time.monotonic)
-    sleep: Callable[[float], None] = field(init=False, default=time.sleep)
-    #: Sends SIGKILL to the workers left after the shutdown deadline.
-    killer: threading.Timer | None = field(init=False, default=None)
+    #: Waits for a signal, at most so many seconds (``None``: as long as it takes). Injectable, too.
+    pause: Callable[[float | None], None] = field(init=False)
+    #: A stop signal came that the workers were not told of yet.
+    terminate: bool = field(init=False, default=False)
+    #: When the workers left get SIGKILL; ``None`` before the shutdown and once they got it.
+    kill_at: float | None = field(init=False, default=None)
+    #: Whether the worker that ended last did so by failing.
+    failed: bool = field(init=False, default=False)
     #: Per slot, the read and write end of the pipe that asks its worker to reload.
     pipes: list[tuple[int, int]] = field(init=False, default_factory=list)
     #: Keeps the pipes open while a ``reload_tls()`` call writes to them.
     pipes_lock: threading.Lock = field(init=False, default_factory=threading.Lock)
-    #: The application's SIGHUP handler, which :meth:`run` replaced.
+    #: The two ends of a pipe that nobody writes to. Only the supervisor keeps the write end open
+    #: (:meth:`let_go`): the workers see its end, however it came.
+    lifeline: int | None = field(init=False, default=None)
+    lifeline_write: int | None = field(init=False, default=None)
+    #: Python writes to it when a signal arrives (:func:`signal.set_wakeup_fd`): none is missed by :attr:`pause`.
+    wakeup: tuple[int, int] | None = field(init=False, default=None)
+    #: The application's handlers of SIGHUP and SIGCHLD, which :meth:`run` replaced.
     hangup: signal._HANDLER = field(init=False, default=None)
+    child_ended: signal._HANDLER = field(init=False, default=None)
+    #: The signals that were blocked before :meth:`run`: the workers start with them.
+    mask: set[int] = field(init=False, default_factory=set)
 
     def __post_init__(self) -> None:
         if not hasattr(os, "fork"):
             raise RuntimeError("worker processes need os.fork()")
+        self.pause = self._wait_for_signal
         cfg = self.server.config
         listen = tuple(replace(spec, reuse_port=True) for spec in cfg.listen)
         self.config = replace(cfg, listen=listen, workers=replace(cfg.workers, processes=1))
 
+    # ------------------------------------------------------------ workers
     def _spawn(self, slot: int) -> None:
-        pid = os.fork()
-        if pid == 0:  # child
-            code = 0
-            try:
-                signal.signal(signal.SIGINT, signal.SIG_DFL)
-                signal.signal(signal.SIGTERM, signal.SIG_DFL)
-                if _SIGHUP is not None:
-                    # The application's own handler or, until the worker's is in place, none: it must not end here.
-                    signal.signal(_SIGHUP, self.hangup if callable(self.hangup) else signal.SIG_IGN)
-                self.pipes_lock = threading.Lock()  # a thread of the supervisor may have held it
-                worker = SyncServer(self.server.app, self.config)
-                worker._supervisor = self
-                threading.Thread(
-                    target=self._watch_pipe, args=(slot, worker), name="wirehawk-tls-reload-watch", daemon=True
-                ).start()
-                worker._run_single()
-            except BaseException:
-                log.exception("worker %d crashed", os.getpid())
-                code = 1
-            finally:
-                sys.stdout.flush()
-                sys.stderr.flush()
-                os._exit(code)
-        self.children[pid] = slot
         self.slots.setdefault(slot, _SlotState()).started = self.clock()
+        # A signal between fork() and the child's own handlers would run the supervisor's in the child.
+        blocked = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGCHLD}
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, blocked)
+        try:
+            try:
+                pid = os.fork()
+            except OSError as exc:  # no memory, or too many processes: maybe not for long
+                log.error("cannot fork a worker process: %s", exc)
+                self._schedule(slot)
+                return
+            if pid == 0:
+                self._work(slot)  # does not return
+            self.children[pid] = slot
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+    def _work(self, slot: int) -> None:
+        """The worker process, from ``fork()`` to its exit."""
+        code = 0
+        try:
+            signal.set_wakeup_fd(-1)
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL if self.child_ended is None else self.child_ended)
+            # The application's own handler or, until the worker's is in place, none: it must not end here.
+            signal.signal(signal.SIGHUP, self.hangup if callable(self.hangup) else signal.SIG_IGN)
+            signal.pthread_sigmask(signal.SIG_SETMASK, self.mask)
+            self.let_go()
+            assert self.wakeup is not None
+            for fd in self.wakeup:
+                os.close(fd)
+            self.pipes_lock = threading.Lock()  # a thread of the supervisor may have held it
+            worker = SyncServer(self.server.app, self.config)
+            worker._supervisor = self
+            threading.Thread(
+                target=self._watch_pipes, args=(slot, worker), name="wirehawk-supervisor-watch", daemon=True
+            ).start()
+            worker._run_single()
+        except BaseException:
+            log.exception("worker %d crashed", os.getpid())
+            code = 1
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(code)
+
+    def _watch_pipes(self, slot: int, worker: SyncServer) -> None:
+        """In a worker: reload when asked to, and stop once the supervisor is gone."""
+        assert self.lifeline is not None
+        lifeline, reload = self.lifeline, self.pipes[slot][0]
+        poll = select.poll()
+        poll.register(lifeline, select.POLLIN)
+        poll.register(reload, select.POLLIN)
+        while True:
+            ready = {fd for fd, _ in poll.poll()}
+            if lifeline in ready:  # nobody writes to it: its other end was closed
+                self._orphaned()
+                return
+            if reload in ready and os.read(reload, 65536):
+                worker._request_tls_reload()
+
+    def _orphaned(self) -> None:
+        """In a worker whose supervisor is gone: stop as on its SIGTERM, and in the same time."""
+        log.error("the supervisor process is gone: worker %d stops", os.getpid())
+        os.kill(os.getpid(), signal.SIGTERM)
+        threading.Event().wait(self._kill_delay())  # takes longer times than sleep()
+        log.error("worker %d did not stop in time; ending it", os.getpid())
+        os._exit(1)
+
+    def let_go(self) -> None:
+        """In any ``fork()`` child of the supervisor: it must not keep the workers from seeing its end."""
+        fd, self.lifeline_write = self.lifeline_write, None
+        if fd is not None:
+            os.close(fd)
 
     def reload_workers(self) -> None:
         """Ask every worker to reload its certificates (never blocks; for signal handlers, too)."""
@@ -2295,23 +2381,71 @@ class WorkerSupervisor:
             with contextlib.suppress(BlockingIOError):  # full: its worker has not read earlier requests yet
                 os.write(write_end, b"r")
 
-    def _watch_pipe(self, slot: int, worker: SyncServer) -> None:
-        """In a worker: reload when asked to."""
-        read_end = self.pipes[slot][0]
-        while os.read(read_end, 65536):
-            worker._request_tls_reload()
-
+    # ------------------------------------------------------------ pipes and signals
     def _open_pipes(self) -> None:
         for _ in range(self.server.config.workers.processes):
             self.pipes.append(os.pipe())
             os.set_blocking(self.pipes[-1][1], False)
+        self.lifeline, self.lifeline_write = os.pipe()
+        self.wakeup = os.pipe()
+        for fd in self.wakeup:
+            os.set_blocking(fd, False)
 
     def _close_pipes(self) -> None:
         with self.pipes_lock:
             pipes, self.pipes = self.pipes, []
-            for fd in itertools.chain.from_iterable(pipes):
+            for fd in itertools.chain(*pipes, self.wakeup or ()):
                 os.close(fd)
+            if self.lifeline is not None:
+                os.close(self.lifeline)
+            self.lifeline = self.wakeup = None
+            self.let_go()
 
+    def _wait_for_signal(self, timeout: float | None) -> None:
+        """Wait until a signal arrived since the last call, or for ``timeout`` seconds."""
+        assert self.wakeup is not None
+        fd = self.wakeup[0]
+        poll = select.poll()
+        poll.register(fd, select.POLLIN)
+        seconds = _MAX_PAUSE if timeout is None else max(0.0, min(timeout, _MAX_PAUSE))
+        poll.poll(math.ceil(seconds * 1000))
+        with contextlib.suppress(BlockingIOError):
+            os.read(fd, 65536)  # what is left of more signals than that wakes the next call
+
+    @contextlib.contextmanager
+    def _signal_handlers(self) -> Iterator[None]:
+        def on_stop(_signum: int, _frame: FrameType | None) -> None:
+            self.stopping = self.terminate = True
+
+        self.hangup = signal.getsignal(signal.SIGHUP)
+        self.child_ended = signal.getsignal(signal.SIGCHLD)
+        handlers: dict[signal.Signals, Callable[[int, FrameType | None], None]] = {
+            signal.SIGINT: on_stop,
+            signal.SIGTERM: on_stop,
+            signal.SIGHUP: _handler(self.reload_workers, self.hangup),
+            # Without a handler, a worker that ends would wake nobody.
+            signal.SIGCHLD: _handler(lambda: None, self.child_ended),
+        }
+        assert self.wakeup is not None
+        previous = {sig: signal.signal(sig, handler) for sig, handler in handlers.items()}
+        wakeup = signal.set_wakeup_fd(self.wakeup[1], warn_on_full_buffer=False)
+        # It may be blocked from before, also by the process that started this one.
+        self.mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD})
+        try:
+            yield
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, self.mask)
+            signal.set_wakeup_fd(wakeup)
+            for sig, handler in previous.items():
+                if handler is not None:  # None: a handler not installed from Python (nothing to restore)
+                    signal.signal(sig, handler)
+
+    def _signal_children(self, sig: int) -> None:
+        for pid in self.children:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, sig)
+
+    # ------------------------------------------------------------ the loop
     def _restart_delay(self, slot: int) -> float | None:
         """Backoff before restarting ``slot``'s worker, or ``None`` to give the slot up."""
         policy = self.server.config.workers
@@ -2327,35 +2461,98 @@ class WorkerSupervisor:
             return policy.restart_backoff_max
         return min(delay, policy.restart_backoff_max)
 
-    def _backoff(self, delay: float) -> None:
-        """Sleep ``delay`` seconds, waking early once a stop signal arrives."""
-        end = self.clock() + delay
-        while not self.stopping and (left := end - self.clock()) > 0:
-            self.sleep(min(left, 0.1))
+    def _schedule(self, slot: int) -> None:
+        """Have the worker of ``slot`` restarted after its backoff, or give the slot up."""
+        self.failed = True
+        delay = self._restart_delay(slot)
+        if delay is None:
+            log.error("worker slot %d failed %d times in a row; not restarting it", slot, self.slots[slot].failures)
+        else:
+            self.due[slot] = self.clock() + delay
 
-    def _signal_children(self, sig: int) -> None:
-        for pid in list(self.children):
+    def _reap(self) -> None:
+        """Take note of the workers that ended."""
+        for pid, slot in list(self.children.items()):
             try:
-                os.kill(pid, sig)
-            except ProcessLookupError:
-                self.children.pop(pid, None)
+                done, status = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:  # code of the application waited for all child processes
+                code = None
+            else:
+                if not done:
+                    continue
+                code = os.waitstatus_to_exitcode(status)
+            del self.children[pid]
+            if self.stopping:
+                continue
+            log.warning("worker %d exited with %s", pid, "an unknown status" if code is None else code)
+            if self.server.config.workers.restart_on_crash:
+                self._schedule(slot)
+            else:
+                self.failed = code != 0
+
+    def _start_due(self) -> None:
+        for slot, due in list(self.due.items()):
+            if self.stopping:  # since the last fork()
+                return
+            if due <= self.clock():
+                del self.due[slot]
+                self._spawn(slot)
+
+    def _kill_delay(self) -> float:
+        cfg = self.server.config
+        return _kill_delay(cfg.timeouts.shutdown_grace, cfg.workers.kill_after)
+
+    def _stop_children(self) -> None:
+        self.due.clear()
+        if self.terminate:
+            if self.kill_at is None:
+                self.kill_at = self.clock() + self._kill_delay()
+            self.terminate = False
+            self._signal_children(signal.SIGTERM)
+        if self.children and self.kill_at is not None and self.clock() >= self.kill_at:
+            log.warning("%d worker(s) did not stop in time; killing them", len(self.children))
+            self.kill_at = None
+            self._signal_children(signal.SIGKILL)
+
+    def _supervise(self) -> None:
+        """Until no worker runs and none is to be restarted."""
+        while True:
+            self._reap()
+            if self.stopping:
+                self._stop_children()
+            else:
+                self._start_due()
+            if not self.children and not self.due:
+                return
+            until = self.kill_at if self.stopping else min(self.due.values(), default=None)
+            self.pause(None if until is None else until - self.clock())
 
     def run(self) -> None:
-        def on_signal(signum: int, _frame: object) -> None:
-            self.stopping = True
-            self._signal_children(signal.SIGTERM)
-            if self.killer is None:
-                cfg = self.server.config
-                self.killer = threading.Timer(
-                    _kill_delay(cfg.timeouts.shutdown_grace, cfg.workers.kill_after), self._kill_stragglers
-                )
-                self.killer.daemon = True
-                self.killer.start()
-
         self.server._check_report_only()  # here: a worker that fails is started again and again
+        self._warn_about_counters()
+        try:
+            self._open_pipes()
+            with self._signal_handlers():
+                self.server._supervisor = self
+                self.due = dict.fromkeys(range(self.server.config.workers.processes), self.clock())
+                try:
+                    self._supervise()
+                except BaseException:
+                    self.stopping = self.terminate = True
+                    self._supervise()
+                    raise
+                finally:
+                    self._signal_children(signal.SIGKILL)  # none is left, unless stopping them failed, too
+                    self.server._supervisor = None
+        finally:
+            self._close_pipes()  # after the SIGHUP handler, which writes to them, is gone
+        if self.failed and not self.stopping:
+            raise RuntimeError("no worker process is left: each one failed, see the log for the reasons")
+
+    def _warn_about_counters(self) -> None:
+        # Once, by the process that forks: each worker gets a copy of the counters.
         processes = self.server.config.workers.processes
         if (protection := self.server.app.login_protection) is not None:
-            # Once, by the process that forks: each worker gets a copy of the counters.
             log.warning(
                 "Application(login_protection=...) counts in the memory of each of the %d worker processes "
                 "(WorkersConfig.processes). A client can get up to %d times each limit.%s "
@@ -2371,55 +2568,6 @@ class WorkerSupervisor:
                 processes,
                 processes,
             )
-        prev = {s: signal.signal(s, on_signal) for s in (signal.SIGINT, signal.SIGTERM)}
-        try:
-            self._open_pipes()
-            self.server._supervisor = self
-            if _SIGHUP is not None:
-                self.hangup = prev[_SIGHUP] = signal.getsignal(_SIGHUP)
-                signal.signal(_SIGHUP, _handler(self.reload_workers, self.hangup))
-            for slot in range(self.server.config.workers.processes):
-                self._spawn(slot)
-            while self.children:
-                try:
-                    pid, status = os.wait()
-                except ChildProcessError:
-                    break
-                except InterruptedError:
-                    continue
-                if pid not in self.children:
-                    continue
-                slot = self.children.pop(pid)
-                if self.stopping:
-                    continue
-                code = os.waitstatus_to_exitcode(status)
-                log.warning("worker %d exited with %d", pid, code)
-                if not self.server.config.workers.restart_on_crash:
-                    continue
-                delay = self._restart_delay(slot)
-                if delay is None:
-                    log.error(
-                        "worker slot %d failed %d times in a row; not restarting it",
-                        slot,
-                        self.slots[slot].failures,
-                    )
-                    continue
-                self._backoff(delay)
-                if not self.stopping:
-                    self._spawn(slot)
-        finally:
-            if self.killer is not None:
-                self.killer.cancel()
-            self.server._supervisor = None
-            for s, h in prev.items():
-                if h is not None:  # None: a handler not installed from Python (nothing to restore)
-                    signal.signal(s, h)
-            self._close_pipes()  # after the SIGHUP handler, which writes to them, is gone
-
-    def _kill_stragglers(self) -> None:
-        if self.children:
-            log.warning("%d worker(s) did not stop in time; killing them", len(self.children))
-            self._signal_children(signal.SIGKILL)
 
 
 def run_app(
