@@ -1727,7 +1727,7 @@ async def main() -> None:
     await server.start()  # startup hooks, bind, accept
     print(server.addresses[0].url)
     ...
-    await server.stop()  # graceful: shutdown hooks, grace period, cleanup hooks
+    await server.stop()  # graceful: no new connections, shutdown hooks, running requests end, cleanup hooks
 
 
 asyncio.run(main())
@@ -1746,7 +1746,7 @@ server = SyncServer(app)  # or app.make_sync_server(config)
 server.start()  # startup hooks, bind, accept; returns once it accepts
 print(server.addresses[0].url)
 ...
-server.stop()  # graceful: shutdown hooks, grace period, cleanup hooks
+server.stop()  # graceful: no new connections, shutdown hooks, running requests end, cleanup hooks
 
 # or: SyncServer(app).run()  serves until SIGINT/SIGTERM (what app.run() does)
 ```
@@ -1952,9 +1952,7 @@ threading.Thread(target=watch_the_stop, args=(server,), daemon=True).start()
 
 `AsyncServer` works the same: start the thread after `await server.start()`.
 
-In `ExecutionMode.THREADED`, the server runs the `on_shutdown` hooks before it closes anything, and `shutdown_grace`
-begins after them. Until they are done, the figures are those of a server that still serves. After that, and in `AUTO`
-mode from the start of the stop:
+What the figures tell:
 
 - **WebSockets are left:** the server has sent each a close frame (1001) already. These clients don't answer it. It
   closes them after `shutdown_grace`.
@@ -1967,6 +1965,10 @@ mode from the start of the stop:
   when it is cancelled. The server waits up to 5 seconds for such a handler.
 
 ### Starting and stopping again
+
+A stop closes the listeners first, and the grace period begins. Then the `on_shutdown` hooks run, while requests still
+finish: end long streams there. The `on_cleanup` hooks run after the last request: close what handlers use there, such
+as a database pool. The time that `on_shutdown` hooks take is part of the grace period.
 
 `start()` and `stop()` run one at a time, in both classes: a `start()` made
 while a `stop()` runs waits for it to finish and then starts the server

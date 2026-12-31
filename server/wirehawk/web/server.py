@@ -1193,7 +1193,7 @@ class Server:
         self._run_pending_tls_reload()
 
     def _stop_threaded(self) -> None:
-        """Run shutdown hooks, stop (waiting up to ``shutdown_grace``), run cleanup hooks (THREADED mode; blocks)."""
+        """Graceful stop of a THREADED server, in the order of :meth:`AsyncServer.stop` (blocks)."""
         native = self._draining = self._native
         self._native = None
         if native is None:  # pragma: no cover - every caller checks first, holding the lifecycle lock
@@ -1203,16 +1203,27 @@ class Server:
         hooks = self._loop_thread
         assert hooks is not None
         grace = self.config.timeouts.shutdown_grace
+        deadline = time.monotonic() + grace
+
+        async def shutdown() -> None:
+            loop = hooks.loop
+            fut = loop.create_future()
+            native.stop(grace, LoopBridge.for_loop(loop).native, fut)  # closes the listeners now
+            try:
+                await self.app.shutdown()
+            finally:
+                await fut  # connections done, or force-closed after the grace period
 
         try:
             try:
-                hooks.run(self.app.shutdown)
-            finally:
                 if self._dispatcher is not None:
                     # Async on_response_prepare hooks (run on the hook loop for the
                     # worker threads) get the grace period, then are cancelled.
                     hooks.call_later(grace, self._dispatcher.cancel_hook_tasks)
-                native.stop_sync(grace)
+                hooks.run(shutdown)
+            finally:
+                # Joins that stop, which still runs if this thread was interrupted, and ends the worker threads.
+                native.stop_sync(max(0.0, deadline - time.monotonic()))
                 if self._dispatcher is not None:
                     self._dispatcher.close()
         finally:
