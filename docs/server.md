@@ -720,6 +720,39 @@ A refusal is a [security event](security-events.md) (`THROTTLING`, `REQUEST_LIMI
 [only report](report-only) what it would refuse. The limit works the same for `async def`
 and `def` handlers.
 
+(open-files)=
+### Open files
+
+The system limits how many files and sockets a process may have open, often to
+1024. Each connection needs one, and so does each file that is being sent and
+each connection of a client or a proxy route. `max_connections` is 10,000 by
+default, so a busy server reaches the system's limit first. New connections then
+wait, and time out unless others close in time: they are not refused as at
+`max_connections`.
+
+wirehawk doesn't change the limit. To serve more connections, raise it to more
+than `max_connections`, with room for everything else:
+
+| Started by | Setting |
+| --- | --- |
+| systemd | `LimitNOFILE=20000` in the `[Service]` section |
+| Docker | `docker run --ulimit nofile=20000:20000`, or `ulimits:` in Compose |
+| A shell | `ulimit -n 20000` before the start, up to the hard limit (`ulimit -Hn`) |
+
+If you can't raise it, lower `max_connections` to well below the limit: more
+clients are then refused at once instead of waiting.
+
+The limit is one of each process, so every worker process has all of it for
+itself, like `max_connections`. `ulimit -n` shows the limit of a shell,
+`/proc/<pid>/limits` that of a running process on Linux.
+
+The server logs a warning to `wirehawk.web` when it can't accept connections, at
+most once a minute, and tries again 20 times a second.
+[`server.status().connections.accept_failures`](server-status) counts the
+attempts that failed.
+The warning comes from the server's event loop, in `THREADED` mode that of the
+lifecycle hooks: code that blocks this loop delays it, busy `def` handlers don't.
+
 (server-websocket-limit)=
 ### Open WebSockets
 
@@ -1846,7 +1879,7 @@ of the listeners are of use to an attacker. Nothing in it is about a client or a
 | `pid` | The process that answers |
 | `uptime` | Seconds since the server runs, `None` unless it is `RUNNING` |
 | `listeners` | `kind` (a `ListenerKind`), `address` (`https://127.0.0.1:8443`, `unix:/run/app.sock` or `adopted:name`) and `http3` of each |
-| `connections` | `open`: those that are served. `limit`: `ServerLimits.max_connections`. `admitted`: those that count against it, also the ones that wait, are in their TLS handshake or have sent nothing yet. The last two are `None` without a limit |
+| `connections` | `open`: those that are served. `limit`: `ServerLimits.max_connections`. `admitted`: those that count against it, also the ones that wait, are in their TLS handshake or have sent nothing yet. The last two are `None` without a limit. `accept_failures`: how often taking a waiting connection [failed](open-files) since the start |
 | `websockets` | `open`, and `limit`: [`ServerLimits.max_websockets`](server-websocket-limit) or `None` |
 | `io_threads` | [The threads for the network](io-threads): `configured`, `active`, `grown`, `shrunk` and the `scaling` that applies. That is `FIXED` as well where there is nothing to adapt, such as on other systems than Linux |
 | `handler_threads` | The threads for `def` handlers: `threads`, how many are `busy`, how many calls are `queued`, and for how many seconds the oldest of these has waited (`oldest_wait`) |
@@ -1883,6 +1916,7 @@ def metrics(server: Server) -> dict[str, float]:
     status = server.status()
     return {
         "connections": status.connections.open,
+        "accept_failures": status.connections.accept_failures,
         "websockets": status.websockets.open,
         "io_threads": status.io_threads.active,
         "handlers_busy": status.handler_threads.busy,

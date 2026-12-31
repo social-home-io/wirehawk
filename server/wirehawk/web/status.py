@@ -72,6 +72,9 @@ class ConnectionStatus:
     admitted: int | None
     #: ``ServerLimits.max_connections``; ``None``: no limit.
     limit: int | None
+    #: How often taking a waiting connection failed since the start, mostly for lack of file descriptors. The
+    #: server tries again 20 times a second, so this is no number of connections.
+    accept_failures: int
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

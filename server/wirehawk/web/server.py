@@ -27,6 +27,7 @@ from wirehawk._runtime.engine import EngineProvider, abandon_after_fork, on_fork
 from wirehawk.exceptions import ConnectionClosedError
 from wirehawk.http import Address
 
+from ._accept import accept_failure_logger
 from ._dispatch import AsyncDispatcher, ThreadedDispatcher, _handler_thread
 from ._reports import Reports
 from ._sockets import WorkerSockets, listen_addresses
@@ -303,11 +304,11 @@ class Server:
         execution, limits = config.execution, config.limits
         # As they were at the start: the defaults follow the CPUs, which can change, also from thread to thread.
         counts = (self._thread_counts if native is not None else None) or self._count_threads()
-        connections = admitted = websockets = active = grown = shrunk = 0
+        connections = admitted = websockets = active = grown = shrunk = failed = 0
         handlers = awaited = _idle(counts.handlers)
         if native is not None:
             state = ServerState.RUNNING
-            connections, admitted, websockets, active, grown, shrunk = native.load()
+            connections, admitted, websockets, active, grown, shrunk, failed = native.load()
             handlers, awaited = self._pool_loads(native, handlers)
         elif self._stopping:
             state = ServerState.STOPPING
@@ -323,6 +324,7 @@ class Server:
                 open=connections,
                 admitted=admitted if limits.max_connections else None,
                 limit=limits.max_connections or None,
+                accept_failures=failed,
             ),
             websockets=WebSocketStatus(open=websockets, limit=limits.max_websockets or None),
             io_threads=IoThreadStatus(
@@ -1009,6 +1011,7 @@ class Server:
                 self._dispatcher,
                 self._bridge.native,
                 on_disconnect=self._dispatcher.gone,
+                on_accept_failure=accept_failure_logger(self.config.limits),
             )
             dispatcher.set_websockets(native.websockets)
             self._listen(native)
@@ -1157,20 +1160,19 @@ class Server:
         except BaseException:
             self._release_routes()
             raise
-        log_bridge: _core.Bridge | None = None
+        bridge: _core.Bridge | None = None
 
         async def startup() -> None:
-            nonlocal log_bridge
+            nonlocal bridge
             await self.app.startup()
             # Register the completion bridge on the lifecycle loop itself.
-            if self.config.access_log.enabled:
-                log_bridge = LoopBridge.current().native
+            bridge = LoopBridge.current().native
 
         try:
             hooks.run(startup, timeout)
             # Async on_response_prepare hooks run on the lifecycle hook loop.
             self._dispatcher = ThreadedDispatcher(self.app, hooks.loop, self.config)
-            self._dispatcher.log_bridge = log_bridge
+            self._dispatcher.log_bridge = bridge if self.config.access_log.enabled else None
             self._dispatcher.server = weakref.ref(self)
             reports = self._dispatcher.reports = self._new_reports(hooks.loop)
             counts = self._thread_counts = self._count_threads()
@@ -1181,6 +1183,8 @@ class Server:
                 self._dispatcher,
                 None,
                 counts.handlers,
+                on_accept_failure=accept_failure_logger(self.config.limits),
+                failure_bridge=bridge,
             )
             self._dispatcher.workers = native.workers
             engine.count_python(native.workers, this_thread=False)
