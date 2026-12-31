@@ -2776,8 +2776,8 @@ wait for two things at a time anyway.
 - A request is watched from the first time the property is read, so that
   read answers `False` even if the client is already gone. Ask again, as the
   loop above does. A request that never asks costs nothing. (With
-  `ClientDisconnect.CANCEL` in `AUTO` mode every request is watched from the
-  start, those of `def` handlers too.)
+  `ClientDisconnect.CANCEL` every request is watched from the start, those of
+  `def` handlers too.)
 - It stays `False` once the complete response was handed over (a `Response`
   returned, `write_eof()` called, a `FileResponse` or `ProxyResponse` begun),
   after `request.abort()`, and after a WebSocket was accepted: the
@@ -2813,14 +2813,18 @@ async def snapshot(request: AsyncRequest) -> Response:
         return Response(body=await cam.next_frame(), content_type="image/jpeg")
 ```
 
-- **`def` handlers are never cancelled**, in `AUTO` and in `THREADED` mode: a
-  thread can't be interrupted. The setting is allowed with them, so an
-  application may have both kinds, and it changes nothing in `THREADED` mode.
-  The async middlewares around a `def` handler are not cancelled either, since
-  their cleanup would run while the handler still works. Use
-  `request.disconnected` there. Code that a server runs in a thread for an
+- **A `def` handler that runs is never cancelled**, in `AUTO` and in `THREADED`
+  mode: a thread can't be interrupted. The async middlewares around it are not
+  cancelled either, since their cleanup would run while the handler still works.
+  Use `request.disconnected` there. Code that a server runs in a thread for an
   `async def` handler, such as a blocking `verify` of a login, finishes in its
   thread; the handler then doesn't start.
+- **A `def` handler that waits for a thread doesn't start** if its client has
+  left by the time a thread takes the request, in both modes. After a burst the
+  server then doesn't work through requests that nobody waits for while new ones
+  queue behind them. The blocking login of the route and, in `THREADED` mode,
+  the middlewares don't run either. Async middlewares around the handler get
+  `asyncio.CancelledError`, as they do for an `async def` handler.
 - **Once.** A handler that catches the `CancelledError` and goes on is not
   cancelled again. What it returns is discarded, without an error in the log.
 - **Only the request's task.** Tasks that the handler started with
@@ -2848,6 +2852,9 @@ async def snapshot(request: AsyncRequest) -> Response:
   leaves during `shutdown_grace` runs until the grace ends and is cancelled
   then, once, like every handler that is still running. Its cleanup is not
   interrupted by a second cancellation when the server closes the connection.
+  A `def` handler that still waits for a thread is skipped then as well, unless
+  the event loop waits for it in `AUTO` mode: behind a middleware, a login, some
+  rate limits or an awaited body.
 - **What the server ends itself** leaves the handler nobody to answer either,
   so it is cancelled as well. The line and the message then say what happened,
   not that the client left:
@@ -2893,6 +2900,8 @@ async def order(request: AsyncRequest) -> Response:
 
 `asyncio.shield()` keeps `place_order()` running, but nobody waits for it any
 more: keep a reference to its task or log its failure yourself if that matters.
+A `def` handler runs completely or not at all: a client that sends a request and
+leaves without waiting for the answer may find that it was not handled.
 A database transaction opened with `async with` rolls back when it is cancelled,
 which is usually what you want. Handlers that ran under aiohttp without
 `handler_cancellation=True` have never been cancelled this way before.
@@ -2903,7 +2912,7 @@ which is usually what you want. Handlers that ran under aiohttp without
 
 | | Reported when |
 | --- | --- |
-| HTTP/1.1 | The client closes or resets the connection, **or closes only its sending side** (a TCP half-close, or a TLS `close_notify`), as in aiohttp. A response the handler still returns is sent to a client that only half-closed. |
+| HTTP/1.1 | The client closes or resets the connection, **or closes only its sending side** (a TCP half-close, or a TLS `close_notify`), as in aiohttp. A response the handler still returns is sent to a client that only half-closed. With `ClientDisconnect.CANCEL` such a client rarely gets one: an `async def` handler is cancelled where it waits, and a `def` handler isn't even started. Don't use `CANCEL` with clients that do this, such as `nc -N`. |
 | HTTP/2 | The client resets the stream (`RST_STREAM`), or the connection ends. Other streams of the connection go on. |
 | HTTP/3 | The client resets the request stream, or the connection ends (closed, or idle for `HTTP3Config.idle_timeout`). |
 

@@ -30,7 +30,7 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   `repr(request)` and the access log leave out the query, which often holds
   secrets. A handler is not cancelled when its client disconnects, so no step of
   it is cut short; [`ClientDisconnect.CANCEL`](client-disconnects) changes that
-  for `async def` handlers.
+  for `async def` handlers, and skips `def` handlers that still wait for a thread.
 * **Server configuration** that could not work, or would silently not apply, is
   refused with a `ValueError` when it is made: timeouts that are not finite, a
   [listener without an HTTP version](http-versions), certificate pins on a

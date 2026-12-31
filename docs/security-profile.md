@@ -148,7 +148,8 @@ The profile keeps `client_disconnect` at `ClientDisconnect.CONTINUE`. Cancelling
 frees what a handler holds as soon as its client leaves, which helps against
 clients that start expensive requests and drop them. But it is only safe if no
 `async def` handler can be left half done: a cancelled handler stops wherever it
-waits, and any client can cause that at will. Only your application knows whether
+waits, and any client can cause that at will. A `def` handler that waits for a
+thread is not started, so a client that doesn't wait for the answer can't rely on it. Only your application knows whether
 its handlers [shield what they must finish](client-disconnects). The limits of
 the profile (connections per client, body size, timeouts) bound abandoned
 requests either way.

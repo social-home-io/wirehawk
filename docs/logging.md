@@ -81,7 +81,7 @@ as an outgoing request of the handler, is logged as an error and answered with
 500 as usual.
 
 With [`ClientDisconnect.CANCEL`](client-disconnects), a handler that is cancelled
-because its client left is one DEBUG line, `Cancelled GET /join/{token}: client
+(or, if it is a `def` handler, not started) because its client left is one DEBUG line, `Cancelled GET /join/{token}: client
 disconnected`, and `aborted` in the access log. The line names the cause: if
 the server ended the connection or the stream itself, it reads `response write
 timeout` or `listener stopped` instead, and `connection closed` if nothing says

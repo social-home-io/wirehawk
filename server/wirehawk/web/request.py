@@ -626,8 +626,8 @@ class Request:
         A request is watched from the first time this is read, so that read
         answers ``False`` even if the client is gone already: ask again, as a
         loop does. With ``ServerConfig(client_disconnect=ClientDisconnect.CANCEL)``
-        and an event loop (``ExecutionMode.AUTO``) every request is watched
-        from the start. A ``def`` handler, which can't be cancelled, polls it:
+        every request is watched from the start. A ``def`` handler that runs
+        can't be cancelled, so it polls this:
 
         >>> updates: queue.Queue[dict[str, object]] = queue.Queue()
         >>> def events(request: SyncRequest) -> Response:
