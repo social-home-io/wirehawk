@@ -8,7 +8,7 @@ import operator
 import re
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Collection, Hashable, Iterable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Collection, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
 from pathlib import Path
@@ -1075,6 +1075,7 @@ class RouteMethods(RouteDecorators):
         chunk_size: int | None = None,
         cache_control: str | None = None,
         content_types: Mapping[str, str] | None = None,
+        precompressed: Sequence[str] = (),
         **options: Unpack[StaticOptions],
     ) -> Route:
         """Serve files below ``directory`` at ``prefix/...`` (options: see :class:`StaticFiles`).
@@ -1100,6 +1101,7 @@ class RouteMethods(RouteDecorators):
             chunk_size=chunk_size,
             cache_control=cache_control,
             content_types=content_types,
+            precompressed=precompressed,
         )
         return self._add(Route("GET", "/" + prefix.strip("/"), files, name, prefix=True, **given))
 

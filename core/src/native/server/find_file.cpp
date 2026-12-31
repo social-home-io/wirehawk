@@ -30,6 +30,8 @@ constexpr int kSearch = O_SEARCH;
 constexpr int kSearch = O_RDONLY;
 #endif
 constexpr int kDirectory = kSearch | O_DIRECTORY | O_CLOEXEC;
+// Not blocking: a pipe may have taken the place of the file.
+constexpr int kRead = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
 
 // After a failed call: false if that means that there is no such file. Throws if
 // it says nothing about the file.
@@ -172,6 +174,16 @@ std::unique_ptr<char[]> read_all(int fd, size_t size) {
   return got == size ? std::move(data) : nullptr;
 }
 
+// Reads the open file `f`, or keeps it open if it is too large. False if its size changed meanwhile, or that fails.
+bool take(FoundFile& f, Fd file, int64_t max_read) {
+  if (f.size > max_read) {
+    f.file = std::move(file);
+    return true;
+  }
+  f.content = read_all(file.get(), static_cast<size_t>(f.size));
+  return f.content != nullptr;
+}
+
 }  // namespace
 
 std::optional<int> openat2_for_tests(std::optional<int> state) {
@@ -185,7 +197,8 @@ std::optional<int> openat2_for_tests(std::optional<int> state) {
 }
 
 std::optional<FoundFile> find_file(const std::string& root, const std::string& path,
-                                   const std::optional<std::string>& index, int64_t max_read) {
+                                   const std::optional<std::string>& index, int64_t max_read,
+                                   const std::vector<std::string>& variants) {
   Fd dir = open_at(AT_FDCWD, root.c_str(), kDirectory);
   std::string name;
   struct stat st{};
@@ -201,20 +214,36 @@ std::optional<FoundFile> find_file(const std::string& root, const std::string& p
     if (!walk(dir, *index, name, st)) return std::nullopt;
   }
   if (!S_ISREG(st.st_mode)) return std::nullopt;
+  for (size_t i = 0; i < variants.size(); ++i) {
+    const std::string& suffix = variants[i];
+    if (suffix.find('/') != std::string::npos || suffix.find('\0') != std::string::npos) continue;
+    const std::string sibling = name + suffix;
+    struct stat other{};
+    if (::fstatat(dir.get(), sibling.c_str(), &other, AT_SYMLINK_NOFOLLOW) != 0) {
+      found_nothing();
+      continue;
+    }
+    if (!S_ISREG(other.st_mode)) continue;
+    FoundFile v;
+    v.is_index = f.is_index;
+    v.variant = static_cast<int>(i);
+    describe(v, other);
+    if (max_read < 0) return v;
+    Fd file = open_at(dir.get(), sibling.c_str(), kRead);
+    if (!file || ::fstat(file.get(), &other) != 0 || !S_ISREG(other.st_mode)) continue;
+    describe(v, other);
+    if (take(v, std::move(file), max_read)) return v;
+  }
   describe(f, st);
   if (max_read < 0) return f;
-  // Not blocking: a pipe may have taken its place.
-  Fd file = open_at(dir.get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  Fd file = open_at(dir.get(), name.c_str(), kRead);
   if (!file) {
     if (errno == ELOOP) return std::nullopt;  // a symlink did
     return f;                                 // sending it finds out again, and reports it
   }
   if (::fstat(file.get(), &st) != 0 || !S_ISREG(st.st_mode)) return std::nullopt;
   describe(f, st);  // of what is read
-  if (f.size <= max_read)
-    f.content = read_all(file.get(), static_cast<size_t>(f.size));
-  else
-    f.file = std::move(file);
+  take(f, std::move(file), max_read);
   return f;
 }
 

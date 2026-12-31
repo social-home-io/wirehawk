@@ -187,6 +187,30 @@ app.add_static("/assets", "dist/hashed", cache_control="public, max-age=31536000
 app.add_static("/local", "www", cache_control="private, no-cache")
 ```
 
+(precompressed-files)=
+#### Precompressed files
+
+`CompressionConfig` doesn't compress files. If your build writes compressed files next to the originals, as
+many frontend tools do, name their codings in `precompressed`, the preferred one first. It works the same in
+both server forms:
+
+```python
+app.add_static("/ui", "dist", precompressed=("br", "gzip"))
+```
+
+A client that accepts Brotli then gets `app.js.br` for `/ui/app.js`, with `Content-Encoding: br`; another one
+`app.js.gz` or `app.js`. The codings are `br` (`.br`), `gzip` (`.gz`) and `zstd` (`.zst`).
+
+- The original has to be there as well: without it the answer is a 404. The content type is that of the original.
+- Every variant has its own `ETag`, a range is a part of the compressed file, and all files of the
+  directory get `Vary: Accept-Encoding`, for the caches on the way.
+- Times aren't compared: write the compressed files again whenever an original changes, or remove them. Otherwise clients
+  keep getting the old content.
+- The same rules apply as for other files: a compressed file that is a symlink is passed over. With
+  `follow_symlinks=True` they are looked for next to the file that the link leads to.
+- It is off by default (`()`), because each request looks for up to one more file per coding that the client accepts.
+  A subclass that overrides `resolve()` can't use it.
+
 The `Content-Type` comes from Python's `mimetypes`, which also reads the tables of the system, such as
 `/etc/mime.types`. So it can differ between machines: `.ts` is a Qt translation file on Debian, not a video segment.
 Set `content_types` for the extensions that matter to you, in either server form:

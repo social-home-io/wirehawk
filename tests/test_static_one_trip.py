@@ -948,9 +948,9 @@ def spy_on_the_reads(monkeypatch) -> list[int]:
     limits: list[int] = []
     locate = StaticFiles._locate
 
-    def spy(self: StaticFiles, tail: str, max_read: int = -1) -> Any:
+    def spy(self: StaticFiles, tail: str, max_read: int = -1, *args: Any) -> Any:
         limits.append(max_read)
-        return locate(self, tail, max_read)
+        return locate(self, tail, max_read, *args)
 
     monkeypatch.setattr(StaticFiles, "_locate", spy)
     return limits
