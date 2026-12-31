@@ -395,6 +395,7 @@ struct FoundFile {
   mode_t mode;
   int64_t size, mtime, mtime_ns;
   bool is_index;
+  int variant;
   std::optional<Content> content;
   wh::Fd file;
 };
@@ -402,13 +403,14 @@ struct FoundFile {
 // A call of wh::find_file(): run() without the GIL, then result() with it.
 class FileQuery {
  public:
-  FileQuery(const nb::bytes& r, const nb::bytes& p, const std::optional<nb::bytes>& i, int64_t max)
-      : root_(r.c_str(), r.size()), path_(p.c_str(), p.size()), max_read_(max) {
+  FileQuery(const nb::bytes& r, const nb::bytes& p, const std::optional<nb::bytes>& i, int64_t max,
+            std::vector<std::string> variants)
+      : root_(r.c_str(), r.size()), path_(p.c_str(), p.size()), variants_(std::move(variants)), max_read_(max) {
     if (i) index_.emplace(i->c_str(), i->size());
   }
   void run() noexcept {
     try {
-      found_ = wh::find_file(root_, path_, index_, max_read_);
+      found_ = wh::find_file(root_, path_, index_, max_read_, variants_);
     } catch (const std::system_error& e) {
       error_ = e.code().value();
     } catch (const std::bad_alloc&) {
@@ -420,6 +422,7 @@ class FileQuery {
  private:
   const std::string root_, path_;
   std::optional<std::string> index_;
+  const std::vector<std::string> variants_;
   const int64_t max_read_;
   std::optional<wh::FoundFile> found_;
   int error_ = 0;
@@ -441,7 +444,8 @@ std::optional<FoundFile> FileQuery::result() {
     p.size = static_cast<size_t>(f->size);
     p.owner = std::move(data);
   }
-  return FoundFile{f->mode, f->size, f->mtime, f->mtime_ns, f->is_index, std::move(content), std::move(f->file)};
+  return FoundFile{f->mode,     f->size,    f->mtime,           f->mtime_ns,
+                   f->is_index, f->variant, std::move(content), std::move(f->file)};
 }
 
 nb::bytes chunk_to_py(const wh::Payload& p, bool eof) {
@@ -605,6 +609,7 @@ void init_server(nb::module_& m) {
           },
           nb::sig("def st_mtime_ns(self) -> int"))
       .def_ro("is_index", &FoundFile::is_index, "The path is a directory, and this its index file.")
+      .def_ro("variant", &FoundFile::variant, "Which of the `variants` it is; -1: the file itself.")
       .def_ro("content", &FoundFile::content, "The whole file, or None if it was not read.")
       .def(
           "detach",
@@ -632,8 +637,9 @@ void init_server(nb::module_& m) {
           "Part of the open file for Exchange.respond_file(), which takes its descriptor.");
   m.def(
       "find_file",
-      [](nb::bytes root, nb::bytes path, std::optional<nb::bytes> index, int64_t max_read) {
-        FileQuery q(root, path, index, max_read);
+      [](nb::bytes root, nb::bytes path, std::optional<nb::bytes> index, int64_t max_read,
+         std::vector<std::string> variants) {
+        FileQuery q(root, path, index, max_read, std::move(variants));
         {
           GilRelease release;
           q.run();
@@ -641,9 +647,10 @@ void init_server(nb::module_& m) {
         return q.result();
       },
       nb::arg("root"), nb::arg("path"), nb::arg("index").none(), nb::arg("max_read"),
+      nb::arg("variants") = std::vector<std::string>(),
       "The regular file `path` below the directory `root` (`index`: if that is a directory, this one in it), without "
       "following symlinks. Its content comes with it if it has at most `max_read` bytes; a larger one is open (-1: "
-      "neither). Blocks.");
+      "neither). The first file next to it with one of the suffixes `variants` takes its place. Blocks.");
   m.def("_openat2", &wh::openat2_for_tests, nb::arg("state").none() = nb::none(),
         "For the tests only: how find_file() uses openat2(), and set that. None: this build doesn't have it.");
 
@@ -652,8 +659,8 @@ void init_server(nb::module_& m) {
       .def(
           "find_file",
           [](wh::FileWorkers& w, nb::bytes root, nb::bytes path, std::optional<nb::bytes> index, int64_t max_read,
-             std::shared_ptr<Bridge> b, nb::handle fut) {
-            auto q = std::make_shared<FileQuery>(root, path, index, max_read);
+             std::shared_ptr<Bridge> b, nb::handle fut, std::vector<std::string> variants) {
+            auto q = std::make_shared<FileQuery>(root, path, index, max_read, std::move(variants));
             // The thread hands `f` on, and doesn't hold `b`: to release one of them it would have to wait for the GIL.
             bool queued = w.post([q = std::move(q), done = b->queue(), f = ref(fut)]() mutable {
               q->run();
@@ -664,9 +671,9 @@ void init_server(nb::module_& m) {
             if (!queued) throw std::runtime_error("no thread for file operations");
           },
           nb::arg("root"), nb::arg("path"), nb::arg("index").none(), nb::arg("max_read"), nb::arg("bridge"),
-          nb::arg("future"),
+          nb::arg("future"), nb::arg("variants") = std::vector<std::string>(),
           nb::sig("def find_file(self, root: bytes, path: bytes, index: bytes | None, max_read: int, bridge: Bridge, "
-                  "future: " WH_FUTURE("FoundFile | None") ") -> None"));
+                  "future: " WH_FUTURE("FoundFile | None") ", variants: collections.abc.Sequence[str] = ()) -> None"));
 
   // Held by shared_ptr so the exit hook can reach (and outlive) live pools.
   nb::class_<WorkerPool>(m, "WorkerPool")

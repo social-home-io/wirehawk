@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import mimetypes
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -16,6 +17,7 @@ from wirehawk._files import validate_chunk_size
 from wirehawk._runtime.bridge import LoopBridge
 
 from ._fields import valid_field_value
+from .compression import accepted_codings
 from .exceptions import HTTPForbidden, HTTPMovedPermanently, HTTPNotFound
 from .request import AsyncRequest, Request
 from .response import FileResponse
@@ -23,6 +25,8 @@ from .signed_links import _SIGNATURE
 
 __all__ = ["StaticFiles"]
 
+#: The files that ``precompressed`` looks for, by content coding.
+_SUFFIXES = {"br": ".br", "gzip": ".gz", "zstd": ".zst"}
 _EXTENSION = re.compile(r"\.[^./\\\0]+")
 _CONTENT_TYPE = re.compile(r"[\w!#$&^.+-]+/[\w!#$&^.+-]+ *(;.*)?", re.ASCII)
 
@@ -46,6 +50,22 @@ def _checked_types(types: Mapping[str, str]) -> Mapping[str, str]:
     return MappingProxyType(checked)
 
 
+@functools.lru_cache(maxsize=256)
+def _accepted(accept_encoding: str, codings: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(accepted_codings(accept_encoding, codings))
+
+
+def _checked_codings(codings: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(codings, str):
+        raise TypeError(f"precompressed must be a sequence of codings, such as [{codings!r}]")
+    checked = tuple(codings)
+    if bad := [coding for coding in checked if coding not in _SUFFIXES]:
+        raise ValueError(f"precompressed: unsupported codings {bad}, only {sorted(_SUFFIXES)}")
+    if len(set(checked)) < len(checked):
+        raise ValueError(f"precompressed names a coding twice: {checked}")
+    return checked
+
+
 @dataclass(frozen=True, slots=True)
 class StaticFiles:
     """Maps ``<prefix>/<tail>`` to files below ``directory``.
@@ -65,6 +85,8 @@ class StaticFiles:
     cache_control: str | None = None
     #: Content types by file extension (``{".ts": "video/mp2t"}``, in any case). Others come from :mod:`mimetypes`.
     content_types: Mapping[str, str] | None = field(default=None, hash=False)
+    #: Content codings (``br``, ``gzip``, ``zstd``) to look for next to a file (``app.js.br``), the preferred one first.
+    precompressed: Sequence[str] = ()
 
     def __post_init__(self) -> None:
         if self.chunk_size is not None:
@@ -75,6 +97,11 @@ class StaticFiles:
             raise ValueError("cache_control must be a non-empty ASCII header value or None")
         if self.content_types is not None:
             object.__setattr__(self, "content_types", _checked_types(self.content_types))
+        object.__setattr__(self, "precompressed", _checked_codings(self.precompressed))
+        if self.precompressed and type(self).resolve is not StaticFiles.resolve:
+            raise TypeError(
+                f"{type(self).__name__} overrides resolve(), which decides about the file: no precompressed"
+            )
         root = Path(self.directory).resolve(strict=True)
         if not root.is_dir():
             raise ValueError(f"not a directory: {self.directory}")
@@ -88,7 +115,7 @@ class StaticFiles:
         """The file that ``<prefix>/<tail>`` stands for; ``HTTPNotFound`` or ``HTTPForbidden`` if there is none."""
         return self._locate(tail)[0]
 
-    def _locate(self, tail: str, max_read: int = -1) -> tuple[Path, _core.FoundFile, bool]:
+    def _locate(self, tail: str, max_read: int = -1, codings: Sequence[str] = ()) -> tuple[Path, _core.FoundFile, bool]:
         """:meth:`resolve`, with the file's metadata, and its content if it has at most ``max_read`` bytes;
         and whether it is the index file of the directory ``tail``."""
         path, index, is_index = self._parts(tail), self.index, False
@@ -99,7 +126,11 @@ class StaticFiles:
                 raise HTTPNotFound() from None
             index = None
         # Without the GIL, and in one call: each system call that releases it has to win it back.
-        found = _core.find_file(*self._names(path, index), max_read)
+        names = self._names(path, index)
+        if codings:
+            found = _core.find_file(*names, max_read, [_SUFFIXES[coding] for coding in codings])
+        else:
+            found = _core.find_file(*names, max_read)
         return self._result(tail, path, found, is_index)
 
     async def _serve(self, request: AsyncRequest, workers: _core.FileWorkers, bridge: LoopBridge) -> FileResponse:
@@ -108,8 +139,21 @@ class StaticFiles:
         path = self._parts(tail)
         future: asyncio.Future[_core.FoundFile | None] = bridge.loop.create_future()
         max_read = FileResponse._read_ahead(request, self.chunk_size)
-        workers.find_file(*self._names(path, self.index), max_read, bridge.native, future)
-        return self._response(request, *self._result(tail, path, await future))
+        names, codings = self._names(path, self.index), self._codings(request) if self.precompressed else ()
+        if codings:
+            suffixes = [_SUFFIXES[coding] for coding in codings]
+            workers.find_file(*names, max_read, bridge.native, future, suffixes)
+        else:
+            workers.find_file(*names, max_read, bridge.native, future)
+        return self._response(request, codings, *self._result(tail, path, await future))
+
+    def _codings(self, request: Request) -> Sequence[str]:
+        """The codings of files that the client accepts instead of the one it asks for."""
+        accept = request.headers.get("accept-encoding")
+        if not accept:
+            return ()
+        # Clients send few different values. A long one is not worth its memory.
+        return (_accepted if len(accept) <= 100 else _accepted.__wrapped__)(accept, tuple(self.precompressed))
 
     @property
     def _is_native(self) -> bool:
@@ -170,7 +214,8 @@ class StaticFiles:
             return self._with_policy(FileResponse(self.resolve(tail), chunk_size=self.chunk_size))
         # On a worker thread, unless an async handler calls this.
         max_read = -1 if asyncio._get_running_loop() is not None else FileResponse._read_ahead(request, self.chunk_size)
-        return self._response(request, *self._locate(tail, max_read))
+        codings = self._codings(request) if self.precompressed else ()
+        return self._response(request, codings, *self._locate(tail, max_read, codings))
 
     @staticmethod
     def _with_slash(request: Request) -> str | None:
@@ -183,13 +228,22 @@ class StaticFiles:
         location = f"./{path.rpartition('/')[2]}/"
         return f"{location}?{query}" if query else location
 
-    def _response(self, request: Request, path: Path, found: _core.FoundFile, is_index: bool) -> FileResponse:
+    def _response(
+        self, request: Request, codings: Sequence[str], path: Path, found: _core.FoundFile, is_index: bool
+    ) -> FileResponse:
         if is_index and (location := self._with_slash(request)) is not None:
             found.close()
             raise HTTPMovedPermanently(location)
         response = FileResponse(path, chunk_size=self.chunk_size)
+        self._with_policy(response)  # by the name that was asked for
+        if self.precompressed:
+            response.headers["Vary"] = "Accept-Encoding"
+            if found.variant >= 0:
+                coding = codings[found.variant]
+                response.path = path.with_name(path.name + _SUFFIXES[coding])
+                response._coded = response.path, coding, path.name
         response._known = response.path, found
-        return self._with_policy(response)
+        return response
 
     def _with_policy(self, response: FileResponse) -> FileResponse:
         if self.cache_control is not None:

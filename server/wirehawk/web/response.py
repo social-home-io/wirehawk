@@ -729,7 +729,7 @@ class _FilePlan:
 class FileResponse(StreamResponse):
     """Send a file with Last-Modified/ETag validation and single-range support."""
 
-    __slots__ = ("_known", "_own", "chunk_size", "path")
+    __slots__ = ("_coded", "_known", "_own", "chunk_size", "path")
 
     INLINE_LIMIT = 256 * 1024  # smaller files are sent in a single respond()
 
@@ -751,6 +751,8 @@ class FileResponse(StreamResponse):
         self._known: tuple[Path, _core.FoundFile] | None = None
         #: The ``ETag`` and ``Last-Modified`` of the file at the last send. Any others are the handler's.
         self._own: tuple[str, str] | None = None
+        #: Which ``path`` is a file that StaticFiles found next to the one asked for: its coding and the original name.
+        self._coded: tuple[Path, str, str] | None = None
 
     @classmethod
     def _read_ahead(cls, request: Request, chunk_size: int | None) -> int:
@@ -790,6 +792,8 @@ class FileResponse(StreamResponse):
         """Set the ``ETag`` and ``Last-Modified`` of the file, unless the handler set its own; returns what is sent."""
         mtime = st.st_mtime_ns
         etag, modified = f'"{mtime:x}-{st.st_size:x}"', _http_date(mtime // 10**9)
+        if (coded := self._coded) is not None and coded[0] is self.path:
+            etag = f'{etag[:-1]}-{coded[1]}"'  # the original may have the same time and size
         headers, own = self.headers, self._own
         self._own = etag, modified
         if own is not None:  # sent before: those are of the file as it was
@@ -824,9 +828,11 @@ class FileResponse(StreamResponse):
 
     def _describe(self) -> None:
         """Set the headers of the file that don't depend on its state."""
-        headers = self.headers
+        headers, name = self.headers, self.path.name
+        if (coded := self._coded) is not None and coded[0] is self.path:
+            _, headers["Content-Encoding"], name = coded
         if "content-type" not in headers:
-            ctype, enc = mimetypes.guess_type(self.path.name)
+            ctype, enc = mimetypes.guess_type(name)
             # A compressed file (foo.json.gz) is served as the archive it is:
             # with Content-Encoding the client would transparently unpack it
             # and save / interpret the content under the .gz name.

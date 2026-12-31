@@ -38,7 +38,7 @@ Import the replacements from `wirehawk.web`.
 | `@web.middleware` | `Application(middlewares=[check])` | Drop the decorator. Use an async callable in `AUTO`, even around `def` handlers. Use a blocking callable in `THREADED`. Class bases are `AsyncMiddleware` and `SyncMiddleware`. |
 | `aiohttp_cors.setup(app, defaults=...)` | `Application(cors=CORSConfig(...))` | Or `cors=` on a single route. Preflight requests need no `OPTIONS` route. See [CORS](cors.md). |
 | `web.View` | `AsyncView` / `SyncView` | Register with `app.add_view(path, Item)` or `@app.view(path)`. Methods use `self.request`. See [views](views.md). |
-| `app.router.add_static(prefix, directory)` | `app.add_static(prefix, directory)` | Directory requests look for `index.html` by default. Hidden files and symlink following are off by default. |
+| `app.router.add_static(prefix, directory)` | `app.add_static(prefix, directory)` | Directory requests look for `index.html` by default. Hidden files and symlink following are off by default. Compressed files next to the originals are only used with [`precompressed`](precompressed-files). |
 | SSE via writes to a `text/event-stream` response | `EventSourceResponse(events)` | Yield strings or `ServerSentEvent(data, event="update")` from an iterable or async iterable. |
 
 ### Request data

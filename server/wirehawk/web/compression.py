@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 
 from wirehawk import _core
@@ -12,28 +13,30 @@ from .response import Response
 __all__ = ["ResponseCompressor"]
 
 
+def accepted_codings(accept_encoding: str, codings: Iterable[str]) -> Iterator[str]:
+    """Those of ``codings`` that the client accepts (q > 0), in their order."""
+    accepted: dict[str, float] = {}
+    for item in accept_encoding.split(","):
+        name, _, params = item.strip().partition(";")
+        q = 1.0
+        params = params.strip()
+        if params.startswith("q="):
+            try:
+                q = float(params[2:])
+            except ValueError:
+                q = 0.0
+        accepted[name.strip().lower()] = q
+    star = accepted.get("*", 0.0)
+    return (coding for coding in codings if accepted.get(coding, star) > 0)
+
+
 @dataclass(frozen=True, slots=True)
 class ResponseCompressor:
     config: CompressionConfig
 
     def choose(self, accept_encoding: str) -> str | None:
         """Pick the server-preferred coding the client accepts (q > 0)."""
-        accepted: dict[str, float] = {}
-        for item in accept_encoding.split(","):
-            name, _, params = item.strip().partition(";")
-            q = 1.0
-            params = params.strip()
-            if params.startswith("q="):
-                try:
-                    q = float(params[2:])
-                except ValueError:
-                    q = 0.0
-            accepted[name.strip().lower()] = q
-        star = accepted.get("*", 0.0)
-        for coding in self.config.codings:
-            if accepted.get(coding, star) > 0:
-                return coding
-        return None
+        return next(accepted_codings(accept_encoding, self.config.codings), None)
 
     def apply(self, response: Response, accept_encoding: str | None) -> None:
         """Compress ``response.body`` in place when worthwhile."""

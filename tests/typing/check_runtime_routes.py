@@ -52,6 +52,7 @@ with app.update_routes() as update:
     assert_type(update.add_view("/sync-view", Sync), Route)
     assert_type(update.add_static("/files", "files", index=None, cache_control="no-cache"), Route)
     assert_type(update.add_static("/hls", "hls", content_types={".ts": "video/mp2t"}), Route)
+    assert_type(update.add_static("/ui", "dist", precompressed=("br", "gzip")), Route)
     assert_type(update.add_routes(RouteTableDef()), None)
     assert_type(update.remove(app.router.named("old")), None)
     assert_type(update.added, tuple[Route, ...])

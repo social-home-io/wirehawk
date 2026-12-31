@@ -842,6 +842,10 @@ class FoundFile:
         """The path is a directory, and this its index file."""
 
     @property
+    def variant(self) -> int:
+        """Which of the `variants` it is; -1: the file itself."""
+
+    @property
     def content(self) -> Content | None:
         """The whole file, or None if it was not read."""
 
@@ -861,9 +865,9 @@ class FoundFile:
         Part of the open file for Exchange.respond_file(), which takes its descriptor.
         """
 
-def find_file(root: bytes, path: bytes, index: bytes | None, max_read: int) -> FoundFile | None:
+def find_file(root: bytes, path: bytes, index: bytes | None, max_read: int, variants: Sequence[str] = []) -> FoundFile | None:
     """
-    The regular file `path` below the directory `root` (`index`: if that is a directory, this one in it), without following symlinks. Its content comes with it if it has at most `max_read` bytes; a larger one is open (-1: neither). Blocks.
+    The regular file `path` below the directory `root` (`index`: if that is a directory, this one in it), without following symlinks. Its content comes with it if it has at most `max_read` bytes; a larger one is open (-1: neither). The first file next to it with one of the suffixes `variants` takes its place. Blocks.
     """
 
 def _openat2(state: int | None = None) -> int | None:
@@ -876,7 +880,7 @@ class FileWorkers:
 
     def __init__(self, threads: int) -> None: ...
 
-    def find_file(self, root: bytes, path: bytes, index: bytes | None, max_read: int, bridge: Bridge, future: asyncio.Future[FoundFile | None]) -> None: ...
+    def find_file(self, root: bytes, path: bytes, index: bytes | None, max_read: int, bridge: Bridge, future: asyncio.Future[FoundFile | None], variants: Sequence[str] = ()) -> None: ...
 
 class WorkerPool:
     def __init__(self, threads: int) -> None: ...
