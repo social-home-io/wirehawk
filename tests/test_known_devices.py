@@ -136,16 +136,17 @@ def test_the_attempts_of_a_device_leave_those_of_others_alone(serve, sync, mode)
 
 
 def test_the_cookie_is_for_one_account(serve) -> None:
+    name = "ada.lovelace"  # too long to be in the random part of a cookie by chance
     app = make_app(protect(KnownDevices(KEY)), sync=True)
     with serve(app) as srv, fresh_client(srv) as c:
-        ada, bob = cookie(attempt(c, "ada", "right")), cookie(attempt(c, "bob", "right"))
+        ada, bob = cookie(attempt(c, name, "right")), cookie(attempt(c, "bob", "right"))
         assert ada.keys() != bob.keys()  # a device that both use remembers both
-        assert not any("ada" in text for text in (*ada, *ada.values()))
+        assert not any(name in text for text in (*ada, *ada.values()))
         for _ in range(2):
             attempt(c, "bob", "wrong")
-        (value,), (name,) = ada.values(), bob
+        (value,), (other,) = ada.values(), bob
         assert attempt(c, "bob", "right", ada).status_code == 429
-        assert attempt(c, "bob", "right", {name: value}).status_code == 429  # renamed
+        assert attempt(c, "bob", "right", {other: value}).status_code == 429  # renamed
         assert attempt(c, "bob", "right", ada | bob).status_code == 200
 
 
