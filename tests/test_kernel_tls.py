@@ -253,8 +253,9 @@ def test_several_ranges(serve, pki, folder, files) -> None:
         for in_kernel in (False, True):
             status, body = peer.get("/static/big", f"Range: bytes=0-{MIN},{2 * MIN}-{4 * MIN}")
             assert (status, peer.in_kernel) == (206, in_kernel)
-            assert files["big"][: MIN + 1] in body
-            assert files["big"][2 * MIN : 4 * MIN + 1] in body
+            _, first, second = body.split(b"Content-Range: bytes ")
+            assert first.partition(b"\r\n\r\n")[2].startswith(files["big"][: MIN + 1] + b"\r\n--")
+            assert second.partition(b"\r\n\r\n")[2].startswith(files["big"][2 * MIN : 4 * MIN + 1] + b"\r\n--")
             assert peer.get("/static/big") == (200, files["big"])
 
 

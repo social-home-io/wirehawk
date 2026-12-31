@@ -1136,6 +1136,9 @@ class FileResponse(StreamResponse):
             if not self._claim(request):
                 return
             if (file is None and found is None) or status == 304:
+                if plan.status == 206 and data is not None and len(data) < plan.length:
+                    request.abort()  # truncated meanwhile: it is not what Content-Range says
+                    return
                 ch.respond(status, headers, None if status == 304 else data, self._write_timeout)
                 return
             chunk_size = self._chunk_size(request)
@@ -1193,6 +1196,9 @@ class FileResponse(StreamResponse):
             if not self._claim(request):
                 return
             if (file is None and found is None) or status == 304:
+                if plan.status == 206 and data is not None and len(data) < plan.length:
+                    request.abort()  # truncated meanwhile: it is not what Content-Range says
+                    return
                 ch.respond(status, headers, None if status == 304 else data, self._write_timeout)
                 return
             chunk_size = self._chunk_size(request)

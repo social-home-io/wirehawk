@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import socket
 import time
@@ -13,6 +14,7 @@ from typing import Any
 import pytest
 from test_sendfile import eventually, open_files
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
+from wirehawk.exceptions import WirehawkError
 from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
 from wirehawk.web import (
     Application,
@@ -322,6 +324,25 @@ async def test_a_file_that_shrinks_ends_the_response(root, monkeypatch, form) ->
     assert eventually(lambda: open_files(path) == 0)
 
 
+@pytest.mark.parametrize("side", ["async", "sync", "threaded"])
+@pytest.mark.parametrize("value", ["bytes=50-89", "bytes=50-89,0-9"])
+def test_a_small_file_that_shrinks_ends_the_connection(serve, root, side, monkeypatch, value) -> None:
+    """Never a complete response with less than its Content-Range says."""
+    path = root / "small.txt"
+    plan = FileResponse._plan
+
+    def shrink(self: FileResponse, *args: Any) -> Any:
+        planned = plan(self, *args)
+        os.truncate(path, 60)
+        return planned
+
+    monkeypatch.setattr(FileResponse, "_plan", shrink)
+    with start(serve, side, root) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        with pytest.raises(WirehawkError):
+            c.get("/small.txt", headers={"Range": value})
+        assert c.get("/small.txt").content == SMALL[:60]
+
+
 def test_a_client_that_leaves(serve, root, side) -> None:
     big = root / "big.bin"
     with big.open("wb") as f:
@@ -330,7 +351,8 @@ def test_a_client_that_leaves(serve, root, side) -> None:
         host, port = srv.url().removeprefix("http://").strip("/").split(":")
         with socket.create_connection((host, int(port)), 10) as s:
             s.sendall(b"GET /big.bin HTTP/1.1\r\nHost: x\r\nRange: bytes=0-99999999,100000000-199999999\r\n\r\n")
-            assert s.recv(12) == b"HTTP/1.1 206"
+            with s.makefile("rb") as answer:
+                assert answer.readline().startswith(b"HTTP/1.1 206")
             assert open_files(big) == 1  # for all parts
         assert eventually(lambda: open_files(big) == 0)
         with SyncClient(config=CFG, base_url=srv.url()) as c:

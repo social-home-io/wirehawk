@@ -148,7 +148,7 @@ all, it is opened again.)
   `If-Unmodified-Since` get a 412 if the file is another one than the client expects.
 - `Range` selects parts of the file for a GET request with status 200. One range gets that part with `Content-Range`,
   several get a `multipart/byteranges` response with the parts in the order of the request. Ranges outside the file are
-  left out; if none is left, the answer is a 416.
+  left out: if one is left, it is sent like a single one, and if none is left, the answer is a 416.
 - `Range` is ignored, and the client gets the whole file, if a range is malformed, if there are more than 32, or if several
   are longer than the file together, so that overlapping ranges can't multiply the traffic. Several ranges of a
   response with `Content-Encoding` are ignored, too. `If-Range` needs the same strong `ETag` or exactly the same date.
