@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import mimetypes
 import os
-from dataclasses import dataclass
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 
 from wirehawk import _core
 from wirehawk._files import validate_chunk_size
@@ -19,6 +22,28 @@ from .response import FileResponse
 from .signed_links import _SIGNATURE
 
 __all__ = ["StaticFiles"]
+
+_EXTENSION = re.compile(r"\.[^./\\\0]+")
+_CONTENT_TYPE = re.compile(r"[\w!#$&^.+-]+/[\w!#$&^.+-]+ *(;.*)?", re.ASCII)
+
+
+def _checked_types(types: Mapping[str, str]) -> Mapping[str, str]:
+    if not isinstance(types, Mapping):
+        raise TypeError(f"content_types must be a mapping of extensions to types, not {type(types).__name__}")
+    checked: dict[str, str] = {}
+    for extension, value in types.items():
+        if not isinstance(extension, str) or not _EXTENSION.fullmatch(extension):
+            raise ValueError(f"content_types: not a single file extension such as '.ts': {extension!r}")
+        if (
+            not isinstance(value, str)
+            or not _CONTENT_TYPE.fullmatch(value)
+            or not valid_field_value(value, ascii_only=True)
+        ):
+            raise ValueError(f"content_types: not a content type for {extension!r}: {value!r}")
+        if extension.lower() in checked:
+            raise ValueError(f"content_types: {extension.lower()!r} is there twice, in upper and lower case")
+        checked[extension.lower()] = value
+    return MappingProxyType(checked)
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +63,8 @@ class StaticFiles:
     chunk_size: int | None = None
     #: Cache-Control for files in this tree. None leaves caching to the application.
     cache_control: str | None = None
+    #: Content types by file extension (``{".ts": "video/mp2t"}``, in any case). Others come from :mod:`mimetypes`.
+    content_types: Mapping[str, str] | None = field(default=None, hash=False)
 
     def __post_init__(self) -> None:
         if self.chunk_size is not None:
@@ -46,6 +73,8 @@ class StaticFiles:
             not self.cache_control or not valid_field_value(self.cache_control, ascii_only=True)
         ):
             raise ValueError("cache_control must be a non-empty ASCII header value or None")
+        if self.content_types is not None:
+            object.__setattr__(self, "content_types", _checked_types(self.content_types))
         root = Path(self.directory).resolve(strict=True)
         if not root.is_dir():
             raise ValueError(f"not a directory: {self.directory}")
@@ -165,4 +194,6 @@ class StaticFiles:
     def _with_policy(self, response: FileResponse) -> FileResponse:
         if self.cache_control is not None:
             response.headers["Cache-Control"] = self.cache_control
+        if self.content_types and (content_type := self.content_types.get(response.path.suffix.lower())) is not None:
+            response.headers["Content-Type"] = content_type
         return response
