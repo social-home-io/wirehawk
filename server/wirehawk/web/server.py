@@ -155,6 +155,9 @@ class Server:
             app.config = config
         self.addresses: list[BoundAddress] = []
         self._native: _core.Server | None = None
+        #: The native server of a stop() in progress, for what still runs in it. Set before ``_native`` is
+        #: cleared, so whoever reads ``_native`` first and then this misses neither.
+        self._draining: _core.Server | None = None
         #: When it began to run (``time.monotonic()``); set before ``_native``.
         self._since = 0.0
         self._bridge: LoopBridge | None = None
@@ -220,6 +223,7 @@ class Server:
         """
         abandon_after_fork(
             self._native,
+            self._draining,
             self._bridge,
             self._executor,
             self._workers,
@@ -233,7 +237,8 @@ class Server:
             self._reports,
         )
         self._reports = self._pulse = None
-        self._native = self._bridge = self._executor = self._workers = self._dispatcher = None
+        self._native = self._draining = None
+        self._bridge = self._executor = self._workers = self._dispatcher = None
         self._loop_thread = self._stop_event = self._stop_loop = None
         self._stop_requested = self._starting = self._stopping = False
         self._start_loop = None
@@ -270,23 +275,24 @@ class Server:
 
     @property
     def connection_count(self) -> int:
-        """The connections the server is serving now; 0 while it is not running.
+        """The connections the server is serving now, also those that a ``stop()`` waits for; 0 once it is stopped.
 
         TCP connections that wait for a busy I/O thread, are still in their
         TLS handshake or have not shown yet whether they speak HTTP/2 or
         HTTP/1.1 (``HTTP2Config.cleartext``) are left out, although they count
         against ``ServerLimits.max_connections``.
         """
-        return self._native.connection_count if self._native else 0
+        native = self._native or self._draining
+        return native.connection_count if native is not None else 0
 
     @property
     def websocket_count(self) -> int:
-        """The WebSockets that are open now, over all versions of HTTP; 0 while the server is not running.
+        """The WebSockets that are open now, over all versions of HTTP; 0 once the server is stopped.
 
         Also without ``ServerLimits.max_websockets``. Those still in their
         handshake are left out, although they count against that limit.
         """
-        native = self._native
+        native = self._native or self._draining
         return native.websockets.sessions if native is not None else 0
 
     def status(self) -> ServerStatus:
@@ -298,8 +304,9 @@ class Server:
         any thread, so it is the same in both forms. With
         ``WorkersConfig(processes=...)`` each worker process tells its own.
         """
-        # Read once each: the server may stop meanwhile.
-        native, pulse, since = self._native, self._pulse, self._since
+        # Read once each, and _native before _draining: the server may stop meanwhile.
+        running, pulse, since = self._native, self._pulse, self._since
+        native = running or self._draining
         config = self.config
         execution, limits = config.execution, config.limits
         # As they were at the start: the defaults follow the CPUs, which can change, also from thread to thread.
@@ -307,7 +314,7 @@ class Server:
         connections = admitted = websockets = active = grown = shrunk = failed = 0
         handlers = awaited = _idle(counts.handlers)
         if native is not None:
-            state = ServerState.RUNNING
+            state = ServerState.STOPPING if running is None else ServerState.RUNNING
             connections, admitted, websockets, active, grown, shrunk, failed = native.load()
             handlers, awaited = self._pool_loads(native, handlers)
         elif self._stopping:
@@ -318,8 +325,8 @@ class Server:
             state=state,
             mode=execution.mode,
             pid=os.getpid(),
-            uptime=None if native is None else time.monotonic() - since,
-            listeners=() if native is None else self._listener_status(),
+            uptime=None if running is None else time.monotonic() - since,
+            listeners=() if running is None else self._listener_status(),
             connections=ConnectionStatus(
                 open=connections,
                 admitted=admitted if limits.max_connections else None,
@@ -1054,7 +1061,8 @@ class Server:
         may run again when the rest of this is called, by the garbage collector and on any thread:
         it does nothing any more.
         """
-        run, self._native = self._loop_run, None
+        run = self._loop_run
+        self._draining, self._native = self._native, None
         if run is None:  # pragma: no cover - both callers check first (no await in between, or a lock)
             return
         pulse, self._pulse = self._pulse, None
@@ -1095,7 +1103,7 @@ class Server:
                 finally:
                     if not bridge.closed:
                         bridge.users.discard(self)
-                        self._loop_run = None
+                        self._loop_run = self._draining = None
                         self._release_routes()
                         self._wake()  # a serve_forever() waiting for a stop request: the server is stopped
 
@@ -1119,7 +1127,7 @@ class Server:
             ending.start()
             self._ending = ending
             bridge.users.discard(self)
-            self._loop_run = self._native = self._bridge = None
+            self._loop_run = self._native = self._draining = self._bridge = None
             self._executor = self._workers = self._dispatcher = self._reports = self._pulse = None
             self._listeners.clear()
             self._stop_requested = False
@@ -1215,7 +1223,8 @@ class Server:
 
     def _stop_threaded(self) -> None:
         """Run shutdown hooks, stop (waiting up to ``shutdown_grace``), run cleanup hooks (THREADED mode; blocks)."""
-        native, self._native = self._native, None
+        native = self._draining = self._native
+        self._native = None
         if native is None:  # pragma: no cover - every caller checks first, holding the lifecycle lock
             return
         reports, self._reports = self._reports, None
@@ -1241,6 +1250,7 @@ class Server:
             try:
                 hooks.run(lambda: _clean_up(self.app, reports, grace))
             finally:
+                self._draining = None
                 self._release_routes()
                 self._close_loop_thread()
                 self._wake()  # a serve_forever() waiting for a stop request: the server is stopped
