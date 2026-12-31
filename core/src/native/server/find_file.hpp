@@ -7,27 +7,10 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <utility>
+
+#include "base/fd.hpp"
 
 namespace wh {
-
-// Owns a descriptor: an open file, or a socket on its way to its I/O thread.
-class Fd {
- public:
-  explicit Fd(int fd = -1) noexcept : fd_(fd) {}
-  Fd(Fd&& o) noexcept : fd_(o.release()) {}
-  Fd& operator=(Fd&& o) noexcept {
-    std::swap(fd_, o.fd_);
-    return *this;
-  }
-  ~Fd();
-  int get() const noexcept { return fd_; }
-  int release() noexcept { return std::exchange(fd_, -1); }
-  explicit operator bool() const noexcept { return fd_ >= 0; }
-
- private:
-  int fd_;
-};
 
 struct FoundFile {
   mode_t mode = 0;

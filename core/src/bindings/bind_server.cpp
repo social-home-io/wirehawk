@@ -164,7 +164,8 @@ class PyServer {
   std::pair<uint16_t, std::vector<std::string>> listen(std::vector<std::string> addresses, uint16_t port,
                                                        std::shared_ptr<wh::TlsContext> tls, bool reuse_port,
                                                        int backlog, bool http3,
-                                                       std::shared_ptr<wh::TlsContext> quic_tls, bool ipv6_only) {
+                                                       std::shared_ptr<wh::TlsContext> quic_tls, bool ipv6_only,
+                                                       std::vector<int> udp_sockets) {
     wh::ListenSpec spec;
     spec.addresses = std::move(addresses);
     spec.ipv6_only = ipv6_only;
@@ -174,6 +175,7 @@ class PyServer {
     spec.backlog = backlog;
     spec.http3 = http3;
     spec.quic_tls = std::move(quic_tls);
+    spec.udp_sockets = std::move(udp_sockets);
     uint16_t bound = 0;
     std::vector<std::string> skipped;
     wh::Error e;
@@ -721,7 +723,14 @@ void init_server(nb::module_& m) {
            "With `on_disconnect` (and a bridge), every exchange is watched from its dispatch on.")
       .def("listen", &PyServer::listen, nb::arg("addresses"), nb::arg("port"), nb::arg("tls").none(),
            nb::arg("reuse_port") = false, nb::arg("backlog") = 1024, nb::arg("http3") = false,
-           nb::arg("quic_tls").none() = nb::none(), nb::arg("ipv6_only") = false)
+           nb::arg("quic_tls").none() = nb::none(), nb::arg("ipv6_only") = false,
+           nb::arg("udp_sockets") = std::vector<int>{},
+           nb::sig("def listen(self, addresses: collections.abc.Sequence[str], port: int, tls: TlsContext | None, "
+                   "reuse_port: bool = False, backlog: int = 1024, http3: bool = False, "
+                   "quic_tls: TlsContext | None = None, ipv6_only: bool = False, "
+                   "udp_sockets: collections.abc.Sequence[int] = ()) -> tuple[int, list[str]]"),
+           "Returns the port and the addresses the machine doesn't have. `udp_sockets`, for `http3`: per address the "
+           "descriptor of a UDP socket that is bound to it already, of which a duplicate is used, or -1.")
       .def("start", &PyServer::start)
       .def("set_tls", &PyServer::set_tls, nb::arg("contexts"),
            nb::arg("adopted") = std::vector<std::pair<uint32_t, std::shared_ptr<wh::TlsContext>>>{},

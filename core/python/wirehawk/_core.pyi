@@ -901,7 +901,10 @@ class Server:
         With `on_disconnect` (and a bridge), every exchange is watched from its dispatch on.
         """
 
-    def listen(self, addresses: Sequence[str], port: int, tls: TlsContext | None, reuse_port: bool = False, backlog: int = 1024, http3: bool = False, quic_tls: TlsContext | None = None, ipv6_only: bool = False) -> tuple[int, list[str]]: ...
+    def listen(self, addresses: Sequence[str], port: int, tls: TlsContext | None, reuse_port: bool = False, backlog: int = 1024, http3: bool = False, quic_tls: TlsContext | None = None, ipv6_only: bool = False, udp_sockets: Sequence[int] = ()) -> tuple[int, list[str]]:
+        """
+        Returns the port and the addresses the machine doesn't have. `udp_sockets`, for `http3`: per address the descriptor of a UDP socket that is bound to it already, of which a duplicate is used, or -1.
+        """
 
     def start(self) -> None: ...
 

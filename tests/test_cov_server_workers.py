@@ -36,6 +36,7 @@ from wirehawk.web import (
     WorkersConfig,
 )
 from wirehawk.web import server as server_mod
+from wirehawk.web._sockets import WorkerSockets
 from wirehawk.web.rate_limit import check_rate_limit
 from wirehawk.web.server import WorkerSupervisor
 
@@ -264,12 +265,15 @@ def test_supervisor_without_restart_ends_with_its_workers(
 ) -> None:
     fake = FakeOS(monkeypatch, [lambda f: (f.forked[0], exited(2)), lambda f: (f.forked[1], last)])
     sup = fake.supervisor(make_server(processes=2, restart_on_crash=False))
+    emptied: list[int] = []
+    monkeypatch.setattr(WorkerSockets, "close_slot", lambda self, slot: emptied.append(slot))
     with (
         caplog.at_level(logging.WARNING, logger="wirehawk.web"),
         pytest.raises(RuntimeError, match="no worker process is left") if last else contextlib.nullcontext(),
     ):
         sup.run()
     assert fake.forked == [1001, 1002]
+    assert emptied == [0, 1, 0, 1]  # as each one ends, and at the end of run()
     assert sup.children == {} and not sup.stopping
     assert "worker 1001 exited with 2" in caplog.text
     assert f"worker 1002 exited with {-last}" in caplog.text
@@ -299,10 +303,13 @@ def test_supervisor_backs_off_and_gives_up_on_a_crash_loop(
 
     fake = FakeOS(monkeypatch, [crash_latest] * 10)
     sup = fake.supervisor(make_server(processes=1))
+    emptied: list[int] = []
+    monkeypatch.setattr(WorkerSockets, "close_slot", lambda self, slot: emptied.append(len(fake.forked)))
     with caplog.at_level(logging.WARNING, logger="wirehawk.web"), pytest.raises(RuntimeError, match="no worker"):
         sup.run()
     # 1 initial worker + 9 restarts; the 10th rapid failure gives the slot up
     assert len(fake.forked) == 10
+    assert emptied == [10, 10]  # only then, and at the end of run()
     assert sup.children == {}
     assert fake.clock.slept == pytest.approx([0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 5, 5, 5])
     assert "worker slot 0 failed 10 times in a row; not restarting it" in caplog.text
@@ -616,7 +623,7 @@ async def crash(request):
     os._exit(3)
 
 cfg = ServerConfig(
-    listen=(ListenConfig(host="127.0.0.1", port=int(sys.argv[1])),),
+    listen=(ListenConfig(host="127.0.0.1", port=int(sys.argv[1]), reuse_port=True),),
     execution=ExecutionConfig(io_threads=1, handler_threads=1),
     workers=WorkersConfig(processes=2, restart_on_crash=True),
 )
@@ -754,7 +761,7 @@ if what == "slow":
         time.sleep(30)
     app.on_startup.append(slow)
 cfg = ServerConfig(
-    listen=(ListenConfig(host="127.0.0.1", port=int(sys.argv[1])),),
+    listen=(ListenConfig(host="127.0.0.1", port=int(sys.argv[1]), reuse_port=True),),
     timeouts=ServerTimeouts(shutdown_grace=0.2),
     workers=WorkersConfig(processes=2, restart_backoff=0.01, max_rapid_restarts=2, kill_after=0.3),
 )

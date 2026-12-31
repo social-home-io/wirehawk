@@ -19,10 +19,6 @@
 
 namespace wh {
 
-Fd::~Fd() {
-  if (fd_ >= 0) ::close(fd_);
-}
-
 namespace {
 
 // To look up names in a directory takes the search permission alone.
