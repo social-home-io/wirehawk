@@ -168,6 +168,13 @@ the memory per response. With `sendfile()` the
 chunk size only limits a single system call.
 Responses of at most 256 KiB can be sent inline if they fit in one chunk.
 
+A request for a directory gets its index file (`index="index.html"` by default). Without a slash at the end of
+the URL, it is redirected with a 301 to the one with the slash first, and the query is kept: a relative link such as
+`href="style.css"` in the page would otherwise point to the directory above. The `Location` is relative
+(`./docs/`), so it also works behind a proxy that strips a prefix. Requests with a [signed link](signed-links.md) are not
+redirected, as the link is only valid for its own path. A directory without an index file is a 404, as is every
+directory with `index=None`. A subclass that overrides `resolve()` decides itself.
+
 Set `cache_control` on `app.add_static()`, `update.add_static()` or `StaticFiles`
 to send a `Cache-Control` header for a directory in either server form.
 The default (`None`) adds no header. Conditional requests still use ETags and
