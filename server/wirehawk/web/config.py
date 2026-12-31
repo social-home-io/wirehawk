@@ -575,6 +575,14 @@ class WorkersConfig:
     those still running ``ServerTimeouts.shutdown_grace + kill_after`` seconds
     later (the extra time covers cancelling handlers and the cleanup hooks).
     Workers whose supervisor was killed stop by themselves, in the same time.
+
+    ``stall_timeout`` replaces a worker that still runs but is stuck: for so
+    many seconds its event loop did not turn, or ``def`` handlers waited and
+    none of them got a thread. The same goes for one in which something
+    keeps the GIL. It gets SIGTERM, and SIGKILL as on shutdown, or already
+    ``kill_after`` seconds later if it doesn't begin to stop. That counts as
+    a failure of its slot. Off by default (``None``): it also ends a worker
+    whose handlers block for that long on purpose. At least 1 second.
     """
 
     processes: int = 1
@@ -584,12 +592,17 @@ class WorkersConfig:
     restart_reset_after: float = 10.0
     max_rapid_restarts: int = 10
     kill_after: float = 10.0
+    stall_timeout: float | None = None
 
     def __post_init__(self) -> None:
         _positive("processes", self.processes)
         _positive("max_rapid_restarts", self.max_rapid_restarts)
         for name in ("restart_backoff", "restart_backoff_max", "restart_reset_after", "kill_after"):
             check_duration(name, getattr(self, name), allow_zero=True)
+        if self.stall_timeout is not None:
+            check_duration("stall_timeout", self.stall_timeout)
+            if self.stall_timeout < 1:
+                raise ValueError(f"stall_timeout must be >= 1 second, got {self.stall_timeout!r}")
         if self.processes > 1 and os.name == "nt":
             raise ValueError("multiple worker processes are not supported on Windows")
 

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import json
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import StrEnum
@@ -28,6 +30,11 @@ __all__ = [
     "ServerStatus",
     "WebSocketStatus",
 ]
+
+
+#: Threads, busy ones, what waits, the seconds that the oldest of it has waited for, and how much got a thread
+#: since the start.
+type PoolLoad = tuple[int, int, int, float, int]
 
 
 class ServerState(StrEnum):
@@ -103,8 +110,10 @@ class HandlerThreadStatus:
     threads: int
     #: Those that are at something now, also if it only waits. All of them: further requests wait.
     busy: int
-    #: What waits for a thread.
+    #: What waits for a thread. A call that was cancelled meanwhile counts until a thread gets to it.
     queued: int
+    #: For how many seconds the oldest of :attr:`queued` that was not cancelled has waited; 0 if there is none.
+    oldest_wait: float
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -156,6 +165,9 @@ class ServerStatus:
     #: ``ExecutionMode.AUTO`` only, otherwise ``None``: a second pool of the same size for ``def`` code whose
     #: end the event loop waits for: handlers behind a middleware, a login or some rate limits, and that login.
     awaited_handler_threads: HandlerThreadStatus | None
+    #: ``ExecutionMode.AUTO`` only, otherwise ``None``: by how many seconds the event loop is late. It is
+    #: measured at least once a second. If the loop is blocked now, for how long that has been so.
+    loop_delay: float | None
     core: CoreInfo
 
     def to_json(self) -> str:
@@ -170,11 +182,26 @@ class HandlerExecutor(ThreadPoolExecutor):
         self._threads_at_most = threads
         super().__init__(threads, thread_name_prefix="wirehawk-handler", initializer=initializer)
         self._threads_at_work: set[int] = set()  # each one adds and removes itself: needs no lock
+        self._tickets = itertools.count()
+        self._waiting: dict[int, float] = {}  # ticket -> since when: no thread has taken it yet
+        self._takes = itertools.count(1)
+        self._taken = 0
 
     def submit[**P, R](self, fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> Future[R]:
-        return super().submit(self._work, fn, *args, **kwargs)
+        ticket = next(self._tickets)
+        self._waiting[ticket] = time.monotonic()
+        try:
+            future = super().submit(self._work, ticket, fn, *args, **kwargs)
+        except BaseException:
+            del self._waiting[ticket]
+            raise
+        # Cancelled before a thread took it: then _work() never runs.
+        future.add_done_callback(lambda _: self._waiting.pop(ticket, None))
+        return future
 
-    def _work[**P, R](self, fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> R:
+    def _work[**P, R](self, ticket: int, fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> R:
+        self._waiting.pop(ticket, None)
+        self._taken = next(self._takes)
         me = get_ident()
         self._threads_at_work.add(me)
         try:
@@ -182,6 +209,8 @@ class HandlerExecutor(ThreadPoolExecutor):
         finally:
             self._threads_at_work.discard(me)
 
-    def load(self) -> tuple[int, int, int]:
-        """As ``_core.WorkerPool.load()``: the threads, the busy ones, and what waits."""
-        return self._threads_at_most, len(self._threads_at_work), self._work_queue.qsize()
+    def load(self) -> PoolLoad:
+        """As ``_core.WorkerPool.load()``."""
+        since = min(list(self._waiting.values()), default=None)
+        waited = 0.0 if since is None else time.monotonic() - since
+        return self._threads_at_most, len(self._threads_at_work), self._work_queue.qsize(), waited, self._taken

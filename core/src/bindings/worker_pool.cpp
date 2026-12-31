@@ -94,6 +94,8 @@ WorkerPool::Load WorkerPool::load() {
   std::lock_guard lk(mu_);
   for (size_t i = 0; i < begun_; ++i) load.busy += workers_[i].job != 0;
   load.queued = q_.size();
+  if (!q_.empty()) load.waited = std::chrono::duration<double>(Clock::now() - q_.front().queued).count();
+  load.taken = jobs_;
   return load;
 }
 
