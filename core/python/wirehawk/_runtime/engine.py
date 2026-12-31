@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import ClassVar
 
 from .. import _core
+from .cpus import usable_cpus
 
 __all__ = ["EngineProvider", "abandon_after_fork", "on_fork_child"]
 
@@ -49,7 +50,7 @@ class EngineProvider:
 
     @staticmethod
     def default_threads() -> int:
-        return max(1, min(4, os.cpu_count() or 1))
+        return min(4, usable_cpus())
 
     @staticmethod
     def dedicated(threads: int, scale: tuple[int, int] | None = None) -> _core.Engine:
