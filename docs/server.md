@@ -1917,8 +1917,9 @@ signal.
 (slow-shutdown)=
 ### A stop that takes long
 
-While a server stops, [`server.status()`](server-status) tells what it still waits for. The server takes no new
-connections then, so a status page can't show it. Log it from a thread instead, which goes on whatever the server does:
+While a server stops, [`server.status()`](server-status) tells what it still waits for. Don't count on a
+status page then, as the server stops taking connections. Log it from a thread instead, which goes on whatever the
+server does:
 
 ```python
 import logging
@@ -1951,6 +1952,10 @@ threading.Thread(target=watch_the_stop, args=(server,), daemon=True).start()
 
 `AsyncServer` works the same: start the thread after `await server.start()`.
 
+In `ExecutionMode.THREADED`, the server runs the `on_shutdown` hooks before it closes anything, and `shutdown_grace`
+begins after them. Until they are done, the figures are those of a server that still serves. After that, and in `AUTO`
+mode from the start of the stop:
+
 - **WebSockets are left:** the server has sent each a close frame (1001) already. These clients don't answer it. It
   closes them after `shutdown_grace`.
 - **Other connections are left:** requests still run, or their responses are still sent. The server waits for them up to
@@ -1958,7 +1963,8 @@ threading.Thread(target=watch_the_stop, args=(server,), daemon=True).start()
 - **Only `def` handlers are left:** nothing can cancel these. The stop waits for those in `handler_threads` even after
   the grace period. It gives up on those in `awaited_handler_threads`, but the process can't exit before they end.
   Give what they wait for a timeout.
-- **Nothing is left:** an `on_shutdown` or `on_cleanup` hook takes the time.
+- **Nothing is left:** an `on_shutdown` or `on_cleanup` hook takes the time, or an `async def` handler that doesn't end
+  when it is cancelled. The server waits up to 5 seconds for such a handler.
 
 ### Starting and stopping again
 
