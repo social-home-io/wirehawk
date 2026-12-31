@@ -373,8 +373,10 @@ bool run_one(const TempCert& cert, Kind kind, size_t nth, bool stays, Trouble& t
   }
   if (!alone) {
     own = false;
-    // A late timer of this one may need memory, too. If that was the allocation that failed, the other goes on.
-    if (!served(others, older.conn, srv.port, stays || (hit && answered)))
+    // A late timer of this one may need memory, too. If that was the allocation that failed, the other goes on. An
+    // answer tells so. These two never get one, whichever connection was hit.
+    const bool unanswered = kind == Kind::reset || kind == Kind::close;
+    if (!served(others, older.conn, srv.port, stays || (hit && (answered || unanswered))))
       trouble.emplace_back("the older connection is not served", nth);
     auto newer = connect(others, srv.port, tls, std::make_shared<Owner>());
     if (!served(others, newer.conn, srv.port)) trouble.emplace_back("a new connection is not served", nth);
