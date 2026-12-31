@@ -44,10 +44,10 @@ def test_default_policy(serve, tree):
     app.add_static("/static", tree)
     with serve(app) as srv:
         cases = {
-            "/static": (200, b"root index"),
+            "/static": (301, b""),  # to the slash
             "/static/": (200, b"root index"),
             "/static/sub/": (200, b"sub index"),
-            "/static/sub": (200, b"sub index"),
+            "/static/sub": (301, b""),
             "/static/./a.txt": (200, b"A"),
             "/static//a.txt": (200, b"A"),
             "/static/a.txt/": (404, None),  # a file is not a directory

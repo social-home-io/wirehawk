@@ -13,9 +13,10 @@ from wirehawk._files import validate_chunk_size
 from wirehawk._runtime.bridge import LoopBridge
 
 from ._fields import valid_field_value
-from .exceptions import HTTPForbidden, HTTPNotFound
+from .exceptions import HTTPForbidden, HTTPMovedPermanently, HTTPNotFound
 from .request import AsyncRequest, Request
 from .response import FileResponse
+from .signed_links import _SIGNATURE
 
 __all__ = ["StaticFiles"]
 
@@ -27,6 +28,7 @@ class StaticFiles:
     Paths are resolved and must stay inside the directory (no ``..``,
     absolute paths, NUL bytes or symlinks escaping the root unless
     ``follow_symlinks``). Hidden files (dot-files) are refused by default.
+    A directory with an ``index`` file is redirected to its URL with a slash at the end.
     """
 
     directory: Path
@@ -57,8 +59,9 @@ class StaticFiles:
         """The file that ``<prefix>/<tail>`` stands for; ``HTTPNotFound`` or ``HTTPForbidden`` if there is none."""
         return self._locate(tail)[0]
 
-    def _locate(self, tail: str, max_read: int = -1) -> tuple[Path, _core.FoundFile]:
-        """:meth:`resolve`, with the file's metadata, and its content if it has at most ``max_read`` bytes."""
+    def _locate(self, tail: str, max_read: int = -1) -> tuple[Path, _core.FoundFile, bool]:
+        """:meth:`resolve`, with the file's metadata, and its content if it has at most ``max_read`` bytes;
+        and whether it is the index file of the directory ``tail``."""
         path, index, is_index = self._parts(tail), self.index, False
         if self.follow_symlinks:
             try:
@@ -77,7 +80,7 @@ class StaticFiles:
         future: asyncio.Future[_core.FoundFile | None] = bridge.loop.create_future()
         max_read = FileResponse._read_ahead(request, self.chunk_size)
         workers.find_file(*self._names(path, self.index), max_read, bridge.native, future)
-        return self._response(*self._result(tail, path, await future))
+        return self._response(request, *self._result(tail, path, await future))
 
     @property
     def _is_native(self) -> bool:
@@ -103,12 +106,12 @@ class StaticFiles:
 
     def _result(
         self, tail: str, path: str, found: _core.FoundFile | None, is_index: bool = False
-    ) -> tuple[Path, _core.FoundFile]:
+    ) -> tuple[Path, _core.FoundFile, bool]:
         if found is None or (tail.endswith("/") and not (is_index or found.is_index)):
             raise HTTPNotFound()  # "/a.txt/" is not a directory
         if found.is_index:
-            path = f"{path}/{self.index}"
-        return self.directory.joinpath(*path.split("/")), found
+            path, is_index = f"{path}/{self.index}", True
+        return self.directory.joinpath(*path.split("/")), found, is_index
 
     def _follow(self, path: str) -> tuple[str, bool]:
         """Where the symlinks on ``path`` lead to, below the directory; and whether that is an index file."""
@@ -138,9 +141,23 @@ class StaticFiles:
             return self._with_policy(FileResponse(self.resolve(tail), chunk_size=self.chunk_size))
         # On a worker thread, unless an async handler calls this.
         max_read = -1 if asyncio._get_running_loop() is not None else FileResponse._read_ahead(request, self.chunk_size)
-        return self._response(*self._locate(tail, max_read))
+        return self._response(request, *self._locate(tail, max_read))
 
-    def _response(self, path: Path, found: _core.FoundFile) -> FileResponse:
+    @staticmethod
+    def _with_slash(request: Request) -> str | None:
+        """Where a request for a directory belongs if it has no slash at the end: relative links in the page need it."""
+        path, _, query = request.path_qs.partition("?")
+        # The signature of a link is for this path only.
+        if path.endswith("/") or f"{_SIGNATURE}=" in query:
+            return None
+        # Relative: a proxy may have stripped a prefix. "./": never a host or a scheme ("//host", "a:b").
+        location = f"./{path.rpartition('/')[2]}/"
+        return f"{location}?{query}" if query else location
+
+    def _response(self, request: Request, path: Path, found: _core.FoundFile, is_index: bool) -> FileResponse:
+        if is_index and (location := self._with_slash(request)) is not None:
+            found.close()
+            raise HTTPMovedPermanently(location)
         response = FileResponse(path, chunk_size=self.chunk_size)
         response._known = response.path, found
         return self._with_policy(response)
