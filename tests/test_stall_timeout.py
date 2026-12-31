@@ -279,8 +279,11 @@ def test_it_looks_no_more_often_than_it_has_to(watched: _Watched) -> None:
 
 
 def test_a_stopped_process_stands_still() -> None:
-    with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as child:
+    command = [sys.executable, "-c", "print(flush=True); input()"]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
         try:
+            assert child.stdout is not None
+            assert child.stdout.readline()  # it runs: macOS can lose a SIGSTOP in the first ms of a process
             assert not stands_still(child.pid)
             child.send_signal(signal.SIGSTOP)
             _eventually(lambda: stands_still(child.pid))
