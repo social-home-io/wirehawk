@@ -564,11 +564,14 @@ class WorkersConfig:
     failure of the same slot up to ``restart_backoff_max``. A worker that ran
     longer than ``restart_reset_after`` seconds resets its slot's count. After
     ``max_rapid_restarts`` consecutive quick failures the slot is given up
-    (logged as an error) and not restarted.
+    (logged as an error) and not restarted. A ``fork()`` that fails counts as
+    such a failure. Once no worker is left because the last one failed,
+    ``run()`` raises ``RuntimeError``.
 
     On shutdown the supervisor sends SIGTERM to the workers and SIGKILL to
     those still running ``ServerTimeouts.shutdown_grace + kill_after`` seconds
     later (the extra time covers cancelling handlers and the cleanup hooks).
+    Workers whose supervisor was killed stop by themselves, in the same time.
     """
 
     processes: int = 1

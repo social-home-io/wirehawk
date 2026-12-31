@@ -2044,7 +2044,22 @@ except OSError as exc:
 ::::
 
 Worker processes bind for themselves: a failure there is logged and the
-worker restarted, as after any other crash. `run()` does not raise it.
+worker restarted, as after any other crash. `run()` doesn't raise `BindError`
+then, but the `RuntimeError` described next, about 20 seconds later with the
+default settings.
+
+A worker that ends is restarted after a pause that doubles with every quick
+failure (`restart_backoff`, `restart_backoff_max`). After `max_rapid_restarts`
+of them in a row its place stays empty, which is logged as an error. When no
+worker is left because the last one failed, `run()` raises `RuntimeError`: the
+process ends with an exit code other than 0 (also with
+`restart_on_crash=False`), and a service manager
+(`Restart=on-failure` in systemd) or container runtime can start it again.
+
+If the main process is killed, its workers stop by themselves as on SIGTERM.
+The main process waits for its own workers only. As process 1 of a container it
+doesn't clean up after other processes that lost their parent: use an init
+(`docker run --init`) if your application leaves such processes behind.
 
 Worker processes (`WorkersConfig.processes > 1`) are forked by
 `SyncServer.run()` (and so `app.run()` and `run_app()`) only.

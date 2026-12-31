@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import http.client
 import itertools
 import json
@@ -68,28 +69,75 @@ def exited(code: int) -> int:
     return (code & 0xFF) << 8
 
 
-class FakeOS:
-    """Scripted os.fork / os.wait / os.kill for driving the supervisor in-process."""
+class FakeClock:
+    """Manual monotonic clock; ``sleep`` advances it and records the delay."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, waits: list[Callable[[FakeOS], tuple[int, int]]]) -> None:
+    def __init__(self) -> None:
+        self.now = 100.0
+        self.slept: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+#: What happens while the supervisor waits: the worker that ends, with its status, or None for nothing.
+type Event = Callable[[FakeOS], tuple[int, int] | None]
+
+
+class FakeOS:
+    """Scripted os.fork / os.waitpid / os.kill and a manual clock for driving the supervisor in-process.
+
+    Each time the supervisor has nothing to do but wait, the next event
+    happens. While a restart is due, its time passes instead. After the last
+    event, someone else has waited for the workers that are left.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, events: list[Event]) -> None:
         self.next_pid = 1000
         self.forked: list[int] = []
         self.killed: list[tuple[int, int]] = []
         self.dead: set[int] = set()
-        self.waits = list(waits)
+        self.ended: dict[int, int] = {}
+        self.events = list(events)
+        self.over = False
+        self.clock = FakeClock()
         monkeypatch.setattr(os, "fork", self.fork)
-        monkeypatch.setattr(os, "wait", self.wait)
+        monkeypatch.setattr(os, "waitpid", self.waitpid)
         monkeypatch.setattr(os, "kill", self.kill)
+
+    def supervisor(self, server: SyncServer) -> WorkerSupervisor:
+        sup = WorkerSupervisor(server)
+
+        def pause(timeout: float | None) -> None:
+            if sup.due and not sup.stopping:
+                assert timeout is not None
+                self.clock.sleep(timeout)
+            elif self.events:
+                if (ended := self.events.pop(0)(self)) is not None:
+                    self.ended[ended[0]] = ended[1]
+            else:
+                self.over = True
+
+        sup.clock = self.clock
+        sup.pause = pause
+        return sup
 
     def fork(self) -> int:
         self.next_pid += 1
         self.forked.append(self.next_pid)
         return self.next_pid
 
-    def wait(self) -> tuple[int, int]:
-        if not self.waits:
+    def waitpid(self, pid: int, options: int) -> tuple[int, int]:
+        assert pid in self.forked and options == os.WNOHANG  # never -1: other children are not the supervisor's
+        if pid in self.ended:
+            return pid, self.ended.pop(pid)
+        if self.over:
             raise ChildProcessError("no children")
-        return self.waits.pop(0)(self)
+        return 0, 0
 
     def kill(self, pid: int, sig: int) -> None:
         if pid in self.dead:
@@ -105,7 +153,7 @@ class FakeOS:
 
 @pytest.fixture
 def saved_signals() -> Iterator[None]:
-    before = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    before = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGCHLD)}
     try:
         yield
     finally:
@@ -162,22 +210,21 @@ def test_run_delegates_to_supervisor(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_supervisor_restarts_crashed_workers_then_stops_on_signal(
     monkeypatch: pytest.MonkeyPatch, saved_signals: None, caplog: pytest.LogCaptureFixture
 ) -> None:
-    def crash_first(fake: FakeOS) -> tuple[int, int]:
-        return fake.forked[0], exited(3)
-
-    def interrupted(fake: FakeOS) -> tuple[int, int]:
-        raise InterruptedError
-
-    def unknown_child(fake: FakeOS) -> tuple[int, int]:
-        return 4242, exited(0)
-
-    def sigterm(fake: FakeOS) -> tuple[int, int]:
+    def sigterm(fake: FakeOS) -> None:
         fake.dead.add(fake.forked[1])  # already gone: kill() raises ProcessLookupError
         fake.deliver(signal.SIGTERM)
-        return fake.forked[2], exited(0)
 
-    fake = FakeOS(monkeypatch, [crash_first, interrupted, unknown_child, sigterm])
-    sup = WorkerSupervisor(make_server(processes=2))
+    fake = FakeOS(
+        monkeypatch,
+        [
+            lambda f: (f.forked[0], exited(3)),
+            lambda f: None,  # a signal that says nothing about a worker
+            sigterm,
+            lambda f: (f.forked[1], exited(0)),
+            lambda f: (f.forked[2], exited(0)),
+        ],
+    )
+    sup = fake.supervisor(make_server(processes=2))
     with caplog.at_level(logging.WARNING, logger="wirehawk.web"):
         sup.run()
     # two workers, one restart into the crashed worker's slot
@@ -196,90 +243,68 @@ def test_supervisor_restart_reuses_slot(monkeypatch: pytest.MonkeyPatch, saved_s
         slots.append(dict(sup.children))
         return fake.forked[1], exited(1)
 
-    def stop(fake: FakeOS) -> tuple[int, int]:
+    def stop(fake: FakeOS) -> None:
         slots.append(dict(sup.children))
         fake.deliver(signal.SIGINT)
-        return fake.forked[0], exited(0)
 
-    def last(fake: FakeOS) -> tuple[int, int]:
-        return fake.forked[2], exited(0)
-
-    fake = FakeOS(monkeypatch, [crash_second, stop, last])
-    sup = WorkerSupervisor(make_server(processes=2))
+    fake = FakeOS(
+        monkeypatch,
+        [crash_second, stop, lambda f: (f.forked[0], exited(0)), lambda f: (f.forked[2], exited(0))],
+    )
+    sup = fake.supervisor(make_server(processes=2))
     sup.run()
     assert slots == [{1001: 0, 1002: 1}, {1001: 0, 1003: 1}]
     assert sorted(fake.killed) == [(1001, signal.SIGTERM), (1003, signal.SIGTERM)]
 
 
 @main_thread_only
-def test_supervisor_without_restart_exits_when_workers_die(
-    monkeypatch: pytest.MonkeyPatch, saved_signals: None, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("last", [exited(0), 9], ids=["done", "killed"])
+def test_supervisor_without_restart_ends_with_its_workers(
+    monkeypatch: pytest.MonkeyPatch, saved_signals: None, caplog: pytest.LogCaptureFixture, last: int
 ) -> None:
-    fake = FakeOS(
-        monkeypatch,
-        [lambda f: (f.forked[0], exited(2)), lambda f: (f.forked[1], 9)],  # 9 = killed by SIGKILL
-    )
-    sup = WorkerSupervisor(make_server(processes=2, restart_on_crash=False))
-    with caplog.at_level(logging.WARNING, logger="wirehawk.web"):
+    fake = FakeOS(monkeypatch, [lambda f: (f.forked[0], exited(2)), lambda f: (f.forked[1], last)])
+    sup = fake.supervisor(make_server(processes=2, restart_on_crash=False))
+    with (
+        caplog.at_level(logging.WARNING, logger="wirehawk.web"),
+        pytest.raises(RuntimeError, match="no worker process is left") if last else contextlib.nullcontext(),
+    ):
         sup.run()
     assert fake.forked == [1001, 1002]
     assert sup.children == {} and not sup.stopping
     assert "worker 1001 exited with 2" in caplog.text
-    assert "worker 1002 exited with -9" in caplog.text
+    assert f"worker 1002 exited with {-last}" in caplog.text
 
 
 @main_thread_only
-def test_supervisor_stops_when_no_children_remain(monkeypatch: pytest.MonkeyPatch, saved_signals: None) -> None:
-    fake = FakeOS(monkeypatch, [])  # wait() raises ChildProcessError immediately
-    sup = WorkerSupervisor(make_server(processes=2))
-    sup.run()
+def test_supervisor_goes_on_when_others_wait_for_its_workers(
+    monkeypatch: pytest.MonkeyPatch, saved_signals: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Code of the application that waits for all child processes takes the status away."""
+    fake = FakeOS(monkeypatch, [])
+    sup = fake.supervisor(make_server(processes=2, restart_on_crash=False))
+    with pytest.raises(RuntimeError, match="no worker process is left"):
+        sup.run()
     assert fake.forked == [1001, 1002]
-    assert sup.children == {1001: 0, 1002: 1}  # loop left via ChildProcessError
-
-
-class FakeClock:
-    """Manual monotonic clock; ``sleep`` advances it and records the delay."""
-
-    def __init__(self) -> None:
-        self.now = 100.0
-        self.slept: list[float] = []
-
-    def __call__(self) -> float:
-        return self.now
-
-    def sleep(self, seconds: float) -> None:
-        self.slept.append(seconds)
-        self.now += seconds
-
-
-def _supervisor(server: SyncServer, clock: FakeClock) -> WorkerSupervisor:
-    sup = WorkerSupervisor(server)
-    sup.clock = clock
-    sup.sleep = clock.sleep
-    return sup
+    assert sup.children == {}
+    assert "worker 1002 exited with an unknown status" in caplog.text
 
 
 @main_thread_only
 def test_supervisor_backs_off_and_gives_up_on_a_crash_loop(
     monkeypatch: pytest.MonkeyPatch, saved_signals: None, caplog: pytest.LogCaptureFixture
 ) -> None:
-    clock = FakeClock()
-
     def crash_latest(fake: FakeOS) -> tuple[int, int]:
-        clock.now += 0.01  # dies right after starting
+        fake.clock.now += 0.01  # dies right after starting
         return fake.forked[-1], exited(1)
 
     fake = FakeOS(monkeypatch, [crash_latest] * 10)
-    sup = _supervisor(make_server(processes=1), clock)
-    with caplog.at_level(logging.WARNING, logger="wirehawk.web"):
+    sup = fake.supervisor(make_server(processes=1))
+    with caplog.at_level(logging.WARNING, logger="wirehawk.web"), pytest.raises(RuntimeError, match="no worker"):
         sup.run()
     # 1 initial worker + 9 restarts; the 10th rapid failure gives the slot up
     assert len(fake.forked) == 10
     assert sup.children == {}
-    # per-restart backoff: 0.1 s doubling, capped at 5 s (sleeps are sliced into <= 0.1 s steps)
-    total = sum(clock.slept)
-    assert total == pytest.approx(0.1 + 0.2 + 0.4 + 0.8 + 1.6 + 3.2 + 5 + 5 + 5)
-    assert max(clock.slept) <= 0.1 + 1e-9
+    assert fake.clock.slept == pytest.approx([0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 5, 5, 5])
     assert "worker slot 0 failed 10 times in a row; not restarting it" in caplog.text
     assert any(r.levelno == logging.ERROR for r in caplog.records)
 
@@ -288,49 +313,127 @@ def test_supervisor_backs_off_and_gives_up_on_a_crash_loop(
 def test_supervisor_backoff_resets_after_a_long_lived_worker(
     monkeypatch: pytest.MonkeyPatch, saved_signals: None
 ) -> None:
-    clock = FakeClock()
-    slept_before_wait: list[float] = []
-
-    def crash(lifetime: float) -> Callable[[FakeOS], tuple[int, int]]:
+    def crash(lifetime: float) -> Event:
         def wait(fake: FakeOS) -> tuple[int, int]:
-            slept_before_wait.append(sum(clock.slept))
-            clock.now += lifetime
+            fake.clock.now += lifetime
             return fake.forked[-1], exited(1)
 
         return wait
 
-    def stop(fake: FakeOS) -> tuple[int, int]:
-        slept_before_wait.append(sum(clock.slept))
-        fake.deliver(signal.SIGTERM)
-        return fake.forked[-1], exited(0)
-
-    fake = FakeOS(monkeypatch, [crash(0.01), crash(0.01), crash(60.0), stop])
-    sup = _supervisor(make_server(processes=1), clock)
-    sup.run()
+    fake = FakeOS(monkeypatch, [crash(0.01), crash(0.01), crash(60.0), lambda f: f.deliver(signal.SIGTERM)])
+    fake.supervisor(make_server(processes=1)).run()
     assert len(fake.forked) == 4
     # backoffs before each restart: 0.1, 0.2, then back to 0.1 after the worker lived 60 s
-    backoffs = [b - a for a, b in itertools.pairwise(slept_before_wait)]
-    assert backoffs == pytest.approx([0.1, 0.2, 0.1])
+    assert fake.clock.slept == pytest.approx([0.1, 0.2, 0.1])
 
 
 @main_thread_only
 def test_supervisor_backoff_is_interrupted_by_stop_signal(monkeypatch: pytest.MonkeyPatch, saved_signals: None) -> None:
-    clock = FakeClock()
+    fake = FakeOS(monkeypatch, [lambda f: (f.forked[-1], exited(1))])
+    sup = fake.supervisor(make_server(processes=1))
+    pause = sup.pause
 
-    def crash(fake: FakeOS) -> tuple[int, int]:
-        return fake.forked[-1], exited(1)
+    def stop_in_backoff(timeout: float | None) -> None:
+        if sup.due:
+            fake.deliver(signal.SIGTERM)
+        else:
+            pause(timeout)
 
-    fake = FakeOS(monkeypatch, [crash])
-    sup = _supervisor(make_server(processes=1), clock)
-
-    def sleep(seconds: float) -> None:
-        clock.sleep(seconds)
-        FakeOS.deliver(signal.SIGTERM)  # stop arrives during the backoff
-
-    sup.sleep = sleep
-    sup.run()
+    sup.pause = stop_in_backoff
+    sup.run()  # a stop, not a failure
     assert fake.forked == [1001]  # no restart once stopping
-    assert len(clock.slept) == 1
+
+
+@main_thread_only
+def test_supervisor_restarts_each_slot_in_its_own_time(monkeypatch: pytest.MonkeyPatch, saved_signals: None) -> None:
+    def both_end(fake: FakeOS) -> None:
+        fake.ended.update({1001: exited(1), 1002: exited(1)})
+
+    fake = FakeOS(monkeypatch, [both_end, lambda f: f.deliver(signal.SIGTERM)])
+    server = make_server(processes=2)
+    server.config = replace(server.config, workers=replace(server.config.workers, restart_backoff=5.0))
+    fake.supervisor(server).run()
+    assert len(fake.forked) == 4
+    assert fake.clock.slept == [5.0]  # not one after the other
+
+
+@main_thread_only
+def test_supervisor_tries_a_failed_fork_again(
+    monkeypatch: pytest.MonkeyPatch, saved_signals: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = FakeOS(monkeypatch, [lambda f: f.deliver(signal.SIGTERM)])
+    failures = [BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")]
+
+    def fork() -> int:
+        if failures:
+            raise failures.pop()
+        return fake.fork()
+
+    monkeypatch.setattr(os, "fork", fork)
+    sup = fake.supervisor(make_server(processes=2))
+    sup.run()
+    assert len(fake.forked) == 2  # the first slot got its worker later
+    assert fake.clock.slept == pytest.approx([0.1])
+    assert "cannot fork a worker process: [Errno" in caplog.text
+
+
+@main_thread_only
+def test_supervisor_gives_up_when_it_can_never_fork(monkeypatch: pytest.MonkeyPatch, saved_signals: None) -> None:
+    fake = FakeOS(monkeypatch, [])
+
+    def fork() -> int:
+        raise OSError(errno.ENOMEM, "Cannot allocate memory")
+
+    monkeypatch.setattr(os, "fork", fork)
+    with pytest.raises(RuntimeError, match="no worker process is left"):
+        fake.supervisor(make_server(processes=2)).run()
+
+
+@main_thread_only
+def test_supervisor_stops_its_workers_before_it_raises(monkeypatch: pytest.MonkeyPatch, saved_signals: None) -> None:
+    def broken(fake: FakeOS) -> None:
+        raise LookupError("a bug")
+
+    fake = FakeOS(monkeypatch, [broken, lambda f: (f.forked[0], exited(0)), lambda f: (f.forked[1], exited(0))])
+    sup = fake.supervisor(make_server(processes=2))
+    with pytest.raises(LookupError, match="a bug"):
+        sup.run()
+    assert fake.killed == [(1001, signal.SIGTERM), (1002, signal.SIGTERM)]
+    assert sup.children == {} and sup.pipes == []
+
+
+@main_thread_only
+def test_supervisor_stops_a_worker_forked_during_the_signal(
+    monkeypatch: pytest.MonkeyPatch, saved_signals: None
+) -> None:
+    # Nothing happens in the first wait: the signal ends it at once.
+    fake = FakeOS(monkeypatch, [lambda f: None, lambda f: (f.forked[0], exited(0))])
+
+    def fork() -> int:
+        fake.deliver(signal.SIGTERM)  # before the supervisor knows the pid
+        return fake.fork()
+
+    monkeypatch.setattr(os, "fork", fork)
+    fake.supervisor(make_server(processes=3)).run()
+    assert fake.forked == [1001]  # and no further ones
+    assert fake.killed == [(1001, signal.SIGTERM)]
+
+
+@main_thread_only
+def test_supervisor_blocks_signals_while_it_forks(monkeypatch: pytest.MonkeyPatch, saved_signals: None) -> None:
+    """The child would run the supervisor's handlers until it has its own."""
+    fake = FakeOS(monkeypatch, [lambda f: f.deliver(signal.SIGTERM)])
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    masks = []
+
+    def fork() -> int:
+        masks.append(signal.pthread_sigmask(signal.SIG_BLOCK, ()))
+        return fake.fork()
+
+    monkeypatch.setattr(os, "fork", fork)
+    fake.supervisor(make_server(processes=1)).run()
+    assert masks[0] >= {signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGCHLD}
+    assert signal.pthread_sigmask(signal.SIG_BLOCK, ()) == before
 
 
 def test_workers_config_validates_restart_policy() -> None:
@@ -344,7 +447,8 @@ def _delay_after(failures: int, policy: WorkersConfig) -> float | None:
     """Return the delay after consecutive quick exits, or None if the supervisor gives up."""
     server = SyncServer(Application(), ServerConfig(workers=policy))
     clock = FakeClock()
-    sup = _supervisor(server, clock)
+    sup = WorkerSupervisor(server)
+    sup.clock = clock
     sup.slots[0] = server_mod._SlotState(started=clock.now, failures=failures - 1)
     delay = sup._restart_delay(0)
     assert sup.slots[0].failures == failures
@@ -401,7 +505,8 @@ def test_restart_limit_and_reset_with_many_failures(limit: int) -> None:
     assert _delay_after(limit, policy) is None
     server = SyncServer(Application(), ServerConfig(workers=policy))
     clock = FakeClock()
-    sup = _supervisor(server, clock)
+    sup = WorkerSupervisor(server)
+    sup.clock = clock
     sup.slots[0] = server_mod._SlotState(started=clock.now, failures=limit - 1)
     clock.now += policy.restart_reset_after + 1  # it ran long enough
     assert sup._restart_delay(0) == 0.25
@@ -412,7 +517,6 @@ def test_restart_limit_and_reset_with_many_failures(limit: int) -> None:
 def test_supervisor_goes_on_after_more_failures_than_a_float_can_double(
     monkeypatch: pytest.MonkeyPatch, saved_signals: None
 ) -> None:
-    clock = FakeClock()
     crashes = 1100
 
     def crash(fake: FakeOS) -> tuple[int, int]:
@@ -422,10 +526,10 @@ def test_supervisor_goes_on_after_more_failures_than_a_float_can_double(
     server = make_server(processes=1)
     policy = replace(server.config.workers, restart_backoff_max=0.1, max_rapid_restarts=crashes)
     server.config = replace(server.config, workers=policy)
-    sup = _supervisor(server, clock)
-    sup.run()
+    with pytest.raises(RuntimeError, match="no worker"):
+        fake.supervisor(server).run()
     assert len(fake.forked) == crashes  # the first worker and a restart after every failure but the last
-    assert sum(clock.slept) == pytest.approx(0.1 * (crashes - 1))
+    assert sum(fake.clock.slept) == pytest.approx(0.1 * (crashes - 1))
 
 
 # ---------------------------------------------------------------- child side
@@ -455,17 +559,27 @@ def test_child_branch_runs_single_server_and_exits(
     sup = WorkerSupervisor(server)
     asked = threading.Event()
     monkeypatch.setattr(SyncServer, "_request_tls_reload", lambda self: asked.set())
+    orphaned = threading.Event()
+    monkeypatch.setattr(WorkerSupervisor, "_orphaned", lambda self: orphaned.set())
     sup._open_pipes()
+    assert sup.lifeline is not None and sup.lifeline_write is not None and sup.wakeup is not None
+    lifeline_write = sup.lifeline_write
+    supervisors_own = os.dup(lifeline_write)  # the child closes its copy
+    wakeup = sup.wakeup
     with caplog.at_level(logging.ERROR, logger="wirehawk.web"), pytest.raises(_Exit) as info:
         sup._spawn(0)
-    (watcher,) = [t for t in threading.enumerate() if t.name == "wirehawk-tls-reload-watch"]
+    (watcher,) = [t for t in threading.enumerate() if t.name == "wirehawk-supervisor-watch"]
     sup.reload_workers()
     assert asked.wait(5)  # the child watches its pipe
-    for _, write_end in sup.pipes:
-        os.close(write_end)
+    assert not orphaned.is_set()
+    os.close(supervisors_own)
     watcher.join(5)
-    for read_end, _ in sup.pipes:
-        os.close(read_end)
+    assert orphaned.is_set() and not watcher.is_alive()
+    for fd in (lifeline_write, *wakeup):
+        with pytest.raises(OSError, match="Bad file descriptor"):
+            os.fstat(fd)
+    for fd in (*itertools.chain.from_iterable(sup.pipes), sup.lifeline):
+        os.close(fd)
     assert info.value.code == (1 if crash else 0)
     assert ("crashed" in caplog.text) is crash
     assert len(ran) == 1
@@ -590,52 +704,260 @@ def test_real_workers_share_port_restart_and_stop_on_sigterm(tmp_path: Path, wor
                 os.kill(pid, signal.SIGKILL)
 
 
+_FAILURES_SCRIPT = r"""
+import os, signal, subprocess, sys, threading, time, urllib.request
+from wirehawk.web import *
+
+app = Application()
+
+@app.get("/")
+async def index(request):
+    return Response(text=str(os.getpid()))
+
+@app.get("/block")
+async def block(request):
+    time.sleep(60)
+
+@app.get("/crash")
+async def crash(request):
+    os._exit(3)
+
+def fail(app):
+    raise LookupError("no database")
+
+what = sys.argv[2]
+if what == "fail":
+    app.on_startup.append(fail)
+if what == "blocked":  # as left by the process that started this one
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCHLD})
+    def tell(app):
+        assert signal.pthread_sigmask(signal.SIG_BLOCK, ()) == {signal.SIGCHLD}
+    app.on_startup.append(tell)
+if what == "fork":  # a process of the application's own, without exec()
+    def fork_later():
+        while urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/").status != 200:
+            pass
+        if os.fork() == 0:
+            time.sleep(60)
+            os._exit(0)
+        print("forked", flush=True)
+    def patiently():
+        while True:
+            try:
+                return fork_later()
+            except OSError:
+                time.sleep(0.02)
+    threading.Thread(target=patiently, daemon=True).start()
+if what == "slow":
+    def slow(app):
+        print("starting", flush=True)
+        time.sleep(30)
+    app.on_startup.append(slow)
+cfg = ServerConfig(
+    listen=(ListenConfig(host="127.0.0.1", port=int(sys.argv[1])),),
+    timeouts=ServerTimeouts(shutdown_grace=0.2),
+    workers=WorkersConfig(processes=2, restart_backoff=0.01, max_rapid_restarts=2, kill_after=0.3),
+)
+other = subprocess.Popen([sys.executable, "-c", "raise SystemExit(17)"])  # the application's own
+signal.signal(signal.SIGCHLD, lambda signum, frame: os.write(1, b"own SIGCHLD handler\n"))
+run_app(app, config=cfg)
+print("other exited with", other.wait(), "wakeup", signal.set_wakeup_fd(-1), flush=True)
+"""
+
+
+def _run_failures(port: int, what: str) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [sys.executable, "-c", _FAILURES_SCRIPT, str(port), what],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+
+
+def test_real_workers_that_all_fail_end_the_process_with_an_error(worker_port: int) -> None:
+    """Exit code 0 told a service manager that all is well."""
+    proc = _run_failures(worker_port, "fail")
+    try:
+        _, err = proc.communicate(timeout=20)
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(DEADLINE)
+    assert proc.returncode == 1
+    assert "LookupError: no database" in err
+    assert "RuntimeError: no worker process is left" in err
+
+
+def test_real_supervisor_leaves_the_applications_child_processes_alone(worker_port: int) -> None:
+    """It took their exit status: subprocess then reports 0."""
+    proc = _run_failures(worker_port, "serve")
+    try:
+        _wait_for_pids(worker_port, bool, set())
+        _get(worker_port, "/crash")
+        assert proc.stderr is not None
+        seen = ""
+        while "exited with 3" not in seen:  # not reported any more once the supervisor stops
+            line = proc.stderr.readline()
+            assert line, seen
+            seen += line
+        proc.terminate()
+        out, err = proc.communicate(timeout=20)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(DEADLINE)
+    assert proc.returncode == 0, err
+    assert "other exited with 17 wakeup -1" in out
+    assert "own SIGCHLD handler" in out
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_real_workers_stop_when_their_supervisor_is_killed(worker_port: int, blocked: bool) -> None:
+    proc = _run_failures(worker_port, "serve")
+    try:
+        _wait_for_pids(worker_port, bool, set())
+        if blocked:  # its event loop never hears of the SIGTERM
+            _get(worker_port, "/block")
+        proc.kill()
+        _, err = proc.communicate(timeout=20)  # until the last worker closed its end of the pipe
+    finally:
+        with contextlib.suppress(ProcessLookupError):  # the workers are in its process group
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(DEADLINE)
+    assert err.count("the supervisor process is gone") == 2
+    assert err.count("did not stop in time; ending it") == blocked
+    with socket.socket() as probe, pytest.raises(ConnectionRefusedError):
+        probe.connect(("127.0.0.1", worker_port))
+
+
+def test_real_supervisor_hears_of_its_workers_with_sigchld_blocked(worker_port: int) -> None:
+    proc = _run_failures(worker_port, "blocked")
+    try:
+        seen: set[int] = set()
+        _wait_for_pids(worker_port, bool, seen)
+        first = set(seen)
+        for _ in range(2):  # the second one, too: nobody would serve
+            _get(worker_port, "/crash")
+        _wait_for_pids(worker_port, lambda s: bool(s - first), seen)
+        started = time.monotonic()
+        proc.terminate()
+        _, err = proc.communicate(timeout=20)
+        assert time.monotonic() - started < 0.5 + DEADLINE / 2  # not after the longest pause
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(DEADLINE)
+    assert proc.returncode == 0, err
+    assert "AssertionError" not in err  # the workers have the mask that the application set
+    assert "did not stop in time" not in err
+
+
+def test_real_workers_stop_although_another_child_of_their_supervisor_lives(worker_port: int) -> None:
+    proc = _run_failures(worker_port, "fork")
+    try:
+        assert proc.stdout is not None
+        assert "forked\n" in iter(proc.stdout.readline, "")
+        proc.kill()
+        end = time.monotonic() + DEADLINE
+        while _get(worker_port) is not None:
+            assert time.monotonic() < end, "the workers still serve"
+            time.sleep(0.02)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate(timeout=DEADLINE)
+
+
+def test_real_supervisor_stops_while_its_workers_start(worker_port: int) -> None:
+    proc = _run_failures(worker_port, "slow")
+    try:
+        assert proc.stdout is not None
+        assert "starting\n" in iter(proc.stdout.readline, "")
+        proc.terminate()
+        proc.communicate(timeout=DEADLINE)  # until every worker is gone, too
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(DEADLINE)
+    assert proc.returncode == 0
+
+
+def test_an_orphaned_worker_takes_every_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """time.sleep() refuses the longest one."""
+    waited: list[float] = []
+
+    class Event:
+        def wait(self, timeout: float) -> None:
+            waited.append(timeout)
+
+    class Ended(Exception):
+        pass
+
+    def end(code: int) -> None:
+        raise Ended
+
+    server = make_server()
+    server.config = replace(server.config, timeouts=ServerTimeouts(shutdown_grace=1e300))
+    sup = WorkerSupervisor(server)
+    monkeypatch.setattr(os, "kill", lambda pid, sig: None)
+    monkeypatch.setattr(os, "_exit", end)
+    monkeypatch.setattr(server_mod.threading, "Event", Event)
+    with pytest.raises(Ended):
+        sup._orphaned()
+    assert waited == [threading.TIMEOUT_MAX]
+
+
 def test_server_module_exports() -> None:
     assert set(server_mod.__all__) == {"AsyncServer", "BoundAddress", "Server", "SyncServer", "run_app"}
 
 
 @main_thread_only
-def test_supervisor_kills_workers_that_ignore_sigterm(monkeypatch: pytest.MonkeyPatch, saved_signals: None) -> None:
-    def stuck(fake: FakeOS) -> tuple[int, int]:
-        fake.deliver(signal.SIGTERM)
-        # The timer thread must be done, not just have sent its first SIGKILL, before the test reads what it did.
-        assert sup.killer is not None
-        sup.killer.join(DEADLINE)
-        assert not sup.killer.is_alive(), "the kill timer did not finish"
-        return fake.forked[0], 9
+def test_supervisor_kills_workers_that_ignore_sigterm(
+    monkeypatch: pytest.MonkeyPatch, saved_signals: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    waited: list[float | None] = []
 
-    fake = FakeOS(monkeypatch, [stuck, lambda f: (f.forked[1], 9)])
-    server = make_server(processes=2)
-    server.config = replace(
-        server.config,
-        timeouts=replace(server.config.timeouts, shutdown_grace=0.0),
-        workers=replace(server.config.workers, kill_after=0.05),
+    def deadline(fake: FakeOS) -> None:
+        fake.clock.now += waited[-1] or 0
+
+    fake = FakeOS(
+        monkeypatch,
+        [
+            lambda f: f.deliver(signal.SIGTERM),
+            lambda f: (f.forked[0], exited(0)),
+            deadline,
+            lambda f: (f.forked[1], 9),
+        ],
     )
-    sup = WorkerSupervisor(server)
-    sup.run()
-    assert sorted(fake.killed) == [
-        (1001, signal.SIGKILL),
-        (1001, signal.SIGTERM),
-        (1002, signal.SIGKILL),
-        (1002, signal.SIGTERM),
-    ]
+    sup = fake.supervisor(make_server(processes=2))
+    pause = sup.pause
+
+    def record(timeout: float | None) -> None:
+        waited.append(timeout)
+        pause(timeout)
+
+    sup.pause = record
+    with caplog.at_level(logging.WARNING, logger="wirehawk.web"):
+        sup.run()
+    assert waited == [None, 20.0, 20.0, None]
+    assert fake.killed == [(1001, signal.SIGTERM), (1002, signal.SIGTERM), (1002, signal.SIGKILL)]
+    assert "1 worker(s) did not stop in time; killing them" in caplog.text
     assert sup.children == {}
-    assert sup.killer is not None and not sup.killer.is_alive()
 
 
 @main_thread_only
-def test_supervisor_cancels_kill_timer_when_workers_exit(monkeypatch: pytest.MonkeyPatch, saved_signals: None) -> None:
-    def stop(fake: FakeOS) -> tuple[int, int]:
-        fake.deliver(signal.SIGTERM)
-        return fake.forked[0], exited(0)
-
-    fake = FakeOS(monkeypatch, [stop, lambda f: (f.forked[1], exited(0))])
-    sup = WorkerSupervisor(make_server(processes=2))
-    sup.run()
-    assert all(sig == signal.SIGTERM for _, sig in fake.killed)
-    assert sup.killer is not None
-    sup.killer.join(1)
-    assert not sup.killer.is_alive()  # cancelled, not waiting for the 20 s deadline
+def test_supervisor_passes_every_stop_signal_on(monkeypatch: pytest.MonkeyPatch, saved_signals: None) -> None:
+    fake = FakeOS(
+        monkeypatch,
+        [
+            lambda f: f.deliver(signal.SIGTERM),
+            lambda f: f.deliver(signal.SIGINT),
+            lambda f: (f.forked[0], exited(0)),
+        ],
+    )
+    fake.supervisor(make_server(processes=1)).run()
+    assert fake.killed == [(1001, signal.SIGTERM)] * 2
 
 
 @main_thread_only
@@ -652,17 +974,9 @@ def test_supervisor_cancels_kill_timer_when_workers_exit(monkeypatch: pytest.Mon
     ],
     ids=["ordinary", "zero", "largest", "beyond", "huge-floats", "huge-ints", "huge-mixed"],
 )
-def test_supervisor_kill_timer_takes_every_deadline(
+def test_supervisor_takes_every_deadline(
     monkeypatch: pytest.MonkeyPatch, saved_signals: None, grace: float, kill_after: float, delay: float
 ) -> None:
-    errors: list[object] = []
-    monkeypatch.setattr(threading, "excepthook", lambda args: errors.append(args.exc_value))
-
-    def stop(fake: FakeOS) -> tuple[int, int]:
-        fake.deliver(signal.SIGTERM)
-        return fake.forked[0], exited(0)
-
-    FakeOS(monkeypatch, [stop, lambda f: (f.forked[1], exited(0))])
     server = make_server(processes=2)
     server.config = replace(
         server.config,
@@ -670,12 +984,12 @@ def test_supervisor_kill_timer_takes_every_deadline(
         workers=replace(server.config.workers, kill_after=kill_after),
     )
     sup = WorkerSupervisor(server)
-    sup.run()
-    assert sup.killer is not None
-    assert sup.killer.interval == delay
-    sup.killer.join(5)
-    assert not sup.killer.is_alive()
-    assert errors == []
+    assert sup._kill_delay() == delay
+    sup._open_pipes()
+    assert sup.wakeup is not None
+    os.write(sup.wakeup[1], b"x")
+    sup.pause(delay)  # poll() takes it: a signal is there already
+    sup._close_pipes()
 
 
 # ---------------------------------------------------------------- login protection per worker
@@ -696,8 +1010,7 @@ def test_supervisor_warns_once_that_each_worker_counts_logins(
         return fake.forked[1], exited(0)
 
     fake = FakeOS(monkeypatch, [crash, stop])
-    sup = WorkerSupervisor(server)
-    sup.sleep = lambda _delay: None
+    sup = fake.supervisor(server)
     with caplog.at_level(logging.WARNING, logger="wirehawk.web"):
         sup.run()
     assert len(fake.forked) == 4  # three workers, and one restarted: no second warning
@@ -713,9 +1026,9 @@ def test_supervisor_warns_once_that_each_worker_counts_logins(
 def test_supervisor_does_not_warn_without_login_protection(
     monkeypatch: pytest.MonkeyPatch, saved_signals: None, caplog: pytest.LogCaptureFixture
 ) -> None:
-    FakeOS(monkeypatch, [])
+    fake = FakeOS(monkeypatch, [lambda f: f.deliver(signal.SIGTERM)])
     with caplog.at_level(logging.WARNING, logger="wirehawk.web"):
-        WorkerSupervisor(make_server()).run()
+        fake.supervisor(make_server()).run()
     assert "login_protection" not in caplog.text
     assert "rate_limit" not in caplog.text
 
@@ -725,7 +1038,7 @@ def test_supervisor_does_not_warn_without_login_protection(
 def test_supervisor_warns_that_each_worker_counts_requests(
     monkeypatch: pytest.MonkeyPatch, saved_signals: None, caplog: pytest.LogCaptureFixture, default: bool
 ) -> None:
-    FakeOS(monkeypatch, [])
+    fake = FakeOS(monkeypatch, [lambda f: f.deliver(signal.SIGTERM)])
     server = make_server(processes=3)
     limit = RateLimit(20, 900)
     if default:
@@ -733,7 +1046,7 @@ def test_supervisor_warns_that_each_worker_counts_requests(
     else:
         server.app.add_route("GET", "/limited", lambda request: Response(), rate_limit=limit)
     with caplog.at_level(logging.WARNING, logger="wirehawk.web"):
-        WorkerSupervisor(server).run()
+        fake.supervisor(server).run()
     warnings = [r.getMessage() for r in caplog.records if "rate_limit" in r.getMessage()]
     assert len(warnings) == 1
     assert "each of the 3 worker processes" in warnings[0] and "up to 3 times each limit" in warnings[0]
