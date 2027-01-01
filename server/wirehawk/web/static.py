@@ -168,12 +168,13 @@ class StaticFiles:
         if request.method != "GET":
             return False
         headers = request.headers
-        # Who has a part of a compressed file goes on with that. A date doesn't tell which file it is of.
-        if "if-unmodified-since" in headers or ((value := headers.get("if-range")) and '"' not in value):
-            return False
-        for name in ("if-range", "if-match", "if-none-match"):
-            if (value := headers.get(name)) and any(f'-{coding}"' in value for coding in _SUFFIXES):
+        # Who has a part of a compressed file goes on with that. A date alone doesn't tell which file it is of.
+        etags = [v for name in ("if-range", "if-match", "if-none-match") if '"' in (v := headers.get(name, ""))]
+        if etags:
+            if any(f'-{coding}"' in value for value in etags for coding in _SUFFIXES):
                 return False
+        elif "if-range" in headers or "if-unmodified-since" in headers:
+            return False
         if ("identity" in accept.lower() or "*" in accept) and not _accepted.__wrapped__(accept, ("identity",)):
             return False
         try:  # the file isn't known yet; what is no set of ranges for a large one is none for any

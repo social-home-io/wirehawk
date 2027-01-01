@@ -274,6 +274,14 @@ def test_several_ranges_again_with_the_etag_of_the_first_answer(srv):
         assert (status, headers["etag"], "content-encoding" in headers) == (206, etag, False), name
         assert parts(headers["content-type"], body) == ranges_of(PLAIN, "text/javascript", (2, 5), (900, 909))
     assert get(srv, "/s/app.js", **ask, If_None_Match=etag)[0] == 304
+    date = get(srv, "/s/app.js")[1]["last-modified"]
+    for dated, named in (
+        ("If_Unmodified_Since", "If_Match"),
+        ("If_Range", "If_Match"),
+        ("If_Unmodified_Since", "If_Range"),
+    ):
+        status, headers, _ = get(srv, "/s/app.js", **ask, **{dated: date, named: etag})  # the ETag decides
+        assert (status, headers["etag"]) == (206, etag), (dated, named)
 
 
 @pytest.mark.parametrize(
