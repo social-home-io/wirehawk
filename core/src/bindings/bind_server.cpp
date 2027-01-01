@@ -382,7 +382,7 @@ void op_sync(Op&& op) {
 // Part of a file to send; `body` is gone once a response took it.
 struct FileRange {
   std::shared_ptr<wh::FileBody> body;
-  std::unique_ptr<wh::FileParts> parts;  // null: the range is the whole body
+  std::unique_ptr<wh::FileParts> parts{};  // null: the range is the whole body
   // The response with it as its body.
   void respond(wh::Exchange& ex, int status, wh::Headers h, std::shared_ptr<wh::FileBody> f,
                wh::Exchange::DoneCb done) {

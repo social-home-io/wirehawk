@@ -1156,13 +1156,15 @@ class FileResponse(StreamResponse):
                 request.abort()
                 return
             for head, offset, length in plan.parts:
-                await ch.write(head)
+                if not ch.write_ahead(head):
+                    await ch.write(head)
                 file.seek(offset)
                 if not await self._copy_async(ch, file, length, chunk_size):
                     break  # truncated meanwhile: no other part may take its place
             else:
                 if plan.parts:
-                    await ch.write(plan.end)
+                    if not ch.write_ahead(plan.end):
+                        await ch.write(plan.end)
                 else:
                     await self._copy_async(ch, file, plan.length, chunk_size)
             await file.close()
@@ -1217,13 +1219,15 @@ class FileResponse(StreamResponse):
                 return
             reader = SyncFileReader(file)
             for head, offset, length in plan.parts:
-                ch.write(head)
+                if not ch.write_ahead(head):
+                    ch.write(head)
                 file.seek(offset)
                 if not self._copy_sync(ch, reader, length, chunk_size):
                     break  # truncated meanwhile: no other part may take its place
             else:
                 if plan.parts:
-                    ch.write(plan.end)
+                    if not ch.write_ahead(plan.end):
+                        ch.write(plan.end)
                 else:
                     self._copy_sync(ch, reader, plan.length, chunk_size)
             ch.finish(None)

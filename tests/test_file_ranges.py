@@ -394,6 +394,29 @@ def test_a_small_file_that_shrinks_ends_the_connection(serve, root, side, monkey
         assert c.get("/small.txt").content == SMALL[:60]
 
 
+@pytest.mark.parametrize("proto", ["h1", "h1-tls", "h2"])
+def test_a_large_file_that_shrinks_ends_the_response(serve, pki, root, side, monkeypatch, proto) -> None:
+    path = root / "large.bin"
+    plan = FileResponse._plan
+
+    def shrink(self: FileResponse, *args: Any) -> Any:
+        planned = plan(self, *args)
+        if self.path.name == path.name:
+            os.truncate(path, 600_000)
+        return planned
+
+    monkeypatch.setattr(FileResponse, "_plan", shrink)
+    version = HTTPVersion.HTTP_2 if proto == "h2" else HTTPVersion.HTTP_1_1
+    tls = {} if proto == "h1" else {"tls": pki.client_tls()}
+    config = ClientConfig(trust_env=False, http_version=version, **tls)
+    server_tls = {} if proto == "h1" else {"tls": pki.server_tls()}
+    with start(serve, side, root, **server_tls) as srv, SyncClient(config=config, base_url=srv.url()) as c:
+        with pytest.raises(WirehawkError):
+            c.get("/large.bin", headers={"Range": "bytes=0-299999,400000-899999,5-9"})
+        assert c.get("/small.txt").content == SMALL
+        assert eventually(lambda: open_files(path) == 0)
+
+
 def test_a_client_that_leaves(serve, root, side) -> None:
     big = root / "big.bin"
     with big.open("wb") as f:

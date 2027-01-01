@@ -1144,7 +1144,7 @@ void test_stop_after_the_engine(bool halt) {
 
 // Parts of one file as a body, sent with sendfile(). Ends like that of any other response.
 struct Parts {
-  static constexpr size_t kPart = 3 << 20;
+  static constexpr size_t kPart = 6 << 20;
   std::string content = std::string(2 * kPart, '\0');
   int fd;
   std::atomic<int> calls{0}, errors{0};

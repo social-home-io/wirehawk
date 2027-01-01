@@ -16,7 +16,9 @@ class FilePartsSender : public std::enable_shared_from_this<FilePartsSender> {
         parts_(std::move(parts)),
         direct_(direct),
         file_(std::move(file)),
-        done_(std::move(done)) {}
+        done_(std::move(done)) {
+    file_->workers = workers_;  // they close it, whatever comes of the response
+  }
   ~FilePartsSender() {
     // Dropped unfinished: the I/O thread stopped, or a step had no memory.
     if (!done_) return;
