@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from wirehawk.asgi import ASGIApp, ASGIConfig, Lifespan, Receive, Scope, Send, mount_asgi
-from wirehawk.web import Application
+from wirehawk.asgi import ASGIApp, ASGIConfig, Lifespan, Receive, Scope, Send, mount_asgi, run_asgi
+from wirehawk.web import Application, ServerConfig
 
 
 async def function(scope: Scope, receive: Receive, send: Send) -> None:
@@ -22,4 +22,7 @@ def mounts(app: Application, either: ASGIApp) -> None:
     mount_asgi(app, "module:app")  # type: ignore[arg-type]
     mount_asgi(app, either, max_body_size="1")  # type: ignore[arg-type]
     mount_asgi(app, either, speed=1)  # type: ignore[call-arg]
+    run_asgi(function)
+    run_asgi("module:app", factory=True, config=ASGIConfig(), server_config=ServerConfig())
+    run_asgi(function, port=1)  # type: ignore[call-arg]
     ASGIConfig("/shop")  # type: ignore[call-arg]
