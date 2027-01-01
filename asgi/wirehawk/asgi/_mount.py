@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import weakref
+from types import MethodType
 from typing import Any, Final, Unpack
 
 from wirehawk.web import Application, AsyncRequest, RouteOptions, StreamResponse
@@ -25,10 +26,17 @@ _ASGI_WEBSOCKET: Final = {"version": "3.0", "spec_version": "2.4"}  # sending af
 _lifespans: weakref.WeakKeyDictionary[Application, list[LifespanRunner]] = weakref.WeakKeyDictionary()
 
 
+def _same(one: ASGIApp, other: ASGIApp) -> bool:
+    """Not ``==``: two applications may compare equal and are two all the same."""
+    if isinstance(one, MethodType) and isinstance(other, MethodType):  # a new object each time it is looked up
+        return one.__self__ is other.__self__ and one.__func__ is other.__func__
+    return one is other
+
+
 def _lifespan(app: Application, asgi_app: ASGIApp, mode: Lifespan) -> LifespanRunner:
     """The one of ``asgi_app``, however often it is mounted in ``app``; a new one is not in ``_lifespans`` yet."""
     for runner in _lifespans.get(app, ()):
-        if runner.app == asgi_app:  # not "is": a bound method is another object each time
+        if _same(runner.app, asgi_app):
             if runner.mode is not mode:
                 raise ValueError(
                     f"the ASGI application is mounted with lifespan={runner.mode.name} already, "

@@ -281,6 +281,23 @@ def test_the_signals_are_as_before_the_check(shop: Path, started: list[Any]) -> 
     assert len(started) == 1
 
 
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGHUP])
+def test_a_handler_of_the_program_is_called_during_the_check(
+    shop: Path, started: list[Any], number: signal.Signals
+) -> None:
+    (shop / "shop_pkg" / "sends.py").write_text(
+        f"import os\nfrom shop_pkg.main import app\nos.kill(os.getppid(), {int(number)})\n"
+    )
+    calls: list[int] = []
+    before = signal.signal(number, lambda n, _frame: calls.append(n))
+    try:
+        run_asgi("shop_pkg.sends:app", server_config=ServerConfig(workers=WorkersConfig(processes=2)))
+    finally:
+        signal.signal(number, before)
+    assert calls == [number]
+    assert len(started) == 1
+
+
 def test_names(shop: Path) -> None:
     import shop_pkg.main as main  # type: ignore[import-not-found]
 

@@ -24,7 +24,7 @@ __all__ = ["AppImportError", "AppNotFoundError", "load_app", "run_asgi"]
 
 _NOT_FOUND: Final = 3  # exit status of the process that checks the name
 #: What ends this process, and with it the one that checks the name.
-_ENDS: Final = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+_ENDS: Final = tuple(getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name))
 
 
 class AppNotFoundError(ImportError):
@@ -129,12 +129,12 @@ def _ending(children: list[int]) -> Iterator[None]:
     def stop(number: int, _frame: object) -> None:
         raise SystemExit(128 + number)
 
-    before = {}
+    ours = []
     if threading.current_thread() is threading.main_thread():
         for number in _ENDS[1:]:
-            handler = signal.getsignal(number)
-            if handler is not None and handler is not signal.SIG_IGN:  # None: not Python's, and can't be put back
-                before[number] = signal.signal(number, stop)
+            if signal.getsignal(number) is signal.SIG_DFL:  # a handler of the program keeps its say
+                signal.signal(number, stop)
+                ours.append(number)
     try:
         yield
     except BaseException:
@@ -144,8 +144,8 @@ def _ending(children: list[int]) -> Iterator[None]:
                 os.waitpid(pid, 0)
         raise
     finally:
-        for number, handler in before.items():
-            signal.signal(number, handler)
+        for number in ours:
+            signal.signal(number, signal.SIG_DFL)
 
 
 def _check_apart(target: str, factory: bool) -> None:
@@ -173,6 +173,7 @@ def _check_apart(target: str, factory: bool) -> None:
                 os.close(write)
                 signal.pthread_sigmask(signal.SIG_SETMASK, held)
             status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+            children.clear()
         if status == _NOT_FOUND and (told := os.read(read, 4096)):
             raise AppNotFoundError(told.decode("utf-8", "replace"))
     finally:

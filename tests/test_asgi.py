@@ -858,6 +858,30 @@ def test_a_bound_method_on_two_mounts_has_one_lifespan(serve: Any, pki: Any) -> 
     assert asgi.log == ["startup", "shutdown"]
 
 
+@pytest.mark.parametrize("equal", ["equal", "strict"])
+def test_applications_that_compare_equal_have_a_lifespan_each(serve: Any, pki: Any, equal: str) -> None:
+    """Two objects are two applications, however they compare."""
+
+    class Equal(Service):
+        def __eq__(self, other: object) -> bool:
+            if equal == "strict":
+                raise TypeError("compared")
+            return True
+
+        __hash__ = None  # type: ignore[assignment]
+
+    first, second = Equal(), Equal()
+    app = Application()
+    mount_asgi(app, first, "/a")
+    mount_asgi(app, second, "/b")
+    mount_asgi(app, first.__call__, "/c")  # the method of one is no method of the other
+    mount_asgi(app, second.__call__, "/d")
+    with start(serve, pki, app):
+        pass
+    assert first.log == second.log
+    assert sorted(first.log) == ["shutdown", "shutdown", "startup", "startup"]
+
+
 @pytest.mark.parametrize("stop", ["failed", LookupError("a bug")])
 def test_a_failed_shutdown_is_told(serve: Any, pki: Any, caplog: pytest.LogCaptureFixture, stop: Any) -> None:
     server = start(serve, pki, service(Service(stop=stop)))
