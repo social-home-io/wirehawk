@@ -31,17 +31,15 @@ class Name {
     const Py_ssize_t n = PyUnicode_GET_LENGTH(name), m = PyUnicode_GET_LENGTH(other);
     for (Py_ssize_t i = 0; i < std::min(n, m); ++i) {
       const Py_UCS4 a = PyUnicode_READ_CHAR(name, i), b = PyUnicode_READ_CHAR(other, i);
-      if (special(a) || special(b)) {
+      if (a == b) continue;
+      if (a >= 0x80 || b >= 0x80) {  // only str.lower() knows
         if (!lower_.is_valid()) lower_ = lower(name);
         return PyUnicode_Compare(lower(other).ptr(), lower_.ptr()) == 0;
       }
-      if (Py_UNICODE_TOLOWER(a) != Py_UNICODE_TOLOWER(b)) return false;
+      if (wh::ascii_lower(static_cast<char>(a)) != wh::ascii_lower(static_cast<char>(b))) return false;
     }
     return n == m;
   }
-  // The only characters that str.lower() doesn't replace by one that depends on nothing else: I with a dot
-  // becomes two, and a sigma is another one at the end of a word.
-  static bool special(Py_UCS4 c) noexcept { return c == 0x130 || c == 0x3A3; }
   static nb::object lower(PyObject* s) {
     nb::object text = nb::steal(PyUnicode_FromObject(s));  // not a subclass: its lower() might change the list
     if (!text.is_valid()) throw nb::python_error();
