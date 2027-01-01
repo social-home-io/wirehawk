@@ -197,6 +197,28 @@ def test_several_ranges_are_parts_of_the_compressed_file(srv, name, data):
     assert parts(headers["content-type"], body) == ranges_of(data, "text/javascript", (2, 5), (last // 3, last), (0, 0))
 
 
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+@pytest.mark.parametrize("proto", ["h1-tls", "h2", "h3"])
+def test_several_ranges_with_all_protocols(serve, pki, root, mode, proto):
+    app = Application()
+    app.add_static("/s", root, precompressed=("br", "gzip"))
+    version = {"h2": HTTPVersion.HTTP_2, "h3": HTTPVersion.HTTP_3}.get(proto, HTTPVersion.HTTP_1_1)
+    h3 = proto == "h3"
+    config = ClientConfig(trust_env=False, http_version=version, http3=h3, tls=pki.client_tls(), decompress=False)
+    with (
+        serve(app, mode=mode, tls=pki.server_tls(), http3=h3) as server,
+        SyncClient(config=config, base_url=server.url()) as c,
+    ):
+        for name, data in (("app.js", GZ), ("large.js", LARGE)):
+            last = len(data) - 1
+            headers = {"Accept-Encoding": "gzip", "Range": f"bytes={last // 3}-{last},2-5"}
+            r = c.get(f"/s/{name}", headers=headers)
+            assert (r.status_code, r.headers["content-encoding"]) == (206, "gzip")
+            assert parts(r.headers["content-type"], r.content) == ranges_of(
+                data, "text/javascript", (last // 3, last), (2, 5)
+            )
+
+
 def test_several_ranges_of_another_variant(srv):
     """Parts of two variants can't be put together."""
     etag = get(srv, "/s/app.js")[1]["etag"]

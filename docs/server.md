@@ -152,7 +152,7 @@ all, it is opened again.)
   are longer than the file together, so that overlapping ranges can't multiply the traffic. `If-Range` needs the same
   strong `ETag` or exactly the same date.
 - Ranges of a response with `Content-Encoding` are parts of the coded file. The header stays on the response, also with
-  several ranges, and the client has to put the parts together before it decodes them.
+  several ranges. A part can't be decoded alone: the client needs the coded file up to there, too.
 - An `ETag` or `Last-Modified` that you set on a `FileResponse` is sent and compared instead of that of the file. Change it
   whenever the content changes, or clients keep the old file.
 - Conditions only apply to GET and HEAD, and to responses with a 2xx status: an error page sent with

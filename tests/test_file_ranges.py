@@ -460,7 +460,7 @@ def test_a_client_that_leaves(serve, root, side) -> None:
 @pytest.mark.parametrize("form", ["async", "sync"])
 async def test_what_goes_between_the_parts_is_not_waited_for(root, monkeypatch, form) -> None:
     """Only the content is: the rest is small, and a wait for each of up to 32 parts takes time."""
-    response = FileResponse(root / "large.bin")
+    response = FileResponse(root / "large.bin", chunk_size=400_000)
     headers = {"Range": "bytes=0-399999,500000-899999"}
     sent: list[bytes] = []
     waited: list[int] = []
