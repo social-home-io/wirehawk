@@ -21,6 +21,7 @@
 #include "websocket/deflate.hpp"
 #include "websocket/limit.hpp"
 #include "websocket/options.hpp"
+#include "websocket/utf8.hpp"
 
 namespace wh {
 
@@ -40,8 +41,6 @@ std::string accept_key(std::string_view key);
 std::string make_key();
 // Validate a client key (base64 of 16 bytes).
 bool valid_key(std::string_view key);
-// UTF-8 validation (RFC 3629, rejects overlongs and surrogates).
-bool valid_utf8(std::string_view s) noexcept;
 // XOR mask in place, `offset` is the position within the frame payload.
 void apply_mask(char* data, size_t n, const uint8_t key[4], size_t offset) noexcept;
 
