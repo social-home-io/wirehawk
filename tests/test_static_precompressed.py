@@ -211,7 +211,8 @@ def test_several_ranges_with_all_protocols(serve, pki, root, mode, proto):
     ):
         for name, data in (("app.js", GZ), ("large.js", LARGE)):
             last = len(data) - 1
-            headers = {"Accept-Encoding": "gzip", "Range": f"bytes={last // 3}-{last},2-5"}
+            etag = c.get(f"/s/{name}", headers={"Accept-Encoding": "gzip"}).headers["etag"]
+            headers = {"Accept-Encoding": "gzip", "Range": f"bytes={last // 3}-{last},2-5", "If-Range": etag}
             r = c.get(f"/s/{name}", headers=headers)
             assert (r.status_code, r.headers["content-encoding"]) == (206, "gzip")
             assert parts(r.headers["content-type"], r.content) == ranges_of(
@@ -229,13 +230,48 @@ def test_several_ranges_of_another_variant(srv):
     assert parts(headers["content-type"], body) == ranges_of(PLAIN, "text/javascript", (2, 5), (8, 9))
 
 
+def test_several_ranges_are_parts_of_the_original_for_who_names_no_variant(srv):
+    """So a client that decompresses by itself can use them: it couldn't decode parts of a compressed file."""
+    plain = get(srv, "/s/app.js")[1]["etag"]
+    for extra in ({}, {"If_Modified_Since": "Thu, 01 Jan 1970 00:00:00 GMT"}):
+        status, headers, body = get(srv, "/s/app.js", Accept_Encoding="gzip, br", Range="bytes=2-5,900-909", **extra)
+        assert (status, headers["etag"], headers["vary"]) == (206, plain, "Accept-Encoding")
+        assert "content-encoding" not in headers
+        assert parts(headers["content-type"], body) == ranges_of(PLAIN, "text/javascript", (2, 5), (900, 909))
+    # One range is of the compressed file also without a validator: a client may go on with a download.
+    status, headers, body = get(srv, "/s/app.js", Accept_Encoding="gzip", Range="bytes=2-5")
+    assert (status, headers["content-encoding"], body) == (206, "gzip", GZ[2:6])
+
+
+def test_several_ranges_for_who_names_a_variant(srv):
+    """The client has an ETag, so it knows the compressed file."""
+    etag = get(srv, "/s/app.js", Accept_Encoding="gzip")[1]["etag"]
+    for name, value in (("If_Range", etag), ("If_Match", etag), ("If_None_Match", '"x"')):
+        condition = {name: value}
+        status, headers, body = get(srv, "/s/app.js", Accept_Encoding="gzip", Range="bytes=2-5,8-9", **condition)
+        assert (status, headers["content-encoding"], headers["etag"]) == (206, "gzip", etag), name
+        assert parts(headers["content-type"], body) == ranges_of(GZ, "text/javascript", (2, 5), (8, 9))
+    status, _, body = get(srv, "/s/app.js", Accept_Encoding="gzip", Range="bytes=2-5,8-9", If_None_Match=etag)
+    assert (status, body) == (304, b"")
+
+
+def test_a_client_that_decompresses_can_use_several_ranges(serve, root):
+    with start(serve, "native", root) as server, SyncClient(config=CFG, base_url=server.url()) as c:
+        r = c.get("/s/app.js", headers={"Accept-Encoding": "gzip", "Range": "bytes=2-5,8-9"})
+        assert r.status_code == 206
+        assert parts(r.headers["content-type"], r.content) == ranges_of(PLAIN, "text/javascript", (2, 5), (8, 9))
+        r = c.get("/s/app.js", headers={"Accept-Encoding": "gzip"})
+        assert (r.headers["content-encoding"], r.content) == ("gzip", PLAIN)
+
+
 def test_several_ranges_that_are_not_all_there(srv):
     """The size that counts is that of the compressed file."""
     assert len(GZ) < 500 < len(PLAIN)
-    status, headers, body = get(srv, "/s/app.js", Accept_Encoding="gzip", Range="bytes=2-5,500-")
+    etag = get(srv, "/s/app.js", Accept_Encoding="gzip")[1]["etag"]
+    status, headers, body = get(srv, "/s/app.js", Accept_Encoding="gzip", Range="bytes=2-5,500-", If_Range=etag)
     assert (status, headers["content-encoding"], body) == (206, "gzip", GZ[2:6])
     assert headers["content-range"] == f"bytes 2-5/{len(GZ)}"
-    status, headers, _ = get(srv, "/s/app.js", Accept_Encoding="gzip", Range="bytes=500-,600-")
+    status, headers, _ = get(srv, "/s/app.js", Accept_Encoding="gzip", Range="bytes=500-,600-", If_Range=etag)
     assert (status, headers["content-range"]) == (416, f"bytes */{len(GZ)}")
     assert (headers["vary"], "content-encoding" in headers) == ("Accept-Encoding", False)
     status, headers, body = get(srv, "/s/app.js", "HEAD", Accept_Encoding="gzip", Range="bytes=2-5,8-9")

@@ -149,8 +149,18 @@ class StaticFiles:
 
     def _codings(self, request: Request) -> Sequence[str]:
         """The codings of files that the client accepts instead of the one it asks for."""
-        accept = request.headers.get("accept-encoding")
+        headers = request.headers
+        accept = headers.get("accept-encoding")
         if not accept:
+            return ()
+        # Clients that decompress by themselves can't decode parts of a compressed file. Who names an ETag
+        # knows that file. One range stays one of the compressed file: it may continue a download.
+        if (
+            (value := headers.get("range"))
+            and "," in value
+            and request.method == "GET"
+            and not any(name in headers for name in ("if-range", "if-match", "if-none-match"))
+        ):
             return ()
         # Clients send few different values. A long one is not worth its memory.
         return (_accepted if len(accept) <= 100 else _accepted.__wrapped__)(accept, tuple(self.precompressed))
