@@ -6,17 +6,25 @@ In both forms, in both execution modes and for every kind of response.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
 import logging
 import socket
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
-from wirehawk.exceptions import ConnectionClosedError, InvalidRequestError, WirehawkError
+from wirehawk.exceptions import (
+    ConnectionClosedError,
+    InvalidRequestError,
+    WebSocketHandshakeError,
+    WirehawkError,
+)
 from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
 from wirehawk.web import (
     AccessLogConfig,
@@ -26,6 +34,7 @@ from wirehawk.web import (
     ClientDisconnect,
     ExecutionMode,
     FileResponse,
+    ProxyResponse,
     Request,
     Response,
     ServerLimits,
@@ -331,7 +340,7 @@ def test_two_responses_at_the_same_time(
 
 
 @pytest.mark.parametrize("hook_fails", [False, True])
-@pytest.mark.parametrize("kind", ["complete", "content", "file"])
+@pytest.mark.parametrize("kind", ["complete", "shared", "content", "file", "proxied"])
 def test_a_stream_that_started_meanwhile_is_left_alone(
     serve: Any, pki: Any, form: str, kind: str, hook_fails: bool, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -340,10 +349,17 @@ def test_a_stream_that_started_meanwhile_is_left_alone(
     (tmp_path / "file").write_bytes(b"x" * 100)
     errors: list[BaseException] = []
     app = application(form)
+    shared = Response(text="late", status=202)  # one object for several requests
+    upstream = Application()
+    upstream.get("/")(lambda _request: Response(text="late", status=202))
 
     def late() -> StreamResponse:
         if kind == "complete":
             return Response(text="late", status=202)
+        if kind == "shared":
+            return shared
+        if kind == "proxied":
+            return ProxyResponse(proxy, origin.url())
         if kind == "content":
             return StreamResponse(content=iter([b"late"]), status=202)
         return FileResponse(tmp_path / "file", headers={"X-Late": "1"})
@@ -376,8 +392,12 @@ def test_a_stream_that_started_meanwhile_is_left_alone(
             await stream.write_eof()
             return stream
 
-        app.on_response_prepare.append(hook)
+        async def first(request: AsyncRequest) -> StreamResponse:
+            return shared
+
+        app.get("/first")(first)
         app.get("/")(handler)
+        hooks: Any = hook
     else:
         sync_in_hook, sync_streaming = threading.Event(), threading.Event()
 
@@ -407,14 +427,221 @@ def test_a_stream_that_started_meanwhile_is_left_alone(
             stream.write_eof()
             return stream
 
-        app.on_response_prepare.append(sync_hook)
+        def sync_first(request: SyncRequest) -> StreamResponse:
+            return shared
+
+        app.get("/first")(sync_first)
         app.get("/")(sync_handler)
-    with start(serve, pki, app, form) as srv, client(pki) as c:
+        hooks = sync_hook
+
+    # Not for the first request: the shared response is sent once before.
+    def only_later(request: Any, response: Any) -> Any:
+        return hooks(request, response) if request.path == "/" else None
+
+    async def async_only_later(request: Any, response: Any) -> None:
+        if request.path == "/":
+            await hooks(request, response)
+
+    app.on_response_prepare.append(async_only_later if form == "async" else only_later)
+    with serve(upstream) as origin, client(pki) as proxy, start(serve, pki, app, form) as srv, client(pki) as c:
+        if kind == "shared":
+            assert c.get(srv.url() + "/first").text == "late"
+            caplog.clear()
         r = c.get(srv.url())
         assert (r.status_code, r.content) == (201, b"stream")
     assert [type(e) for e in errors] == [LookupError if hook_fails else InvalidRequestError]
     (line,) = access_lines(caplog)
     assert " 201 " in line and "aborted" not in line
+
+
+@pytest.mark.parametrize("shared", [False, True])
+async def test_a_cancelled_respond_leaves_the_stream_alone(serve: Any, pki: Any, shared: bool) -> None:
+    app = Application()
+    response = Response(text="late", status=202)
+    in_hook = asyncio.Event()
+
+    async def hook(request: Request, sent: StreamResponse) -> None:
+        if request.path == "/" and sent is response:
+            in_hook.set()
+            await asyncio.sleep(HOLD)
+
+    app.on_response_prepare.append(hook)
+
+    @app.get("/first")
+    async def first(_request: AsyncRequest) -> StreamResponse:
+        return response
+
+    @app.get("/")
+    async def handler(request: AsyncRequest) -> StreamResponse:
+        responding = asyncio.create_task(request.respond(response))
+        await in_hook.wait()
+        stream = AsyncStreamResponse(status=201)
+        await stream.prepare(request)
+        responding.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await responding
+        await stream.write(b"stream")
+        await stream.write_eof()
+        return stream
+
+    def fetch() -> tuple[int, bytes]:
+        with client(pki) as c:
+            if shared:
+                assert c.get(srv.url() + "/first").status_code == 202
+            r = c.get(srv.url())
+            return r.status_code, r.content
+
+    with start(serve, pki, app, "async") as srv:
+        assert await asyncio.to_thread(fetch) == (201, b"stream")
+
+
+@pytest.mark.parametrize("form", ["async", "threaded"])
+def test_a_websocket_that_was_accepted_meanwhile_is_left_alone(serve: Any, pki: Any, form: str) -> None:
+    errors: list[BaseException] = []
+    app = application(form)
+    if form == "async":
+        in_hook, accepted = asyncio.Event(), asyncio.Event()
+
+        async def hook(_request: Request, _response: StreamResponse) -> None:
+            in_hook.set()
+            await asyncio.wait_for(accepted.wait(), HOLD)
+
+        async def handler(request: AsyncRequest) -> None:
+            responding = asyncio.create_task(request.respond(Response(status=202)))
+            await in_hook.wait()
+            ws = await request.websocket()
+            accepted.set()
+            errors.extend(x for x in await asyncio.gather(responding, return_exceptions=True) if x)
+            await ws.send_text("hello")
+
+        app.on_response_prepare.append(hook)
+        app.get("/")(handler)
+    else:
+        sync_in_hook, sync_accepted = threading.Event(), threading.Event()
+
+        def sync_hook(_request: Request, _response: StreamResponse) -> None:
+            sync_in_hook.set()
+            assert sync_accepted.wait(HOLD)
+
+        def sync_handler(request: SyncRequest) -> None:
+            def respond() -> None:
+                try:
+                    request.respond(Response(status=202))
+                except Exception as exc:
+                    errors.append(exc)
+
+            responding = threading.Thread(target=respond)
+            responding.start()
+            assert sync_in_hook.wait(HOLD)
+            ws = request.websocket()
+            sync_accepted.set()
+            responding.join()
+            ws.send_text("hello")
+
+        app.on_response_prepare.append(sync_hook)
+        app.get("/")(sync_handler)
+    with start(serve, pki, app, form) as srv, client(pki) as c:
+        with c.websocket(srv.url().replace("http", "ws", 1)) as ws:
+            assert ws.receive_text() == "hello"
+    assert [type(e) for e in errors] == [InvalidRequestError]
+
+
+@pytest.mark.parametrize("form", ["async", "threaded"])
+def test_a_proxied_websocket_is_slower_by_a_moment(
+    serve: Any, pki: Any, form: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another response starts after the last look: the engine refuses the WebSocket, and that one stays."""
+    errors: list[BaseException] = []
+    upstream, app = Application(), application(form)
+
+    @upstream.websocket("/")
+    async def talk(request: AsyncRequest) -> None:
+        await request.websocket()
+
+    accept = ProxyResponse._accept
+
+    def answer_first(self: ProxyResponse, request: Request, ws: Any) -> Any:
+        assert request._channel.respond(418, [("Content-Length", "0")], b"")
+        return accept(self, request, ws)
+
+    monkeypatch.setattr(ProxyResponse, "_accept", answer_first)
+    with serve(upstream) as origin, client(pki) as proxy:
+        if form == "async":
+
+            async def handler(request: AsyncRequest) -> StreamResponse:
+                try:
+                    await request.respond(ProxyResponse(proxy, origin.url()))
+                except Exception as exc:
+                    errors.append(exc)
+                return Response()
+
+            app.get("/")(handler)
+        else:
+
+            def sync_handler(request: SyncRequest) -> StreamResponse:
+                try:
+                    request.respond(ProxyResponse(proxy, origin.url()))
+                except Exception as exc:
+                    errors.append(exc)
+                return Response()
+
+            app.get("/")(sync_handler)
+        with start(serve, pki, app, form) as srv, client(pki) as c:
+            with pytest.raises(WebSocketHandshakeError) as info, c.websocket(srv.url().replace("http", "ws", 1)):
+                pass
+    assert info.value.status_code == 418
+    assert [type(e) for e in errors] == [InvalidRequestError]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_response_goes_with_its_request(serve: Any, pki: Any, form: str, fails: bool) -> None:
+    """No reference cycle: nothing waits for the garbage collector, also if the response broke off."""
+    refs: list[weakref.ref[Any]] = []
+    app = application(form)
+
+    class Content:
+        """Dies with the response, which has no weak references."""
+
+        def __iter__(self) -> Any:
+            yield b"part"
+            if fails:
+                raise LookupError("the content failed")
+
+    def make() -> StreamResponse:
+        content = Content()
+        refs.append(weakref.ref(content))
+        return StreamResponse(content=content)
+
+    if form == "async":
+
+        async def handler(request: AsyncRequest) -> StreamResponse:
+            response = make()
+            with contextlib.suppress(LookupError):
+                await request.respond(response)
+            return response
+
+        app.get("/")(handler)
+    else:
+
+        def sync_handler(request: SyncRequest) -> StreamResponse:
+            response = make()
+            with contextlib.suppress(LookupError):
+                request.respond(response)
+            return response
+
+        app.get("/")(sync_handler)
+    with start(serve, pki, app, form) as srv, client(pki) as c:
+        gc.collect()
+        gc.disable()
+        try:
+            with contextlib.suppress(WirehawkError):
+                assert c.get(srv.url()).content == b"part"
+            deadline = time.monotonic() + HOLD
+            while refs[0]() is not None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert refs[0]() is None
+        finally:
+            gc.enable()
 
 
 @pytest.mark.parametrize("kind", ["complete", "content"])

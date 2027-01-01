@@ -709,21 +709,20 @@ class Request:
         If nothing of it was sent yet, another response can be, or is already.
         """
         channel = self._channel
-        if channel.responding is not response:
-            return
-        if channel.started and response._prepared:
-            self.abort()
-        else:
+        if channel.responding is response:
+            if channel.claiming and channel.started:
+                self.abort()
             channel.responding = None
 
     def _responded(self, response: StreamResponse) -> None:
         """``response`` was sent, unless the exchange was dropped or another one was faster."""
         channel = self._channel
+        won = channel.responding is response
+        channel.responding = None  # it refers to the channel; from here on, that it started keeps others away
         if channel.aborted or channel.released:
             raise ConnectionClosedError("connection closed")
-        if channel.responding is not response:
+        if not won:
             raise InvalidRequestError("response already started")
-        channel.responding = None  # from here on, that it started keeps others away
         channel.response = response  # the access log reports it, whatever the handler does from here on
 
     # ------------------------------------------------------------ body

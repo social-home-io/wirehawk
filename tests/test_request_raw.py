@@ -362,3 +362,19 @@ def test_host_and_url_are_those_that_the_client_sent(serve: Any, kind: str, look
     with serve(app) as srv, SyncClient() as c:
         text = c.get(srv.url(), headers={"Host": "sent.example"}).text
     assert text == "changed.example sent.example sent.example sent.example"
+
+
+def test_host_and_url_are_those_that_the_client_sent_in_threaded_mode(serve: Any) -> None:
+    def rewrite(request: SyncRequest, handler: Any) -> Any:
+        request.headers["Host"] = "changed.example"
+        return handler(request)
+
+    app = Application(middlewares=[rewrite])
+
+    @app.get("/")
+    def handler(request: SyncRequest) -> Response:
+        return Response(text=f"{request.headers['Host']} {request.host} {request.url.host}")
+
+    with serve(app, mode=ExecutionMode.THREADED) as srv, SyncClient() as c:
+        text = c.get(srv.url(), headers={"Host": "sent.example"}).text
+    assert text == "changed.example sent.example sent.example"

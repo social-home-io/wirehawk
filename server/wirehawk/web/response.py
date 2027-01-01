@@ -327,11 +327,15 @@ class StreamResponse:
         # write(): one chunk too many for the length is the error of that call, not of a later one.
         self._ahead = "content-length" not in self.headers
         try:
-            accepted = await ch.start(self.status, self._head(request), self._write_timeout)
+            head = self._head(request)
+            self._claiming(ch)
+            accepted = await ch.start(self.status, head, self._write_timeout)
         except WirehawkError:  # some are a ValueError as well
             raise
         except (TypeError, ValueError):  # an invalid head: nothing was sent
             self._prepared = False
+            if ch.responding is self:
+                ch.claiming = False
             raise
         if not accepted:
             if not send:
@@ -355,11 +359,15 @@ class StreamResponse:
         # write(): one chunk too many for the length is the error of that call, not of a later one.
         self._ahead = "content-length" not in self.headers
         try:
-            accepted = ch.start(self.status, self._head(request), self._write_timeout)
+            head = self._head(request)
+            self._claiming(ch)
+            accepted = ch.start(self.status, head, self._write_timeout)
         except WirehawkError:  # some are a ValueError as well
             raise
         except (TypeError, ValueError):  # an invalid head: nothing was sent
             self._prepared = False
+            if ch.responding is self:
+                ch.claiming = False
             raise
         if not accepted:
             if not send:
@@ -391,6 +399,11 @@ class StreamResponse:
             return False
         self._lost(request)
         return True
+
+    def _claiming(self, channel: AsyncChannel | SyncChannel) -> None:
+        """Right before the head goes out and something is awaited: a ``respond()`` that fails from here on aborts."""
+        if channel.responding is self:
+            channel.claiming = True
 
     def _lost(self, request: Request) -> None:
         """Another response has the exchange: see :meth:`_abort_started`."""
@@ -994,6 +1007,7 @@ class FileResponse(StreamResponse):
         if self._abort_started(request):
             return False
         self._prepared = self._eof = True
+        self._claiming(request._channel)
         return True
 
     def _chunk_size(self, request: Request) -> int:

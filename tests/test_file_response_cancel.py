@@ -61,6 +61,7 @@ class Gate:
 class FakeChannel:
     can_send_file = False
     started = False  # no response started yet: FileResponse sends this one
+    responding = None  # the handler returned it: no respond()
 
     async def start(self, status: int, headers: Any, write_timeout: float | None = None) -> bool:
         return True

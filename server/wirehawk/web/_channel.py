@@ -64,7 +64,7 @@ def take_response(channel: AsyncChannel | SyncChannel, response: Any) -> bool:
     with _taking:
         if channel.responding is not None or channel.started:
             return False
-        channel.responding = response
+        channel.responding, channel.claiming = response, False
         return True
 
 
@@ -168,6 +168,7 @@ class AsyncChannel:
         "aborted",
         "active",
         "body_timeout",
+        "claiming",
         "finished",
         "head_result",
         "leave",
@@ -222,6 +223,8 @@ class AsyncChannel:
         self.response: Any = None
         #: What a ``request.respond()`` that runs is sending; None as soon as another response was faster.
         self.responding: Any = None
+        #: That response has the exchange, or is about to get it: if it fails, nothing else can be sent.
+        self.claiming = False
         #: Where the dispatcher keeps this exchange's task, to cancel it if the client goes away
         #: (``ClientDisconnect.CANCEL``); None: it doesn't.
         self.watched: Cancellable | None = None
@@ -508,6 +511,7 @@ class SyncChannel:
         "_active",
         "_ahead_until",
         "_body_timeout",
+        "_claiming",
         "_ex",
         "_finished",
         "_leave",
@@ -541,6 +545,7 @@ class SyncChannel:
         self._aborted = False
         self._finished = False
         self._responding: Any = None
+        self._claiming = False
         self._lost: weakref.ref[ConnectionClosedError] | None = None
         self._body_timeout: weakref.ref[ReadTimeout] | None = None
         self._released = False
@@ -648,6 +653,18 @@ class SyncChannel:
             self._responding = value
         else:
             self._parent.responding = value
+
+    @property
+    def claiming(self) -> bool:
+        """What :attr:`responding` sends has the exchange, or is about to get it."""
+        return self._claiming if self._parent is None else self._parent.claiming
+
+    @claiming.setter
+    def claiming(self, value: bool) -> None:
+        if self._parent is None:
+            self._claiming = value
+        else:
+            self._parent.claiming = value
 
     @property
     def prepare_state(self) -> tuple[Any, int] | None:
