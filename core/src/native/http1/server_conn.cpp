@@ -844,6 +844,35 @@ void H1ServerConn::send_chunk(H1Exchange* ex, Payload chunk, Exchange::DoneCb do
   queue_write(std::move(it));
 }
 
+// The socket for `file`, once for all of its parts.
+bool H1ServerConn::attach_socket(FileBody& file) {
+  // asio passes MSG_DONTWAIT and may leave the socket itself blocking.
+  asio::error_code ec;
+  t_->socket().native_non_blocking(true, ec);
+  file.sock = ec ? -1 : ::fcntl(t_->socket().native_handle(), F_DUPFD_CLOEXEC, 0);
+  file.workers = core_->file_workers;
+  return file.sock >= 0;
+}
+
+void H1ServerConn::send_file_chunk(H1Exchange* ex, std::shared_ptr<FileBody> file, Exchange::DoneCb done) {
+  auto fail = [&](Error e) {
+    if (done) done(std::move(e));
+  };
+  if (ex != cur_.get() || !response_started_ || response_ending_ || phase_ == Phase::closed)
+    return fail(Error::make(ErrorKind::closed, "response not writable"));
+  if (response_remaining_ < 0 || file->remaining > static_cast<uint64_t>(response_remaining_)) {
+    keep_alive_ = false;
+    return fail(Error::make(ErrorKind::invalid, "a file response needs its exact Content-Length"));
+  }
+  if (file->sock < 0 && !attach_socket(*file))
+    return fail(Error::make(ErrorKind::internal, "cannot duplicate the socket"));
+  response_remaining_ -= static_cast<int64_t>(file->remaining);
+  OutItem it;
+  it.file = std::move(file);
+  it.done = std::move(done);
+  queue_write(std::move(it));
+}
+
 // As with send_full(), the application is done with the exchange once the
 // response is queued; an abort until the file is out goes to abort_file().
 void H1ServerConn::send_file(H1Exchange* ex, int status, Headers headers, std::shared_ptr<FileBody> file,
@@ -851,12 +880,7 @@ void H1ServerConn::send_file(H1Exchange* ex, int status, Headers headers, std::s
   auto fail = [&](Error e) {
     if (done) done(std::move(e));
   };
-  // asio passes MSG_DONTWAIT and may leave the socket itself blocking.
-  asio::error_code ec;
-  t_->socket().native_non_blocking(true, ec);
-  file->sock = ec ? -1 : ::fcntl(t_->socket().native_handle(), F_DUPFD_CLOEXEC, 0);
-  if (file->sock < 0) return fail(Error::make(ErrorKind::internal, "cannot duplicate the socket"));
-  file->workers = core_->file_workers;
+  if (!attach_socket(*file)) return fail(Error::make(ErrorKind::internal, "cannot duplicate the socket"));
   // send_head() reports a refused head at once, through this callback.
   auto refused = std::make_shared<Error>();
   send_head(ex, status, std::move(headers), [refused](Error e) { *refused = std::move(e); });

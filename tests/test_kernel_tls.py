@@ -245,18 +245,19 @@ def test_the_size_that_counts_is_what_is_sent(serve, pki, folder, files) -> None
 
 @needs_kernel
 def test_several_ranges(serve, pki, folder, files) -> None:
-    """They don't change the connection, and work on one that was changed."""
+    """All of them together are the size that counts."""
+    big = files["big"]
     with (
-        serve(make_app(folder), tls=pki.server_tls(), kernel_tls=KernelTLSConfig()) as srv,
+        serve(make_app(folder), tls=pki.server_tls(), kernel_tls=KernelTLSConfig(min_file_size=3 * MIN)) as srv,
         Peer(port_of(srv), pki.ca) as peer,
     ):
-        for in_kernel in (False, True):
-            status, body = peer.get("/static/big", f"Range: bytes=0-{MIN},{2 * MIN}-{4 * MIN}")
+        for last, in_kernel in ((3 * MIN, False), (4 * MIN, True), (3 * MIN, True)):
+            status, body = peer.get("/static/big", f"Range: bytes=0-{MIN - 1},{2 * MIN}-{last - 1}")
             assert (status, peer.in_kernel) == (206, in_kernel)
             _, first, second = body.split(b"Content-Range: bytes ")
-            assert first.partition(b"\r\n\r\n")[2].startswith(files["big"][: MIN + 1] + b"\r\n--")
-            assert second.partition(b"\r\n\r\n")[2].startswith(files["big"][2 * MIN : 4 * MIN + 1] + b"\r\n--")
-            assert peer.get("/static/big") == (200, files["big"])
+            assert first.partition(b"\r\n\r\n")[2].startswith(big[:MIN] + b"\r\n--")
+            assert second.partition(b"\r\n\r\n")[2].startswith(big[2 * MIN : last] + b"\r\n--")
+            assert peer.get("/static/small") == (200, files["small"])
 
 
 @needs_kernel

@@ -813,6 +813,11 @@ class FileRange:
 
     def __init__(self, fd: int, offset: int, length: int, chunk_size: int) -> None: ...
 
+    def split(self, parts: Sequence[tuple[bytes, int, int]], end: bytes) -> None:
+        """
+        Send these parts of the file instead: (what goes before it, offset, length), and `end` after the last one.
+        """
+
 class Content:
     """
     What a native thread read of a file. Exchange.respond() sends it without a copy.

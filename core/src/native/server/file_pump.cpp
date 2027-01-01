@@ -18,11 +18,12 @@ namespace {
 class FilePump : public std::enable_shared_from_this<FilePump> {
  public:
   FilePump(std::shared_ptr<Exchange> ex, std::shared_ptr<FileWorkers> workers, std::shared_ptr<FileBody> file,
-           Exchange::DoneCb done)
+           bool whole, Exchange::DoneCb done)
       : ex_(std::move(ex)),
         workers_(std::move(workers)),
         file_(std::move(file)),
         done_(std::move(done)),
+        whole_(whole),
         // Two parts take the memory of one chunk.
         part_(file_->remaining <= file_->chunk ? file_->remaining : (file_->chunk + 1) / 2) {
     file_->workers = workers_;
@@ -55,6 +56,8 @@ class FilePump : public std::enable_shared_from_this<FilePump> {
     }
     read();
   }
+
+  void start_body() { read(); }
 
  private:
   static constexpr int kParts = 2;  // read or written at a time
@@ -130,11 +133,12 @@ class FilePump : public std::enable_shared_from_this<FilePump> {
       --self->writing_;
       if (e) return self->fail(std::move(e));
       self->read();
+      if (!self->whole_ && self->done_ && !self->writing_ && !self->file_->remaining) self->end({});
     });
     if (!done_) return;  // the write has failed
     if (file_->remaining)
       read();
-    else
+    else if (whole_)
       ex_->finish({}, last());
   }
 
@@ -160,6 +164,7 @@ class FilePump : public std::enable_shared_from_this<FilePump> {
   const std::shared_ptr<FileWorkers> workers_;
   std::shared_ptr<FileBody> file_;  // a worker's while it reads
   Exchange::DoneCb done_;           // null once it ran
+  const bool whole_;                // the response, not only a chunk of it
   const uint64_t part_;             // bytes of a part
   std::vector<std::shared_ptr<char[]>> parts_;
   int status_ = 0;  // of a head that waits for the only part
@@ -172,8 +177,14 @@ class FilePump : public std::enable_shared_from_this<FilePump> {
 
 void pump_file(std::shared_ptr<Exchange> ex, std::shared_ptr<FileWorkers> workers, int status, Headers headers,
                std::shared_ptr<FileBody> file, Exchange::DoneCb done) {
-  std::make_shared<FilePump>(std::move(ex), std::move(workers), std::move(file), std::move(done))
+  std::make_shared<FilePump>(std::move(ex), std::move(workers), std::move(file), /*whole=*/true, std::move(done))
       ->start(status, std::move(headers));
+}
+
+void pump_file_body(std::shared_ptr<Exchange> ex, std::shared_ptr<FileWorkers> workers, std::shared_ptr<FileBody> file,
+                    Exchange::DoneCb done) {
+  std::make_shared<FilePump>(std::move(ex), std::move(workers), std::move(file), /*whole=*/false, std::move(done))
+      ->start_body();
 }
 
 }  // namespace wh

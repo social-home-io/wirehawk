@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 from test_sendfile import eventually, open_files
+from wirehawk import _core
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.exceptions import WirehawkError
 from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
@@ -252,6 +253,56 @@ def test_hooks_see_the_multipart_response(serve, root, side) -> None:
         for name in ("small.txt", "large.bin"):
             r = c.get(f"/{name}", headers={"Range": "bytes=0-1,4-5"})
             assert seen.pop() == (206, r.headers["content-type"], str(len(r.content)), False)
+
+
+@pytest.mark.parametrize("chunk_size", [1000, 1 << 20])
+def test_a_hook_that_changed_the_framing(serve, root, side, chunk_size) -> None:
+    """The parts are then read here and sent as a stream, as is a whole file."""
+
+    def hook(request: Request, response: StreamResponse) -> None:
+        response.headers.pop("Content-Length", None)
+
+    with (
+        start(serve, side, root, hook=hook, file_chunk_size=chunk_size) as srv,
+        SyncClient(config=CFG, base_url=srv.url()) as c,
+    ):
+        r = c.get("/large.bin", headers={"Range": "bytes=700000-999999,5-9,0-0"})
+        assert (r.status_code, r.headers.get("content-length")) == (206, None)
+        assert parts(r.headers["content-type"], r.content) == ranges_of(
+            LARGE, "application/octet-stream", (700_000, 999_999), (5, 9), (0, 0)
+        )
+    assert eventually(lambda: open_files(root / "large.bin") == 0)
+
+
+def test_a_connection_is_kept_after_parts_of_a_large_file(serve, root, side) -> None:
+    with (
+        start(serve, side, root) as srv,
+        socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), 10) as s,
+    ):
+        ask = "GET /large.bin HTTP/1.1\r\nHost: x\r\nRange: bytes=0-299999,400000-999999\r\n\r\n"
+        s.sendall((ask * 3 + "GET /small.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").encode())
+        with s.makefile("rb") as stream:
+            for n in range(4):
+                status, fields = stream.readline(), {}
+                while line := stream.readline().strip():
+                    name, _, value = line.decode().partition(": ")
+                    fields[name.lower()] = value
+                body = stream.read(int(fields["content-length"]))
+                if n == 3:
+                    assert (status[9:12], body, stream.read()) == (b"200", SMALL, b"")
+                else:
+                    assert status[9:12] == b"206"
+                    assert parts(fields["content-type"], body) == ranges_of(
+                        LARGE, "application/octet-stream", (0, 299_999), (400_000, 999_999)
+                    )
+
+
+def test_split_checks_the_parts(root) -> None:
+    with (root / "small.txt").open("rb") as f:
+        body = _core.FileRange(f.fileno(), 0, 1, 1000)
+    for wrong in ([], [(b"", -1, 5)], [(b"", 0, 0)], [(b"", 0, 1), (b"", 0, -1)]):
+        with pytest.raises(ValueError, match="part"):
+            body.split(wrong, b"")
 
 
 # ------------------------------------------------------------ a response that is kept

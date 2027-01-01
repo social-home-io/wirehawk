@@ -724,8 +724,9 @@ class _FilePlan:
     status: int
     offset: int = 0
     length: int = 0  # of the body
-    #: The body if several ranges are sent: what goes around the parts, and which parts of the file.
-    segments: tuple[bytes | ByteRange, ...] = ()
+    #: The body if several ranges are sent: what goes before each part, its offset and its length; and ...
+    parts: tuple[tuple[bytes, int, int], ...] = ()
+    end: bytes = b""  #: ... what goes after the last one.
 
 
 class FileResponse(StreamResponse):
@@ -915,24 +916,22 @@ class FileResponse(StreamResponse):
         if "content-encoding" in headers or not valid_field_value(content_type, ascii_only=True):
             return None
         boundary = os.urandom(16).hex()
-        segments: list[bytes | ByteRange] = []
-        length = 0
+        parts: list[tuple[bytes, int, int]] = []
+        end = f"\r\n--{boundary}--\r\n".encode("ascii")
+        length = len(end)
         before = ""
         for part in ranges:
             head = (
                 f"{before}--{boundary}\r\nContent-Type: {content_type}\r\n"
                 f"Content-Range: bytes {part.start}-{part.end}/{size}\r\n\r\n"
             ).encode("ascii")
-            segments += (head, part)
+            parts.append((head, part.start, part.length))
             length += len(head) + part.length
             before = "\r\n"
-        end = f"\r\n--{boundary}--\r\n".encode("ascii")
-        segments.append(end)
-        length += len(end)
         headers["Content-Type"] = multipart = f"multipart/byteranges; boundary={boundary}"
         headers["Content-Length"] = str(length)
         self._undo = self.status, 206, (content_type, multipart)
-        return _FilePlan(206, ranges[0].start, length, tuple(segments))
+        return _FilePlan(206, ranges[0].start, length, tuple(parts), end)
 
     def _sized(self, status: int, offset: int, length: int) -> _FilePlan:
         self.headers["Content-Length"] = str(length)
@@ -949,15 +948,12 @@ class FileResponse(StreamResponse):
     def _gather(plan: _FilePlan, read: Callable[[int, int], bytes]) -> bytes:
         """The small body with several ranges; ``read`` takes an offset and a length."""
         body = b""
-        for segment in plan.segments:
-            if isinstance(segment, bytes):
-                body += segment
-                continue
-            data = read(segment.start, segment.length)
-            body += data
-            if len(data) < segment.length:
-                break  # truncated meanwhile: no other part may take its place
-        return body
+        for head, offset, length in plan.parts:
+            data = read(offset, length)
+            body += head + data
+            if len(data) < length:
+                return body  # truncated meanwhile: no other part may take its place
+        return body + plan.end
 
     def _claim(self, request: Request) -> bool:
         """Right before the head goes out: ``False`` if another response started meanwhile (the plan,
@@ -985,7 +981,7 @@ class FileResponse(StreamResponse):
         content = st.content
         if content is not None:
             plan = self._plan(request, st)
-            if plan.segments:
+            if plan.parts:
                 part = content.part
                 return plan, self._gather(plan, lambda offset, length: bytes(part(offset, length))), None
             if plan.status == 206:
@@ -1008,8 +1004,12 @@ class FileResponse(StreamResponse):
         """The body for the connection. It takes the file over that StaticFiles found, and duplicates another one."""
         assert file is not None
         if isinstance(file, _core.FoundFile):
-            return file.range(plan.offset, plan.length, chunk_size)
-        return _core.FileRange(file.fileno(), plan.offset, plan.length, chunk_size)
+            body = file.range(plan.offset, plan.length, chunk_size)
+        else:
+            body = _core.FileRange(file.fileno(), plan.offset, plan.length, chunk_size)
+        if plan.parts:
+            body.split(plan.parts, plan.end)
+        return body
 
     @staticmethod
     def _reader(fd: int, offset: int) -> BinaryIO:
@@ -1050,7 +1050,7 @@ class FileResponse(StreamResponse):
             large = plan.length > min(self.INLINE_LIMIT, self._chunk_size(request))
             if large or plan.status == 304:
                 data = None
-            elif plan.segments:
+            elif plan.parts:
                 data = self._gather(plan, functools.partial(self._read, fd))
             else:
                 data = self._read(fd, plan.offset, plan.length)
@@ -1142,7 +1142,7 @@ class FileResponse(StreamResponse):
                 ch.respond(status, headers, None if status == 304 else data, self._write_timeout)
                 return
             chunk_size = self._chunk_size(request)
-            if not plan.segments and self._sent_by_connection(ch, status, headers, plan.length):
+            if self._sent_by_connection(ch, status, headers, plan.length):
                 body = self._range(plan, found or file, chunk_size)
                 if file is not None:
                     file.close_now()  # the connection has its own descriptor
@@ -1155,16 +1155,16 @@ class FileResponse(StreamResponse):
             if not await ch.start(status, headers, self._write_timeout):
                 request.abort()
                 return
-            for segment in plan.segments:
-                if isinstance(segment, bytes):
-                    if not ch.write_ahead(segment):
-                        await ch.write(segment)
-                    continue
-                file.seek(segment.start)
-                if not await self._copy_async(ch, file, segment.length, chunk_size):
+            for head, offset, length in plan.parts:
+                await ch.write(head)
+                file.seek(offset)
+                if not await self._copy_async(ch, file, length, chunk_size):
                     break  # truncated meanwhile: no other part may take its place
-            if not plan.segments:
-                await self._copy_async(ch, file, plan.length, chunk_size)
+            else:
+                if plan.parts:
+                    await ch.write(plan.end)
+                else:
+                    await self._copy_async(ch, file, plan.length, chunk_size)
             await file.close()
             await ch.finish(None)
         finally:
@@ -1202,7 +1202,7 @@ class FileResponse(StreamResponse):
                 ch.respond(status, headers, None if status == 304 else data, self._write_timeout)
                 return
             chunk_size = self._chunk_size(request)
-            if not plan.segments and self._sent_by_connection(ch, status, headers, plan.length):
+            if self._sent_by_connection(ch, status, headers, plan.length):
                 body = self._range(plan, found or file, chunk_size)
                 if file is not None:
                     file.close()  # the connection has its own descriptor
@@ -1216,16 +1216,16 @@ class FileResponse(StreamResponse):
                 request.abort()
                 return
             reader = SyncFileReader(file)
-            for segment in plan.segments:
-                if isinstance(segment, bytes):
-                    if not ch.write_ahead(segment):
-                        ch.write(segment)
-                    continue
-                file.seek(segment.start)
-                if not self._copy_sync(ch, reader, segment.length, chunk_size):
+            for head, offset, length in plan.parts:
+                ch.write(head)
+                file.seek(offset)
+                if not self._copy_sync(ch, reader, length, chunk_size):
                     break  # truncated meanwhile: no other part may take its place
-            if not plan.segments:
-                self._copy_sync(ch, reader, plan.length, chunk_size)
+            else:
+                if plan.parts:
+                    ch.write(plan.end)
+                else:
+                    self._copy_sync(ch, reader, plan.length, chunk_size)
             ch.finish(None)
         finally:
             if found is not None:
