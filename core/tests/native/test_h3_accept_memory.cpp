@@ -310,12 +310,15 @@ bool tell_one(const TempCert& cert, Calls calls, size_t fail, bool stays) {
     return on_io(io, [&] { return std::all_of(asked, asked + n, [](const Asked& a) { return a.times || a.threw; }); });
   };
   if (hit) H3CHECK(wait_for(settled));  // (without a failure, a client that does not read may keep a write waiting)
-  on_io(io, [] {
+  // What failed may have reset the stream already. Once that is over, an abort doesn't reach the connection.
+  const bool attached = on_io(io, [] {
+    const bool was = held && held->attached();
     if (held) held->abort(true);
     held.reset();
-    return true;
+    return was;
   });
   H3CHECK(wait_for(settled));
+  if (!attached) r.conn->close();
   H3CHECK(wait_for([&] { return srv.server->connection_count() == 0; }));
   // With memory for it the client is told as well. Without, it finds out by its own idle timeout.
   if (!stays) H3CHECK(answer.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
