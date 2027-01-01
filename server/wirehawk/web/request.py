@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 from urllib.parse import unquote
 
 from wirehawk import _core
-from wirehawk.exceptions import InvalidRequestError
+from wirehawk.exceptions import ConnectionClosedError, InvalidRequestError
 from wirehawk.http import URL, Address, Headers, http_version_label
 from wirehawk.http.charset import text_codec
 from wirehawk.http.cookies import parse_cookie_headers
@@ -44,6 +44,7 @@ from .multipart import (
     SyncMultipartReader,
     _parse_content_type,
 )
+from .response import StreamResponse
 from .routing import _ENCODED_SLASH, MatchInfo, _check_body_size
 from .streams import AsyncBodyReader, BodyReader, SyncBodyReader
 from .websocket import WebSocketHandshake
@@ -646,6 +647,23 @@ class Request:
     def is_websocket(self) -> bool:
         return WebSocketHandshake.is_request(self)
 
+    # ------------------------------------------------------------ respond()
+    def _check_unanswered(self, response: object) -> None:
+        if not isinstance(response, StreamResponse):
+            raise TypeError(f"respond() got {type(response).__name__}, expected a Response")
+        channel = self._channel
+        if channel.aborted or channel.released:
+            raise ConnectionClosedError("connection closed")
+        if channel.started:
+            raise InvalidRequestError("response already started")
+
+    def _responded(self, response: StreamResponse) -> None:
+        """``response`` was sent, unless the exchange was dropped meanwhile."""
+        channel = self._channel
+        if channel.aborted or channel.released:
+            raise ConnectionClosedError("connection closed")
+        channel.response = response  # the access log reports it, whatever the handler does from here on
+
     # ------------------------------------------------------------ body
     def _reader(self) -> BodyReader:
         raise NotImplementedError
@@ -759,6 +777,32 @@ class AsyncRequest(Request):
         ...     left = tasks.create_task(request.wait_disconnected())
         """
         return await self._channel.wait_disconnected(None if timeout is None else check_timeout("timeout", timeout))
+
+    async def respond(self, response: StreamResponse) -> None:
+        """Send the complete ``response`` now, while the handler goes on: for work that the client need not wait for.
+
+        Takes every response a handler can return, also one with ``content=``,
+        and does the same with it. Return it from the handler as well: it isn't
+        sent again. Middlewares see it only then, too late to change it.
+
+        >>> async def order(request: AsyncRequest) -> Response:
+        ...     response = json_response({"accepted": True}, status=202)
+        ...     await request.respond(response)
+        ...     await send_confirmation()
+        ...     return response
+
+        Until the handler returns, the request counts as running: for
+        ``stop()``, for ``max_requests_per_client`` and for the access log,
+        which tells the time of both. An error from then on is logged and
+        changes nothing for the client. Read the request's body before.
+
+        :class:`InvalidRequestError`: a response was started already.
+        :class:`ConnectionClosedError`: the request was aborted. A client that
+        is gone doesn't have to be noticed.
+        """
+        self._check_unanswered(response)
+        await response._send_async(self)
+        self._responded(response)
 
     async def iter_chunks(self) -> AsyncIterator[bytes]:
         """Stream the body as it arrives (consumes it, unless :meth:`read` kept it already)."""
@@ -915,6 +959,15 @@ class SyncRequest(Request):
         ...     response.write(reading())
         """
         return self._channel.wait_disconnected(None if timeout is None else check_timeout("timeout", timeout))
+
+    def respond(self, response: StreamResponse) -> None:
+        """Send the complete ``response`` now, while the handler goes on (see :meth:`AsyncRequest.respond`).
+
+        The handler keeps its thread until it returns.
+        """
+        self._check_unanswered(response)
+        response._send_sync(self)
+        self._responded(response)
 
     def iter_chunks(self) -> Iterator[bytes]:
         if self._body is not None:

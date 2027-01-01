@@ -40,6 +40,7 @@ from wirehawk.web import (
     AsyncMultipartReader,
     AsyncRequest,
     AsyncServer,
+    AsyncStreamResponse,
     AsyncView,
     AsyncWebSocket,
     BanList,
@@ -248,6 +249,9 @@ def base_has_no_form_methods(request: Request, reader: BodyReader, server: Serve
 
 # ---------------------------------------------------------------- requests and bodies
 async def async_request(request: AsyncRequest) -> Response:
+    await request.respond(Response(text="sent"))
+    await request.respond(AsyncStreamResponse(content=[b"x"]))
+    request.respond("text")  # type: ignore[arg-type, unused-coroutine]
     assert_type(await request.wait_disconnected(), bool)
     assert_type(await request.wait_disconnected(timeout=1), bool)
     describe(request)
@@ -272,6 +276,8 @@ async def async_request(request: AsyncRequest) -> Response:
 
 
 def sync_request(request: SyncRequest) -> Response:
+    request.respond(Response(text="sent"))
+    request.respond("text")  # type: ignore[arg-type]
     assert_type(request.wait_disconnected(), bool)
     assert_type(request.wait_disconnected(timeout=1), bool)
     describe(request)

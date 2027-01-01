@@ -324,6 +324,7 @@ For code that asks whether its client left, pass `disconnected=True`:
 mocked request has no connection, so nothing else changes it, and nothing
 cancels the code under test; cancel its task yourself to test that path.
 `request.wait_disconnected()` returns at once: `True` with `disconnected=True`, else `False`.
+`request.respond()` takes one response, which is then discarded.
 
 You can also pass an application, route parameters and a request body.
 

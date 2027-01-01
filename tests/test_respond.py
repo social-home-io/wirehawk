@@ -1,0 +1,345 @@
+"""``request.respond(response)``: the client gets its response while the handler goes on.
+
+In both forms, in both execution modes and for every kind of response.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import socket
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
+from wirehawk.exceptions import ConnectionClosedError, InvalidRequestError, WirehawkError
+from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
+from wirehawk.web import (
+    AccessLogConfig,
+    Application,
+    AsyncRequest,
+    AsyncStreamResponse,
+    ClientDisconnect,
+    ExecutionMode,
+    FileResponse,
+    Request,
+    Response,
+    ServerTimeouts,
+    StreamResponse,
+    SyncRequest,
+)
+
+#: ``async def``, ``def``, ``def`` behind an async middleware, threaded mode.
+FORMS = ["async", "def", "behind", "threaded"]
+VERSIONS = ["h1", "h2", "h3"]
+HOLD = 5.0  # longer than any test waits for a response
+
+
+@pytest.fixture(params=FORMS)
+def form(request: pytest.FixtureRequest) -> str:
+    return str(request.param)
+
+
+class Steps:
+    """Lets the test and the rest of a handler wait for each other."""
+
+    def __init__(self) -> None:
+        self.go_on = threading.Event()
+        self.over = threading.Event()
+        self.errors: list[BaseException] = []
+
+
+async def passing(request: AsyncRequest, handler: Any) -> StreamResponse:
+    result: StreamResponse = await handler(request)
+    return result
+
+
+def add(
+    app: Application,
+    form: str,
+    path: str,
+    make: Callable[[Request], StreamResponse],
+    steps: Steps,
+    *,
+    after: Callable[[Request, StreamResponse], StreamResponse] = lambda _request, response: response,
+) -> None:
+    """A handler that responds with ``make(request)``, waits for ``steps.go_on`` and returns ``after(...)``."""
+    if form == "async":
+
+        async def handler(request: AsyncRequest) -> StreamResponse:
+            response = make(request)
+            try:
+                await request.respond(response)
+            except Exception as exc:
+                steps.errors.append(exc)
+                raise
+            try:
+                await asyncio.to_thread(steps.go_on.wait, HOLD)
+                return after(request, response)
+            finally:
+                steps.over.set()
+
+        app.get(path)(handler)
+        return
+
+    def sync_handler(request: SyncRequest) -> StreamResponse:
+        response = make(request)
+        try:
+            request.respond(response)
+        except Exception as exc:
+            steps.errors.append(exc)
+            raise
+        try:
+            steps.go_on.wait(HOLD)
+            return after(request, response)
+        finally:
+            steps.over.set()
+
+    app.get(path)(sync_handler)
+
+
+def application(form: str) -> Application:
+    return Application(middlewares=[passing] if form == "behind" else [])
+
+
+def start(serve: Any, pki: Any, app: Application, form: str, version: str = "h1", **config: Any) -> Any:
+    h3 = version == "h3"
+    config.setdefault("access_log", AccessLogConfig(enabled=True))
+    mode = ExecutionMode.THREADED if form == "threaded" else ExecutionMode.AUTO
+    return serve(app, tls=pki.server_tls() if h3 else None, http3=h3, mode=mode, **config)
+
+
+def client(pki: Any, version: str = "h1") -> SyncClient:
+    versions = {"h1": HTTPVersion.HTTP_1_1, "h2": HTTPVersion.HTTP_2, "h3": HTTPVersion.HTTP_3}
+    return SyncClient(
+        config=ClientConfig(
+            trust_env=False, tls=pki.client_tls(), http3=version == "h3", http_version=versions[version]
+        )
+    )
+
+
+def access_lines(caplog: pytest.LogCaptureFixture, count: int = 1) -> list[str]:
+    deadline = time.monotonic() + HOLD
+    while True:
+        lines = [r.getMessage() for r in caplog.records if r.name == "wirehawk.access"]
+        if len(lines) >= count or time.monotonic() > deadline:
+            return lines
+        time.sleep(0.01)
+
+
+def errors_logged(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("kind", ["response", "stream", "file"])
+def test_the_client_has_the_response_while_the_handler_goes_on(
+    serve: Any, pki: Any, form: str, version: str, kind: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="wirehawk.access")
+    (tmp_path / "file").write_bytes(b"the body")
+    make: dict[str, Callable[[Request], StreamResponse]] = {
+        "response": lambda _: Response(body=b"the body", status=201),
+        "stream": lambda _: StreamResponse(content=iter([b"the ", b"body"]), status=201),
+        "file": lambda _: FileResponse(tmp_path / "file", status=201),
+    }
+    steps, app = Steps(), application(form)
+    add(app, form, "/", make[kind], steps)
+    with start(serve, pki, app, form, version) as srv, client(pki, version) as c:
+        answer = c.get(srv.url())
+        assert not steps.over.is_set()
+        assert (answer.status_code, answer.content) == (201, b"the body")
+        assert access_lines(caplog, 0) == []  # the exchange is not over yet
+        steps.go_on.set()
+        assert steps.over.wait(HOLD)
+    (line,) = access_lines(caplog)
+    assert " 201 " in line
+    assert errors_logged(caplog) == []
+
+
+def test_the_connection_serves_the_next_request_meanwhile(serve: Any, pki: Any, form: str) -> None:
+    steps, app = Steps(), application(form)
+    add(app, form, "/", lambda _: Response(text="first"), steps)
+    app.get("/next")(lambda request: Response(text="next"))
+    with (
+        start(serve, pki, app, form) as srv,
+        socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=HOLD / 2) as sock,
+    ):
+        sock.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert sock.recv(4096).endswith(b"first")
+        sock.sendall(b"GET /next HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert sock.recv(4096).endswith(b"next")
+        assert not steps.over.is_set()
+        steps.go_on.set()
+        assert steps.over.wait(HOLD)
+
+
+def test_an_error_afterwards_is_logged_and_changes_nothing_for_the_client(
+    serve: Any, pki: Any, form: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="wirehawk.access")
+
+    def fail(_request: Request, _response: StreamResponse) -> StreamResponse:
+        raise RuntimeError("the task after the response")
+
+    steps, app = Steps(), application(form)
+    steps.go_on.set()
+    add(app, form, "/", lambda _: Response(text="fine"), steps, after=fail)
+    with start(serve, pki, app, form) as srv, client(pki) as c:
+        for _ in range(2):  # the connection stays as well
+            assert c.get(srv.url()).text == "fine"
+    lines = access_lines(caplog, 2)
+    assert [" 200 " in line for line in lines] == [True, True]
+    assert len(errors_logged(caplog)) == 2
+
+
+def test_another_response_afterwards_is_dropped(
+    serve: Any, pki: Any, form: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="wirehawk.access")
+    steps, app = Steps(), application(form)
+    steps.go_on.set()
+    add(app, form, "/", lambda _: Response(text="fine"), steps, after=lambda *_: Response(status=404))
+    with start(serve, pki, app, form) as srv, client(pki) as c:
+        assert c.get(srv.url()).text == "fine"
+        assert c.get(srv.url()).text == "fine"
+    assert [" 200 " in line for line in access_lines(caplog, 2)] == [True, True]
+
+
+def test_the_hooks_run_once(serve: Any, pki: Any, form: str) -> None:
+    calls: list[int] = []
+    steps, app = Steps(), application(form)
+    steps.go_on.set()
+
+    def hook(_request: Request, response: StreamResponse) -> None:
+        calls.append(response.status)
+        response.headers["X-Hook"] = "ran"
+
+    app.on_response_prepare.append(hook)
+    add(app, form, "/", lambda _: Response(text="fine"), steps)
+    with start(serve, pki, app, form) as srv, client(pki) as c:
+        assert c.get(srv.url()).headers["x-hook"] == "ran"
+        assert steps.over.wait(HOLD)
+        c.get(srv.url())
+    assert calls == [200, 200]
+
+
+def test_a_second_response_is_refused(serve: Any, pki: Any, form: str) -> None:
+    seen: list[BaseException] = []
+    app = application(form)
+    if form == "async":
+
+        async def handler(request: AsyncRequest) -> StreamResponse:
+            response = Response(text="first")
+            await request.respond(response)
+            for again in (response, Response(text="second")):
+                with pytest.raises(InvalidRequestError, match="response already started") as info:
+                    await request.respond(again)
+                seen.append(info.value)
+            return response
+
+        app.get("/")(handler)
+    else:
+
+        def sync_handler(request: SyncRequest) -> StreamResponse:
+            response = Response(text="first")
+            request.respond(response)
+            for again in (response, Response(text="second")):
+                with pytest.raises(InvalidRequestError, match="response already started") as info:
+                    request.respond(again)
+                seen.append(info.value)
+            return response
+
+        app.get("/")(sync_handler)
+    with start(serve, pki, app, form) as srv, client(pki) as c:
+        assert c.get(srv.url()).text == "first"
+        assert c.get(srv.url()).text == "first"
+    assert len(seen) == 4
+
+
+def test_a_response_that_cannot_be_sent_leaves_room_for_another(serve: Any, pki: Any, form: str) -> None:
+    steps, app = Steps(), application(form)
+    add(app, form, "/", lambda _: Response(headers={"X-Bad": "a\r\nb"}), steps)
+    with start(serve, pki, app, form) as srv, client(pki) as c:
+        assert c.get(srv.url()).status_code == 500
+    assert [type(e) for e in steps.errors] == [ValueError]
+
+
+def test_after_an_abort_it_raises(serve: Any, pki: Any, form: str) -> None:
+    def aborted(request: Request) -> StreamResponse:
+        request.abort()
+        return Response(text="never sent")
+
+    steps, app = Steps(), application(form)
+    add(app, form, "/", aborted, steps)
+    with start(serve, pki, app, form) as srv, client(pki) as c, pytest.raises(WirehawkError):
+        c.get(srv.url())
+    assert [type(e) for e in steps.errors] == [ConnectionClosedError]
+
+
+def test_the_handler_is_not_cancelled_for_a_client_that_leaves_afterwards(serve: Any, pki: Any) -> None:
+    steps, app = Steps(), Application()
+    finished = threading.Event()
+
+    def after(_request: Request, response: StreamResponse) -> StreamResponse:
+        finished.set()
+        return response
+
+    add(app, "async", "/", lambda _: Response(text="fine"), steps, after=after)
+    with start(serve, pki, app, "async", client_disconnect=ClientDisconnect.CANCEL) as srv, client(pki) as c:
+        assert c.get(srv.url()).text == "fine"
+    time.sleep(0.1)
+    steps.go_on.set()
+    assert finished.wait(HOLD)
+
+
+async def test_a_stop_waits_for_the_handler() -> None:
+    from wirehawk.testing import AsyncTestClient, AsyncTestServer
+    from wirehawk.web import ServerConfig
+
+    done: list[str] = []
+    app = Application(config=ServerConfig(timeouts=ServerTimeouts(shutdown_grace=HOLD)))
+
+    @app.get("/")
+    async def handler(request: AsyncRequest) -> Response:
+        response = Response(text="fine")
+        await request.respond(response)
+        await asyncio.sleep(0.2)
+        done.append("background")
+        return response
+
+    async with AsyncTestClient(AsyncTestServer(app)) as c:
+        assert (await c.get("/")).text == "fine"
+        assert done == []
+    assert done == ["background"]
+
+
+async def test_only_a_response_is_taken() -> None:
+    request = make_mocked_async_request("GET", "/")
+    with pytest.raises(TypeError, match="expected a Response"):
+        await request.respond("text")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="expected a Response"):
+        make_mocked_sync_request("GET", "/").respond("text")  # type: ignore[arg-type]
+
+
+async def test_a_prepared_stream_is_refused() -> None:
+    request = make_mocked_async_request("GET", "/")
+    stream = AsyncStreamResponse()
+    await stream.prepare(request)
+    with pytest.raises(InvalidRequestError, match="response already started"):
+        await request.respond(stream)
+
+
+async def test_mocked_requests() -> None:
+    request = make_mocked_async_request("GET", "/")
+    await request.respond(Response(text="fine"))
+    with pytest.raises(InvalidRequestError):
+        await request.respond(Response(text="again"))
+    blocking = make_mocked_sync_request("GET", "/")
+    blocking.respond(Response(text="fine"))
+    with pytest.raises(InvalidRequestError):
+        blocking.respond(Response(text="again"))
