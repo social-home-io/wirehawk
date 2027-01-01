@@ -68,7 +68,6 @@ class _MockExchange:
         "max_body_size",
         "method",
         "protocol",
-        "raw_headers",
         "remote",
         "response_claimed",
         "scheme",
@@ -94,7 +93,6 @@ class _MockExchange:
         self.method = str.__str__(method)  # Match the plain str returned by a native exchange.
         self.target = target
         self.headers = headers
-        self.raw_headers = [(n.lower().encode("latin-1"), v.encode("latin-1")) for n, v in headers]
         self.has_forwarding_headers = any(
             name.startswith("x-forwarded-") or name in ("forwarded", "x-real-ip") for name in map(str.lower, h)
         )
@@ -134,6 +132,10 @@ class _MockExchange:
 
     def set_body_total_timeout(self, seconds: float) -> None:
         self.body_total_timeout = seconds
+
+    @property
+    def raw_headers(self) -> list[tuple[bytes, bytes]]:
+        return [(name.lower().encode("latin-1"), value.encode("latin-1")) for name, value in self.headers]
 
     @property
     def has_inline_body(self) -> bool:

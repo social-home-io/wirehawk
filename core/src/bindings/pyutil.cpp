@@ -289,7 +289,7 @@ nb::list headers_to_raw_list(const wh::Headers& h) {
     PyTuple_SetItem(field.ptr(), 1, value.release().ptr());
     PyList_SetItem(list.ptr(), i++, field.release().ptr());
   }
-  return nb::borrow<nb::list>(list);
+  return nb::steal<nb::list>(list.release());
 }
 
 }  // namespace whpy

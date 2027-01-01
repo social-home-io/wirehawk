@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import socket
+import sys
 import tempfile
 from typing import Any
 
@@ -125,10 +126,43 @@ def test_no_local_address_without_an_ip_listener(form: str) -> None:
     assert seen.local == [None, None]
 
 
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", ""])
+def test_a_listener_for_all_interfaces(pki: Any, version: str, host: str) -> None:
+    seen = Seen()
+    listen = ListenConfig(host=host, port=0, tls=pki.server_tls(), http3=version == "h3")
+    versions = {"h1": HTTPVersion.HTTP_1_1, "h2": HTTPVersion.HTTP_2, "h3": HTTPVersion.HTTP_3}
+    config = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=version == "h3", http_version=versions[version])
+    server = SyncServer(application("async", seen), ServerConfig(listen=[listen]))
+    server.start()
+    try:
+        port = server.addresses[0].port
+        with SyncClient(config=config) as c:
+            assert c.get(f"https://127.0.0.1:{port}/").text == "fine"
+    finally:
+        server.stop()
+    (local,) = seen.local
+    if version == "h3" and sys.platform != "linux":
+        assert local is None
+    else:
+        assert local is not None
+        assert (local.host.removeprefix("::ffff:"), local.port) == ("127.0.0.1", port)
+
+
+@pytest.mark.parametrize("make", MOCKS)
+def test_changed_headers(make: Any) -> None:
+    request = make("GET", "/", {"X-Remote-User": "root", "X-Other": "1"})
+    del request.headers["X-Remote-User"]
+    request.headers["X-Verified"] = "ada"
+    assert request.raw_headers == [(b"x-other", b"1"), (b"x-verified", b"ada")]
+
+
 @pytest.mark.parametrize("make", MOCKS)
 def test_mocked_requests(make: Any) -> None:
     request = make("GET", "/", [("X-One", "Caf\u00e9"), ("x-one", "2")])
     assert request.raw_headers == [(b"x-one", b"Caf\xe9"), (b"x-one", b"2")]
+    request.raw_headers.clear()
+    assert len(request.raw_headers) == 2  # a new list each time
     assert request.local_address == Address("127.0.0.1", 80)
     assert make("GET", "/", scheme="https").local_address == Address("127.0.0.1", 443)
     for listener in (Listener(kind=ListenerKind.UNIX, path="/run/x"), Listener(kind=ListenerKind.ADOPTED, name="x")):

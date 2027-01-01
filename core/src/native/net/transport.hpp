@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "base/io.hpp"
@@ -20,7 +21,7 @@ namespace wh {
 using tcp = asio::ip::tcp;
 
 // Where the connections of a listener come from. Only the first kind has
-// addresses of this host: for the others local_address() is empty.
+// addresses of this host: for the others local_endpoint() is empty.
 enum class ListenerKind {
   ip,
   // A Unix domain socket (UnixListenSpec). Its peers have no IP address
@@ -89,8 +90,8 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   IoThread& io() noexcept override { return io_; }
   std::string remote_address();
   uint16_t remote_port();
-  std::string local_address();
-  uint16_t local_port();
+  // Address and port; empty and 0 if the connection has none.
+  std::pair<std::string, uint16_t> local_endpoint();
 
   // The connection belongs to this listener of the server. See ListenerKind
   // for what that says about its addresses.

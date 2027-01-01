@@ -350,8 +350,11 @@ H3Exchange* H3ServerConn::open_request_stream(int64_t sid) {
   auto ex = std::make_shared<H3Exchange>(io_, shared_from_this(), sid);
   ex->peer.address = remote_.ip();
   ex->peer.port = remote_.port();
-  ex->peer.local_address = local_.ip();
-  ex->peer.local_port = local_.port();
+  // Only Linux tells where a datagram arrived on a socket for all interfaces.
+  if (std::string local = local_.ip(); local != "0.0.0.0" && local != "::") {
+    ex->peer.local_address = std::move(local);
+    ex->peer.local_port = local_.port();
+  }
   ex->peer.tls = tls_info_;
   ex->head.scheme = "https";
   ex->head.version_major = 3;

@@ -99,7 +99,8 @@ and the access log. The option is off by default, because a path such as
 
 `request.headers` has the headers as text. `request.raw_headers` is a list of
 `(name, value)` pairs in bytes, names in lower case and values as sent, for code that
-passes them on in this shape or computes a signature over them. Both are the same
+passes them on in this shape or computes a signature over them. What a middleware changes in
+`request.headers` is changed in `request.raw_headers` as well. Both are the same
 in `AsyncRequest` and `SyncRequest`.
 
 Also included: routing with `{param}` / `{param:regex}`, middlewares,
@@ -935,7 +936,8 @@ bound, for example because the port is in use, the start fails. All of them get 
 `request.local_address` is the address and port at which a request's connection
 arrived, also if the server listens on all interfaces. It is the same in both
 forms, and `None` on a [Unix domain socket](unix-listeners) and an
-[adopted connection](adopted-listeners). Behind a proxy it is where the proxy connected to, not the
+[adopted connection](adopted-listeners), and over HTTP/3 on a listener for all interfaces, except on Linux. On a `"::"` listener
+the address of an IPv4 connection can have the form `::ffff:192.0.2.1`. Behind a proxy it is where the proxy connected to, not the
 address in the client's URL.
 
 (plain-http)=

@@ -7,6 +7,7 @@
 #include <charconv>
 #include <cstdint>
 #include <cstring>
+#include <tuple>
 
 #include "base/unwind.hpp"
 #include "server/request_head.hpp"
@@ -399,8 +400,7 @@ void H1ServerConn::resize_buffer(size_t cap) {
 }
 
 void H1ServerConn::start(std::string initial) {
-  local_addr_ = t_->local_address();
-  local_port_ = t_->local_port();
+  std::tie(local_addr_, local_port_) = t_->local_endpoint();
   std::weak_ptr<H1ServerConn> weak = shared_from_this();
   deadline_.on_expire([weak] {
     if (auto s = weak.lock()) s->step([&] { s->on_deadline(); });

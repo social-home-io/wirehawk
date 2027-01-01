@@ -361,13 +361,17 @@ class Request:
 
     @property
     def raw_headers(self) -> list[tuple[bytes, bytes]]:
-        """The headers as bytes: names in lower case, values as sent, in the order of arrival.
+        """:attr:`headers` as bytes: names in lower case, values as sent, in the order of arrival.
 
+        What a middleware changed in :attr:`headers` is changed here as well.
         For code that hands them on in this shape, such as a signature check
         or an adapter to another interface: it costs less than encoding
         :attr:`headers`. A new list each time.
         """
-        return self._channel.exchange.raw_headers
+        if self._headers is None:
+            return self._channel.exchange.raw_headers
+        # Somebody has them, and may have changed them.
+        return [(name.lower().encode("latin-1"), value.encode("latin-1")) for name, value in self._headers.raw()]
 
     @property
     def content_type(self) -> str:
@@ -487,7 +491,8 @@ class Request:
         """The address and port of this machine at which the connection arrived.
 
         ``None`` on a Unix domain socket and on an adopted connection, which
-        have none. Behind a proxy it is where the proxy connected to.
+        have none, and where the system doesn't tell: over HTTP/3 on a
+        listener for all interfaces, except on Linux. Behind a proxy it is where the proxy connected to.
         """
         local = self._channel.exchange.local
         return Address.from_native(local) if local[0] else None
