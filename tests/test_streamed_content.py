@@ -1,4 +1,4 @@
-"""``StreamResponse(content=...)`` and ``EventSourceResponse``: chunks are handed over a few at a time.
+"""``StreamResponse(content=...)``, ``EventSourceResponse`` and ``write()``: chunks are handed over a few at a time.
 
 The server doesn't wait for each chunk to be written. What the application and
 the client can tell stays as if it did: order and content, what an abort or an
@@ -333,36 +333,86 @@ def test_a_stalled_client_bounds_what_is_handed_over(serve, pki, caplog, form, s
     assert server_lines(caplog) == []
 
 
-@pytest.mark.parametrize("kind", ["async", "sync"])
-@pytest.mark.usefixtures("always_ahead")
-def test_write_still_waits_for_its_chunk(serve, pki, kind):
-    """The streaming classes' own write() keeps its meaning."""
-    written: list[int] = []
-    app = Application()
+def add_writer(app: Application, kind: str, chunks: Callable[[], Iterator[bytes]], log: list[object]) -> None:
+    """Route ``/`` to a handler that writes ``chunks()`` by hand and logs each call that returned or failed."""
 
     async def stream(request: AsyncRequest) -> StreamResponse:
         response = AsyncStreamResponse()
         await response.prepare(request)
-        for i in range(5):
-            await response.write(b"x")
-            written.append(i)
+        try:
+            for i, chunk in enumerate(chunks()):
+                await response.write(chunk)
+                log.append(i)
+            await response.write_eof()
+            log.append("eof")
+        except ConnectionClosedError:
+            log.append("closed")
+            raise
         return response
 
     def sync_stream(request: SyncRequest) -> StreamResponse:
         response = SyncStreamResponse()
         response.prepare(request)
-        for i in range(5):
-            response.write(b"x")
-            written.append(i)
+        try:
+            for i, chunk in enumerate(chunks()):
+                response.write(chunk)
+                log.append(i)
+            response.write_eof()
+            log.append("eof")
+        except ConnectionClosedError:
+            log.append("closed")
+            raise
         return response
 
     app.get("/")(stream if kind == "async" else sync_stream)
+
+
+@pytest.mark.parametrize("kind", ["async", "sync"])
+@pytest.mark.parametrize(
+    ("size", "ahead"), [(1, WINDOW_CHUNKS), (10_000, WINDOW_BYTES // 10_000), (WINDOW_BYTES + 1, 0)]
+)
+@pytest.mark.usefixtures("always_ahead")
+def test_write_has_the_window_of_content(serve, pki, kind, size, ahead):
+    """Small chunks don't wait, a stalled client still does hold the handler back, and it learns of the failure."""
+    log: list[object] = []
+    app = Application()
+    add_writer(app, kind, lambda: (b"x" * size for _ in range(WINDOW_CHUNKS * 2)), log)
     with start(serve, pki, app, "agen", timeouts=ServerTimeouts(write=1.0)) as srv:
-        stalled = RawH2(srv, "/", window=0)
+        stalled = RawH2(srv, "/", window=0)  # takes not one byte of the body
+        assert eventually(lambda: len(log) == ahead)
+        assert stable(lambda: len(log)) == ahead
         stalled.body()  # ends with the write timeout
-        assert written == []
-        assert RawH2(srv, "/").body() == b"xxxxx"
-        assert written == [0, 1, 2, 3, 4]
+        assert eventually(lambda: log[-1:] == ["closed"])
+        assert log == [*range(ahead), "closed"]
+
+
+@pytest.mark.parametrize("kind", ["async", "sync"])
+@pytest.mark.usefixtures("always_ahead")
+def test_write_eof_reports_a_chunk_that_was_not_sent(serve, pki, kind):
+    """No write() follows to raise the error."""
+    log: list[object] = []
+    app = Application()
+    add_writer(app, kind, lambda: iter([b"x"] * 3), log)
+    with start(serve, pki, app, "agen", timeouts=ServerTimeouts(write=1.0)) as srv:
+        RawH2(srv, "/", window=0).body()
+        assert eventually(lambda: log[-1:] == ["closed"])
+        assert log == [0, 1, 2, "closed"]
+        log.clear()
+        assert RawH2(srv, "/").body() == b"xxx"
+        assert log == [0, 1, 2, "eof"]
+
+
+@pytest.mark.parametrize("kind", ["async", "sync"])
+def test_slow_writes_wait_for_their_chunk(serve, pki, monkeypatch, kind):
+    """So the first one after the client left is the one that fails."""
+    monkeypatch.setattr(_channel, "_AHEAD_SECONDS", 0.0)  # every chunk comes too late
+    log: list[object] = []
+    app = Application()
+    add_writer(app, kind, lambda: iter([b"x"] * 3), log)
+    with start(serve, pki, app, "agen", timeouts=ServerTimeouts(write=1.0)) as srv:
+        RawH2(srv, "/", window=0).body()
+        assert eventually(lambda: log[-1:] == ["closed"])
+        assert log == ["closed"]
 
 
 # ------------------------------------------------------- a client that is gone

@@ -2,6 +2,8 @@
 
 impl: wirehawk-async | wirehawk-sync | wirehawk-threaded | aiohttp
 
+``/stream`` writes ten chunks of 100 bytes by hand (``write()``).
+
 ``WH_UNIX=/run/bench.sock`` makes a wirehawk server listen on that Unix domain
 socket as well (one process), for ``client_bench.py --unix``.
 
@@ -23,11 +25,13 @@ def wirehawk(port: int, mode: str) -> None:
     from wirehawk.web import (
         AccessLogConfig,
         Application,
+        AsyncStreamResponse,
         ExecutionConfig,
         ExecutionMode,
         ListenConfig,
         Response,
         ServerConfig,
+        SyncStreamResponse,
         WorkersConfig,
         json_response,
     )
@@ -73,6 +77,14 @@ def wirehawk(port: int, mode: str) -> None:
         async def echo(request):
             return Response(body=await request.read())
 
+        @app.get("/stream")
+        async def stream(request):
+            resp = AsyncStreamResponse()
+            await resp.prepare(request)
+            for _ in range(10):
+                await resp.write(b"x" * 100)
+            return resp
+
         @app.get("/wait")
         async def wait(request):
             await asyncio.sleep(0)  # the task doesn't finish at once
@@ -90,6 +102,14 @@ def wirehawk(port: int, mode: str) -> None:
         @app.post("/echo")
         def echo(request):
             return Response(body=request.read())
+
+        @app.get("/stream")
+        def stream(request):
+            resp = SyncStreamResponse()
+            resp.prepare(request)
+            for _ in range(10):
+                resp.write(b"x" * 100)
+            return resp
 
         @app.get("/wait")
         def wait(request):

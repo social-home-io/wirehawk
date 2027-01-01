@@ -2842,9 +2842,12 @@ Both classes behave the same:
   client has its whole response: nothing is aborted, the replacement is
   dropped and the access log shows the stream's status. Sync and async
   handlers and middlewares behave alike.
-- Writes are flow controlled: `write()` returns once the chunk was handed
-  over, waiting while the client is slow. `content=` is flow controlled, too,
-  [a few chunks at a time](streamed-content).
+- Writes are flow controlled: `write()` sends its chunk at once and waits while the
+  client is slow. Small chunks in quick succession are taken
+  [a few at a time](streamed-content) without a wait, as those of `content=` are. If
+  one of them can't be sent because the client is gone, the next `write()` that
+  waits or `write_eof()` raises the `ConnectionClosedError`. Once `write_eof()`
+  returned, all chunks were handed to the connection.
 
 A blocked `SyncStreamResponse.write()` holds its worker thread, and the pool
 of handler threads is finite (`execution.handler_threads`, by default
@@ -2890,38 +2893,35 @@ annotations that accept any response (handlers, middlewares, views,
 directly: to send a body by hand, use the streaming class of the handler's form.
 
 (streamed-content)=
-### How far `content=` runs ahead
+### How far a streamed response runs ahead
 
-The server sends each chunk of `content=`, and each event of an
-`EventSourceResponse`, as soon as it gets it. It never joins chunks and never
+The server sends each chunk of `content=`, each event of an
+`EventSourceResponse` and each chunk given to `write()` as soon as it gets it. It never joins chunks and never
 holds one back for the next. It doesn't wait for every chunk to be written
-before it asks for the next one, though, since a wait costs more than sending
-a small chunk. The same rules hold for async and sync content, in both execution modes:
+before it takes the next one, though, since a wait costs more than sending
+a small chunk. The same rules hold for the async and the sync form, in both execution modes:
 
 - **Memory.** At most 16 chunks with 64 KiB together are handed over without
   waiting. The next one is waited for, and so is every chunk above 64 KiB. For a
   client that stops reading, a response so holds at most 64 KiB and one chunk
   of its content, next to what the connection itself has taken.
-  The [write timeout](#timeouts) runs as for `write()`.
+  The [write timeout](#timeouts) runs meanwhile.
 - **Slow content.** The server takes chunks like that for 10 ms after its last
-  wait. Events that come further apart are waited for one by one, so the first
-  one that fails because the client is gone stops the content.
-- **Fast content** can be asked for up to 16 more chunks before a failed one stops it.
+  wait. Chunks that come further apart are waited for one by one, so the first
+  one that fails because the client is gone stops the content, or is the `write()` that raises.
+- **Fast content** can be asked for up to 16 more chunks before a failed one stops it, and
+  up to 16 calls of `write()` can return before one raises.
 - **Order.** Chunks are sent in the order they were yielded. If the content
   raises an exception or calls `request.abort()`, the chunks handed over ahead
   are sent before the response is dropped, for at most 5 seconds if the client
   doesn't take them. Over HTTP/3 this doesn't cover a chunk that was waited
-  for: dropping the stream can discard the part of it that is still in transit,
-  as after `write()`. An HTTP/1.0 response without `Content-Length` ends with a
+  for: dropping the stream can discard the part of it that is still in transit. An HTTP/1.0 response without `Content-Length` ends with a
   TCP reset, which can discard what is still in the socket's send buffer. A
   server that stops waits for these chunks too, within the same 5 seconds.
 - **Errors.** An exception that the content raises is the error of the
   response, at once. The handler doesn't wait for the chunks under way, so
   the error is logged even if the client was gone already. If the content goes
   on or ends instead, the first chunk that could not be sent is the error.
-
-To act once a chunk was handed to the connection, use `write()` of
-`AsyncStreamResponse` or `SyncStreamResponse`, which waits for each.
 
 ## HTTP exceptions
 
@@ -2975,7 +2975,7 @@ Writing a streamed response (`AsyncStreamResponse.write()` or
 `ConnectionClosedError` then. The handler need not catch it: it isn't
 [logged as an error](error-log). A generator or async generator passed as
 `StreamResponse(content=...)` stops at the first failed write and is closed
-right away, so its `finally` blocks run. (Content that yields chunks in quick
+right away, so its `finally` blocks run. (Chunks in quick
 succession may be a [few chunks further](streamed-content) by then.)
 
 A handler that waits for something else, such as a long poll, a camera stream

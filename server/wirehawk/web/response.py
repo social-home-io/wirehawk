@@ -490,12 +490,21 @@ class AsyncStreamResponse(StreamResponse):
             await self._start_async(request)
 
     async def write(self, data: bytes | str) -> None:
+        """Send a chunk, at once and after those before it.
+
+        It waits while the client is slow to read. Like chunks of ``content=``,
+        a few small ones in quick succession are taken without a wait: if one
+        of those fails because the client is gone, a later ``write()`` or
+        ``write_eof()`` raises the :class:`ConnectionClosedError`.
+        """
         if not self._prepared:
             raise RuntimeError("call prepare() before write()")
         if self._eof:
             raise RuntimeError("response already finished")
         if data:
-            await self._channel.write(data.encode() if isinstance(data, str) else data)
+            chunk = data.encode() if isinstance(data, str) else data
+            if not self._channel.write_ahead(chunk):
+                await self._channel.write(chunk)
 
     async def write_eof(self, trailers: HeadersInput = None) -> None:
         if self._eof:
@@ -520,7 +529,7 @@ class SyncStreamResponse(StreamResponse):
 
         resp = SyncStreamResponse()
         resp.prepare(request)
-        resp.write(b"...")  # returns once the chunk was handed over (waits while the client is slow)
+        resp.write(b"...")  # waits while the client is slow
         resp.write_eof()
     """
 
@@ -537,12 +546,15 @@ class SyncStreamResponse(StreamResponse):
             self._start_sync(request)
 
     def write(self, data: bytes | str) -> None:
+        """Send a chunk (see :meth:`AsyncStreamResponse.write`); blocks while the client is slow to read."""
         if not self._prepared:
             raise RuntimeError("call prepare() before write()")
         if self._eof:
             raise RuntimeError("response already finished")
         if data:
-            self._channel.write(data.encode() if isinstance(data, str) else data)
+            chunk = data.encode() if isinstance(data, str) else data
+            if not self._channel.write_ahead(chunk):
+                self._channel.write(chunk)
 
     def write_eof(self, trailers: HeadersInput = None) -> None:
         if self._eof:
