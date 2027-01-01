@@ -100,7 +100,7 @@ and the access log. The option is off by default, because a path such as
 `request.headers` has the headers as text. `request.raw_headers` is a list of
 `(name, value)` pairs in bytes, names in lower case and values as sent, for code that
 passes them on in this shape or computes a signature over them. What a middleware changes in
-`request.headers` is changed in `request.raw_headers` as well. Both are the same
+`request.headers` is changed in `request.raw_headers` as well; a value with characters outside of Latin-1 then is a `UnicodeEncodeError`. Both are the same
 in `AsyncRequest` and `SyncRequest`.
 
 Also included: routing with `{param}` / `{param:regex}`, middlewares,

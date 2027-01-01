@@ -304,6 +304,14 @@ class Request:
         return url
 
     @property
+    def public_scheme(self) -> str:
+        """``"http"`` or ``"https"``, as the client sees it: that of :attr:`public_origin`, also without a valid host.
+
+        Raises as :attr:`public_origin` does for the headers of a proxy.
+        """
+        return self._public_authority()[0]
+
+    @property
     def public_origin(self) -> str:
         """The origin the client uses, for absolute links: ``"https://app.example"``, without a trailing slash.
 
@@ -657,9 +665,10 @@ class Request:
         reset by the client, lost, or closed by the server) while the handler
         still owed the response. It stays ``False`` once the complete response
         was handed over (a ``Response`` returned, ``write_eof()`` called, a
-        file response started, a proxied one complete), a WebSocket was accepted (which
-        reports its own end) or the request was aborted: what happens to the
-        connection after that is no news.
+        file response started, a proxied one complete or ended by its client
+        before anybody asked), a WebSocket was accepted (which reports its own
+        end) or the request was aborted: what happens to the connection after
+        that is no news.
 
         A request is watched from the first time this is read, so that read
         answers ``False`` even if the client is gone already: ask again, as a

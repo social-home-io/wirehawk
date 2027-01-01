@@ -35,6 +35,7 @@ class WebSocketExchange:
         "_answered",
         "_closed",
         "_connected",
+        "_disconnect",
         "_failure",
         "_gone",
         "_lost",
@@ -50,7 +51,8 @@ class WebSocketExchange:
         self._answered = asyncio.Event()  # the application's answer to the handshake is through, or failed
         self._ws: AsyncWebSocket | None = None
         self._response: HTTPExchange | None = None  # the application answers with a response of its own
-        self._refused = False  # it closed before it accepted
+        self._refused: Response | None = None  # it closed before it accepted: the 403
+        self._disconnect: Message | None = None  # how the WebSocket ended
         self._closed = False  # it closed
         #: Why the handshake failed: the server answers it, or the client left.
         self._failure: Exception | None = None
@@ -73,10 +75,10 @@ class WebSocketExchange:
             raise self._failure
         if self._ws is not None:
             return None
-        if self._response is not None:
+        if self._response is not None and (self._response.ended or not self._gone):
             return self._response.result()
-        if self._refused:
-            return Response(status=403)
+        if self._refused is not None and not self._gone:
+            return self._refused
         if self._gone:
             self._request.abort()
             return Response()  # discarded
@@ -87,14 +89,12 @@ class WebSocketExchange:
             self._connected = True
             return {"type": "websocket.connect"}
         if not self._answered.is_set():
-            # Nothing comes before the handshake is answered, which another task may do meanwhile.
-            if await self._request.wait_disconnected():
-                self._gone = True
-            else:
-                await self._answered.wait()
+            await self._wait_answered()
         ws = self._ws
         if ws is None:
             return {"type": "websocket.disconnect", "code": int(CloseCode.ABNORMAL), "reason": ""}
+        if self._disconnect is not None:
+            return dict(self._disconnect)
         if not self._closed:
             message = await ws.receive()
             if message.type is WSMsgType.TEXT:
@@ -103,17 +103,36 @@ class WebSocketExchange:
                 return {"type": "websocket.receive", "bytes": message.data}
             if message.type is WSMsgType.ERROR:
                 raise RuntimeError(f"receive() of a WebSocket failed: {message.reason}")
-        return {
+        self._disconnect = {
             "type": "websocket.disconnect",
             "code": int(ws.close_code or CloseCode.NO_STATUS),
             "reason": ws.close_reason or "",
         }
+        return dict(self._disconnect)
+
+    async def _wait_answered(self) -> None:
+        """Nothing comes before the handshake is answered, which another task may do meanwhile, or the client leaves."""
+        left = asyncio.ensure_future(self._request.wait_disconnected())
+        answered = asyncio.ensure_future(self._answered.wait())
+        try:
+            await asyncio.wait([left, answered], return_when=asyncio.FIRST_COMPLETED)
+            if self._answered.is_set():
+                return
+            if left.result():
+                self._gone = True
+            else:  # it is being answered right now
+                await answered
+        finally:
+            left.cancel()
+            answered.cancel()
 
     async def send(self, message: Message) -> None:
         kind = message["type"]
         if self._failure is not None or self._gone:
             self._fail(self._failure)
-        if kind.startswith("websocket.http.response."):
+        if kind == "websocket.send":
+            await self._send(message)
+        elif kind.startswith("websocket.http.response."):
             if self._ws is not None or self._refused:
                 raise RuntimeError(f"unexpected ASGI message {kind!r}: the WebSocket handshake was answered before")
             if self._response is None:
@@ -125,8 +144,6 @@ class WebSocketExchange:
             await self._accept(message)
         elif kind == "websocket.close":
             await self._close(message)
-        elif kind == "websocket.send":
-            await self._send(message)
         else:
             raise RuntimeError(f"unexpected ASGI message {kind!r} for a WebSocket")
 
@@ -154,14 +171,21 @@ class WebSocketExchange:
             raise RuntimeError("the ASGI application closed the WebSocket twice")
         ws = self._ws
         if ws is None:
-            self._refused = True
-            self._answered.set()
+            self._refused = Response(status=403)
+            try:
+                await self._request.respond(self._refused)  # the client need not wait for the application to return
+            except ConnectionClosedError:
+                self._gone = True
+            finally:  # also if it failed: no other answer follows
+                self._answered.set()
             return
-        code: int = message.get("code", CloseCode.NORMAL)
+        code: int | None = message.get("code")
+        if code is None:
+            code = CloseCode.NORMAL
         self._closed = True
         try:
             await ws.close(_UNSENDABLE.get(code, code), message.get("reason") or "")
-        except ValueError:  # not a code, or the reason is too long: nothing was sent
+        except (TypeError, ValueError):  # not a code, or the reason is too long: nothing was sent
             self._closed = False
             raise
 

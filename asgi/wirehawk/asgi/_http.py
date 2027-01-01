@@ -123,6 +123,7 @@ class HTTPExchange:
                 await self._send_body(message.get("body", b""), message.get("more_body", False))
             except ConnectionClosedError as exc:
                 self._failure = exc
+                self._wake()
         else:
             raise RuntimeError(f"unexpected ASGI message {kind!r} for an HTTP request")
 
@@ -165,5 +166,9 @@ class HTTPExchange:
 
     def _end(self, response: StreamResponse) -> None:
         self._response = response
+        self._wake()
+
+    def _wake(self) -> None:
+        """End a ``receive`` that waits for the end of the response."""
         if self._ended is not None and not self._ended.done():
             self._ended.set_result(None)

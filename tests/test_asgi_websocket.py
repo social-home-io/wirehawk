@@ -18,7 +18,7 @@ from test_http3_hardening import h3_port, h3_server, open_websocket, peer, ws_fr
 from wirehawk.asgi import ASGIConfig, Lifespan, Message, Receive, Scope, Send, mount_asgi
 from wirehawk.client import ClientConfig, SyncClient
 from wirehawk.exceptions import WebSocketHandshakeError, WirehawkError
-from wirehawk.web import Application, WebSocketConfig
+from wirehawk.web import Application, Request, StreamResponse, WebSocketConfig
 from wirehawk.websocket import WSMsgType
 
 WAIT = 5.0
@@ -209,6 +209,37 @@ def test_a_refused_handshake(serve: Any, how: str, caplog: pytest.LogCaptureFixt
     assert bool(errors_logged(caplog)) is (status == 500)
 
 
+def test_a_refusal_that_fails_ends_a_waiting_receive(serve: Any) -> None:
+    """A hook of the server's application raises: nobody will answer the handshake any more."""
+    told: list[str] = []
+
+    async def hook(_request: Request, response: StreamResponse) -> None:
+        if response.status == 403:
+            raise LookupError("a hook failed")
+
+    async def talk(scope: Scope, receive: Receive, send: Send) -> None:
+        await receive()
+
+        async def listen() -> None:
+            told.append((await receive())["type"])
+
+        listening = asyncio.create_task(listen())
+        await asyncio.sleep(0)
+        with pytest.raises(LookupError):
+            await send({"type": "websocket.close"})
+        await asyncio.wait_for(listening, 1)
+
+    seen = Seen()
+    app = mounted(seen, talk)
+    app.on_response_prepare.append(hook)
+    with serve(app) as srv, client() as c:
+        with pytest.raises(WebSocketHandshakeError), c.websocket(address(srv)):
+            pass
+        assert seen.over.wait(WAIT)
+    assert told == ["websocket.disconnect"]
+    assert seen.errors == []
+
+
 def test_an_origin_that_is_not_allowed(serve: Any, caplog: pytest.LogCaptureFixture) -> None:
     """The server's own rule: the application is told that nobody is there, and the client gets the 403."""
     seen = Seen()
@@ -257,7 +288,33 @@ def test_the_application_closes(serve: Any, message: Message, code: int) -> None
     assert seen.errors == []
 
 
-def test_a_close_code_that_is_none_can_be_corrected(serve: Any) -> None:
+def test_a_close_without_a_code(serve: Any) -> None:
+    async def then(scope: Scope, receive: Receive, send: Send) -> None:
+        with pytest.raises(TypeError):
+            await send({"type": "websocket.close", "code": "1000"})
+        await send({"type": "websocket.close", "code": None, "reason": None})
+
+    with serve(mounted(Seen(), accepting(then))) as srv, client() as c:
+        with c.websocket(address(srv)) as ws:
+            assert ws.receive().close_code == 1000
+
+
+def test_a_disconnect_is_told_as_often_as_asked(serve: Any) -> None:
+    seen = Seen()
+
+    async def then(scope: Scope, receive: Receive, send: Send) -> None:
+        for _ in range(20):
+            assert (await receive())["type"] == "websocket.disconnect"
+
+    with serve(mounted(seen, accepting(then))) as srv, client() as c:
+        with c.websocket(address(srv)) as ws:
+            ws.close(4001, "bye")
+        assert seen.over.wait(WAIT)
+    assert seen.errors == []
+    assert seen.messages[-20:] == [{"type": "websocket.disconnect", "code": 4001, "reason": "bye"}] * 20
+
+
+def test_a_wrong_close_code_can_be_corrected(serve: Any) -> None:
     async def then(scope: Scope, receive: Receive, send: Send) -> None:
         with pytest.raises(ValueError, match="close code"):
             await send({"type": "websocket.close", "code": 99})
@@ -336,6 +393,62 @@ def test_receiving_while_another_task_accepts(serve: Any) -> None:
     with serve(mounted(Seen(), talk)) as srv, client() as c, c.websocket(address(srv)) as ws:
         ws.send_text("early")
         assert ws.receive_text() == "early"
+
+
+@pytest.mark.parametrize("how", ["close", "origin", "response"])
+def test_receiving_while_another_task_refuses(serve: Any, how: str) -> None:
+    """The client has its answer while the application goes on, and the task that waits is told."""
+    seen = Seen()
+    go_on = threading.Event()
+
+    async def talk(scope: Scope, receive: Receive, send: Send) -> None:
+        await receive()
+        listener = asyncio.ensure_future(receive())
+        await asyncio.sleep(0.05)
+        if how == "close":
+            await send({"type": "websocket.close"})
+        elif how == "response":
+            await send({"type": "websocket.http.response.start", "status": 403})
+            await send({"type": "websocket.http.response.body", "body": b"no"})
+        else:
+            with pytest.raises(OSError, match="closed"):
+                await send({"type": "websocket.accept"})
+        assert (await asyncio.wait_for(listener, WAIT))["code"] == 1006
+        if how != "origin":  # that is the server's own answer, once the application returned
+            assert await asyncio.to_thread(go_on.wait, WAIT)
+
+    config = WebSocketConfig(allowed_origins={"https://app.example"} if how == "origin" else None)
+    with serve(mounted(seen, talk), websocket=config) as srv, client() as c:
+        with pytest.raises(WebSocketHandshakeError) as info:
+            c.websocket(address(srv), headers={"Origin": "https://evil.example"}).__enter__()
+        go_on.set()
+        assert seen.over.wait(WAIT)
+    assert info.value.status_code == 403
+    assert seen.errors == []
+
+
+def test_a_client_that_leaves_during_a_streamed_refusal(serve: Any, caplog: pytest.LogCaptureFixture) -> None:
+    seen = Seen()
+    started = threading.Event()
+
+    async def talk(scope: Scope, receive: Receive, send: Send) -> None:
+        await receive()
+        await send({"type": "websocket.http.response.start", "status": 401})
+        await send({"type": "websocket.http.response.body", "body": b"part", "more_body": True})
+        started.set()
+        assert (await receive())["type"] == "websocket.disconnect"
+        await send({"type": "websocket.http.response.body", "body": b"rest"})
+
+    with serve(mounted(seen, talk)) as srv:
+        with socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=WAIT) as sock:
+            sock.sendall(
+                b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            )
+            assert started.wait(WAIT)
+        assert seen.over.wait(WAIT)
+    assert [type(e) for e in seen.errors] == [ConnectionResetError]
+    assert errors_logged(caplog) == []
 
 
 @pytest.mark.parametrize(

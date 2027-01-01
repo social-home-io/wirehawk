@@ -7,6 +7,7 @@ import asyncio
 import enum
 import logging
 import os
+import signal
 import sys
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -97,10 +98,6 @@ def _server_config(args: argparse.Namespace) -> ServerConfig:
         raise ValueError("--tls-cert and --tls-key go together")
     if args.http3 and args.tls_cert is None:
         raise ValueError("--http3 needs --tls-cert and --tls-key")
-    for file in (args.tls_cert, args.tls_key):
-        if file is not None:
-            with open(file, "rb"):  # a wrong name is better found here than in every worker
-                pass
     tls = None if args.tls_cert is None else TLSConfig(cert_file=args.tls_cert, key_file=args.tls_key)
     settings: dict[str, Any] = {
         "listen": [ListenConfig(host=args.host, port=args.port, tls=tls, http3=args.http3)],
@@ -110,7 +107,10 @@ def _server_config(args: argparse.Namespace) -> ServerConfig:
         "trusted_proxies": args.trusted_proxy,
         "forwarded_origin": bool(args.trusted_proxy),
     }
-    return HardenedServerConfig(**settings) if args.hardened else ServerConfig(**settings)
+    config = HardenedServerConfig(**settings) if args.hardened else ServerConfig(**settings)
+    if tls is not None:
+        config.build_tls(config.listen[0])  # files that are wrong are better found here than in every worker
+    return config
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -120,7 +120,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         config = ASGIConfig(root_path=args.root_path, lifespan=args.lifespan)
         server_config = _server_config(args)
-    except (ValueError, ImportError, OSError) as exc:
+    except (ValueError, ImportError, TLSError) as exc:
         parser.error(str(exc))
     logging.basicConfig(level=args.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if (here := os.getcwd()) not in sys.path:  # the script's own folder is there in its place
@@ -129,6 +129,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         run_asgi(args.app, factory=args.factory, config=config, server_config=server_config)
     except (AppImportError, AppNotFoundError, BindError, TLSError) as exc:  # others need their traceback
         sys.exit(f"{parser.prog}: {exc}")
+    except KeyboardInterrupt:  # before the server has its own way to stop
+        sys.exit(128 + signal.SIGINT)
 
 
 if __name__ == "__main__":

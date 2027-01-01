@@ -54,7 +54,7 @@ def connection_scope(request: AsyncRequest, root_path: str, prefix: str) -> dict
         headers.insert(0, (b"host", request.host.encode("latin-1")))
     return {
         "http_version": version,
-        "scheme": request.public_url.scheme if config.forwarded_origin or config.public_origin else request.scheme,
+        "scheme": request.public_scheme if config.forwarded_origin or config.public_origin else request.scheme,
         "path": root_path + request.path,
         "raw_path": (root_path + request.raw_path).encode("latin-1"),
         "query_string": request.query_string.encode("latin-1"),

@@ -57,6 +57,8 @@ async def mocked_requests() -> None:
     assert_type(make_mocked_async_request("GET", "/", disconnected=True).disconnected, bool)
     assert_type(make_mocked_async_request("GET", "/").raw_headers, list[tuple[bytes, bytes]])
     assert_type(make_mocked_sync_request("GET", "/").raw_headers, list[tuple[bytes, bytes]])
+    assert_type(make_mocked_async_request("GET", "/").public_scheme, str)
+    assert_type(make_mocked_sync_request("GET", "/").public_scheme, str)
     assert_type(make_mocked_async_request("GET", "/").local_address, Address | None)
     assert_type(make_mocked_sync_request("GET", "/").local_address, Address | None)
     assert_type(make_mocked_sync_request("GET", "/", disconnected=True).disconnected, bool)
