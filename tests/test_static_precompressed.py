@@ -218,16 +218,19 @@ def test_several_ranges_with_all_protocols(serve, pki, root, mode, proto):
             assert parts(r.headers["content-type"], r.content) == ranges_of(
                 data, "text/javascript", (last // 3, last), (2, 5)
             )
+            r = c.get(f"/s/{name}", headers={"Accept-Encoding": "gzip", "Range": "bytes=2-5,900-909"})
+            assert (r.status_code, "content-encoding" in r.headers) == (206, False)
+            assert parts(r.headers["content-type"], r.content) == ranges_of(
+                PLAIN, "text/javascript", (2, 5), (900, 909)
+            )
 
 
 def test_several_ranges_of_another_variant(srv):
     """Parts of two variants can't be put together."""
-    etag = get(srv, "/s/app.js")[1]["etag"]
-    status, headers, body = get(srv, "/s/app.js", Accept_Encoding="gzip", Range="bytes=2-5,8-9", If_Range=etag)
-    assert (status, headers["content-encoding"], body) == (200, "gzip", GZ)
-    status, headers, body = get(srv, "/s/app.js", Range="bytes=2-5,8-9", If_Range=etag)
-    assert (status, "content-encoding" in headers) == (206, False)
-    assert parts(headers["content-type"], body) == ranges_of(PLAIN, "text/javascript", (2, 5), (8, 9))
+    etag = get(srv, "/s/app.js", Accept_Encoding="gzip")[1]["etag"]
+    for accept, coding, data in (("br", "br", BR), ("", None, PLAIN)):
+        status, headers, body = get(srv, "/s/app.js", Accept_Encoding=accept, Range="bytes=2-5,8-9", If_Range=etag)
+        assert (status, headers.get("content-encoding"), body) == (200, coding, data)
 
 
 def test_several_ranges_are_parts_of_the_original_for_who_names_no_variant(srv):
@@ -243,16 +246,67 @@ def test_several_ranges_are_parts_of_the_original_for_who_names_no_variant(srv):
     assert (status, headers["content-encoding"], body) == (206, "gzip", GZ[2:6])
 
 
-def test_several_ranges_for_who_names_a_variant(srv):
-    """The client has an ETag, so it knows the compressed file."""
-    etag = get(srv, "/s/app.js", Accept_Encoding="gzip")[1]["etag"]
-    for name, value in (("If_Range", etag), ("If_Match", etag), ("If_None_Match", '"x"')):
+def test_several_ranges_for_who_has_a_part_of_a_variant(srv):
+    """It may go on with what it has."""
+    _, whole, _ = get(srv, "/s/app.js", Accept_Encoding="gzip")
+    etag, date = whole["etag"], whole["last-modified"]
+    for name, value in (
+        ("If_Range", etag),
+        ("If_Range", date),
+        ("If_Match", etag),
+        ("If_Match", f'"x", {etag}'),
+        ("If_None_Match", '"x-gzip"'),
+        ("If_Unmodified_Since", date),
+    ):
         condition = {name: value}
         status, headers, body = get(srv, "/s/app.js", Accept_Encoding="gzip", Range="bytes=2-5,8-9", **condition)
-        assert (status, headers["content-encoding"], headers["etag"]) == (206, "gzip", etag), name
+        assert (status, headers["content-encoding"], headers["etag"]) == (206, "gzip", etag), condition
         assert parts(headers["content-type"], body) == ranges_of(GZ, "text/javascript", (2, 5), (8, 9))
     status, _, body = get(srv, "/s/app.js", Accept_Encoding="gzip", Range="bytes=2-5,8-9", If_None_Match=etag)
     assert (status, body) == (304, b"")
+
+
+def test_several_ranges_again_with_the_etag_of_the_first_answer(srv):
+    ask = {"Accept_Encoding": "gzip", "Range": "bytes=2-5,900-909"}
+    etag = get(srv, "/s/app.js", **ask)[1]["etag"]
+    for name in ("If_Range", "If_Match"):
+        status, headers, body = get(srv, "/s/app.js", **ask, **{name: etag})
+        assert (status, headers["etag"], "content-encoding" in headers) == (206, etag, False), name
+        assert parts(headers["content-type"], body) == ranges_of(PLAIN, "text/javascript", (2, 5), (900, 909))
+    assert get(srv, "/s/app.js", **ask, If_None_Match=etag)[0] == 304
+
+
+@pytest.mark.parametrize(
+    "value", ["bytes=0-5,x", "items=1,2", "bytes=0-,0-", "bytes=" + ",".join(["0-0"] * 33), "bytes=-0,-0"]
+)
+def test_what_is_no_set_of_ranges_does_not_choose_the_original(srv, value):
+    status, headers, body = get(srv, "/s/app.js", Accept_Encoding="gzip", Range=value)
+    if value == "bytes=-0,-0":
+        assert (status, headers["content-range"]) == (416, f"bytes */{len(GZ)}")
+    else:
+        assert (status, headers["content-encoding"], body) == (200, "gzip", GZ)
+
+
+@pytest.mark.parametrize(
+    ("accept", "coding"),
+    [
+        ("gzip, identity;q=0", "gzip"),
+        ("gzip, *;q=0", "gzip"),
+        ("gzip, Identity;q=0", "gzip"),
+        ("gzip, identity;q=0.5", None),
+        ("*", None),
+    ],
+)
+def test_several_ranges_if_the_original_is_refused(srv, accept, coding):
+    status, headers, _ = get(srv, "/s/app.js", Accept_Encoding=accept, Range="bytes=2-5,8-9")
+    assert (status, headers.get("content-encoding")) == (206, coding)
+
+
+def test_one_range_as_a_list_and_none(srv):
+    status, headers, body = get(srv, "/s/app.js", Accept_Encoding="gzip", Range="bytes=2-5,")
+    assert (status, headers["content-encoding"], body) == (206, "gzip", GZ[2:6])
+    status, headers, _ = get(srv, "/s/app.js", Accept_Encoding="gzip", Range="bytes=5000-5001,6000-6001")
+    assert (status, headers["content-range"], "content-encoding" in headers) == (416, f"bytes */{len(PLAIN)}", False)
 
 
 def test_a_client_that_decompresses_can_use_several_ranges(serve, root):

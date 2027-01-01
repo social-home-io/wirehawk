@@ -214,8 +214,10 @@ A client that accepts Brotli then gets `app.js.br` for `/ui/app.js`, with `Conte
 - Every variant has its own `ETag`, and all files of the directory get `Vary: Accept-Encoding`, for the caches on the way.
 - A range is a part of the compressed file, so that a client can go on with a download. A client that decompresses by
   itself, such as `curl --compressed`, can't decode it: it should ask for one with `Accept-Encoding: identity`.
-- Several ranges are parts of the original, which every client can use. They are parts of the compressed file only if the
-  request names an `ETag` with `If-Range`, `If-Match` or `If-None-Match`.
+- Several ranges are parts of the original, which every client can use. They are parts of the compressed file if the request
+  shows that the client has some of it: with its `ETag` in `If-Range`, `If-Match` or `If-None-Match`, or with a date in
+  `If-Range` or `If-Unmodified-Since`. A cache in front of the server may instead answer from the compressed file that it
+  has stored.
 - Times aren't compared: write the compressed files again whenever an original changes, or remove them. Otherwise clients
   keep getting the old content.
 - The same rules apply as for other files: a compressed file that is a symlink is passed over. With
