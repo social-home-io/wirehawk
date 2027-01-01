@@ -197,6 +197,13 @@ in the same pull request.
   with the same representative workload. Use or extend the scripts in `benchmarks/` where
   practical. Include the commands, results and tradeoffs in the PR, even for neutral
   results or regressions. Documentation, cold paths and trivial edits need no benchmark.
+- No unnoticed regressions: compare with the merge base, not an old `main`, and repeat the
+  runs often enough to tell a real difference from their spread. Check the paths that the
+  change was not meant to touch as well.
+- Iterate: if a path got slower, profile it, fix the cause and run the same measurement
+  again. Change one thing per round, keep only what measurably helps, and run the affected
+  tests after each round. Stop when the regression is gone. If a part of it has to stay,
+  the PR gives its size and the reason.
 - When profiling identifies expensive Python work, move it into the C++ core
   (`core/src`) if the measured benefit justifies the complexity. Orchestration and
   application callbacks usually belong in Python.
