@@ -21,7 +21,8 @@ class FakeStream final : public ByteStream {
   explicit FakeStream(IoThread& io) : io_(io) {}
   std::function<void()> on_ping;  // the next one
   int pings = 0;
-  bool hold = false;  // writes complete with complete(), whatever happens to the stream
+  bool hold = false;       // writes complete with complete(), whatever happens to the stream
+  bool no_memory = false;  // for the next write
   int closes = 0, aborts = 0;
   std::vector<std::string> writes;  // the bytes of each
 
@@ -44,6 +45,7 @@ class FakeStream final : public ByteStream {
     read_ = std::move(cb);
   }
   void write(const std::vector<asio::const_buffer>& bufs, IoCallback cb) override {
+    if (std::exchange(no_memory, false)) throw std::bad_alloc();
     if (static_cast<const uint8_t*>(bufs[0].data())[0] == 0x89) {
       ++pings;
       if (on_ping) std::exchange(on_ping, {})();
@@ -530,6 +532,127 @@ void test_the_end_is_told_when_a_send_callback_throws(bool lost) {
   CHECK(s.ws->closed());
   CHECK(s.stream->closes - closes >= 1);
   CHECK_EQ(ran, "23a");
+}
+
+// Three messages and one that isn't waited for go out in one write, and the callback of the first
+// throws: the others hear that theirs was written, and its bytes no longer count. An exception of the
+// application's leaves the session open, and what was queued meanwhile is written. Without memory the
+// session ends: no other write is begun only to be dropped.
+template <class E>
+void test_a_send_callback_that_throws_keeps_nothing_from_the_others(bool ends) {
+  std::string ran, later = "not told";
+  Session s(/*ping_interval=*/0, kNever);
+  auto keepalive = std::make_shared<int>();
+  std::weak_ptr<int> held = keepalive;
+  s.ws->set_keepalive(std::move(keepalive));
+  s.stream->hold = true;
+  auto told = [&](char c) { return [&ran, c](Error e) { ran += e ? '!' : c; }; };
+  s.ws->send(WsMessage::text, Payload::from_string("0"), told('0'));  // in flight: the next ones go together
+  s.ws->send(WsMessage::text, Payload::from_string("1"), [&](Error) {
+    ran += '1';
+    throw E();
+  });
+  s.ws->send(WsMessage::text, Payload::from_string("2"), told('2'));
+  auto p = Payload::from_string(std::string(WebSocket::kMaxUnsent / 2, 'x'));
+  CHECK(s.ws->try_send(WsMessage::binary, p));
+  s.ws->send(WsMessage::text, Payload::from_string("3"), told('3'));
+  s.turn();
+  s.stream->complete({});
+  s.turn();
+  CHECK(s.stream->writing());
+  s.ws->send(WsMessage::text, Payload::from_string("later"), [&](Error e) { later = e.message; });
+  s.turn();
+  const size_t writes = s.stream->writes.size();
+  bool thrown = false;
+  try {
+    s.stream->complete({});
+  } catch (const E&) {
+    thrown = true;
+  }
+  CHECK_EQ(ran, "0123");
+  CHECK_EQ(thrown, !ends);  // without memory the session has nobody to throw to
+  CHECK_EQ(s.ws->closed(), ends);
+  CHECK_EQ(s.stream->writing(), !ends);
+  CHECK_EQ(s.stream->writes.size(), writes + (ends ? 0 : 1));
+  if (s.stream->writing()) {
+    CHECK_EQ(s.stream->writes.back(), std::string("\x81\x05later", 7));
+    s.stream->complete({});
+  }
+  s.turn();
+  CHECK_EQ(later, ends ? "websocket closed" : "");
+  CHECK(s.ws->has_room(WebSocket::kMaxAlone));  // nothing counts as waiting any more
+  CHECK_EQ(held.expired(), ends);
+}
+
+// There is no memory to begin a write: the session ends, every sender hears it once, and the session keeps
+// nothing for a write that never was. Also if that is the write after one whose callback threw.
+void test_a_write_that_cannot_begin(bool after_a_throw) {
+  std::string told;
+  Session s(/*ping_interval=*/0, kNever);
+  auto keepalive = std::make_shared<int>();
+  std::weak_ptr<int> held = keepalive;
+  s.ws->set_keepalive(std::move(keepalive));
+  auto on = [&](char c) { return [&told, c](Error e) { told += e ? c : '!'; }; };
+  if (after_a_throw) {
+    s.stream->hold = true;
+    s.ws->send(WsMessage::text, Payload::from_string("0"), [](Error) { throw std::runtime_error("its own"); });
+    s.turn();
+    s.ws->send(WsMessage::text, Payload::from_string("1"), on('1'));
+    s.ws->send(WsMessage::text, Payload::from_string("2"), on('2'));
+    s.turn();
+    s.stream->no_memory = true;
+    s.stream->complete({});
+  } else {
+    s.stream->no_memory = true;
+    s.ws->send(WsMessage::text, Payload::from_string("1"), on('1'));
+    s.ws->send(WsMessage::text, Payload::from_string("2"), on('2'));
+  }
+  s.turn();
+  CHECK_EQ(told, "12");
+  CHECK(s.ws->closed());
+  CHECK(!s.stream->writing());
+  CHECK(held.expired());
+}
+
+// The write fails or takes too long: every sender hears why, once, also if a callback throws.
+void test_every_sender_hears_of_a_failed_write(bool timeout) {
+  std::vector<std::string> ran;
+  Session s(/*ping_interval=*/0, kNever, 16, /*write_timeout=*/timeout ? kSoon : 0);
+  s.stream->hold = true;
+  auto told = [&](std::string_view name, bool throws) {
+    return [&ran, name = std::string(name), throws](Error e) {
+      ran.push_back(name + ": " + e.message);
+      if (throws) throw std::runtime_error("the application's");
+    };
+  };
+  s.ws->send(WsMessage::text, Payload::from_string("0"), nullptr);
+  s.ws->send(WsMessage::text, Payload::from_string("1"), told("1", true));
+  auto p = Payload::from_string("x");
+  CHECK(s.ws->try_send(WsMessage::text, p));
+  s.ws->send(WsMessage::text, Payload::from_string("2"), told("2", false));
+  s.turn();
+  s.stream->complete({});
+  s.turn();
+  s.ws->send(WsMessage::text, Payload::from_string("3"), told("3", true));  // still queued
+  s.ws->send(WsMessage::text, Payload::from_string("4"), told("4", false));
+  s.turn();
+  bool thrown = false;
+  for (int i = 0; i < 40 && !thrown; ++i) {
+    try {
+      if (timeout)
+        s.turn(std::chrono::milliseconds(15));
+      else
+        s.stream->complete(asio::error::connection_reset);
+    } catch (const std::runtime_error&) {
+      thrown = true;
+    }
+  }
+  CHECK(thrown);
+  CHECK(s.ws->closed());
+  CHECK_EQ(ran.size(), size_t{4});
+  CHECK(ran == (std::vector<std::string>{"3: websocket closed", "4: websocket closed", "1: websocket write failed",
+                                         "2: websocket write failed"}));
+  CHECK(s.ws->has_room(WebSocket::kMaxAlone));
 }
 
 // The receiver throws on the close message of a keep-alive timeout, which comes from a timer and
@@ -1377,6 +1500,10 @@ int main() {
   test_the_end_is_told_when_the_receiver_throws(/*lost=*/false);
   test_the_end_is_told_when_a_send_callback_throws(/*lost=*/true);
   test_the_end_is_told_when_a_send_callback_throws(/*lost=*/false);
+  test_a_send_callback_that_throws_keeps_nothing_from_the_others<std::bad_function_call>(/*ends=*/false);
+  test_a_send_callback_that_throws_keeps_nothing_from_the_others<std::bad_alloc>(/*ends=*/true);
+  for (bool after_a_throw : {false, true}) test_a_write_that_cannot_begin(after_a_throw);
+  for (bool timeout : {false, true}) test_every_sender_hears_of_a_failed_write(timeout);
   test_an_old_exception_of_the_receiver_excuses_nothing();
   test_a_receiver_that_throws_at_the_end_keeps_no_engine();
   return finish_tests("test_ws_keepalive");

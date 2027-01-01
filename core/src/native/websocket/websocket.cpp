@@ -1000,10 +1000,49 @@ void WebSocket::queue_frame(int opcode, std::string_view payload, Payload keep, 
   flush();
 }
 
+namespace {
+// For several callbacks of the application: what one throws keeps nothing from the others. The first exception
+// is thrown on when all is done, or the one that says that there is no memory: step() ends the session then.
+class FirstThrown {
+ public:
+  template <class F>
+  void run(F&& f) {
+    try {
+      f();
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (const std::bad_alloc&) {
+      if (!no_memory_) thrown_ = std::current_exception();
+      no_memory_ = true;
+    }
+    catch (...) {
+      if (!thrown_) thrown_ = std::current_exception();
+    }
+  }
+  bool no_memory() const noexcept { return no_memory_; }
+  void rethrow() {
+    if (thrown_) std::rethrow_exception(std::exchange(thrown_, nullptr));
+  }
+
+ private:
+  std::exception_ptr thrown_;
+  bool no_memory_ = false;
+};
+}  // namespace
+
 void WebSocket::flush() {
   // One write at a time: also when a callback of the last one sent something.
   if (writing_ || outq_.empty() || state_ == State::closed) return;
   writing_ = true;
+  try {
+    begin_write();
+  } catch (...) {  // it never began, so nothing waits for its end; give_up() tells the senders
+    writing_ = false;
+    throw;
+  }
+}
+
+void WebSocket::begin_write() {
   inflight_.clear();
   wbufs_.clear();
   while (!outq_.empty() && inflight_.size() < 64) {
@@ -1026,20 +1065,24 @@ void WebSocket::flush() {
     });
   }
   stream_->write(wbufs_, [self](const asio::error_code& ec, size_t) {
+    if (!self->writing_) return;  // write() threw all the same
     self->writing_ = false;
     self->end_write_timeout();
     self->step([&] {
       auto items = std::move(self->inflight_);
       self->inflight_.clear();
       Error err = ec ? Error::make(ErrorKind::closed, "websocket write failed") : Error{};
+      FirstThrown callbacks;
       if (ec) {
         self->lose("connection lost");
-        self->finish_close();  // before the senders know: none of them may queue another message then
+        // Before the senders know: none of them may queue another message then.
+        callbacks.run([&] { self->finish_close(); });
       }
       for (auto& o : items)
-        if (o.done) o.done(err.copy());
-      self->flush();  // nothing, if it has ended
+        if (o.done) callbacks.run([&] { o.done(err.copy()); });
+      if (!callbacks.no_memory()) self->flush();  // nothing, if it has ended
       self->release_when_idle();
+      callbacks.rethrow();
     });
   });
 }
@@ -1060,8 +1103,10 @@ void WebSocket::write_timed_out() {
   std::vector<DoneCb> dones;
   for (auto& o : inflight_)
     if (o.done) dones.push_back(std::exchange(o.done, {}));
-  finish_close(/*aborted=*/true);
-  for (auto& d : dones) d(Error::make(ErrorKind::closed, "websocket write failed"));
+  FirstThrown callbacks;
+  callbacks.run([&] { finish_close(/*aborted=*/true); });
+  for (auto& d : dones) callbacks.run([&] { d(Error::make(ErrorKind::closed, "websocket write failed")); });
+  callbacks.rethrow();
 }
 
 void WebSocket::close(uint16_t code, std::string reason, DoneCb done) {
@@ -1216,30 +1261,17 @@ void WebSocket::finish_close(bool aborted) {
     reason_set_ = true;  // e.g. abort(): no reason, but closed
   }
   // What a callback of the application throws keeps nothing here from happening: the stream is
-  // closed, and whoever waits for the end (the server's books) hears of it. The first of them is
-  // thrown on when all of it is done.
-  std::exception_ptr thrown;
-  for (auto& o : outq_) {
-    if (!o.done) continue;
-    try {
-      o.done(Error::make(ErrorKind::closed, "websocket closed"));
-    }
-    WH_RETHROW_FORCED_UNWIND
-    catch (...) {
-      if (!thrown) thrown = std::current_exception();
-    }
-  }
+  // closed, and whoever waits for the end (the server's books) hears of it.
+  FirstThrown callbacks;
+  for (auto& o : outq_)
+    if (o.done) callbacks.run([&] { o.done(Error::make(ErrorKind::closed, "websocket closed")); });
   outq_.clear();
-  try {
+  callbacks.run([&] {
     if (aborted)
       stream_->abort();
     else
       stream_->close();
-  }
-  WH_RETHROW_FORCED_UNWIND
-  catch (...) {
-    if (!thrown) thrown = std::current_exception();
-  }
+  });
   if (waiter_) {
     auto cb = std::move(waiter_);
     waiter_ = nullptr;
@@ -1247,25 +1279,11 @@ void WebSocket::finish_close(bool aborted) {
     m.type = WsMessage::close;
     m.close_code = close_code_;
     m.reason = reason_now();
-    try {
-      cb(std::move(m));
-    }
-    WH_RETHROW_FORCED_UNWIND
-    catch (...) {  // the receiver's
-      if (!thrown) thrown = std::current_exception();
-    }
+    callbacks.run([&] { cb(std::move(m)); });
   }
-  for (auto& cb : std::exchange(on_close_, {})) {
-    try {
-      cb();
-    }
-    WH_RETHROW_FORCED_UNWIND
-    catch (...) {
-      if (!thrown) thrown = std::current_exception();
-    }
-  }
+  for (auto& cb : std::exchange(on_close_, {})) callbacks.run(cb);
   release_when_idle();
-  if (thrown) std::rethrow_exception(thrown);
+  callbacks.rethrow();
 }
 
 void WebSocket::release_when_idle() {
