@@ -532,6 +532,81 @@ void test_the_end_is_told_when_a_send_callback_throws(bool lost) {
   CHECK_EQ(ran, "23a");
 }
 
+// Three messages and one that isn't waited for go out in one write, and the callback of the first
+// throws: the others hear that theirs was written, its bytes no longer count, and what was queued
+// meanwhile is written. An exception of the application's leaves the session open; without memory it ends.
+template <class E>
+void test_a_send_callback_that_throws_keeps_nothing_from_the_others(bool ends) {
+  std::string ran;
+  Session s(/*ping_interval=*/0, kNever);
+  s.stream->hold = true;
+  auto told = [&](char c) { return [&ran, c](Error e) { ran += e ? '!' : c; }; };
+  s.ws->send(WsMessage::text, Payload::from_string("0"), told('0'));  // in flight: the next ones go together
+  s.ws->send(WsMessage::text, Payload::from_string("1"), [&](Error) {
+    ran += '1';
+    throw E();
+  });
+  s.ws->send(WsMessage::text, Payload::from_string("2"), told('2'));
+  auto p = Payload::from_string(std::string(WebSocket::kMaxUnsent / 2, 'x'));
+  CHECK(s.ws->try_send(WsMessage::binary, p));
+  s.ws->send(WsMessage::text, Payload::from_string("3"), told('3'));
+  s.turn();
+  s.stream->complete({});
+  s.turn();
+  CHECK(s.stream->writing());
+  s.ws->send(WsMessage::text, Payload::from_string("later"), nullptr);
+  s.turn();
+  bool thrown = false;
+  try {
+    s.stream->complete({});
+  } catch (const E&) {
+    thrown = true;
+  }
+  CHECK_EQ(ran, "0123");
+  CHECK_EQ(thrown, !ends);  // without memory the session has nobody to throw to
+  CHECK_EQ(s.stream->writes.back(), std::string("\x81\x05later", 7));
+  CHECK_EQ(s.ws->closed(), ends);
+  if (s.stream->writing()) s.stream->complete({});
+  s.turn();
+  CHECK(s.ws->has_room(WebSocket::kMaxAlone));  // nothing counts as waiting any more
+}
+
+// The write fails or takes too long: every sender hears it once, also if a callback throws.
+void test_every_sender_hears_of_a_failed_write(bool timeout) {
+  std::string ran;
+  Session s(/*ping_interval=*/0, kNever, 16, /*write_timeout=*/timeout ? kSoon : 0);
+  s.stream->hold = true;
+  auto told = [&](char c, bool throws) {
+    return [&ran, c, throws](Error e) {
+      ran += e ? c : '!';
+      if (throws) throw std::runtime_error("the application's");
+    };
+  };
+  s.ws->send(WsMessage::text, Payload::from_string("0"), nullptr);
+  s.ws->send(WsMessage::text, Payload::from_string("1"), told('1', true));
+  s.ws->send(WsMessage::text, Payload::from_string("2"), told('2', false));
+  s.turn();
+  s.stream->complete({});
+  s.turn();
+  s.ws->send(WsMessage::text, Payload::from_string("3"), told('3', true));  // still queued
+  s.ws->send(WsMessage::text, Payload::from_string("4"), told('4', false));
+  s.turn();
+  bool thrown = false;
+  for (int i = 0; i < 40 && !thrown; ++i) {
+    try {
+      if (timeout)
+        s.turn(std::chrono::milliseconds(15));
+      else
+        s.stream->complete(asio::error::connection_reset);
+    } catch (const std::runtime_error&) {
+      thrown = true;
+    }
+  }
+  CHECK(thrown);
+  CHECK(s.ws->closed());
+  CHECK_EQ(ran, "3412");
+}
+
 // The receiver throws on the close message of a keep-alive timeout, which comes from a timer and
 // not with a frame. The session is closing, its close frame waits for the peer, and it still
 // reads: a fragment whose read then has no memory is not taken for the receiver's exception, and
@@ -1377,6 +1452,9 @@ int main() {
   test_the_end_is_told_when_the_receiver_throws(/*lost=*/false);
   test_the_end_is_told_when_a_send_callback_throws(/*lost=*/true);
   test_the_end_is_told_when_a_send_callback_throws(/*lost=*/false);
+  test_a_send_callback_that_throws_keeps_nothing_from_the_others<std::bad_function_call>(/*ends=*/false);
+  test_a_send_callback_that_throws_keeps_nothing_from_the_others<std::bad_alloc>(/*ends=*/true);
+  for (bool timeout : {false, true}) test_every_sender_hears_of_a_failed_write(timeout);
   test_an_old_exception_of_the_receiver_excuses_nothing();
   test_a_receiver_that_throws_at_the_end_keeps_no_engine();
   return finish_tests("test_ws_keepalive");
