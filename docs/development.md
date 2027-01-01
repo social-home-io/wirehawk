@@ -164,6 +164,10 @@ Compare runs on the same machine only.
 Run `python benchmarks/networks_bench.py` in the same way to measure the
 `networks` and `plain_http` of routes and applications and the `cross_site` check, and what requests pay that
 don't use them.
+
+`python benchmarks/headers_bench.py` measures the lookups in `Headers`, for the fields that curl, a browser
+and a browser behind a proxy send. The 65 fields of its last line have names of one length, all but one:
+the worst case, because a lookup compares the text of names only if they are equally long.
 `python benchmarks/security_events_bench.py` measures the route guard without and
 with `Application(on_security_event=...)`.
 

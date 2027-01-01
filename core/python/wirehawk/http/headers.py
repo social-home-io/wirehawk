@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping, MutableMapping
 from typing import TypeAlias, overload
 
+from .. import _core
+
 __all__ = ["Headers", "HeadersInput"]
 
 HeadersInput: TypeAlias = "Headers | Mapping[str, str] | Iterable[tuple[str, str]] | None"
@@ -47,30 +49,25 @@ class Headers(MutableMapping[str, str]):
         return h
 
     # ------------------------------------------------------------ mapping API
+    # The lookups are native: in Python, lowercasing the name of every field takes most of the time.
     def __getitem__(self, key: str) -> str:
-        k = key.lower()
-        for name, value in self._items:
-            if name.lower() == k:
-                return value
-        raise KeyError(key)
+        value = _core._header_first(self._items, key, None)
+        if value is None:
+            raise KeyError(key)
+        return value
 
     def __setitem__(self, key: str, value: str) -> None:
-        k = key.lower()
-        self._items = [(n, v) for n, v in self._items if n.lower() != k]
+        self._items = _core._header_without(self._items, key)
         self._items.append((key, str(value)))
 
     def __delitem__(self, key: str) -> None:
-        k = key.lower()
-        before = len(self._items)
-        self._items = [(n, v) for n, v in self._items if n.lower() != k]
-        if len(self._items) == before:
+        items = _core._header_without(self._items, key)
+        if len(items) == len(self._items):
             raise KeyError(key)
+        self._items = items
 
     def __contains__(self, key: object) -> bool:
-        if not isinstance(key, str):
-            return False
-        k = key.lower()
-        return any(n.lower() == k for n, _ in self._items)
+        return isinstance(key, str) and _core._header_first(self._items, key, None) is not None
 
     def __iter__(self) -> Iterator[str]:
         seen: set[str] = set()
@@ -98,17 +95,12 @@ class Headers(MutableMapping[str, str]):
     @overload
     def get(self, key: str, default: str) -> str: ...
     def get(self, key: str, default: str | None = None) -> str | None:
-        k = key.lower()
-        for name, value in self._items:
-            if name.lower() == k:
-                return value
-        return default
+        return _core._header_first(self._items, key, default)
 
     # ------------------------------------------------------- multi-value API
     def get_all(self, key: str) -> list[str]:
         """Every value for ``key`` in order of appearance."""
-        k = key.lower()
-        return [v for n, v in self._items if n.lower() == k]
+        return _core._header_all(self._items, key)
 
     def add(self, key: str, value: str) -> None:
         """Append a field without removing existing ones."""
