@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import importlib
 import logging
 import os
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -260,7 +262,12 @@ def test_a_stream_ends_with_its_client(
         with client(pki, version) as c, c.stream("GET", srv.url(host="localhost") + "/stream") as r:
             assert next(r.iter_bytes()).startswith(b"tick")
             assert not background.stream_ended.is_set()
-        assert background.stream_ended.wait(WAIT)
+        # Starlette cancels the stream. If that hits its send(), the generator is not closed but dropped, and
+        # Python ends it when it is collected. While the request still runs, no collection would end it.
+        deadline = time.monotonic() + WAIT
+        while not background.stream_ended.wait(0.05) and time.monotonic() < deadline:
+            gc.collect()
+        assert background.stream_ended.is_set()
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
 
 
