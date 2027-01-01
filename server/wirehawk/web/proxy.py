@@ -577,6 +577,7 @@ class ProxyResponse(StreamResponse):
                 return
             handshake = self._accept(request, upstream)
             ch = request._channel
+            self._claiming(ch)
             try:
                 native = await ch.accept_websocket(handshake.response_headers, handshake.options)
             except ConnectionClosedError:  # the client is gone
@@ -585,7 +586,6 @@ class ProxyResponse(StreamResponse):
             except InvalidRequestError:  # another response was faster
                 self._lost(request)
                 return
-            self._claiming(ch)
             ws = AsyncWebSocket(native, ch._bridge, subprotocol=handshake.subprotocol, extensions=handshake.extensions)
             request._accepted(ws)
             try:
@@ -624,6 +624,7 @@ class ProxyResponse(StreamResponse):
             if self._abort_started(request):
                 return
             handshake = self._accept(request, upstream)
+            self._claiming(request._channel)
             try:
                 native = request._channel.accept_websocket(handshake.response_headers, handshake.options)
             except ConnectionClosedError:
@@ -632,7 +633,6 @@ class ProxyResponse(StreamResponse):
             except InvalidRequestError:
                 self._lost(request)
                 return
-            self._claiming(request._channel)
             ws = SyncWebSocket(native, subprotocol=handshake.subprotocol, extensions=handshake.extensions)
             request._accepted(ws)
             try:

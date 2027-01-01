@@ -43,6 +43,7 @@ from wirehawk.web import (
     SyncRequest,
     SyncStreamResponse,
 )
+from wirehawk.web._channel import AsyncChannel
 
 #: ``async def``, ``def``, ``def`` behind an async middleware, threaded mode.
 FORMS = ["async", "def", "behind", "threaded"]
@@ -446,6 +447,7 @@ def test_a_stream_that_started_meanwhile_is_left_alone(
     with serve(upstream) as origin, client(pki) as proxy, start(serve, pki, app, form) as srv, client(pki) as c:
         if kind == "shared":
             assert c.get(srv.url() + "/first").text == "late"
+            assert len(access_lines(caplog)) == 1  # it comes after the response
             caplog.clear()
         r = c.get(srv.url())
         assert (r.status_code, r.content) == (201, b"stream")
@@ -591,6 +593,60 @@ def test_a_proxied_websocket_is_slower_by_a_moment(
                 pass
     assert info.value.status_code == 418
     assert [type(e) for e in errors] == [InvalidRequestError]
+
+
+@pytest.mark.parametrize("form", ["async", "threaded"])
+def test_a_proxied_websocket_that_fails_while_it_is_accepted(
+    serve: Any, pki: Any, form: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing else can answer then: the client is told at once, not when the handler ends."""
+    upstream, app, done = Application(), application(form), threading.Event()
+
+    @upstream.websocket("/upstream/")
+    async def talk(request: AsyncRequest) -> None:
+        await request.websocket()
+
+    def broken(channel: Any) -> None:
+        channel.respond(200, [("Content-Length", "1")], b"")  # has the exchange, and is no complete response
+        channel.finished = False
+        raise LookupError("failed after the claim")
+
+    accept = AsyncChannel.accept_websocket
+
+    async def async_broken(self: Any, headers: Any, options: Any) -> Any:
+        if self.exchange.target == "/upstream/":  # the other server, in the same process
+            return await accept(self, headers, options)
+        broken(self)
+
+    aborted: list[bool] = []
+    with serve(upstream) as origin, client(pki) as proxy:
+        if form == "async":
+            monkeypatch.setattr(AsyncChannel, "accept_websocket", async_broken)
+
+            async def handler(request: AsyncRequest) -> StreamResponse:
+                with pytest.raises(LookupError):
+                    await request.respond(ProxyResponse(proxy, origin.url() + "/upstream"))
+                aborted.append(request.aborted)
+                done.set()
+                return Response()
+
+            app.get("/")(handler)
+        else:
+            monkeypatch.setattr("wirehawk.web._channel.SyncChannel.accept_websocket", lambda self, *_: broken(self))
+
+            def sync_handler(request: SyncRequest) -> StreamResponse:
+                with pytest.raises(LookupError):
+                    request.respond(ProxyResponse(proxy, origin.url() + "/upstream"))
+                aborted.append(request.aborted)
+                done.set()
+                return Response()
+
+            app.get("/")(sync_handler)
+        with start(serve, pki, app, form) as srv, client(pki) as c:
+            with pytest.raises(WirehawkError), c.websocket(srv.url().replace("http", "ws", 1)):
+                pass
+            assert done.wait(HOLD)
+    assert aborted == [True]
 
 
 @pytest.mark.parametrize("fails", [False, True])
