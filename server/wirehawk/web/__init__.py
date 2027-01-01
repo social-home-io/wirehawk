@@ -80,7 +80,7 @@ from .response import (
     SyncStreamResponse,
     json_response,
 )
-from .routing import BodyDelivery, DefaultLimit, MatchInfo, Route, Router, RouteTableDef, RouteUpdate
+from .routing import BodyDelivery, DefaultLimit, MatchInfo, Route, RouteOptions, Router, RouteTableDef, RouteUpdate
 from .security import SecurityEvent, SecurityEventKind, SecurityEventOutcome, SecurityEventReason
 from .server import AsyncServer, BoundAddress, Server, SyncServer, run_app
 from .signed_links import SignedLinks
@@ -192,6 +192,7 @@ __all__ = [
     "ResponsePrepareHook",
     "Route",
     "RouteProtection",
+    "RouteOptions",
     "RouteTableDef",
     "RouteUpdate",
     "Router",

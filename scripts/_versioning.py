@@ -17,7 +17,7 @@ is derived from it by ``scripts/bump_version.py`` and verified in CI by
   scikit-build-core's regex metadata provider, so wirehawk-core's version is
   dynamic and its sdist stays self-contained;
 * ``version = "..."`` in the [project] table of the pure-Python distributions
-  (client, server, pytest-plugin, meta). They are static because their exact
+  (client, server, asgi, pytest-plugin, meta). They are static because their exact
   ``==`` pins on each other cannot be dynamic with plain hatchling;
 * the same line in the connector plugins (``connectors/<name>``), which
   are released with the other distributions;
@@ -68,7 +68,7 @@ PLUGINS = (
 )
 
 STATIC_PYPROJECTS = [
-    *(ROOT / d / "pyproject.toml" for d in ("client", "server", "pytest-plugin", "meta")),
+    *(ROOT / d / "pyproject.toml" for d in ("client", "server", "asgi", "pytest-plugin", "meta")),
     *(p.pyproject for p in PLUGINS),
 ]
 ALL_PYPROJECTS = [CORE_PYPROJECT, *STATIC_PYPROJECTS]
@@ -78,6 +78,7 @@ INTERNAL_DISTS = (
     "wirehawk-core",
     "wirehawk-client",
     "wirehawk-server",
+    "wirehawk-asgi",
     "pytest-wirehawk",
     *(p.dist for p in PLUGINS),
     "wirehawk",

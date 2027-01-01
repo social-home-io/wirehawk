@@ -1,0 +1,103 @@
+# ASGI applications
+
+`wirehawk.asgi` runs applications written for [ASGI](https://asgi.readthedocs.io/), such as those of
+FastAPI, Starlette, Django and Quart, on the wirehawk server: over HTTP/1.1, HTTP/2 and HTTP/3, next to
+wirehawk's own handlers, with its TLS, limits, logging and access rules.
+
+```bash
+pip install "wirehawk[asgi]"
+```
+
+```python
+from fastapi import FastAPI
+
+from wirehawk.asgi import mount_asgi
+from wirehawk.web import Application
+
+api = FastAPI()
+
+
+@api.get("/hello/{name}")
+async def hello(name: str) -> dict[str, str]:
+    return {"hello": name}
+
+
+app = Application()
+mount_asgi(app, api)
+app.run()
+```
+
+Everything else about the server is configured as for any [application](server.md). Without ASGI
+applications nothing of this package is loaded.
+
+## Mounting
+
+`mount_asgi(app, asgi_app, path="/", *, config=None, **options)` serves `asgi_app` under `path`:
+
+```python
+from wirehawk.asgi import mount_asgi
+from wirehawk.web import Application, AsyncRequest, HardenedServerConfig, Response
+
+app = Application(config=HardenedServerConfig(trusted_proxies=["192.0.2.10"], forwarded_origin=True))
+
+
+@app.get("/health")
+async def health(request: AsyncRequest) -> Response:
+    return Response(text="ok")
+
+
+mount_asgi(app, django_app, "/admin", networks=["10.0.0.0/8"])
+mount_asgi(app, api, max_body_size=20 * 1024 * 1024)
+```
+
+- Routes registered before a mount win over it. A mount takes every method, and every path under its own.
+- The path is not taken off: the application gets it in `path` and in `root_path`, as ASGI says, and
+  the frameworks route by the rest.
+- `options` are those of any route, such as `max_body_size`, `body_read_timeout`, `write_timeout`,
+  `networks`, `cors` and `auth_policy`. They hold for all requests of the mount.
+- The middlewares of `app` are around the application. They see its response when it has returned, too
+  late to change it. An `on_response_prepare` hook can.
+
+## Settings
+
+`ASGIConfig` has what belongs to ASGI:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `root_path` | `""` | The prefix that a reverse proxy takes off, such as `"/shop"` if it passes `/shop/cart` on as `/cart`. The application gets it back in `path` and `root_path`. The path of a mount is no part of it. |
+| `lifespan` | `Lifespan.AUTO` | `AUTO`: the application is told that the server starts and stops, and one that doesn't know that protocol is served without. `ON`: it has to know it, otherwise the server doesn't start. `OFF`: it isn't told. |
+
+The application's startup is an `on_startup` hook and its shutdown an `on_cleanup` hook, after the last
+request. If it reports that its startup failed, the server doesn't start. With several worker processes each of them has its own.
+
+## What the application sees
+
+- **`client`** is the peer, or behind `ServerConfig.trusted_proxies` the client they name (with port 0, which
+  they don't). On a Unix domain socket without a proxy it is `None`. Headers such as `X-Forwarded-For` of anyone else are
+  passed on and change nothing.
+- **`scheme`** is `https` for a TLS connection. Behind a proxy it follows `ServerConfig.public_origin`, or with
+  `forwarded_origin` the proxy's `X-Forwarded-Proto`. Without one of them an application behind a TLS proxy builds `http` links.
+- **`headers`** are lower-case, in the order they came. HTTP/2 and HTTP/3 requests have a `host` as well.
+- **`server`** is `None`.
+- **`state`** is a copy of what the lifespan put there.
+
+Extensions, such as trailers or `pathsend`, are not offered.
+
+## Requests that end early
+
+An application is told `http.disconnect` when its client leaves, when its response is complete, and when the server
+refuses the rest of the request's body: because it is larger than `max_body_size` (the client gets a 413) or stops
+coming (a 408). What the application sends then is dropped, and an error that it raises then is no error in the log.
+
+With [`ClientDisconnect.CANCEL`](client-disconnects) the application is cancelled when its client leaves.
+Most expect to be told instead, so the default, `CONTINUE`, suits them.
+
+Work that an application does after its response, such as Starlette's background tasks, goes on
+[as in any handler](respond): the client has its response, and `stop()` waits for the work up to `shutdown_grace`.
+
+## Execution mode
+
+An ASGI application needs an event loop: in `ExecutionMode.THREADED` the server refuses to start with a `TypeError`. A
+`SyncServer` and `app.run()` are fine, since they run one. There is no sync form of `mount_asgi()`, as ASGI
+applications are `async` by definition. Plain functions in FastAPI, Starlette and Django run in threads of these frameworks, not
+in those of `execution.handler_threads`.
