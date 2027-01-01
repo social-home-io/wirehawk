@@ -20,7 +20,7 @@ from ._fields import valid_field_value
 from .compression import accepted_codings
 from .exceptions import HTTPForbidden, HTTPMovedPermanently, HTTPNotFound
 from .request import AsyncRequest, Request
-from .response import FileResponse
+from .response import ByteRange, FileResponse, RangeNotSatisfiableError
 from .signed_links import _SIGNATURE
 
 __all__ = ["StaticFiles"]
@@ -149,11 +149,39 @@ class StaticFiles:
 
     def _codings(self, request: Request) -> Sequence[str]:
         """The codings of files that the client accepts instead of the one it asks for."""
-        accept = request.headers.get("accept-encoding")
+        headers = request.headers
+        accept = headers.get("accept-encoding")
         if not accept:
+            return ()
+        if (ranges := headers.get("range")) and "," in ranges and self._parts_of_original(request, ranges, accept):
             return ()
         # Clients send few different values. A long one is not worth its memory.
         return (_accepted if len(accept) <= 100 else _accepted.__wrapped__)(accept, tuple(self.precompressed))
+
+    @staticmethod
+    def _parts_of_original(request: Request, ranges: str, accept: str) -> bool:
+        """Whether several ranges are of the original, not of a compressed file that the client accepts.
+
+        Clients that decompress by themselves can't decode parts of a compressed file. One range stays
+        one of the compressed file: it may continue a download.
+        """
+        if request.method != "GET":
+            return False
+        headers = request.headers
+        # Who has a part of a compressed file goes on with that. A date alone doesn't tell which file it is of.
+        etags = [v for name in ("if-range", "if-match", "if-none-match") if '"' in (v := headers.get(name, ""))]
+        if etags:
+            if any(f'-{coding}"' in value for value in etags for coding in _SUFFIXES):
+                return False
+        elif "if-range" in headers or "if-unmodified-since" in headers:
+            return False
+        if ("identity" in accept.lower() or "*" in accept) and not _accepted.__wrapped__(accept, ("identity",)):
+            return False
+        try:  # the file isn't known yet; what is no set of ranges for a large one is none for any
+            found = ByteRange.parse_set(ranges, 1 << 62, FileResponse.MAX_RANGES)
+        except RangeNotSatisfiableError:
+            return False
+        return found is not None and len(found) > 1
 
     @property
     def _is_native(self) -> bool:

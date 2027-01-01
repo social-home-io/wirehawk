@@ -149,8 +149,10 @@ all, it is opened again.)
   several get a `multipart/byteranges` response with the parts in the order of the request. Ranges outside the file are
   left out: if one is left, it is sent like a single one, and if none is left, the answer is a 416.
 - `Range` is ignored, and the client gets the whole file, if a range is malformed, if there are more than 32, or if several
-  are longer than the file together, so that overlapping ranges can't multiply the traffic. Several ranges of a
-  response with `Content-Encoding` are ignored, too. `If-Range` needs the same strong `ETag` or exactly the same date.
+  are longer than the file together, so that overlapping ranges can't multiply the traffic. `If-Range` needs the same
+  strong `ETag` or exactly the same date.
+- Ranges of a response with `Content-Encoding` are parts of the coded file. The header stays on the response, also with
+  several ranges. A part can't be decoded alone: the client needs the coded file up to there, too.
 - An `ETag` or `Last-Modified` that you set on a `FileResponse` is sent and compared instead of that of the file. Change it
   whenever the content changes, or clients keep the old file.
 - Conditions only apply to GET and HEAD, and to responses with a 2xx status: an error page sent with
@@ -209,8 +211,14 @@ A client that accepts Brotli then gets `app.js.br` for `/ui/app.js`, with `Conte
 `app.js.gz` or `app.js`. The codings are `br` (`.br`), `gzip` (`.gz`) and `zstd` (`.zst`).
 
 - The original has to be there as well: without it the answer is a 404. The content type is that of the original.
-- Every variant has its own `ETag`, a range is a part of the compressed file (several ranges get all of it), and all
-  files of the directory get `Vary: Accept-Encoding`, for the caches on the way.
+- Every variant has its own `ETag`, and all files of the directory get `Vary: Accept-Encoding`, for the caches on the way.
+- A range is a part of the compressed file, so that a client can go on with a download. A client that decompresses by
+  itself, such as `curl --compressed`, can't decode it: it should ask for one with `Accept-Encoding: identity`.
+- Several ranges are parts of the original, which every client can use. They are parts of the compressed file if the request
+  shows that the client has some of it: with its `ETag` in `If-Range`, `If-Match` or `If-None-Match`, or with a date in
+  `If-Range` or `If-Unmodified-Since`. If the original has changed since or is shorter than the ranges together, all of
+  it is sent, not compressed. A cache in front of the server may instead answer from the compressed file that it
+  has stored.
 - Times aren't compared: write the compressed files again whenever an original changes, or remove them. Otherwise clients
   keep getting the old content.
 - The same rules apply as for other files: a compressed file that is a symlink is passed over. With

@@ -228,18 +228,39 @@ def test_the_type_of_the_parts(serve, root, side) -> None:
 
 
 @pytest.mark.parametrize("side", ["async", "sync", "threaded"])
-@pytest.mark.parametrize("headers", [{"Content-Encoding": "gzip"}, {"Content-Type": "text/pl\u00e4in"}])
-def test_a_coded_file_or_an_odd_type_is_sent_whole(serve, root, side, headers) -> None:
-    """The coding would be that of the multipart body; and what is no field value can't be one in a part."""
+def test_an_odd_type_is_sent_whole(serve, root, side) -> None:
+    """What is no field value can't be one in a part."""
 
     def make(path: Path) -> FileResponse:
-        return FileResponse(path, headers=headers)
+        return FileResponse(path, headers={"Content-Type": "text/pl\u00e4in"})
 
-    config = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1, decompress=False)
-    with start(serve, side, root, make) as srv, SyncClient(config=config, base_url=srv.url()) as c:
+    with start(serve, side, root, make) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         r = c.get("/small.txt", headers={"Range": "bytes=0-1,4-5"})
         assert (r.status_code, r.content) == (200, SMALL)
         assert "content-range" not in r.headers
+
+
+@pytest.mark.parametrize("side", ["async", "sync", "threaded"])
+@pytest.mark.parametrize("proto", ["h1", "h1-tls", "h2", "h3"])
+def test_parts_of_a_coded_file(serve, pki, root, side, proto) -> None:
+    """The coding stays on the response, as for one range: the parts are of the coded file."""
+
+    def make(path: Path) -> FileResponse:
+        return FileResponse(path, headers={"Content-Encoding": "gzip"})
+
+    version = {"h2": HTTPVersion.HTTP_2, "h3": HTTPVersion.HTTP_3}.get(proto, HTTPVersion.HTTP_1_1)
+    tls = {} if proto == "h1" else {"tls": pki.client_tls()}
+    config = ClientConfig(trust_env=False, http_version=version, http3=proto == "h3", decompress=False, **tls)
+    options = {} if proto == "h1" else {"tls": pki.server_tls(), "http3": proto == "h3"}
+    with start(serve, side, root, make, **options) as srv, SyncClient(config=config, base_url=srv.url()) as c:
+        for name, data, ctype in (
+            ("small.txt", SMALL, "text/plain"),
+            ("large.bin", LARGE, "application/octet-stream"),
+        ):
+            last = len(data) - 1
+            r = c.get(f"/{name}", headers={"Range": f"bytes=50-{last},0-9"})
+            assert (r.status_code, r.headers["content-encoding"]) == (206, "gzip")
+            assert parts(r.headers["content-type"], r.content) == ranges_of(data, ctype, (50, last), (0, 9))
 
 
 def test_hooks_see_the_multipart_response(serve, root, side) -> None:
@@ -308,10 +329,12 @@ def test_split_checks_the_parts(root) -> None:
 # ------------------------------------------------------------ a response that is kept
 @pytest.mark.parametrize("side", ["async", "sync", "threaded"])
 @pytest.mark.parametrize("name", ["small.txt", "large.bin"])
-def test_a_response_that_is_sent_again_starts_afresh(serve, root, side, name) -> None:
-    kept = FileResponse(root / name)
+@pytest.mark.parametrize("coding", [None, "gzip"])
+def test_a_response_that_is_sent_again_starts_afresh(serve, root, side, name, coding) -> None:
+    kept = FileResponse(root / name, headers={"Content-Encoding": coding} if coding else None)
     data = (root / name).read_bytes()
-    with start(serve, side, root, lambda path: kept) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+    config = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1, decompress=False)
+    with start(serve, side, root, lambda path: kept) as srv, SyncClient(config=config, base_url=srv.url()) as c:
         first = c.get("/x")
         for headers, status in (
             ({"Range": "bytes=2-5"}, 206),
@@ -328,6 +351,7 @@ def test_a_response_that_is_sent_again_starts_afresh(serve, root, side, name) ->
             assert (r.status_code, r.content) == (200, data), headers
             assert "content-range" not in r.headers
             assert r.headers["content-type"] == first.headers["content-type"]
+            assert r.headers.get("content-encoding") == coding
 
 
 async def test_what_was_changed_after_a_send_is_kept(root) -> None:
@@ -436,7 +460,7 @@ def test_a_client_that_leaves(serve, root, side) -> None:
 @pytest.mark.parametrize("form", ["async", "sync"])
 async def test_what_goes_between_the_parts_is_not_waited_for(root, monkeypatch, form) -> None:
     """Only the content is: the rest is small, and a wait for each of up to 32 parts takes time."""
-    response = FileResponse(root / "large.bin")
+    response = FileResponse(root / "large.bin", chunk_size=400_000)
     headers = {"Range": "bytes=0-399999,500000-899999"}
     sent: list[bytes] = []
     waited: list[int] = []
