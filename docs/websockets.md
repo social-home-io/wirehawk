@@ -62,6 +62,9 @@ and the access log shows `101`. The upgrade is the handler's response: a
 `Response` (or any other response) returned after `request.websocket()` is
 ignored the same way, in `async def` and `def` handlers alike.
 
+`request.websocket(headers=)` adds headers to that upgrade, in both forms: a mapping, or pairs to repeat a name such
+as `Set-Cookie`.
+
 To keep room for other requests, [limit how many are open](server-websocket-limit) with
 `ServerLimits(max_websockets=)`. `server.websocket_count` tells how many there are.
 

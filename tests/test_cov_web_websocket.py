@@ -785,3 +785,31 @@ async def test_concurrent_receive_is_an_error_and_close_wakes_the_receiver():
             assert isinstance(ws.exception(), WebSocketError)
     finally:
         peer.close()
+
+
+# ------------------------------------------------------------------ headers of the acceptance
+@pytest.mark.parametrize("form", ["async", "def", "threaded"])
+def test_the_acceptance_can_repeat_a_header(serve, form):
+    """Pairs and ``Headers`` keep every value, as in a response: two cookies need it."""
+    app = Application()
+    given = {"/pairs": [("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")], "/mapping": {"Set-Cookie": "a=1"}, "/none": None}
+
+    async def handler(request: AsyncRequest) -> Any:
+        return await request.websocket(headers=given[request.path])
+
+    def sync_handler(request: SyncRequest) -> Any:
+        return request.websocket(headers=given[request.path])
+
+    for path in given:
+        app.get(path)(handler if form == "async" else sync_handler)
+    mode = ExecutionMode.THREADED if form == "threaded" else ExecutionMode.AUTO
+    with serve(app, mode=mode) as srv:
+        for path, count in (("/pairs", 2), ("/mapping", 1), ("/none", 0)):
+            with socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=5) as s:
+                s.sendall(
+                    f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n".encode()
+                    + b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                )
+                head = s.recv(65536).partition(b"\r\n\r\n")[0]
+            assert head.startswith(b"HTTP/1.1 101 ")
+            assert head.count(b"Set-Cookie: ") == count

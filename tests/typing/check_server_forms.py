@@ -269,6 +269,7 @@ async def async_request(request: AsyncRequest) -> Response:
         assert_type(await part.read(), bytes)
     async for p in reader:
         assert_type(p, AsyncBodyPartReader)
+    await request.websocket(headers=[("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")])
     ws = await request.websocket()
     assert_type(ws, AsyncWebSocket)
     ws_state(ws)
@@ -295,6 +296,7 @@ def sync_request(request: SyncRequest) -> Response:
         assert_type(part.read(), bytes)
     for p in reader:
         assert_type(p, SyncBodyPartReader)
+    request.websocket(headers=[("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")])
     ws = request.websocket()
     assert_type(ws, SyncWebSocket)
     ws_state(ws)

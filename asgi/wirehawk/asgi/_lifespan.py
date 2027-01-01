@@ -45,8 +45,7 @@ class _Run:
 
     async def stop(self) -> None:
         task = self._task
-        if task is None:
-            return
+        assert task is not None  # startup() made it with this object
         try:
             if not task.done() and self._started.done() and self._started.exception() is None:
                 self._inbox.put_nowait({"type": "lifespan.shutdown"})

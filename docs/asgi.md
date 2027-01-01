@@ -1,7 +1,7 @@
 # ASGI applications
 
 `wirehawk.asgi` runs applications written for [ASGI](https://asgi.readthedocs.io/), such as those of
-FastAPI, Starlette, Django and Quart, on the wirehawk server: over HTTP/1.1, HTTP/2 and HTTP/3, next to
+FastAPI, Starlette, Django and Quart, on the wirehawk server: over HTTP/1.1, HTTP/2 and HTTP/3, with WebSockets, next to
 wirehawk's own handlers, with its TLS, limits, logging and access rules.
 
 ```bash
@@ -81,7 +81,22 @@ request. If it reports that its startup failed, the server doesn't start. With s
 - **`server`** is `None`.
 - **`state`** is a copy of what the lifespan put there.
 
-Extensions, such as trailers or `pathsend`, are not offered.
+Other extensions than [`websocket.http.response`](asgi-websockets), such as trailers or `pathsend`, are not offered.
+
+(asgi-websockets)=
+## WebSockets
+
+WebSockets work over HTTP/1.1, HTTP/2 and HTTP/3. Their limits, keepalive, compression and allowed origins are those of
+[`ServerConfig.websocket`](websockets.md): with `HardenedServerConfig` browsers get a 403 until you list an origin.
+
+- An application that closes before it accepts refuses the handshake: a 403. With the `websocket.http.response` extension it
+  sends a response of its own, such as a 401.
+- The server refuses an origin or a handshake by its own rules when the application accepts. The application is then told
+  `websocket.disconnect`, and the client gets the server's answer.
+- A subprotocol that the client didn't offer is not sent.
+- Sending after the end raises an `OSError`. One that leaves the application is no error in the log.
+- An application that returns closes the WebSocket with code 1000, and one that raises with 1011. The codes 1005, 1006 and
+  1015 can't be sent: to close with 1005 sends 1000, with the others 1011.
 
 ## Requests that end early
 
