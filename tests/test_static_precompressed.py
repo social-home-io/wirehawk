@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_file_ranges import parts, ranges_of
 from wirehawk import _core
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
@@ -183,10 +184,40 @@ def test_ranges_are_of_the_compressed_bytes(srv):
     assert (status, headers["vary"], "content-encoding" in headers) == (416, "Accept-Encoding", False)
 
 
-def test_several_ranges_get_the_whole_compressed_file(srv):
-    """The coding would be that of the multipart body."""
-    status, headers, body = get(srv, "/s/app.js", Accept_Encoding="gzip", Range="bytes=2-5,8-9")
+@pytest.mark.parametrize(("name", "data"), [("app.js", GZ), ("large.js", LARGE)], ids=["small", "large"])
+def test_several_ranges_are_parts_of_the_compressed_file(srv, name, data):
+    last = len(data) - 1
+    value = f"bytes=2-5,{last // 3}-{last},0-0"
+    _, whole, _ = get(srv, f"/s/{name}", Accept_Encoding="gzip")
+    status, headers, body = get(srv, f"/s/{name}", Accept_Encoding="gzip", Range=value, If_Range=whole["etag"])
+    assert (status, headers["content-encoding"], headers["vary"]) == (206, "gzip", "Accept-Encoding")
+    assert (headers["etag"], headers["content-length"]) == (whole["etag"], str(len(body)))
+    assert "content-range" not in headers
+    # parts() allows no other header in a part, such as another Content-Encoding
+    assert parts(headers["content-type"], body) == ranges_of(data, "text/javascript", (2, 5), (last // 3, last), (0, 0))
+
+
+def test_several_ranges_of_another_variant(srv):
+    """Parts of two variants can't be put together."""
+    etag = get(srv, "/s/app.js")[1]["etag"]
+    status, headers, body = get(srv, "/s/app.js", Accept_Encoding="gzip", Range="bytes=2-5,8-9", If_Range=etag)
     assert (status, headers["content-encoding"], body) == (200, "gzip", GZ)
+    status, headers, body = get(srv, "/s/app.js", Range="bytes=2-5,8-9", If_Range=etag)
+    assert (status, "content-encoding" in headers) == (206, False)
+    assert parts(headers["content-type"], body) == ranges_of(PLAIN, "text/javascript", (2, 5), (8, 9))
+
+
+def test_several_ranges_that_are_not_all_there(srv):
+    """The size that counts is that of the compressed file."""
+    assert len(GZ) < 500 < len(PLAIN)
+    status, headers, body = get(srv, "/s/app.js", Accept_Encoding="gzip", Range="bytes=2-5,500-")
+    assert (status, headers["content-encoding"], body) == (206, "gzip", GZ[2:6])
+    assert headers["content-range"] == f"bytes 2-5/{len(GZ)}"
+    status, headers, _ = get(srv, "/s/app.js", Accept_Encoding="gzip", Range="bytes=500-,600-")
+    assert (status, headers["content-range"]) == (416, f"bytes */{len(GZ)}")
+    assert (headers["vary"], "content-encoding" in headers) == ("Accept-Encoding", False)
+    status, headers, body = get(srv, "/s/app.js", "HEAD", Accept_Encoding="gzip", Range="bytes=2-5,8-9")
+    assert (status, headers["content-length"], body) == (200, str(len(GZ)), b"")
 
 
 def test_a_large_variant(srv):

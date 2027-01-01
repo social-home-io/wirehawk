@@ -912,8 +912,8 @@ class FileResponse(StreamResponse):
         """The plan for several ranges (RFC 9110, 14.6); ``None`` if the file can't be sent like that."""
         headers = self.headers
         content_type = headers["Content-Type"]
-        # The coding would be that of the multipart body, not of the file in its parts.
-        if "content-encoding" in headers or not valid_field_value(content_type, ascii_only=True):
+        # A Content-Encoding stays on the response, as for one range: the parts are of the coded file.
+        if not valid_field_value(content_type, ascii_only=True):
             return None
         boundary = os.urandom(16).hex()
         parts: list[tuple[bytes, int, int]] = []
