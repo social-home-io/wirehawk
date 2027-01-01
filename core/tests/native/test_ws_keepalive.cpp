@@ -980,6 +980,60 @@ void test_calls_race_with_the_release() {
   CHECK(Engine::wait_deferred_deletes(kGuard));
 }
 
+// A message over 64 KiB is queued if nothing waits, and then nothing else until it is written.
+void test_one_large_message_is_queued_alone() {
+  Session s(/*ping_interval=*/0, kNever);
+  s.stream->hold = true;
+  auto queue = [&](size_t size) {
+    auto p = Payload::from_string(std::string(size, 'x'));
+    const bool queued = s.ws->try_send(WsMessage::binary, p);
+    if (!queued) CHECK_EQ(p.size, size);  // still the caller's
+    return queued;
+  };
+  auto write_all = [&] {
+    s.turn();
+    while (s.stream->writing()) {
+      s.stream->complete();
+      s.turn();
+    }
+  };
+  for (int round = 0; round < 3; ++round) {  // the count returns to zero
+    CHECK(!queue(WebSocket::kMaxAlone + 1));
+    CHECK(s.ws->has_room(WebSocket::kMaxAlone));
+    CHECK(queue(WebSocket::kMaxAlone));
+    CHECK(!s.ws->has_room(0));
+    CHECK(!queue(WebSocket::kMaxAlone));
+    CHECK(!queue(1));
+    write_all();
+    // Behind a small one only what makes 64 KiB with it.
+    CHECK(queue(1));
+    CHECK(!queue(WebSocket::kMaxUnsent));
+    CHECK(queue(1000));
+    write_all();
+  }
+  CHECK(queue(WebSocket::kMaxAlone));
+  s.ws->abort();
+  s.turn();
+  CHECK(!queue(1));
+}
+
+// Of several threads that find nothing waiting, one queues its large message.
+void test_one_of_several_senders_queues_a_large_message() {
+  for (int round = 0; round < 200; ++round) {
+    Session s(/*ping_interval=*/0, kNever);
+    s.stream->hold = true;
+    std::atomic<int> queued{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t)
+      threads.emplace_back([&] {
+        auto p = Payload::from_string(std::string(WebSocket::kMaxUnsent + 1, 'x'));
+        queued += s.ws->try_send(WsMessage::binary, p);
+      });
+    for (auto& t : threads) t.join();
+    CHECK_EQ(queued.load(), 1);
+  }
+}
+
 // A sender that doesn't wait may queue 64 KiB, and more once that is written.
 void test_a_bounded_amount_waits_to_be_written() {
   Session s(/*ping_interval=*/0, kNever);
@@ -998,7 +1052,7 @@ void test_a_bounded_amount_waits_to_be_written() {
   const int all = fill();
   CHECK(all > 50 && all < 66);
   CHECK_EQ(fill(), 0);
-  auto big = Payload::from_string(std::string(WebSocket::kMaxUnsent + 1, 'x'));
+  auto big = Payload::from_string(std::string(WebSocket::kMaxAlone + 1, 'x'));
   CHECK(!s.ws->try_send(WsMessage::text, big));
   for (int opcode : {int(WsMessage::ping), int(WsMessage::pong)}) {  // these are always waited for
     Session other(/*ping_interval=*/0, kNever);
@@ -1262,6 +1316,8 @@ int main() {
   for (int messages : {1, 5, 32})
     for (bool behind : {false, true}) test_a_relay_that_stops_says_so_first(messages, behind);
   test_a_relay_that_stops_says_so_first(1, false, /*taken=*/false);
+  test_one_large_message_is_queued_alone();
+  test_one_of_several_senders_queues_a_large_message();
   test_a_bounded_amount_waits_to_be_written();
   test_a_refused_message_counts_once_if_its_callback_throws();
   test_nothing_is_queued_after_a_failed_write();

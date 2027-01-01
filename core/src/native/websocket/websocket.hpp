@@ -89,8 +89,13 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   // the frames parsed after it (0: none). What a send() called later makes the
   // peer answer is already under it; messages in the inbox stay.
   void set_max_message_size(uint64_t size);
-  // try_send() queues no more once this many bytes wait to be written.
+  // try_send() queues no more once this many bytes wait to be written,
   static constexpr size_t kMaxUnsent = 64 * 1024;
+  // but one message of up to this size when nothing waits: the trip to the I/O thread and back would cost its
+  // sender more than the write. Not one of any size: close() gives what is queued only close_timeout.
+  static constexpr size_t kMaxAlone = 256 * 1024;
+  // Would try_send() queue a message of this size, going by what waits at the moment?
+  bool has_room(size_t size) const noexcept { return fits(unsent_.load(std::memory_order_relaxed), size); }
   // Queue a text or binary message without telling when it is written. False, and `data` is as
   // before: the session no longer takes messages, or enough wait to be written. send() then says
   // why not, or when it is written.
@@ -296,6 +301,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   };
   // Messages of send() and try_send(): bytes, and kMessageCost for each. Before the queues, whose callbacks count.
   std::atomic<size_t> unsent_{0};
+  static bool fits(size_t waiting, size_t size) noexcept;
   std::deque<Out> outq_;
   void post_message(int opcode, Payload data, DoneCb done, Told* told = nullptr);
   std::vector<Out> inflight_;

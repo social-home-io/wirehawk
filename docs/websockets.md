@@ -773,8 +773,9 @@ the session with 1007. `send_bytes()` sends a binary message, and `send_json(obj
 both forms.
 
 A `send_*()` queues its message, and waits until it is written only when more than 64 KiB
-would wait. A peer that reads slowly therefore slows its sender down, and little piles up in
-memory behind it. [Concurrent senders](websocket-concurrent-senders) has the details. A send that is
+would wait. One message of up to 256 KiB is also queued when nothing else waits. A peer that
+reads slowly therefore slows its sender down, and little piles up in memory behind it.
+[Concurrent senders](websocket-concurrent-senders) has the details. A send that is
 cancelled (async) may still be written.
 
 (websocket-broadcast)=
@@ -791,8 +792,8 @@ for ws in sockets:
     await ws.send_text(payload)  # sync: ws.send_text(payload)
 ```
 
-With 30 sockets, that saves up to a quarter of the time, for an event of 400 bytes as for one
-of 64 KiB. [Performance](websocket-fanout) has the numbers.
+With 30 sockets, that saves about a third of the time for an event of 400 bytes, and more than
+two thirds for one of 64 KiB. [Performance](websocket-fanout) has the numbers.
 
 The loop above waits for each socket in turn, so one client that doesn't read holds up all
 the others, until its [write timeout](websocket-write-timeout) ends it. Where that matters,
@@ -815,8 +816,11 @@ and written as one frame: messages never interleave, and the messages of
 one sender arrive in the order it sent them.
 
 A `send_*()` returns once its message is queued, as long as no more than
-64 KiB wait to be written. Otherwise it waits until its message is written, so a
-slow peer slows the sender down. `ping()` always waits. When the connection is
+64 KiB wait to be written. A larger message, of up to 256 KiB, is queued when nothing else
+waits on that socket. Otherwise a send waits until its message is written, so a
+slow peer slows the sender down. `ping()` always waits. So up to 256 KiB can wait in memory
+behind a peer that doesn't read, besides the message of each sender that waits: count with that
+for every client of a broadcast. When the connection is
 lost, messages that were queued are lost with it, as are those the system hadn't
 delivered: the next `send_*()` raises `ConnectionClosedError` or
 `WebSocketClosed`, and `receive()` returns `CLOSE`. An application that must know

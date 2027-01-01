@@ -209,11 +209,17 @@ void init_websocket(nb::module_& m) {
       .def(
           "try_send",
           [](WsPtr ws, int opcode, nb::handle data) {
-            // A text is copied: not one that is too long anyway (in UTF-8 it is no shorter).
-            if (PyUnicode_Check(data.ptr()) &&
-                static_cast<size_t>(PyUnicode_GET_LENGTH(data.ptr())) > wh::WebSocket::kMaxUnsent)
-              return false;
-            wh::Payload p = to_payload(data);
+            // Up to this size bytes are copied like a text. Otherwise the I/O thread has to take the GIL to release
+            // them, while the sender, which goes on, is likely to hold it: that costs both of them more than the copy.
+            constexpr size_t kCopied = 128 * 1024;
+            const bool bytes = PyBytes_Check(data.ptr());
+            size_t size = 0;  // of a text at least: in UTF-8 it is no shorter
+            if (bytes) size = static_cast<size_t>(PyBytes_GET_SIZE(data.ptr()));
+            if (PyUnicode_Check(data.ptr())) size = static_cast<size_t>(PyUnicode_GET_LENGTH(data.ptr()));
+            if (!ws->has_room(size)) return false;  // before the copy
+            wh::Payload p = bytes && size <= kCopied
+                                ? wh::Payload::from_string(std::string(PyBytes_AS_STRING(data.ptr()), size))
+                                : to_payload(data);
             return ws->try_send(opcode, p);
           },
           nb::arg("opcode"), nb::arg("data"), nb::sig("def try_send(self, opcode: int, data: " WH_BODY ") -> bool"),

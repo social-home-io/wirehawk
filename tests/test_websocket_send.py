@@ -15,7 +15,8 @@ from wirehawk.websocket import AsyncWebSocket, SyncWebSocket
 
 CFG = ClientConfig(trust_env=False)
 WS = WebSocketConfig(ping_interval=None, compression=False, close_timeout=5)
-LARGE = 200_000
+LARGE = 300_000  # always waits for its write
+ALONE = 200_000  # waits unless it is the only one
 FORMS = pytest.mark.parametrize("form", ["async", "sync"])
 SIDES = pytest.mark.parametrize("side", ["client", "server"])
 
@@ -128,10 +129,83 @@ async def test_order_and_what_is_queued_at_the_end(serve, form, side):
 
 @FORMS
 @SIDES
-async def test_a_peer_that_does_not_read_stops_the_sender(serve, form, side):
+@pytest.mark.parametrize("kind", ["str", "bytes"])
+async def test_a_large_message_alone_does_not_wait_and_close_sends_it(serve, form, side, kind):
+    got: list[Any] = []
+    done = asyncio.Event()
+    data: Any = "x" * ALONE if kind == "str" else b"x" * ALONE
+
+    async def peer(ws: AsyncWebSocket) -> None:
+        got.extend([msg.data async for msg in ws])
+        done.set()
+
+    async def use(ws: AsyncWebSocket) -> int:
+        ws._native = spy = Spy(ws._native)  # type: ignore[assignment]
+        await (ws.send_text(data) if kind == "str" else ws.send_bytes(data))
+        waited = spy.waited
+        await ws.close()
+        return waited
+
+    def use_sync(ws: SyncWebSocket) -> int:
+        ws._native = spy = Spy(ws._native)  # type: ignore[assignment]
+        if kind == "str":
+            ws.send_text(data)
+        else:
+            ws.send_bytes(data)
+        waited = spy.waited
+        ws.close()
+        return waited
+
+    assert await Pair(serve, form, side).run(use if form == "async" else use_sync, peer) == 0
+    if side == "server":
+        await asyncio.wait_for(done.wait(), 10)
+    assert got == [data]
+
+
+@FORMS
+@SIDES
+async def test_abort_drops_a_large_message_that_is_queued(serve, form, side):
+    over = threading.Event()
+    data = bytes(ALONE)
+
+    async def peer(ws: AsyncWebSocket) -> None:
+        await asyncio.to_thread(over.wait, 20)
+        ws.abort()
+
+    async def use(ws: AsyncWebSocket) -> float:
+        try:
+            while ws._native.try_send(WSMsgType.BINARY, data):  # until one stays in the queue
+                await asyncio.sleep(0.05)
+            start = time.monotonic()
+            ws.abort()
+            with pytest.raises(WirehawkError):
+                await ws.send_bytes(data)
+            return time.monotonic() - start
+        finally:
+            over.set()
+
+    def use_sync(ws: SyncWebSocket) -> float:
+        try:
+            while ws._native.try_send(WSMsgType.BINARY, data):
+                time.sleep(0.05)
+            start = time.monotonic()
+            ws.abort()
+            with pytest.raises(WirehawkError):
+                ws.send_bytes(data)
+            return time.monotonic() - start
+        finally:
+            over.set()
+
+    assert await Pair(serve, form, side).run(use if form == "async" else use_sync, peer) < 5
+
+
+@FORMS
+@SIDES
+@pytest.mark.parametrize("size", [4000, ALONE])
+async def test_a_peer_that_does_not_read_stops_the_sender(serve, form, side, size):
     config = WebSocketConfig(ping_interval=None, compression=False, write_timeout=1)
     over = threading.Event()
-    data = bytes(4000)
+    data = bytes(size)
     limit = 64 * 1024 * 1024 // len(data)  # far more than the system's buffers
 
     async def peer(ws: AsyncWebSocket) -> None:

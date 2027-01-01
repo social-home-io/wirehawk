@@ -980,14 +980,18 @@ void WebSocket::post_message(int opcode, Payload data, DoneCb done, Told* told) 
       /*here=*/true, told);
 }
 
+bool WebSocket::fits(size_t waiting, size_t size) noexcept {
+  return waiting ? size <= kMaxUnsent && waiting + size + kMessageCost <= kMaxUnsent : size <= kMaxAlone;
+}
+
 bool WebSocket::try_send(int opcode, Payload& data) {
-  if (state_ != State::open || data.size > kMaxUnsent) return false;
+  if (state_ != State::open) return false;
   if (opcode != WsMessage::text && opcode != WsMessage::binary) return false;  // send() may refuse it
   const size_t n = data.size + kMessageCost;
-  if (unsent_.fetch_add(n, std::memory_order_relaxed) + n > kMaxUnsent) {
-    unsent_.fetch_sub(n, std::memory_order_relaxed);
-    return false;
-  }
+  size_t waiting = unsent_.load(std::memory_order_relaxed);
+  do {  // of several senders that find nothing waiting, one gets the room
+    if (!fits(waiting, data.size)) return false;
+  } while (!unsent_.compare_exchange_weak(waiting, waiting + n, std::memory_order_relaxed));
   // As in send(), but small enough for std::function to hold without an allocation.
   try {
     post_message(opcode, std::move(data), [this, n](Error) { unsent_.fetch_sub(n, std::memory_order_relaxed); });

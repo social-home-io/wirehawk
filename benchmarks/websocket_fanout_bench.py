@@ -73,6 +73,8 @@ EVENTS: dict[str, tuple[Any, int]] = {  # name: (event, messages per socket and 
     "400 B ASCII": (SMALL, 300),
     "400 B with umlauts": ({**SMALL, "name": "Wohnzimmer Kühlschrank Tür geöffnet"}, 300),
     "64 KiB ASCII": ({"id": 3, "type": "result", "result": [SMALL] * 150}, 40),
+    "200 KiB ASCII": ({"id": 3, "type": "result", "result": [SMALL] * 450}, 15),
+    "300 KiB ASCII": ({"id": 3, "type": "result", "result": [SMALL] * 690}, 10),
 }
 
 
