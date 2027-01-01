@@ -777,8 +777,9 @@ the session with 1007. `send_bytes()` sends a binary message, and `send_json(obj
 both forms.
 
 A `send_*()` queues its message, and waits until it is written only when more than 64 KiB
-would wait. A peer that reads slowly therefore slows its sender down, and little piles up in
-memory behind it. [Concurrent senders](websocket-concurrent-senders) has the details. A send that is
+would wait. One message of up to 256 KiB is also queued when nothing else waits. A peer that
+reads slowly therefore slows its sender down, and little piles up in memory behind it.
+[Concurrent senders](websocket-concurrent-senders) has the details. A send that is
 cancelled (async) may still be written.
 
 (websocket-broadcast)=
@@ -795,8 +796,10 @@ for ws in sockets:
     await ws.send_text(payload)  # sync: ws.send_text(payload)
 ```
 
-With 30 sockets, that saves up to a quarter of the time, for an event of 400 bytes as for one
-of 64 KiB. [Performance](websocket-fanout) has the numbers.
+With 30 sockets, that saves about a third of the time for an event of 400 bytes, and about three
+quarters for one of 16 or 64 KiB. Sockets that get the same object one after the other also share
+one copy of it in memory. The copy of the last message over 4 KiB, of at most 256 KiB for the whole
+process, stays in memory until the next one is queued. [Performance](websocket-fanout) has the numbers.
 
 The loop above waits for each socket in turn, so one client that doesn't read holds up all
 the others, until its [write timeout](websocket-write-timeout) ends it. Where that matters,
@@ -819,15 +822,19 @@ and written as one frame: messages never interleave, and the messages of
 one sender arrive in the order it sent them.
 
 A `send_*()` returns once its message is queued, as long as no more than
-64 KiB wait to be written. Otherwise it waits until its message is written, so a
-slow peer slows the sender down. `ping()` always waits. When the connection is
+64 KiB wait to be written. A larger message, of up to 256 KiB, is queued when nothing else
+waits on that socket. Otherwise a send waits until its message is written, so a
+slow peer slows the sender down. `ping()` always waits. So up to 256 KiB can wait in memory
+behind a peer that doesn't read, besides the message of each sender that waits: count with that
+for every client of a broadcast. When the connection is
 lost, messages that were queued are lost with it, as are those the system hadn't
 delivered: the next `send_*()` raises `ConnectionClosedError` or
 `WebSocketClosed`, and `receive()` returns `CLOSE`. An application that must know
 that a message arrived needs an answer from the peer.
 
 `close()` sends what is queued first, at most for `close_timeout`; so does closing
-the client, and a server's handler that returns. `abort()` drops it, and so does a
+the client, and a server's handler that returns. That can be 256 KiB: with the default of
+5 seconds, a peer that reads less than about 50 KB a second may not get all of it. `abort()` drops it, and so does a
 program that ends without closing the socket or its client: use `with` or
 `async with`. After 32 sends in a row that didn't wait, an async one gives other
 tasks a turn.

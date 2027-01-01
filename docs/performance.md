@@ -331,25 +331,36 @@ with 16 cores, Linux, CPython 3.14 and the default event loop, per message and s
 
 | Event | Sent with | Async: wall, caller CPU | Sync: wall, caller CPU |
 | --- | --- | --- | --- |
-| 450 bytes | `send_json(event)` for each socket | 2.4 µs, 2.4 µs | 2.0 µs, 1.9 µs |
-| | encoded once, `send_text(str)` | 1.6 µs, 1.5 µs | 1.3 µs, 0.8 µs |
-| | encoded once, `send_text(bytes)` | 1.8 µs, 1.7 µs | 1.7 µs, 1.2 µs |
-| 64 KiB | `send_json(event)` for each socket | 320 µs, 180 µs | 240 µs, 110 µs |
-| | encoded once, `send_text(str)` | 260 µs, 140 µs | 180 µs, 43 µs |
-| | encoded once, `send_text(bytes)` | 250 µs, 160 µs | 180 µs, 51 µs |
+| 450 bytes | `send_json(event)` for each socket | 0.9 µs, 0.9 µs | 0.7 µs, 0.7 µs |
+| | encoded once, `send_text(str)` | 0.6 µs, 0.6 µs | 0.5 µs, 0.4 µs |
+| | encoded once, `send_text(bytes)` | 0.7 µs, 0.6 µs | 0.5 µs, 0.5 µs |
+| 16 KiB | `send_json(event)` for each socket | 14 µs, 10 µs | 13 µs, 9 µs |
+| | encoded once, `send_text(str)` | 2.6 µs, 0.9 µs | 2.5 µs, 0.7 µs |
+| | encoded once, `send_text(bytes)` | 3.3 µs, 1.9 µs | 3.3 µs, 1.7 µs |
+| 66 KiB | `send_json(event)` for each socket | 37 µs, 37 µs | 37 µs, 37 µs |
+| | encoded once, `send_text(str)` | 8 µs, 3 µs | 8 µs, 3 µs |
+| | encoded once, `send_text(bytes)` | 8 µs, 6 µs | 8 µs, 6 µs |
+| 198 KiB | `send_json(event)` for each socket | 170 µs, 170 µs | 100 µs, 100 µs |
+| | encoded once, `send_text(str)` | 22 µs, 10 µs | 21 µs, 8 µs |
+| | encoded once, `send_text(bytes)` | 22 µs, 20 µs | 21 µs, 19 µs |
+| 304 KiB | `send_json(event)` for each socket | 400 µs, 300 µs | 380 µs, 280 µs |
+| | encoded once, `send_text(str)` | 130 µs, 51 µs | 120 µs, 45 µs |
+| | encoded once, `send_text(bytes)` | 110 µs, 36 µs | 100 µs, 31 µs |
 
-- A small message is [queued](websocket-concurrent-senders), and the sender goes on. One of 64 KiB
-  is more than the queue takes, so its sender waits for the connection's I/O thread to write it.
-  That wait is most of its time here, and depends on how fast the machine wakes a thread.
-- [Encoding once](websocket-broadcast) pays for events of every size: encoding takes 0.5 µs for
-  450 bytes and 52 µs for 64 KiB, and `send_json()` spends it for every socket.
-- `send_text()` takes the encoded bytes as they are, or a `str`. A `str` is slightly faster for
-  small events, and there is no clear difference at 64 KiB.
-  Checking that the bytes are UTF-8 costs 0.1 µs for 450 bytes and 4 µs for 64 KiB.
+- A message is [queued](websocket-concurrent-senders), and the sender goes on. One of more than
+  256 KiB is more than the queue takes, so its sender waits for the connection's I/O thread to
+  write it. So does one of more than 64 KiB if the socket still has something to write.
+- [Encoding once](websocket-broadcast) pays for events of every size. `send_json()` encodes the
+  event for every socket, while sockets that get the same object one after the other share one
+  copy of it.
+- From about 128 KiB, the time of `send_json()` varies: each encoded event may need fresh memory
+  from the system.
+- `send_text()` takes the encoded bytes as they are, or a `str`. A `str` is slightly faster, as
+  bytes are checked to be UTF-8 for every socket.
 - With `permessage-deflate` (`--deflate`) each socket compresses the message itself, which
-  adds 30 to 50 µs per socket at 64 KiB to every case.
-- `--slow` shows what one client that doesn't read does to a broadcast of 64 KiB events. A
-  loop that awaits every socket in turn reached the 30 others with 40 events and then waited:
+  adds 30 to 50 µs per socket at 66 KiB to every case.
+- `--slow` shows what one client that doesn't read does to a broadcast of 66 KiB events. A
+  loop that awaits every socket in turn reached the 30 others with 41 events and then waited:
   for ever without a `write_timeout`, and until it ended the slow socket with one. With a
   queue of 64 messages and a writer per socket, every event reached the 30 others, and the
   slow socket was dropped when its queue was full, with 4 MiB queued for it at most.
