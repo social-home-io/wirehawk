@@ -1,0 +1,382 @@
+"""Several ranges of a file in one response: ``multipart/byteranges`` (RFC 9110, 14.6)."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import socket
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_sendfile import eventually, open_files
+from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
+from wirehawk.exceptions import WirehawkError
+from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
+from wirehawk.web import (
+    Application,
+    AsyncRequest,
+    ExecutionMode,
+    FileResponse,
+    Request,
+    StreamResponse,
+    SyncRequest,
+)
+from wirehawk.web.response import ByteRange, RangeNotSatisfiableError
+
+CFG = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1)
+SMALL = b"0123456789" * 10
+LARGE = bytes(range(256)) * 4096  # 1 MiB
+SIDES = ["async", "sync", "threaded", "static", "static threaded"]
+MULTIPART = "multipart/byteranges; boundary="
+
+Part = tuple[str, str, bytes]
+
+
+@pytest.fixture
+def root(tmp_path: Path) -> Path:
+    path = tmp_path / "root"
+    path.mkdir()
+    (path / "small.txt").write_bytes(SMALL)
+    (path / "large.bin").write_bytes(LARGE)
+    (path / "empty.txt").touch()
+    return path
+
+
+@pytest.fixture(params=SIDES)
+def side(request: pytest.FixtureRequest) -> str:
+    return request.param
+
+
+def start(
+    serve: Any,
+    side: str,
+    root: Path,
+    make: Callable[[Path], FileResponse] = FileResponse,
+    hook: Callable[[Request, StreamResponse], None] | None = None,
+    **options: Any,
+) -> Any:
+    app = Application()
+    if hook is not None:
+        app.on_response_prepare.append(hook)
+    if side.startswith("static"):
+        app.add_static("/", root)
+    elif side == "async":
+
+        @app.get("/{name}")
+        async def handler(request: AsyncRequest) -> FileResponse:
+            return make(root / request.match_info["name"])
+    else:
+
+        @app.get("/{name}")
+        def sync_handler(request: SyncRequest) -> FileResponse:
+            return make(root / request.match_info["name"])
+
+    return serve(app, mode=ExecutionMode.THREADED if "threaded" in side else ExecutionMode.AUTO, **options)
+
+
+def parts(content_type: str, body: bytes) -> list[Part]:
+    """The parts of the body, whose framing has to be exact: type, Content-Range and content."""
+    assert content_type.startswith(MULTIPART)
+    boundary = content_type.removeprefix(MULTIPART).encode()
+    assert re.fullmatch(rb"[0-9a-f]{32}", boundary)
+    assert body.startswith(b"--" + boundary + b"\r\n")
+    assert body.endswith(b"\r\n--" + boundary + b"--\r\n")
+    found = []
+    for part in (b"\r\n" + body).removesuffix(b"--\r\n").split(b"\r\n--" + boundary)[1:-1]:
+        head, _, content = part.removeprefix(b"\r\n").partition(b"\r\n\r\n")
+        ctype, crange = head.decode().split("\r\n")
+        found.append((ctype.removeprefix("Content-Type: "), crange.removeprefix("Content-Range: "), content))
+    return found
+
+
+def ranges_of(data: bytes, ctype: str, *spans: tuple[int, int]) -> list[Part]:
+    return [(ctype, f"bytes {a}-{b}/{len(data)}", data[a : b + 1]) for a, b in spans]
+
+
+# ------------------------------------------------------------ parsing
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("bytes=0-1,4-5", [(0, 1), (4, 5)]),
+        ("bytes=4-5, 0-1", [(4, 5), (0, 1)]),  # as asked for
+        ("Bytes = 0-1 ,\t-2", [(0, 1), (8, 9)]),
+        ("bytes=0-0,8-", [(0, 0), (8, 9)]),
+        ("bytes=,0-1,,4-5,", [(0, 1), (4, 5)]),  # empty elements of a list don't count
+        ("bytes=0-1,99-", [(0, 1)]),  # what isn't there is left out
+        ("bytes=-0,3-4", [(3, 4)]),
+        ("bytes=0-1,8-" + "9" * 30, [(0, 1), (8, 9)]),
+        ("bytes=" + "9" * 30 + "-,8-", [(8, 9)]),
+        ("bytes=0-4,5-9", [(0, 4), (5, 9)]),  # the whole file, and no more
+        ("bytes=0-1,0-1", [(0, 1), (0, 1)]),
+        ("bytes=0-1", [(0, 1)]),
+        ("bytes=0-5,5-9", None),  # more than the file
+        ("bytes=0-,0-,0-", None),
+        ("bytes=0-1,x", None),
+        ("bytes=0-1,5-4", None),
+        ("bytes=0-1,-", None),
+        ("bytes=0-1,2 - 4", None),
+        ("bytes=99-,x", None),
+        ("bytes=0-1," + "9" * 5000 + "-", None),
+        ("bytes=,", None),
+        ("bytes=", None),
+        ("lines=0-1,4-5", None),
+        ("0-1,4-5", None),
+    ],
+)
+def test_parse_set(value: str, expected: list[tuple[int, int]] | None) -> None:
+    ranges = ByteRange.parse_set(value, 10, 32)
+    assert (ranges if ranges is None else [(r.start, r.end) for r in ranges]) == expected
+
+
+def test_parse_set_without_a_satisfiable_range() -> None:
+    for value, size in (("bytes=10-,99-100", 10), ("bytes=-0,10-", 10), ("bytes=0-,1-", 0)):
+        with pytest.raises(RangeNotSatisfiableError):
+            ByteRange.parse_set(value, size, 32)
+    assert ByteRange.parse_set("bytes=-1,-2", 0, 32) is None  # as for one
+
+
+def test_parse_set_limits_the_number_of_ranges() -> None:
+    assert len(ByteRange.parse_set("bytes=" + ",".join(["0-0"] * 3), 10, 3) or ()) == 3
+    assert ByteRange.parse_set("bytes=" + ",".join(["0-0"] * 4), 10, 3) is None
+    assert ByteRange.parse_set("bytes=0-0,,,", 10, 3) is None  # empty ones are work, too
+
+
+# ------------------------------------------------------------ over the wire
+@pytest.mark.parametrize("chunk_size", [1000, 1 << 20])
+def test_the_parts_are_exact(serve, root, side, chunk_size) -> None:
+    with start(serve, side, root, file_chunk_size=chunk_size) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        etag = c.get("/small.txt").headers["etag"]
+        r = c.get("/small.txt", headers={"Range": "bytes=90-,2-5,-1", "If-Range": etag})
+        assert r.status_code == 206
+        assert parts(r.headers["content-type"], r.content) == ranges_of(SMALL, "text/plain", (90, 99), (2, 5), (99, 99))
+        assert r.headers["content-length"] == str(len(r.content))
+        assert "content-range" not in r.headers
+        assert (r.headers["etag"], r.headers["accept-ranges"]) == (etag, "bytes")
+        for spans in ([(5, 9), (700_000, 700_999)], [(1, 300_000), (400_000, 1_000_000)], [(900_000, 999_999), (0, 0)]):
+            value = "bytes=" + ",".join(f"{a}-{b}" for a, b in spans)
+            r = c.get("/large.bin", headers={"Range": value})
+            assert r.status_code == 206
+            assert parts(r.headers["content-type"], r.content) == ranges_of(LARGE, "application/octet-stream", *spans)
+            assert r.headers["content-length"] == str(len(r.content))
+        assert c.get("/small.txt").content == SMALL
+    assert eventually(lambda: open_files(root / "large.bin") == 0)
+
+
+@pytest.mark.parametrize("proto", ["h1-tls", "h2", "h3"])
+def test_all_protocols(serve, pki, root, side, proto) -> None:
+    version = {"h2": HTTPVersion.HTTP_2, "h3": HTTPVersion.HTTP_3}.get(proto, HTTPVersion.HTTP_1_1)
+    config = ClientConfig(trust_env=False, http_version=version, http3=proto == "h3", tls=pki.client_tls())
+    with (
+        start(serve, side, root, tls=pki.server_tls(), http3=proto == "h3") as srv,
+        SyncClient(config=config, base_url=srv.url()) as c,
+    ):
+        for name, data, ctype, spans in (
+            ("small.txt", SMALL, "text/plain", [(0, 1), (5, 50)]),
+            ("large.bin", LARGE, "application/octet-stream", [(0, 1), (100_000, 900_000)]),
+        ):
+            r = c.get(f"/{name}", headers={"Range": "bytes=" + ",".join(f"{a}-{b}" for a, b in spans)})
+            assert r.status_code == 206
+            assert parts(r.headers["content-type"], r.content) == ranges_of(data, ctype, *spans)
+        assert c.get("/large.bin").content == LARGE
+
+
+def test_when_there_is_no_multipart(serve, root, side) -> None:
+    with start(serve, side, root) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        several = "bytes=0-1,4-5"
+        for headers, status, body, crange in [
+            ({"Range": "bytes=2-5,100-"}, 206, SMALL[2:6], "bytes 2-5/100"),  # one is left
+            ({"Range": "bytes=0-60,50-99"}, 200, SMALL, None),  # more than the file
+            ({"Range": "bytes=" + ",".join(["0-0"] * 33)}, 200, SMALL, None),
+            ({"Range": "bytes=0-1,x"}, 200, SMALL, None),
+            ({"Range": several, "If-Range": '"stale"'}, 200, SMALL, None),
+        ]:
+            r = c.get("/small.txt", headers=headers)
+            assert (r.status_code, r.content, r.headers.get("content-range")) == (status, body, crange), headers
+            assert r.headers["content-type"] == "text/plain"
+        r = c.get("/small.txt", headers={"Range": "bytes=" + ",".join(["0-0"] * 32)})
+        assert len(parts(r.headers["content-type"], r.content)) == 32
+        r = c.get("/small.txt", headers={"Range": "bytes=100-,200-"})
+        assert (r.status_code, r.headers["content-range"]) == (416, "bytes */100")
+        assert not r.headers["content-type"].startswith("multipart")
+        r = c.head("/small.txt", headers={"Range": several})
+        assert (r.status_code, r.headers["content-length"]) == (200, "100")
+        r = c.get("/empty.txt", headers={"Range": "bytes=-1,-2"})
+        assert (r.status_code, r.content) == (200, b"")
+
+
+def test_each_response_has_its_own_boundary(serve, root, side) -> None:
+    with start(serve, side, root) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        types = {c.get("/small.txt", headers={"Range": "bytes=0-1,4-5"}).headers["content-type"] for _ in range(3)}
+    assert len(types) == 3
+
+
+@pytest.mark.parametrize("side", ["async", "sync", "threaded"])
+def test_the_type_of_the_parts(serve, root, side) -> None:
+    def make(path: Path) -> FileResponse:
+        return FileResponse(path, content_type="text/x-own; charset=utf-8")
+
+    with start(serve, side, root, make) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        r = c.get("/small.txt", headers={"Range": "bytes=0-1,4-5"})
+        assert parts(r.headers["content-type"], r.content) == ranges_of(
+            SMALL, "text/x-own; charset=utf-8", (0, 1), (4, 5)
+        )
+
+
+@pytest.mark.parametrize("side", ["async", "sync", "threaded"])
+@pytest.mark.parametrize("headers", [{"Content-Encoding": "gzip"}, {"Content-Type": "text/pl\u00e4in"}])
+def test_a_coded_file_or_an_odd_type_is_sent_whole(serve, root, side, headers) -> None:
+    """The coding would be that of the multipart body; and what is no field value can't be one in a part."""
+
+    def make(path: Path) -> FileResponse:
+        return FileResponse(path, headers=headers)
+
+    config = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1, decompress=False)
+    with start(serve, side, root, make) as srv, SyncClient(config=config, base_url=srv.url()) as c:
+        r = c.get("/small.txt", headers={"Range": "bytes=0-1,4-5"})
+        assert (r.status_code, r.content) == (200, SMALL)
+        assert "content-range" not in r.headers
+
+
+def test_hooks_see_the_multipart_response(serve, root, side) -> None:
+    seen: list[tuple[int, str | None, str | None, bool]] = []
+
+    def hook(request: Request, response: StreamResponse) -> None:
+        h = response.headers
+        seen.append((response.status, h.get("content-type"), h.get("content-length"), "content-range" in h))
+
+    with start(serve, side, root, hook=hook) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        for name in ("small.txt", "large.bin"):
+            r = c.get(f"/{name}", headers={"Range": "bytes=0-1,4-5"})
+            assert seen.pop() == (206, r.headers["content-type"], str(len(r.content)), False)
+
+
+# ------------------------------------------------------------ a response that is kept
+@pytest.mark.parametrize("side", ["async", "sync", "threaded"])
+@pytest.mark.parametrize("name", ["small.txt", "large.bin"])
+def test_a_response_that_is_sent_again_starts_afresh(serve, root, side, name) -> None:
+    kept = FileResponse(root / name)
+    data = (root / name).read_bytes()
+    with start(serve, side, root, lambda path: kept) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        first = c.get("/x")
+        for headers, status in (
+            ({"Range": "bytes=2-5"}, 206),
+            ({"If-None-Match": first.headers["etag"]}, 304),
+            ({"Range": "bytes=0-1,4-5"}, 206),
+            ({"Range": "bytes=0-1,4-5"}, 206),
+            ({"If-None-Match": first.headers["etag"]}, 304),
+        ):
+            r = c.get("/x", headers=headers)
+            assert r.status_code == status
+            if status == 304:
+                assert "content-range" not in r.headers and r.headers["content-type"] == first.headers["content-type"]
+            r = c.get("/x")
+            assert (r.status_code, r.content) == (200, data), headers
+            assert "content-range" not in r.headers
+            assert r.headers["content-type"] == first.headers["content-type"]
+
+
+async def test_what_was_changed_after_a_send_is_kept(root) -> None:
+    kept = FileResponse(root / "small.txt")
+    kept._send_sync(make_mocked_sync_request("GET", "/", headers={"Range": "bytes=0-1,4-5"}))
+    assert kept.status == 206
+    kept.status, kept.headers["Content-Type"] = 404, "text/own"
+    request = make_mocked_async_request("GET", "/")
+    await kept._send_async(request)
+    assert (kept.status, kept.headers["content-type"]) == (404, "text/own")
+
+
+# ------------------------------------------------------------ when it fails
+@pytest.mark.parametrize("form", ["async", "sync"])
+async def test_a_file_that_shrinks_ends_the_response(root, monkeypatch, form) -> None:
+    """No part follows an incomplete one: its bytes would be taken for the rest of that."""
+    path = root / "large.bin"
+    response = FileResponse(path, chunk_size=50_000)
+    prepare = FileResponse._prepare_file
+
+    def shrink(self: FileResponse, *args: Any) -> Any:
+        planned = prepare(self, *args)
+        with path.open("r+b") as f:
+            f.truncate(200_000)
+        return planned
+
+    monkeypatch.setattr(FileResponse, "_prepare_file", shrink)
+    headers = {"Range": "bytes=100000-499999,0-9"}
+    written: list[bytes] = []
+    if form == "async":
+
+        async def write(self: Any, data: bytes) -> None:
+            written.append(data)
+
+        request = make_mocked_async_request("GET", "/", headers=headers)
+        monkeypatch.setattr(type(request._channel), "write", write)
+        await response._send_async(request)
+    else:
+        sync_request = make_mocked_sync_request("GET", "/", headers=headers)
+        monkeypatch.setattr(type(sync_request._channel), "write", lambda self, data: written.append(data))
+        response._send_sync(sync_request)
+    body = b"".join(written)
+    assert body.partition(b"\r\n\r\n")[2] == LARGE[100_000:200_000]
+    assert len(body) < int(response.headers["content-length"])
+    assert eventually(lambda: open_files(path) == 0)
+
+
+@pytest.mark.parametrize("side", ["async", "sync", "threaded"])
+@pytest.mark.parametrize("value", ["bytes=50-89", "bytes=50-89,0-9"])
+def test_a_small_file_that_shrinks_ends_the_connection(serve, root, side, monkeypatch, value) -> None:
+    """Never a complete response with less than its Content-Range says."""
+    path = root / "small.txt"
+    plan = FileResponse._plan
+
+    def shrink(self: FileResponse, *args: Any) -> Any:
+        planned = plan(self, *args)
+        os.truncate(path, 60)
+        return planned
+
+    monkeypatch.setattr(FileResponse, "_plan", shrink)
+    with start(serve, side, root) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        with pytest.raises(WirehawkError):
+            c.get("/small.txt", headers={"Range": value})
+        assert c.get("/small.txt").content == SMALL[:60]
+
+
+def test_a_client_that_leaves(serve, root, side) -> None:
+    big = root / "big.bin"
+    with big.open("wb") as f:
+        f.truncate(200 << 20)
+    with start(serve, side, root) as srv:
+        host, port = srv.url().removeprefix("http://").strip("/").split(":")
+        with socket.create_connection((host, int(port)), 10) as s:
+            s.sendall(b"GET /big.bin HTTP/1.1\r\nHost: x\r\nRange: bytes=0-99999999,100000000-199999999\r\n\r\n")
+            with s.makefile("rb") as answer:
+                assert answer.readline().startswith(b"HTTP/1.1 206")
+            assert open_files(big) == 1  # for all parts
+        assert eventually(lambda: open_files(big) == 0)
+        with SyncClient(config=CFG, base_url=srv.url()) as c:
+            assert c.get("/small.txt").content == SMALL
+
+
+async def test_a_cancelled_response_closes_the_file(root, monkeypatch) -> None:
+    path = root / "large.bin"
+    request = make_mocked_async_request("GET", "/", headers={"Range": "bytes=0-399999,500000-899999"})
+    stuck = asyncio.Event()
+
+    async def write(data: bytes) -> None:
+        stuck.set()
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(type(request._channel), "write", lambda self, data: write(data))
+    monkeypatch.setattr(type(request._channel), "write_ahead", lambda self, data: False)
+    task = asyncio.create_task(FileResponse(path)._send_async(request))
+    await asyncio.wait_for(stuck.wait(), 5)
+    assert open_files(path) == 1
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    end = time.monotonic() + 5
+    while open_files(path) and time.monotonic() < end:
+        await asyncio.sleep(0.01)
+    assert open_files(path) == 0

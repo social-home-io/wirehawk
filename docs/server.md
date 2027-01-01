@@ -118,6 +118,9 @@ of them. More threads help if many files come from a slow disk or a network file
 system. Files on a file system without `sendfile()` support are read and
 sent by the same threads, too.
 
+A response with [several ranges](file-conditions) is the exception: the server reads its parts in Python, one chunk at a
+time, on a worker thread or with io_uring, and sends them without `sendfile()`. A single range is sent like a whole file.
+
 On Linux, the kernel can also encrypt large files for `sendfile()`: see
 [kernel TLS](kernel-tls), an experimental option.
 
@@ -138,12 +141,17 @@ A static file that is replaced on disk after it was found is still sent whole, a
 with its own `ETag`. (Only for a request with `If-None-Match` or `If-Modified-Since` that needs the file after
 all, it is opened again.)
 
+(file-conditions)=
 `FileResponse` and static files answer conditional requests as RFC 9110 describes, in both server forms:
 
 - `If-None-Match` and `If-Modified-Since` get a 304 if the client's copy is current. `If-Match` and
   `If-Unmodified-Since` get a 412 if the file is another one than the client expects.
-- `Range` selects a single part of the file for a GET request with status 200. Several ranges and malformed ones are
-  ignored: the client gets the whole file. `If-Range` needs the same strong `ETag` or exactly the same date.
+- `Range` selects parts of the file for a GET request with status 200. One range gets that part with `Content-Range`,
+  several get a `multipart/byteranges` response with the parts in the order of the request. Ranges outside the file are
+  left out: if one is left, it is sent like a single one, and if none is left, the answer is a 416.
+- `Range` is ignored, and the client gets the whole file, if a range is malformed, if there are more than 32, or if several
+  are longer than the file together, so that overlapping ranges can't multiply the traffic. Several ranges of a
+  response with `Content-Encoding` are ignored, too. `If-Range` needs the same strong `ETag` or exactly the same date.
 - An `ETag` or `Last-Modified` that you set on a `FileResponse` is sent and compared instead of that of the file. Change it
   whenever the content changes, or clients keep the old file.
 - Conditions only apply to GET and HEAD, and to responses with a 2xx status: an error page sent with
@@ -202,8 +210,8 @@ A client that accepts Brotli then gets `app.js.br` for `/ui/app.js`, with `Conte
 `app.js.gz` or `app.js`. The codings are `br` (`.br`), `gzip` (`.gz`) and `zstd` (`.zst`).
 
 - The original has to be there as well: without it the answer is a 404. The content type is that of the original.
-- Every variant has its own `ETag`, a range is a part of the compressed file, and all files of the
-  directory get `Vary: Accept-Encoding`, for the caches on the way.
+- Every variant has its own `ETag`, a range is a part of the compressed file (several ranges get all of it), and all
+  files of the directory get `Vary: Accept-Encoding`, for the caches on the way.
 - Times aren't compared: write the compressed files again whenever an original changes, or remove them. Otherwise clients
   keep getting the old content.
 - The same rules apply as for other files: a compressed file that is a symlink is passed over. With
@@ -253,7 +261,7 @@ app.add_static("/downloads", "/srv/downloads")
 ```
 
 The first `FileResponse` or static file of at least `min_file_size` bytes changes its
-connection. For a range request, the size of the range counts. From then on the kernel encrypts everything the server
+connection. For a range request, the size of the range counts; a response with several ranges never changes it. From then on the kernel encrypts everything the server
 sends on that connection, small responses included; there is no way back within a
 connection. The server still decrypts what the client sends.
 
@@ -2617,7 +2625,8 @@ cookies, `status` and a `Response` object's `body`. The following responses go t
   `SyncStreamResponse.prepare()` before they send headers, and streams
   supplied as `content=` iterables.
 - `FileResponse` and static files, including 206, 304 and 416 responses.
-  The content type, ETag, content length and range are already known.
+  The content type, ETag, content length and range are already known. With several ranges, the content type is
+  `multipart/byteranges` with the boundary of the body: don't replace it.
 - `HTTPException` responses, the 500 page of a failing handler and
   unmatched 404 and 405 responses.
 

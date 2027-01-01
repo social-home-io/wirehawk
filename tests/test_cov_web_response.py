@@ -257,7 +257,7 @@ def test_file_ranges(serve, files, side):
             ({"Range": "bytes=2-5"}, 206, SMALL[2:6], "bytes 2-5/100"),
             ({"Range": "bytes=-3"}, 206, SMALL[-3:], "bytes 97-99/100"),
             ({"Range": "bytes=95-"}, 206, SMALL[95:], "bytes 95-99/100"),
-            ({"Range": "bytes=0-1,4-5"}, 200, SMALL, None),  # multi-range: whole file
+            ({"Range": "bytes=2-5,100-"}, 206, SMALL[2:6], "bytes 2-5/100"),  # several: see test_file_ranges.py
             ({"Range": "bytes=5-2"}, 200, SMALL, None),  # invalid: ignored
             ({"Range": "bytes=1-2", "If-Range": etag}, 206, SMALL[1:3], "bytes 1-2/100"),
             ({"Range": "bytes=1-2", "If-Range": '"stale"'}, 200, SMALL, None),

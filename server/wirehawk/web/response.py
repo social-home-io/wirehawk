@@ -11,7 +11,7 @@ import mimetypes
 import os
 import re
 import stat
-from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -28,7 +28,7 @@ from wirehawk.http.charset import text_codec
 from wirehawk.http.cookies import SameSite, SetCookie
 from wirehawk.json import JSONCodec, default_codec
 
-from ._fields import check_timeout
+from ._fields import check_timeout, valid_field_value
 from .cors import cors_policy
 from .exceptions import HTTPNotFound, HTTPPreconditionFailed, HTTPRequestRangeNotSatisfiable
 from .multipart import _parse_content_type
@@ -717,21 +717,24 @@ class EventSourceResponse(StreamResponse):
 _FileStat = os.stat_result | _core.FoundFile
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)  # not frozen: that makes each field of each response several times as expensive
 class _FilePlan:
     """What to send for a file request after conditional/range evaluation (headers are set on the response)."""
 
     status: int
     offset: int = 0
-    length: int = 0
+    length: int = 0  # of the body
+    #: The body if several ranges are sent: what goes around the parts, and which parts of the file.
+    segments: tuple[bytes | ByteRange, ...] = ()
 
 
 class FileResponse(StreamResponse):
-    """Send a file with Last-Modified/ETag validation and single-range support."""
+    """Send a file, or the ranges of it that a client asks for, with Last-Modified/ETag validation."""
 
-    __slots__ = ("_coded", "_known", "_own", "chunk_size", "path")
+    __slots__ = ("_coded", "_known", "_own", "_undo", "chunk_size", "path")
 
     INLINE_LIMIT = 256 * 1024  # smaller files are sent in a single respond()
+    MAX_RANGES = 32  # a request for more gets the whole file: each one takes a read of its own
 
     def __init__(
         self,
@@ -753,6 +756,9 @@ class FileResponse(StreamResponse):
         self._own: tuple[str, str] | None = None
         #: Which ``path`` is a file that StaticFiles found next to the one asked for: its coding and the original name.
         self._coded: tuple[Path, str, str] | None = None
+        #: What the last send changed for its request only (see ``_restore()``): the status before and after, and
+        #: the content type before and after if several ranges were sent.
+        self._undo: tuple[int, int, tuple[str, str] | None] | None = None
 
     @classmethod
     def _read_ahead(cls, request: Request, chunk_size: int | None) -> int:
@@ -841,12 +847,28 @@ class FileResponse(StreamResponse):
             )
         headers.setdefault("Accept-Ranges", "bytes")
 
+    def _restore(self) -> None:
+        """Undo what a 206 or 304 changed in a response that is sent again, unless somebody changed it since."""
+        assert self._undo is not None
+        (status, sent, types), self._undo = self._undo, None
+        if self.status == sent:
+            self.status = status
+        if sent == 206:
+            self.headers.pop("Content-Range", None)
+            self.headers.pop("Content-Length", None)
+        if types is not None and self.headers.get("Content-Type") == types[1]:
+            self.headers["Content-Type"] = types[0]
+
+    def _not_modified(self) -> _FilePlan:
+        self._undo = self.status, 304, None
+        return _FilePlan(304)
+
     def _unchanged(self, request: Request, st: _FileStat) -> _FilePlan | None:
         """The plan if ``st`` of a regular file is all it takes, for a 304."""
         if self._precondition(request, *self._set_validators(st)) != 304:
             return None
         self._describe()
-        return _FilePlan(304)
+        return self._not_modified()
 
     def _plan(self, request: Request, st: _FileStat) -> _FilePlan:
         if not stat.S_ISREG(st.st_mode):
@@ -856,7 +878,7 @@ class FileResponse(StreamResponse):
         etag, modified = self._set_validators(st)
         condition = self._precondition(request, etag, modified)
         if condition == 304:
-            return _FilePlan(304)
+            return self._not_modified()
         if condition is not None:
             raise HTTPPreconditionFailed(headers=self._error_headers())
         rh = request.headers
@@ -866,15 +888,51 @@ class FileResponse(StreamResponse):
             and (rng := rh.get("range"))
             and _if_range_ok(rh.get("if-range"), etag, modified)
         ):
+            several: tuple[ByteRange, ...] | None = None
             try:
-                byte_range = ByteRange.parse(rng, size)
+                if "," in rng:
+                    several = ByteRange.parse_set(rng, size, self.MAX_RANGES)
+                    byte_range = several[0] if several is not None else None
+                else:
+                    byte_range = ByteRange.parse(rng, size)
             except RangeNotSatisfiableError:
                 error = [*self._error_headers(), ("Content-Range", f"bytes */{size}")]
                 raise HTTPRequestRangeNotSatisfiable(headers=error) from None
-            if byte_range is not None:
+            if several is not None and len(several) > 1:
+                if (plan := self._multipart(several, size)) is not None:
+                    return plan
+            elif byte_range is not None:
                 headers["Content-Range"] = f"bytes {byte_range.start}-{byte_range.end}/{size}"
+                self._undo = self.status, 206, None
                 return self._sized(206, byte_range.start, byte_range.length)
         return self._sized(self.status, 0, size)
+
+    def _multipart(self, ranges: tuple[ByteRange, ...], size: int) -> _FilePlan | None:
+        """The plan for several ranges (RFC 9110, 14.6); ``None`` if the file can't be sent like that."""
+        headers = self.headers
+        content_type = headers["Content-Type"]
+        # The coding would be that of the multipart body, not of the file in its parts.
+        if "content-encoding" in headers or not valid_field_value(content_type, ascii_only=True):
+            return None
+        boundary = os.urandom(16).hex()
+        segments: list[bytes | ByteRange] = []
+        length = 0
+        before = ""
+        for part in ranges:
+            head = (
+                f"{before}--{boundary}\r\nContent-Type: {content_type}\r\n"
+                f"Content-Range: bytes {part.start}-{part.end}/{size}\r\n\r\n"
+            ).encode("ascii")
+            segments += (head, part)
+            length += len(head) + part.length
+            before = "\r\n"
+        end = f"\r\n--{boundary}--\r\n".encode("ascii")
+        segments.append(end)
+        length += len(end)
+        headers["Content-Type"] = multipart = f"multipart/byteranges; boundary={boundary}"
+        headers["Content-Length"] = str(length)
+        self._undo = self.status, 206, (content_type, multipart)
+        return _FilePlan(206, ranges[0].start, length, tuple(segments))
 
     def _sized(self, status: int, offset: int, length: int) -> _FilePlan:
         self.headers["Content-Length"] = str(length)
@@ -887,6 +945,20 @@ class FileResponse(StreamResponse):
             data += more
         return data
 
+    @staticmethod
+    def _gather(plan: _FilePlan, read: Callable[[int, int], bytes]) -> bytes:
+        """The small body with several ranges; ``read`` takes an offset and a length."""
+        body = b""
+        for segment in plan.segments:
+            if isinstance(segment, bytes):
+                body += segment
+                continue
+            data = read(segment.start, segment.length)
+            body += data
+            if len(data) < segment.length:
+                break  # truncated meanwhile: no other part may take its place
+        return body
+
     def _claim(self, request: Request) -> bool:
         """Right before the head goes out: ``False`` if another response started meanwhile (the plan,
         the hooks or the read were awaited) and the exchange was aborted for it."""
@@ -898,7 +970,9 @@ class FileResponse(StreamResponse):
     def _chunk_size(self, request: Request) -> int:
         return self.chunk_size or request._config.file_chunk_size
 
-    def _at_hand(self, request: Request) -> tuple[_FilePlan, _core.Content | None, _core.FoundFile | None] | None:
+    def _at_hand(
+        self, request: Request
+    ) -> tuple[_FilePlan, bytes | _core.Content | None, _core.FoundFile | None] | None:
         """The plan and its body, or the open file, from what StaticFiles found; ``None`` if that isn't all it takes.
 
         Never a part of it: the file may be another one by the time it is opened, so whoever opens it plans
@@ -911,6 +985,9 @@ class FileResponse(StreamResponse):
         content = st.content
         if content is not None:
             plan = self._plan(request, st)
+            if plan.segments:
+                part = content.part
+                return plan, self._gather(plan, lambda offset, length: bytes(part(offset, length))), None
             if plan.status == 206:
                 content = content.part(plan.offset, plan.length)
             return plan, None if plan.status == 304 else content, None
@@ -971,7 +1048,12 @@ class FileResponse(StreamResponse):
         try:
             plan = self._plan(request, os.fstat(fd))
             large = plan.length > min(self.INLINE_LIMIT, self._chunk_size(request))
-            data = None if large or plan.status == 304 else self._read(fd, plan.offset, plan.length)
+            if large or plan.status == 304:
+                data = None
+            elif plan.segments:
+                data = self._gather(plan, functools.partial(self._read, fd))
+            else:
+                data = self._read(fd, plan.offset, plan.length)
         except BaseException:
             os.close(fd)
             raise
@@ -992,9 +1074,35 @@ class FileResponse(StreamResponse):
         framing = [(k.lower(), v) for k, v in headers if k.lower() in {"content-length", "transfer-encoding"}]
         return framing == [("content-length", str(length))]
 
+    @staticmethod
+    async def _copy_async(ch: AsyncChannel, file: _ExecutorFile, length: int, chunk_size: int) -> bool:
+        """Send the next ``length`` bytes of the file; ``False`` if it has less."""
+        while length > 0:
+            chunk = await file.read(min(chunk_size, length))
+            if not chunk:
+                return False
+            length -= len(chunk)
+            await ch.write(chunk)
+            del chunk
+        return True
+
+    @staticmethod
+    def _copy_sync(ch: SyncChannel, reader: SyncFileReader, length: int, chunk_size: int) -> bool:
+        """As :meth:`_copy_async`."""
+        while length > 0:
+            chunk = reader.read(min(chunk_size, length))
+            if not chunk:
+                return False
+            length -= len(chunk)
+            ch.write(chunk)
+            del chunk
+        return True
+
     async def _send_async(self, request: AsyncRequest) -> None:
         if self._abort_started(request):
             return
+        if self._undo is not None:
+            self._restore()
         data: bytes | _core.Content | None
         file: _ExecutorFile | None = None
         found: _core.FoundFile | None = None
@@ -1028,10 +1136,13 @@ class FileResponse(StreamResponse):
             if not self._claim(request):
                 return
             if (file is None and found is None) or status == 304:
+                if plan.status == 206 and data is not None and len(data) < plan.length:
+                    request.abort()  # truncated meanwhile: it is not what Content-Range says
+                    return
                 ch.respond(status, headers, None if status == 304 else data, self._write_timeout)
                 return
             chunk_size = self._chunk_size(request)
-            if self._sent_by_connection(ch, status, headers, plan.length):
+            if not plan.segments and self._sent_by_connection(ch, status, headers, plan.length):
                 body = self._range(plan, found or file, chunk_size)
                 if file is not None:
                     file.close_now()  # the connection has its own descriptor
@@ -1044,14 +1155,16 @@ class FileResponse(StreamResponse):
             if not await ch.start(status, headers, self._write_timeout):
                 request.abort()
                 return
-            remaining = plan.length
-            while remaining > 0:
-                chunk = await file.read(min(chunk_size, remaining))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
-                await ch.write(chunk)
-                del chunk
+            for segment in plan.segments:
+                if isinstance(segment, bytes):
+                    if not ch.write_ahead(segment):
+                        await ch.write(segment)
+                    continue
+                file.seek(segment.start)
+                if not await self._copy_async(ch, file, segment.length, chunk_size):
+                    break  # truncated meanwhile: no other part may take its place
+            if not plan.segments:
+                await self._copy_async(ch, file, plan.length, chunk_size)
             await file.close()
             await ch.finish(None)
         finally:
@@ -1063,6 +1176,8 @@ class FileResponse(StreamResponse):
     def _send_sync(self, request: SyncRequest) -> None:
         if self._abort_started(request):
             return
+        if self._undo is not None:
+            self._restore()
         data: bytes | _core.Content | None
         file: BinaryIO | None = None
         found: _core.FoundFile | None = None
@@ -1081,10 +1196,13 @@ class FileResponse(StreamResponse):
             if not self._claim(request):
                 return
             if (file is None and found is None) or status == 304:
+                if plan.status == 206 and data is not None and len(data) < plan.length:
+                    request.abort()  # truncated meanwhile: it is not what Content-Range says
+                    return
                 ch.respond(status, headers, None if status == 304 else data, self._write_timeout)
                 return
             chunk_size = self._chunk_size(request)
-            if self._sent_by_connection(ch, status, headers, plan.length):
+            if not plan.segments and self._sent_by_connection(ch, status, headers, plan.length):
                 body = self._range(plan, found or file, chunk_size)
                 if file is not None:
                     file.close()  # the connection has its own descriptor
@@ -1097,12 +1215,17 @@ class FileResponse(StreamResponse):
             if not ch.start(status, headers, self._write_timeout):
                 request.abort()
                 return
-            remaining = plan.length
             reader = SyncFileReader(file)
-            while remaining > 0 and (chunk := reader.read(min(chunk_size, remaining))):
-                remaining -= len(chunk)
-                ch.write(chunk)
-                del chunk
+            for segment in plan.segments:
+                if isinstance(segment, bytes):
+                    if not ch.write_ahead(segment):
+                        ch.write(segment)
+                    continue
+                file.seek(segment.start)
+                if not self._copy_sync(ch, reader, segment.length, chunk_size):
+                    break  # truncated meanwhile: no other part may take its place
+            if not plan.segments:
+                self._copy_sync(ch, reader, plan.length, chunk_size)
             ch.finish(None)
         finally:
             if found is not None:
@@ -1187,6 +1310,11 @@ class _ExecutorFile:
     def fileno(self) -> int:
         assert self._file is not None
         return self._file.fileno()
+
+    def seek(self, offset: int) -> None:
+        """Where the next read starts. Not while one runs."""
+        assert self._file is not None
+        self._file.seek(offset)
 
     async def read(self, n: int) -> bytes:
         # A cancelled response must defer close until the outstanding read ends.
@@ -1278,12 +1406,44 @@ class ByteRange:
 
         ``None`` means "ignore the header and send everything" (other units,
         multiple ranges, malformed specs); raises :class:`RangeNotSatisfiableError`
-        when the range lies outside the content.
+        when the range lies outside the content. For several ranges see :meth:`parse_set`.
         """
         unit, _, spec = value.partition("=")
-        if unit.strip().lower() != "bytes" or "," in spec:
-            return None  # unsupported/multi-range: send the full file
-        match = _BYTE_RANGE.fullmatch(spec.strip())
+        return cls._parse_spec(spec.strip(), size) if unit.strip().lower() == "bytes" else None
+
+    @classmethod
+    def parse_set(cls, value: str, size: int, limit: int) -> tuple[ByteRange, ...] | None:
+        """The ranges ``value`` selects from ``size`` bytes, at least one, in the order of the header.
+
+        Those outside the content are left out; raises :class:`RangeNotSatisfiableError` if none
+        is left. ``None`` means "ignore the header and send everything": besides the reasons of
+        :meth:`parse`, there are more than ``limit`` ranges, or together they are longer than the content.
+        """
+        unit, _, specs = value.partition("=")
+        if unit.strip().lower() != "bytes" or specs.count(",") >= limit:
+            return None
+        ranges: list[ByteRange] = []
+        outside = False
+        for spec in specs.split(","):
+            if not (spec := spec.strip()):
+                continue  # RFC 9110, 5.6.1.2: a list may have empty elements
+            try:
+                byte_range = cls._parse_spec(spec, size)
+            except RangeNotSatisfiableError:
+                outside = True
+                continue
+            if byte_range is None:
+                return None
+            ranges.append(byte_range)
+        if not ranges:
+            if outside:
+                raise RangeNotSatisfiableError(value)
+            return None
+        return tuple(ranges) if sum(r.length for r in ranges) <= size else None
+
+    @classmethod
+    def _parse_spec(cls, spec: str, size: int) -> ByteRange | None:
+        match = _BYTE_RANGE.fullmatch(spec)
         if match is None:
             return None
         first, last = match.groups()
@@ -1296,12 +1456,12 @@ class ByteRange:
             if end is None:
                 return None  # "bytes=-": malformed
             if end == 0:
-                raise RangeNotSatisfiableError(value)
+                raise RangeNotSatisfiableError(spec)
             if size == 0:
                 return None  # nothing to slice: send the (empty) full body
             return cls(max(0, size - end), size - 1)
         if start >= size:
-            raise RangeNotSatisfiableError(value)
+            raise RangeNotSatisfiableError(spec)
         if end is None:
             end = size - 1
         if end < start:
