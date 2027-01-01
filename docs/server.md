@@ -2423,7 +2423,8 @@ a middleware of the other form when it starts, with a `TypeError` that names
 the mode it needs.
 
 What a middleware changes in `request.headers` is changed for the rest of the
-chain and the handler, `def` handlers behind an async middleware included. So a
+chain and the handler, `def` handlers behind an async middleware included, and
+`request.raw_headers` and `request.cookies` follow. So a
 middleware can remove headers that a client must not send, or add what it verified.
 
 ::::{tab-set}
