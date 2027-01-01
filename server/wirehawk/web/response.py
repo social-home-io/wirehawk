@@ -123,6 +123,7 @@ class StreamResponse:
         self._channel: Any = None
         self._prepared = False
         self._eof = False
+        self._ahead = False  # write() may hand over chunks without a wait
         self._write_timeout: float | None = None
 
     # ------------------------------------------------------------ metadata
