@@ -76,6 +76,24 @@ def _decode_path(raw: str) -> str:
     return unquote(raw) if "%" in raw else raw
 
 
+def _target_parts(raw_path: str, qs: str) -> tuple[str, str, str]:
+    """``raw_path``, ``query_string`` and ``path`` of a request whose target has these before and after the ``?``."""
+    if not qs.isascii() or "#" in qs:
+        # "#" (any protocol) or raw non-ASCII bytes (HTTP/2, HTTP/3; the
+        # engine passes bytes as Latin-1): percent-encoded as in
+        # request.url.query, so query values decode as UTF-8 like the path.
+        qs = _escape_target(qs)
+    path = raw_path if "%" not in raw_path and raw_path.isascii() else _decode_path(raw_path)
+    return raw_path, qs, path
+
+
+def _routing_path(raw_path: str, path: str) -> str:
+    """``path``, the decoded ``raw_path``, for the router, which tells an encoded slash from a separator."""
+    if "%2F" not in raw_path and "%2f" not in raw_path:
+        return path
+    return _ENCODED_SLASH.join(map(_decode_path, _PERCENT_2F.split(raw_path)))
+
+
 class Request:
     """The common base of :class:`AsyncRequest` and :class:`SyncRequest`.
 
@@ -110,7 +128,14 @@ class Request:
         "match_info",
     )
 
-    def __init__(self, channel: AsyncChannel | SyncChannel, app: Application, match_info: MatchInfo) -> None:
+    def __init__(
+        self,
+        channel: AsyncChannel | SyncChannel,
+        app: Application,
+        match_info: MatchInfo,
+        parts: tuple[str, str, str] | None = None,
+    ) -> None:
+        """``parts``: what :func:`_target_parts` made of the target, if the caller has it."""
         if type(self) is Request:
             raise TypeError(
                 "Request is the common base of the two request forms; the server passes an AsyncRequest "
@@ -137,16 +162,10 @@ class Request:
         self._content: AsyncBodyReader | SyncBodyReader | None = None
         #: The accepted WebSocket; the dispatcher closes it when the handler exits.
         self._websocket: AsyncWebSocket | SyncWebSocket | None = None
-        target = channel.exchange.target
-        raw_path, sep, qs = target.partition("?")
-        self._raw_path = raw_path
-        if not qs.isascii() or "#" in qs:
-            # "#" (any protocol) or raw non-ASCII bytes (HTTP/2, HTTP/3; the
-            # engine passes bytes as Latin-1): percent-encoded as in
-            # request.url.query, so query values decode as UTF-8 like the path.
-            qs = _escape_target(qs)
-        self._query_string = qs if sep else ""
-        self._path = _decode_path(raw_path)
+        if parts is None:
+            raw_path, _, qs = channel.exchange.target.partition("?")
+            parts = _target_parts(raw_path, qs)
+        self._raw_path, self._query_string, self._path = parts
 
     def _accepted(self, ws: AsyncWebSocket | SyncWebSocket) -> None:
         self._websocket = ws
@@ -156,9 +175,7 @@ class Request:
 
     def _routing_path(self) -> str:
         """:attr:`path` for the router, which tells an encoded slash from a separator."""
-        if "%2" not in self._raw_path:
-            return self._path
-        return _ENCODED_SLASH.join(map(_decode_path, _PERCENT_2F.split(self._raw_path)))
+        return self._path if "%" not in self._raw_path else _routing_path(self._raw_path, self._path)
 
     # ------------------------------------------------------------ per-request state
     @property
@@ -978,9 +995,14 @@ class SyncRequest(Request):
     _content: SyncBodyReader | None
 
     def __init__(
-        self, channel: SyncChannel, app: Application, match_info: MatchInfo, origin: AsyncRequest | None = None
+        self,
+        channel: SyncChannel,
+        app: Application,
+        match_info: MatchInfo,
+        parts: tuple[str, str, str] | None = None,
+        origin: AsyncRequest | None = None,
     ) -> None:
-        super().__init__(channel, app, match_info)
+        super().__init__(channel, app, match_info, parts)
         #: The async request that this is the blocking view of. They share the body and the headers.
         self._origin = origin
         if origin is not None:
