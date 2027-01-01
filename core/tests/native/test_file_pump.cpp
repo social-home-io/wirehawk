@@ -319,6 +319,26 @@ void the_head_of_parts_is_refused() {
   CHECK(t.ex->aborts == 0 && t.ex->writes.empty());
 }
 
+// close() may block, as on a network file system: not on the I/O thread.
+void a_file_thread_closes_what_was_refused() {
+  for (const bool parts : {false, true}) {
+    Transfer t;
+    t.workers = t.ex->workers = std::make_shared<FileWorkers>(1);
+    std::promise<void> go;
+    t.workers->post([f = go.get_future().share()] { f.wait(); });
+    t.ex->refuse_head = Error::make(ErrorKind::invalid, "bad header");
+    const int fd = temp_file();
+    if (parts)
+      t.start(fd, three_parts(), 4000);
+    else
+      t.start(fd, 0, 90000, 4000);
+    t.check_failed(ErrorKind::invalid, "bad header");
+    CHECK(::fcntl(fd, F_GETFD) != -1);  // the only file thread is busy
+    go.set_value();
+    CHECK(t.wait([&] { return ::fcntl(fd, F_GETFD) == -1; }));
+  }
+}
+
 void a_part_is_too_short() {
   Transfer t;
   t.start(temp_file(), FileParts{{{"<a>", 0, 10}, {"<b>", 99990, 20}, {"<c>", 0, 10}}, "<end>"}, 4000);
@@ -348,6 +368,7 @@ int main() {
   a_stalled_client_holds_one_chunk_of_parts();
   a_write_of_parts_fails();
   the_head_of_parts_is_refused();
+  a_file_thread_closes_what_was_refused();
   a_part_is_too_short();
   std::puts("ok");
 }

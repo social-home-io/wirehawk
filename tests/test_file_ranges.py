@@ -433,6 +433,43 @@ def test_a_client_that_leaves(serve, root, side) -> None:
             assert c.get("/small.txt").content == SMALL
 
 
+@pytest.mark.parametrize("form", ["async", "sync"])
+async def test_what_goes_between_the_parts_is_not_waited_for(root, monkeypatch, form) -> None:
+    """Only the content is: the rest is small, and a wait for each of up to 32 parts takes time."""
+    response = FileResponse(root / "large.bin")
+    headers = {"Range": "bytes=0-399999,500000-899999"}
+    sent: list[bytes] = []
+    waited: list[int] = []
+
+    def write_ahead(self: Any, data: bytes) -> bool:
+        if len(data) > 1000:
+            return False
+        sent.append(data)
+        return True
+
+    def write(self: Any, data: bytes) -> None:
+        sent.append(data)
+        waited.append(len(data))
+
+    async def async_write(self: Any, data: bytes) -> None:
+        write(self, data)
+
+    if form == "async":
+        request = make_mocked_async_request("GET", "/", headers=headers)
+        monkeypatch.setattr(type(request._channel), "write", async_write)
+        monkeypatch.setattr(type(request._channel), "write_ahead", write_ahead)
+        await response._send_async(request)
+    else:
+        sync_request = make_mocked_sync_request("GET", "/", headers=headers)
+        monkeypatch.setattr(type(sync_request._channel), "write", write)
+        monkeypatch.setattr(type(sync_request._channel), "write_ahead", write_ahead)
+        response._send_sync(sync_request)
+    assert waited == [400_000, 400_000]
+    assert parts(response.headers["content-type"], b"".join(sent)) == ranges_of(
+        LARGE, "application/octet-stream", (0, 399_999), (500_000, 899_999)
+    )
+
+
 async def test_a_cancelled_response_closes_the_file(root, monkeypatch) -> None:
     path = root / "large.bin"
     request = make_mocked_async_request("GET", "/", headers={"Range": "bytes=0-399999,500000-899999"})
