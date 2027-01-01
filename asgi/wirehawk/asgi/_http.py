@@ -68,6 +68,15 @@ class HTTPExchange:
             # It was told that the request is over, and many frameworks raise an error of their own then.
             log.debug("The ASGI application raised after the request had failed", exc_info=exc)
             raise self._failure from None
+        return self.result()
+
+    @property
+    def ended(self) -> bool:
+        """The response is complete, or nobody waits for it any more."""
+        return self._response is not None or self._failure is not None
+
+    def result(self) -> StreamResponse:
+        """The response that was sent, once the application returned."""
         if self._response is not None:
             return self._response
         if self._failure is not None:

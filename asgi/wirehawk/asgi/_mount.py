@@ -12,10 +12,12 @@ from ._http import HTTPExchange
 from ._lifespan import LifespanRunner
 from ._scope import connection_scope
 from ._types import ASGIApp
+from ._websocket import WebSocketExchange
 
 __all__ = ["mount_asgi"]
 
 _ASGI_HTTP: Final = {"version": "3.0", "spec_version": "2.3"}
+_ASGI_WEBSOCKET: Final = {"version": "3.0", "spec_version": "2.4"}  # sending after the end raises an OSError
 
 
 class _Mount:
@@ -27,8 +29,17 @@ class _Mount:
         self._root_path = config.root_path
         self.lifespan = None if config.lifespan is Lifespan.OFF else LifespanRunner(asgi_app, config.lifespan)
 
-    async def handle(self, request: AsyncRequest) -> StreamResponse:
+    async def handle(self, request: AsyncRequest) -> StreamResponse | None:
         scope = connection_scope(request, self._root_path, self._prefix)
+        if request.is_websocket and request.method in ("GET", "CONNECT"):
+            scope["type"] = "websocket"
+            scope["asgi"] = _ASGI_WEBSOCKET.copy()
+            scope["scheme"] = "wss" if scope["scheme"] == "https" else "ws"
+            offered = request.headers.get_all("sec-websocket-protocol")
+            scope["subprotocols"] = [name for value in offered for part in value.split(",") if (name := part.strip())]
+            scope["extensions"] = {"websocket.http.response": {}}
+            self._add_state(scope)
+            return await WebSocketExchange(request).run(self._app, scope)
         scope["type"] = "http"
         scope["asgi"] = _ASGI_HTTP.copy()
         scope["method"] = request.method

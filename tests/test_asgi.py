@@ -239,6 +239,24 @@ def test_behind_a_proxy(
     assert seen.scope["scheme"] == scheme
 
 
+def test_an_ipv4_client_of_a_listener_for_both_families() -> None:
+    seen = Seen()
+    server = SyncServer(mounted(recording(seen)), ServerConfig(listen=[ListenConfig(host="::", port=0)]))
+    try:
+        server.start()
+    except OSError:
+        pytest.skip("no IPv6 here")
+    try:
+        with socket.create_connection(("127.0.0.1", server.addresses[0].port), timeout=WAIT) as sock:
+            sock.sendall(get(b"/"))
+            assert sock.recv(65536)
+    except ConnectionRefusedError:
+        pytest.skip("the listener takes IPv6 only")
+    finally:
+        server.stop()
+    assert seen.scope["client"][0] == "127.0.0.1"
+
+
 def test_a_unix_socket_has_no_client() -> None:
     seen = Seen()
     app = mounted(recording(seen))

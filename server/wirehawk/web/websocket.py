@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from wirehawk import _core
+from wirehawk.http import Headers, HeadersInput
 from wirehawk.websocket import WebSocketConfig
 
 from .exceptions import HTTPBadRequest, HTTPForbidden
@@ -45,7 +46,7 @@ class WebSocketHandshake:
         request: Request,
         subprotocols: Sequence[str],
         config: WebSocketConfig | None,
-        extra_headers: Mapping[str, str] | None,
+        extra_headers: HeadersInput,
     ) -> WebSocketHandshake:
         """Check the client's handshake and prepare the answer.
 
@@ -93,8 +94,7 @@ class WebSocketHandshake:
                 options = negotiated
                 extensions = response
                 out.append(("Sec-WebSocket-Extensions", response))
-        for k, v in (extra_headers or {}).items():
-            out.append((k, v))
+        out += Headers(extra_headers).multi_items()
         return cls(out, options, subprotocol, extensions)
 
     @staticmethod

@@ -11,7 +11,7 @@ from urllib.parse import unquote
 
 from wirehawk import _core
 from wirehawk.exceptions import ConnectionClosedError, InvalidRequestError
-from wirehawk.http import URL, Address, Headers, http_version_label
+from wirehawk.http import URL, Address, Headers, HeadersInput, http_version_label
 from wirehawk.http.charset import text_codec
 from wirehawk.http.cookies import parse_cookie_headers
 from wirehawk.http.url import _escape_target
@@ -879,7 +879,7 @@ class AsyncRequest(Request):
         *,
         subprotocols: Sequence[str] = (),
         config: WebSocketConfig | None = None,
-        headers: Mapping[str, str] | None = None,
+        headers: HeadersInput = None,
     ) -> AsyncWebSocket:
         """Accept a WebSocket upgrade (HTTP/1.1 Upgrade, or extended CONNECT on HTTP/2 and HTTP/3).
 
@@ -887,6 +887,7 @@ class AsyncRequest(Request):
         preference; the first one the client offered is selected. ``config``
         replaces the application's ``ServerConfig.websocket``, except for its
         ``allowed_origins`` and ``require_origin`` where it has none of its own.
+        ``headers`` are sent with the acceptance; pairs can repeat a name, such as ``Set-Cookie``.
         """
         hs = WebSocketHandshake.negotiate(self, subprotocols, config, headers)
         native = await self._channel.accept_websocket(hs.response_headers, hs.options)
@@ -1015,7 +1016,7 @@ class SyncRequest(Request):
         *,
         subprotocols: Sequence[str] = (),
         config: WebSocketConfig | None = None,
-        headers: Mapping[str, str] | None = None,
+        headers: HeadersInput = None,
     ) -> SyncWebSocket:
         hs = WebSocketHandshake.negotiate(self, subprotocols, config, headers)
         native = self._channel.accept_websocket(hs.response_headers, hs.options)
