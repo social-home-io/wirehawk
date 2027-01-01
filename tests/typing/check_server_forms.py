@@ -248,6 +248,8 @@ def base_has_no_form_methods(request: Request, reader: BodyReader, server: Serve
 
 # ---------------------------------------------------------------- requests and bodies
 async def async_request(request: AsyncRequest) -> Response:
+    assert_type(await request.wait_disconnected(), bool)
+    assert_type(await request.wait_disconnected(timeout=1), bool)
     describe(request)
     assert_type(await request.read(), bytes)
     assert_type(request.content, AsyncBodyReader)
@@ -270,6 +272,8 @@ async def async_request(request: AsyncRequest) -> Response:
 
 
 def sync_request(request: SyncRequest) -> Response:
+    assert_type(request.wait_disconnected(), bool)
+    assert_type(request.wait_disconnected(timeout=1), bool)
     describe(request)
     assert_type(request.read(), bytes)
     assert_type(request.content, SyncBodyReader)

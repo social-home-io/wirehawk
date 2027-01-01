@@ -743,6 +743,23 @@ class AsyncRequest(Request):
     async def post(self) -> FormData:
         return self._form(await self.read())
 
+    async def wait_disconnected(self, timeout: float | None = None) -> bool:
+        """Wait until the client goes away; ``True`` then, as :attr:`disconnected`.
+
+        ``False``: ``timeout`` seconds passed, or the client can't go away any
+        more, because the complete response was handed over, a WebSocket was
+        accepted or the request was aborted. ``timeout=None`` waits as long as
+        it takes.
+
+        For a handler that waits for something else meanwhile, next to it in a
+        task of its own. Any number of tasks can wait, and a cancelled one
+        disturbs no other. A request is watched from the first call.
+
+        >>> async with asyncio.TaskGroup() as tasks:
+        ...     left = tasks.create_task(request.wait_disconnected())
+        """
+        return await self._channel.wait_disconnected(None if timeout is None else check_timeout("timeout", timeout))
+
     async def iter_chunks(self) -> AsyncIterator[bytes]:
         """Stream the body as it arrives (consumes it, unless :meth:`read` kept it already)."""
         if self._body is not None:
@@ -888,6 +905,16 @@ class SyncRequest(Request):
 
     def post(self) -> FormData:
         return self._form(self.read())
+
+    def wait_disconnected(self, timeout: float | None = None) -> bool:
+        """Block until the client goes away (see :meth:`AsyncRequest.wait_disconnected`).
+
+        With ``timeout`` it is a pause that ends early when nobody waits for the response any more:
+
+        >>> while not request.wait_disconnected(timeout=1):
+        ...     response.write(reading())
+        """
+        return self._channel.wait_disconnected(None if timeout is None else check_timeout("timeout", timeout))
 
     def iter_chunks(self) -> Iterator[bytes]:
         if self._body is not None:

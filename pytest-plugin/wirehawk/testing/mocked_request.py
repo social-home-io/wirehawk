@@ -220,6 +220,9 @@ class _MockAsyncChannel(AsyncChannel):
     async def accept_websocket(self, headers: HeaderList, options: _core.WsOptions) -> _core.WebSocket:
         raise RuntimeError(_WEBSOCKET_REFUSED)
 
+    async def wait_disconnected(self, timeout: float | None) -> bool:
+        return self._ex.disconnected  # it changes by nothing that a wait would see
+
     def abort(self, connection: bool = False) -> None:
         self.aborted = True
 
@@ -262,6 +265,9 @@ class _MockSyncChannel(SyncChannel):
 
     def accept_websocket(self, headers: HeaderList, options: _core.WsOptions) -> _core.WebSocket:
         raise RuntimeError(_WEBSOCKET_REFUSED)
+
+    def wait_disconnected(self, timeout: float | None) -> bool:
+        return self._ex.disconnected
 
     def abort(self, connection: bool = False) -> None:
         self.aborted = True
@@ -308,7 +314,8 @@ def make_mocked_async_request(
       for one on an adopted listener, with the address that
       ``adopt_connection()`` would be told as ``remote``.
     * ``disconnected``: :attr:`~wirehawk.web.Request.disconnected`, for code
-      that asks whether its client went away. It never changes by itself.
+      that asks whether its client went away. It never changes by itself, so
+      ``request.wait_disconnected()`` returns it at once, whatever its timeout.
 
     A response can be prepared and written: its output is discarded, but an
     invalid status or header raises the :class:`ValueError` a server raises.
