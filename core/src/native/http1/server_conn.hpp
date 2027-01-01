@@ -9,6 +9,7 @@
 
 #include "net/deadline.hpp"
 #include "net/transport.hpp"
+#include "server/file_parts.hpp"
 #include "server/response_head.hpp"
 #include "server/server.hpp"
 
@@ -46,6 +47,8 @@ class H1ServerConn final : public ServerConnection, public std::enable_shared_fr
   void send_head(H1Exchange* ex, int status, Headers headers, Exchange::DoneCb done);
   void send_chunk(H1Exchange* ex, Payload chunk, Exchange::DoneCb done);
   void send_file(H1Exchange* ex, int status, Headers headers, std::shared_ptr<FileBody> file, Exchange::DoneCb done);
+  // A chunk of a started response with a Content-Length (Exchange::write_file).
+  void send_file_chunk(H1Exchange* ex, std::shared_ptr<FileBody> file, Exchange::DoneCb done);
   // Whether send_file() can take a file of this size. With TLS only the kernel's (ServerConfig::kernel_tls_min_file):
   // a large file is what makes the connection change to it, and then all files go that way.
   bool can_send_file(uint64_t size) {
@@ -90,6 +93,7 @@ class H1ServerConn final : public ServerConnection, public std::enable_shared_fr
     double write_timeout = 0;        // the exchange's (queue_write())
     size_t size() const noexcept { return head.size() + body.size + tail.size(); }
   };
+  bool attach_socket(FileBody& file);
   void queue_write(OutItem item);
   void flush();
   void send_file_part(std::shared_ptr<FileBody> file);
@@ -235,6 +239,23 @@ class H1Exchange final : public Exchange {
       else
         Exchange::do_respond_file(status, std::move(headers), std::move(file), std::move(done));
     });
+  }
+  void do_respond_file_parts(int status, Headers headers, std::shared_ptr<FileBody> file, FileParts parts,
+                             DoneCb done) override {
+    auto c = conn_;
+    file_ = file;
+    file_conn_ = c;
+    c->step([&] {
+      uint64_t size = 0;
+      for (const auto& part : parts.parts) size += part.length;
+      const bool direct = c->can_send_file(size);
+      send_file_parts(shared_from_this(), c->file_workers(), status, std::move(headers), std::move(file),
+                      std::move(parts), direct, std::move(done));
+    });
+  }
+  void do_write_file(std::shared_ptr<FileBody> file, DoneCb done) override {
+    auto c = conn_;
+    c->step([&] { c->send_file_chunk(this, std::move(file), std::move(done)); });
   }
   std::shared_ptr<FileWorkers> file_workers() const override { return conn_->file_workers(); }
   const std::shared_ptr<WebSocketLimit>& websocket_limit() const override { return conn_->websocket_limit(); }

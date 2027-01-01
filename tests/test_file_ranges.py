@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 from test_sendfile import eventually, open_files
+from wirehawk import _core
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.exceptions import WirehawkError
 from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
@@ -254,6 +255,56 @@ def test_hooks_see_the_multipart_response(serve, root, side) -> None:
             assert seen.pop() == (206, r.headers["content-type"], str(len(r.content)), False)
 
 
+@pytest.mark.parametrize("chunk_size", [1000, 1 << 20])
+def test_a_hook_that_changed_the_framing(serve, root, side, chunk_size) -> None:
+    """The parts are then read here and sent as a stream, as is a whole file."""
+
+    def hook(request: Request, response: StreamResponse) -> None:
+        response.headers.pop("Content-Length", None)
+
+    with (
+        start(serve, side, root, hook=hook, file_chunk_size=chunk_size) as srv,
+        SyncClient(config=CFG, base_url=srv.url()) as c,
+    ):
+        r = c.get("/large.bin", headers={"Range": "bytes=700000-999999,5-9,0-0"})
+        assert (r.status_code, r.headers.get("content-length")) == (206, None)
+        assert parts(r.headers["content-type"], r.content) == ranges_of(
+            LARGE, "application/octet-stream", (700_000, 999_999), (5, 9), (0, 0)
+        )
+    assert eventually(lambda: open_files(root / "large.bin") == 0)
+
+
+def test_a_connection_is_kept_after_parts_of_a_large_file(serve, root, side) -> None:
+    with (
+        start(serve, side, root) as srv,
+        socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), 10) as s,
+    ):
+        ask = "GET /large.bin HTTP/1.1\r\nHost: x\r\nRange: bytes=0-299999,400000-999999\r\n\r\n"
+        s.sendall((ask * 3 + "GET /small.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").encode())
+        with s.makefile("rb") as stream:
+            for n in range(4):
+                status, fields = stream.readline(), {}
+                while line := stream.readline().strip():
+                    name, _, value = line.decode().partition(": ")
+                    fields[name.lower()] = value
+                body = stream.read(int(fields["content-length"]))
+                if n == 3:
+                    assert (status[9:12], body, stream.read()) == (b"200", SMALL, b"")
+                else:
+                    assert status[9:12] == b"206"
+                    assert parts(fields["content-type"], body) == ranges_of(
+                        LARGE, "application/octet-stream", (0, 299_999), (400_000, 999_999)
+                    )
+
+
+def test_split_checks_the_parts(root) -> None:
+    with (root / "small.txt").open("rb") as f:
+        body = _core.FileRange(f.fileno(), 0, 1, 1000)
+    for wrong in ([], [(b"", -1, 5)], [(b"", 0, 0)], [(b"", 0, 1), (b"", 0, -1)]):
+        with pytest.raises(ValueError, match="part"):
+            body.split(wrong, b"")
+
+
 # ------------------------------------------------------------ a response that is kept
 @pytest.mark.parametrize("side", ["async", "sync", "threaded"])
 @pytest.mark.parametrize("name", ["small.txt", "large.bin"])
@@ -343,6 +394,29 @@ def test_a_small_file_that_shrinks_ends_the_connection(serve, root, side, monkey
         assert c.get("/small.txt").content == SMALL[:60]
 
 
+@pytest.mark.parametrize("proto", ["h1", "h1-tls", "h2"])
+def test_a_large_file_that_shrinks_ends_the_response(serve, pki, root, side, monkeypatch, proto) -> None:
+    path = root / "large.bin"
+    plan = FileResponse._plan
+
+    def shrink(self: FileResponse, *args: Any) -> Any:
+        planned = plan(self, *args)
+        if self.path.name == path.name:
+            os.truncate(path, 600_000)
+        return planned
+
+    monkeypatch.setattr(FileResponse, "_plan", shrink)
+    version = HTTPVersion.HTTP_2 if proto == "h2" else HTTPVersion.HTTP_1_1
+    tls = {} if proto == "h1" else {"tls": pki.client_tls()}
+    config = ClientConfig(trust_env=False, http_version=version, **tls)
+    server_tls = {} if proto == "h1" else {"tls": pki.server_tls()}
+    with start(serve, side, root, **server_tls) as srv, SyncClient(config=config, base_url=srv.url()) as c:
+        with pytest.raises(WirehawkError):
+            c.get("/large.bin", headers={"Range": "bytes=0-299999,400000-899999,5-9"})
+        assert c.get("/small.txt").content == SMALL
+        assert eventually(lambda: open_files(path) == 0)
+
+
 def test_a_client_that_leaves(serve, root, side) -> None:
     big = root / "big.bin"
     with big.open("wb") as f:
@@ -357,6 +431,43 @@ def test_a_client_that_leaves(serve, root, side) -> None:
         assert eventually(lambda: open_files(big) == 0)
         with SyncClient(config=CFG, base_url=srv.url()) as c:
             assert c.get("/small.txt").content == SMALL
+
+
+@pytest.mark.parametrize("form", ["async", "sync"])
+async def test_what_goes_between_the_parts_is_not_waited_for(root, monkeypatch, form) -> None:
+    """Only the content is: the rest is small, and a wait for each of up to 32 parts takes time."""
+    response = FileResponse(root / "large.bin")
+    headers = {"Range": "bytes=0-399999,500000-899999"}
+    sent: list[bytes] = []
+    waited: list[int] = []
+
+    def write_ahead(self: Any, data: bytes) -> bool:
+        if len(data) > 1000:
+            return False
+        sent.append(data)
+        return True
+
+    def write(self: Any, data: bytes) -> None:
+        sent.append(data)
+        waited.append(len(data))
+
+    async def async_write(self: Any, data: bytes) -> None:
+        write(self, data)
+
+    if form == "async":
+        request = make_mocked_async_request("GET", "/", headers=headers)
+        monkeypatch.setattr(type(request._channel), "write", async_write)
+        monkeypatch.setattr(type(request._channel), "write_ahead", write_ahead)
+        await response._send_async(request)
+    else:
+        sync_request = make_mocked_sync_request("GET", "/", headers=headers)
+        monkeypatch.setattr(type(sync_request._channel), "write", write)
+        monkeypatch.setattr(type(sync_request._channel), "write_ahead", write_ahead)
+        response._send_sync(sync_request)
+    assert waited == [400_000, 400_000]
+    assert parts(response.headers["content-type"], b"".join(sent)) == ranges_of(
+        LARGE, "application/octet-stream", (0, 399_999), (500_000, 899_999)
+    )
 
 
 async def test_a_cancelled_response_closes_the_file(root, monkeypatch) -> None:

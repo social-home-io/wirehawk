@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace wh {
 
@@ -57,6 +59,17 @@ struct FileBody {
   const size_t chunk;                    // bytes per system call
   bool copy = false;                     // sendfile() does not support this file: pread() and send()
   std::shared_ptr<FileWorkers> workers;  // closes `fd` (close() may block, too)
+};
+
+// Several parts of one file as one body: `head` goes before a part, `end` after the last one.
+struct FilePart {
+  std::string head;
+  int64_t offset;
+  uint64_t length;  // not 0
+};
+struct FileParts {
+  std::vector<FilePart> parts;
+  std::string end;
 };
 
 struct FileProgress {

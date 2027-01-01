@@ -5,6 +5,7 @@
 
 #include "base/unwind.hpp"
 #include "net/deadline.hpp"
+#include "server/file_parts.hpp"
 #include "server/file_pump.hpp"
 #include "server/file_send.hpp"
 #include "websocket/websocket.hpp"
@@ -144,6 +145,45 @@ void Exchange::respond_file(int status, Headers headers, std::shared_ptr<FileBod
         self->do_respond_file(status, std::move(headers), std::move(file), std::move(done));
       },
       told);
+}
+
+void Exchange::respond_file_parts(int status, Headers headers, std::shared_ptr<FileBody> file, FileParts parts,
+                                  DoneCb done) {
+  Told* const told = wh::tell_once(done);
+  on_io(
+      [self = shared_from_this(), status, headers = std::move(headers), file = std::move(file),
+       parts = std::move(parts), done = std::move(done)](bool live) mutable {
+        if (!live || !self->attached()) {
+          if (done) done(closed_error());
+          return;
+        }
+        self->response_over();
+        self->do_respond_file_parts(status, std::move(headers), std::move(file), std::move(parts), std::move(done));
+      },
+      told);
+}
+
+void Exchange::do_respond_file_parts(int status, Headers headers, std::shared_ptr<FileBody> file, FileParts parts,
+                                     DoneCb done) {
+  send_file_parts(shared_from_this(), file_workers(), status, std::move(headers), std::move(file), std::move(parts),
+                  /*direct=*/false, std::move(done));
+}
+
+void Exchange::write_file(std::shared_ptr<FileBody> file, DoneCb done) {
+  Told* const told = wh::tell_once(done);
+  on_io(
+      [self = shared_from_this(), file = std::move(file), done = std::move(done)](bool live) mutable {
+        if (!live || !self->sendable()) {
+          if (done) done(closed_error());
+          return;
+        }
+        self->do_write_file(std::move(file), std::move(done));
+      },
+      told);
+}
+
+void Exchange::do_write_file(std::shared_ptr<FileBody>, DoneCb done) {
+  if (done) done(Error::make(ErrorKind::internal, "this connection doesn't send files itself"));
 }
 
 void Exchange::do_respond_file(int status, Headers headers, std::shared_ptr<FileBody> file, DoneCb done) {

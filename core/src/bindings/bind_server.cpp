@@ -3,9 +3,13 @@
 
 #include <fcntl.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/tuple.h>
 #include <algorithm>
+#include <memory>
 #include <optional>
+#include <tuple>
 #include <utility>
+#include <vector>
 #include "connector/host.hpp"
 #include "memory_stream.hpp"
 #include "net/kernel_tls.hpp"
@@ -378,6 +382,15 @@ void op_sync(Op&& op) {
 // Part of a file to send; `body` is gone once a response took it.
 struct FileRange {
   std::shared_ptr<wh::FileBody> body;
+  std::unique_ptr<wh::FileParts> parts{};  // null: the range is the whole body
+  // The response with it as its body.
+  void respond(wh::Exchange& ex, int status, wh::Headers h, std::shared_ptr<wh::FileBody> f,
+               wh::Exchange::DoneCb done) {
+    if (parts)
+      ex.respond_file_parts(status, std::move(h), std::move(f), std::move(*parts), std::move(done));
+    else
+      ex.respond_file(status, std::move(h), std::move(f), std::move(done));
+  }
   std::shared_ptr<wh::FileBody> take() {
     if (!body) throw nb::value_error("the file range was sent already");
     return std::exchange(body, nullptr);
@@ -583,7 +596,21 @@ void init_server(nb::module_& m) {
             }
             new (self) FileRange(FileRange::of(own, offset, length, chunk));
           },
-          nb::arg("fd"), nb::arg("offset"), nb::arg("length"), nb::arg("chunk_size"));
+          nb::arg("fd"), nb::arg("offset"), nb::arg("length"), nb::arg("chunk_size"))
+      .def(
+          "split",
+          [](FileRange& self, const std::vector<std::tuple<nb::bytes, int64_t, int64_t>>& parts, nb::bytes end) {
+            auto all = std::make_unique<wh::FileParts>();
+            for (const auto& [head, offset, length] : parts) {
+              if (offset < 0 || length <= 0) throw nb::value_error("invalid part of a file");
+              all->parts.push_back({{head.c_str(), head.size()}, offset, static_cast<uint64_t>(length)});
+            }
+            if (all->parts.empty()) throw nb::value_error("no part of the file");
+            all->end.assign(end.c_str(), end.size());
+            self.parts = std::move(all);
+          },
+          nb::arg("parts"), nb::arg("end"),
+          "Send these parts of the file instead: (what goes before it, offset, length), and `end` after the last one.");
 
   nb::class_<Content>(m, "Content", "What a native thread read of a file. Exchange.respond() sends it without a copy.")
       .def("__len__", [](const Content& c) { return c.data.size; })
@@ -1009,7 +1036,7 @@ void init_server(nb::module_& m) {
             wh::Headers h = response_headers(headers);
             if (!claim_response(*ex, write_timeout)) return false;
             op_async(b, fut, [&](wh::Exchange::DoneCb cb) {
-              ex->respond_file(status, std::move(h), std::move(f), std::move(cb));
+              file.respond(*ex, status, std::move(h), std::move(f), std::move(cb));
             });
             return true;
           },
@@ -1025,7 +1052,7 @@ void init_server(nb::module_& m) {
             wh::Headers h = response_headers(headers);
             if (!claim_response(*ex, write_timeout)) return false;
             op_sync(
-                [&](wh::Exchange::DoneCb cb) { ex->respond_file(status, std::move(h), std::move(f), std::move(cb)); });
+                [&](wh::Exchange::DoneCb cb) { file.respond(*ex, status, std::move(h), std::move(f), std::move(cb)); });
             return true;
           },
           nb::arg("status"), nb::arg("headers"), nb::arg("file"), nb::arg("write_timeout") = nb::none(),

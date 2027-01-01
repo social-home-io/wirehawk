@@ -22,6 +22,7 @@ namespace wh {
 
 class Deadline;
 struct FileBody;
+struct FileParts;
 class FileWorkers;
 class WebSocket;
 
@@ -205,6 +206,12 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // HTTP/1.x doesn't copy it through the process (sendfile()); elsewhere
   // threads for files read it (pump_file()).
   void respond_file(int status, Headers headers, std::shared_ptr<FileBody> file, DoneCb done);
+  // As respond_file(), with `parts` of the file and what goes around them as the body. `file` is
+  // at the first of them. See send_file_parts().
+  void respond_file_parts(int status, Headers headers, std::shared_ptr<FileBody> file, FileParts parts, DoneCb done);
+  // A chunk of a started response: file->remaining bytes (not 0) of `file`, which is the caller's again once `done`
+  // runs. Only for a connection that sends files itself (send_file_parts()).
+  void write_file(std::shared_ptr<FileBody> file, DoneCb done);
   void read_body(ChunkCb cb);
   // Read the rest of the body into `body`, as if it had been delivered inline (body_complete), then
   // call `done`: nobody waits in a thread for it meanwhile. It is a reader like read_body(): it
@@ -377,6 +384,9 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // Abort after the exchange left its connection (e.g. while its file is sent).
   virtual void do_abort_detached() {}
   virtual void do_respond_file(int status, Headers headers, std::shared_ptr<FileBody> file, DoneCb done);
+  virtual void do_respond_file_parts(int status, Headers headers, std::shared_ptr<FileBody> file, FileParts parts,
+                                     DoneCb done);
+  virtual void do_write_file(std::shared_ptr<FileBody> file, DoneCb done);
   // Bytes of a declared Content-Length are missing: do_finish() would drop
   // the stream, and what is queued on it (HTTP/2, HTTP/3).
   virtual bool finish_resets() const noexcept { return false; }

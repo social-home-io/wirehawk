@@ -4,7 +4,9 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 
+#include "server/file_send.hpp"
 #include "server/request_head.hpp"
 #include "test_h2_common.hpp"
 #include "websocket/websocket.hpp"
@@ -1140,6 +1142,122 @@ void test_stop_after_the_engine(bool halt) {
   if (late >= 0) ::close(late);
 }
 
+// Parts of one file as a body, sent with sendfile(). Ends like that of any other response.
+struct Parts {
+  static constexpr size_t kPart = 6 << 20;  // the socket buffers don't take two: a client that doesn't read blocks it
+  std::string content = std::string(2 * kPart, '\0');
+  int fd;
+  std::atomic<int> calls{0}, errors{0};
+  std::mutex mu;
+  std::shared_ptr<Exchange> last;
+  std::weak_ptr<FileBody> file;
+  Parts() {
+    for (size_t i = 0; i < content.size(); ++i) content[i] = static_cast<char>((i * 2654435761u) >> 13);
+    char name[] = "/tmp/wh_h1_partsXXXXXX";
+    fd = ::mkstemp(name);
+    ::unlink(name);
+    CHECK(::write(fd, content.data(), content.size()) == static_cast<ssize_t>(content.size()));
+  }
+  ~Parts() { ::close(fd); }
+  Parts(const Parts&) = delete;
+  Parts& operator=(const Parts&) = delete;
+  std::string body() const {
+    return "<a>" + content.substr(kPart, kPart) + "<b>" + content.substr(7, 1) + "<c>" + content.substr(0, kPart) +
+           "<end>";
+  }
+  // GET /<n>: with a Content-Length that is off by n - 5.
+  void operator()(const std::shared_ptr<Exchange>& ex) {
+    FileParts parts{{{"<a>", kPart, kPart}, {"<b>", 7, 1}, {"<c>", 0, kPart}}, "<end>"};
+    const size_t length = body().size() + std::stoul(ex->head.target.substr(1)) - 5;
+    auto f = std::make_shared<FileBody>(::dup(fd), kPart, kPart, size_t{1} << 20);
+    {
+      std::lock_guard lk(mu);
+      last = ex;
+      file = f;
+    }
+    ex->respond_file_parts(206, {{"Content-Length", std::to_string(length)}}, std::move(f), std::move(parts),
+                           [this](const Error& e) {
+                             if (e) ++errors;
+                             ++calls;
+                           });
+  }
+  // The next response on the connection is complete, to the byte.
+  bool answered(int fd) const {
+    const timeval tv{20, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    std::string got;
+    while (got.size() < 4 || got.compare(got.size() - 4, 4, "\r\n\r\n") != 0) {
+      char c;
+      if (::recv(fd, &c, 1, 0) != 1) return false;
+      got += c;
+    }
+    std::string rest(body().size(), '\0');
+    for (size_t n = 0; n < rest.size();) {
+      const ssize_t r = ::recv(fd, rest.data() + n, rest.size() - n, 0);
+      if (r <= 0) return false;
+      n += static_cast<size_t>(r);
+    }
+    return got.compare(0, 12, "HTTP/1.1 206") == 0 && rest == body();
+  }
+  bool ended(int n) {
+    for (int i = 0; i < 1000; ++i) {
+      {
+        std::lock_guard lk(mu);
+        if (calls == n && file.expired()) return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return false;
+  }
+};
+
+void test_parts_of_a_file() {
+  const std::string get = " HTTP/1.1\r\nHost: x\r\n\r\n";
+  ServerConfig cfg;
+  cfg.timeouts.write = 1;
+  Parts parts;
+  TestServer s(Engine::create(2), cfg, [&](std::shared_ptr<Exchange> ex) { parts(ex); });
+  {  // the connection goes on, also with requests that were waiting
+    const int fd = connect_to(s.port);
+    send_all(fd, "GET /5" + get + "GET /5" + get);
+    CHECK(parts.answered(fd) && parts.answered(fd));
+    send_all(fd, "GET /5" + get);
+    CHECK(parts.answered(fd));
+    CHECK(parts.ended(3) && parts.errors == 0);
+    ::close(fd);
+  }
+  for (const char* wrong : {"GET /9", "GET /0"}) {  // more, or less, than the body has
+    const int before = parts.calls;
+    const int fd = connect_to(s.port);
+    send_all(fd, wrong + get);
+    CHECK(read_responses(fd, 2, 20000).size() <= 1);  // until the server closes it
+    CHECK(parts.ended(before + 1));
+    CHECK_EQ(parts.errors.exchange(0), 1);
+    ::close(fd);
+  }
+  for (const int way : {0, 1, 2}) {  // the client doesn't read, and: leaves, is timed out, or the response is aborted
+    const int before = parts.calls;
+    const int fd = connect_to(s.port);
+    send_all(fd, "GET /5" + get);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK_EQ(parts.calls.load(), before);
+    if (way == 0) ::shutdown(fd, SHUT_RDWR);
+    if (way == 2) {
+      std::lock_guard lk(parts.mu);
+      parts.last->abort();
+    }
+    if (way == 0) ::close(fd);
+    CHECK(parts.ended(before + 1));
+    CHECK_EQ(parts.errors.exchange(0), 1);
+    if (way != 0) ::close(fd);
+  }
+  {
+    std::lock_guard lk(parts.mu);
+    parts.last.reset();
+  }
+  s.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1168,6 +1286,8 @@ int main() {
   test_a_written_body_is_released_first();
   std::fprintf(stderr, "[unbuildable head without callback]\n");
   test_unbuildable_head_without_callback();
+  std::fprintf(stderr, "[parts of a file]\n");
+  test_parts_of_a_file();
   std::fprintf(stderr, "[websocket shutdown]\n");
   test_websocket_shutdown();
   std::fprintf(stderr, "[exchange / websocket outlive the engine]\n");

@@ -16,4 +16,9 @@ namespace wh {
 void pump_file(std::shared_ptr<Exchange> ex, std::shared_ptr<FileWorkers> workers, int status, Headers headers,
                std::shared_ptr<FileBody> file, Exchange::DoneCb done);
 
+// The same for a chunk of a response that has started: file->remaining bytes (not 0) of `file`, without the head and
+// the end of the response. `done` runs when they were written, and the pump doesn't use `file` any more.
+void pump_file_body(std::shared_ptr<Exchange> ex, std::shared_ptr<FileWorkers> workers, std::shared_ptr<FileBody> file,
+                    Exchange::DoneCb done);
+
 }  // namespace wh

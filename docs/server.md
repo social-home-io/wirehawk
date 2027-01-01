@@ -118,8 +118,7 @@ of them. More threads help if many files come from a slow disk or a network file
 system. Files on a file system without `sendfile()` support are read and
 sent by the same threads, too.
 
-A response with [several ranges](file-conditions) is the exception: the server reads its parts in Python, one chunk at a
-time, on a worker thread or with io_uring, and sends them without `sendfile()`. A single range is sent like a whole file.
+[Several ranges](file-conditions) of a file in one response go the same way, one after the other.
 
 On Linux, the kernel can also encrypt large files for `sendfile()`: see
 [kernel TLS](kernel-tls), an experimental option.
@@ -261,7 +260,7 @@ app.add_static("/downloads", "/srv/downloads")
 ```
 
 The first `FileResponse` or static file of at least `min_file_size` bytes changes its
-connection. For a range request, the size of the range counts; a response with several ranges never changes it. From then on the kernel encrypts everything the server
+connection. For a range request, the size of the range counts, or of all ranges together. From then on the kernel encrypts everything the server
 sends on that connection, small responses included; there is no way back within a
 connection. The server still decrypts what the client sends.
 

@@ -1,5 +1,5 @@
-// pump_file(): what an exchange gets from it, with a client that stalls, writes and reads that fail, and dropped
-// transfers.
+// pump_file() and send_file_parts(): what an exchange gets from them, with a client that stalls, writes and reads that
+// fail, and dropped transfers.
 #include "server/file_pump.hpp"
 
 #include <fcntl.h>
@@ -54,7 +54,7 @@ class FakeExchange final : public Exchange {
     head.method = "GET";
   }
   const char* http_version() const noexcept override { return "2"; }
-  bool attached() const noexcept override { return true; }
+  bool attached() const noexcept override { return !aborts; }
 
   std::shared_ptr<FileWorkers> workers;
   std::string body;
@@ -118,6 +118,15 @@ struct Transfer {
       ++calls;
       result = std::move(e);
       CHECK(file.expired() || result);  // closed first (a worker may still read for a transfer that failed)
+    });
+  }
+  void start(int fd, FileParts parts, size_t chunk) {
+    auto f = std::make_shared<FileBody>(fd, parts.parts[0].offset, parts.parts[0].length, chunk);
+    file = f;
+    ex->respond_file_parts(200, {}, std::move(f), std::move(parts), [this](Error e) {
+      ++calls;
+      result = std::move(e);
+      CHECK(file.expired() || result);
     });
   }
   // f() on the I/O thread
@@ -242,6 +251,107 @@ void dropped_with_the_engine() {
   CHECK(calls == 1);
 }
 
+FileParts three_parts() { return {{{"<a>", 90000, 9000}, {"<b>", 5, 1}, {"<c>", 0, 20000}}, "<end>"}; }
+
+std::string three_bodies() {
+  return "<a>" + content().substr(90000, 9000) + "<b>" + content().substr(5, 1) + "<c>" + content().substr(0, 20000) +
+         "<end>";
+}
+
+void parts_come_in_order() {
+  for (const size_t chunk : {size_t{1000}, size_t{4001}, size_t{1} << 20}) {
+    Transfer t;
+    t.start(temp_file(), three_parts(), chunk);
+    CHECK(t.wait([&] {
+      if (!t.ex->writes.empty()) t.ex->complete({});
+      return t.calls == 1;
+    }));
+    CHECK(!t.result && t.ex->starts == 1 && t.ex->finishes == 1 && t.ex->responds == 0 && t.ex->aborts == 0);
+    CHECK(t.ex->body == three_bodies());
+  }
+}
+
+void parts_without_a_body() {
+  Transfer t;
+  t.ex->head.method = "HEAD";
+  t.start(temp_file(), three_parts(), 1000);
+  CHECK(t.wait([&] { return t.calls == 1; }));
+  CHECK(!t.result && t.ex->responds == 1 && t.ex->starts == 0 && t.ex->body.empty());
+}
+
+// The next part is not read before the last write of the one before it is done.
+void a_stalled_client_holds_one_chunk_of_parts() {
+  Transfer t;
+  t.start(temp_file(), three_parts(), 4000);
+  CHECK(t.wait([&] { return t.ex->writes.size() == 3; }));  // "<a>" and two halves of a chunk
+  t.settle();
+  t.on_io([&] {
+    CHECK(t.ex->writes.size() == 3 && t.calls == 0);
+    CHECK(t.file.lock()->offset == 94000);
+  });
+  t.on_io([&] { t.ex->abort(); });
+  t.check_failed(ErrorKind::closed, "aborted");
+}
+
+// Whichever write fails: the head of a part, the file, or the end.
+void a_write_of_parts_fails() {
+  int failed = 0;
+  for (int good = 0;; ++good, ++failed) {
+    Transfer t;
+    t.start(temp_file(), three_parts(), 8000);
+    int n = 0;
+    CHECK(t.wait([&] {
+      if (!t.ex->writes.empty()) t.ex->complete(n++ == good ? Error::make(ErrorKind::timeout, "too slow") : Error{});
+      return t.calls == 1;
+    }));
+    if (!t.result) break;  // there are no more writes
+    t.check_failed(ErrorKind::timeout, "too slow");
+    CHECK(t.ex->aborts >= 1);
+  }
+  CHECK(failed > 6);
+}
+
+void the_head_of_parts_is_refused() {
+  Transfer t;
+  t.ex->refuse_head = Error::make(ErrorKind::invalid, "bad header");
+  t.start(temp_file(), three_parts(), 4000);
+  t.check_failed(ErrorKind::invalid, "bad header");
+  CHECK(t.ex->aborts == 0 && t.ex->writes.empty());
+}
+
+// close() may block, as on a network file system: not on the I/O thread.
+void a_file_thread_closes_what_was_refused() {
+  for (const bool parts : {false, true}) {
+    Transfer t;
+    t.workers = t.ex->workers = std::make_shared<FileWorkers>(1);
+    std::promise<void> go;
+    t.workers->post([f = go.get_future().share()] { f.wait(); });
+    t.ex->refuse_head = Error::make(ErrorKind::invalid, "bad header");
+    const int fd = temp_file();
+    if (parts)
+      t.start(fd, three_parts(), 4000);
+    else
+      t.start(fd, 0, 90000, 4000);
+    t.check_failed(ErrorKind::invalid, "bad header");
+    CHECK(::fcntl(fd, F_GETFD) != -1);  // the only file thread is busy
+    go.set_value();
+    CHECK(t.wait([&] { return ::fcntl(fd, F_GETFD) == -1; }));
+  }
+}
+
+void a_part_is_too_short() {
+  Transfer t;
+  t.start(temp_file(), FileParts{{{"<a>", 0, 10}, {"<b>", 99990, 20}, {"<c>", 0, 10}}, "<end>"}, 4000);
+  CHECK(t.wait([&] {
+    if (!t.ex->writes.empty()) t.ex->complete({});
+    return t.calls == 1;
+  }));
+  t.check_failed(ErrorKind::invalid, "before the declared Content-Length");
+  CHECK(t.ex->aborts >= 1 && t.ex->finishes == 0);
+  const std::string sent = "<a>" + content().substr(0, 10);
+  CHECK(t.ex->body == sent || t.ex->body == sent + "<b>");  // and no later part
+}
+
 }  // namespace
 
 int main() {
@@ -253,5 +363,12 @@ int main() {
   the_file_is_too_short();
   the_file_cannot_be_read();
   dropped_with_the_engine();
+  parts_come_in_order();
+  parts_without_a_body();
+  a_stalled_client_holds_one_chunk_of_parts();
+  a_write_of_parts_fails();
+  the_head_of_parts_is_refused();
+  a_file_thread_closes_what_was_refused();
+  a_part_is_too_short();
   std::puts("ok");
 }
