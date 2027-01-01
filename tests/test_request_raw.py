@@ -25,6 +25,7 @@ from wirehawk.web import (
     ServerConfig,
     SyncRequest,
     SyncServer,
+    SyncView,
     UnixListenConfig,
 )
 
@@ -167,3 +168,80 @@ def test_mocked_requests(make: Any) -> None:
     assert make("GET", "/", scheme="https").local_address == Address("127.0.0.1", 443)
     for listener in (Listener(kind=ListenerKind.UNIX, path="/run/x"), Listener(kind=ListenerKind.ADOPTED, name="x")):
         assert make("GET", "/", listener=listener).local_address is None
+
+
+# ------------------------------------------------------------ headers changed by a middleware
+def reply(request: Request) -> Response:
+    """What the handler sees, in every way it can look."""
+    raw = dict(request.raw_headers)
+    assert (b"x-remote-user" in raw) is ("x-remote-user" in request.headers)
+    request.headers["X-Handler"] = "was here"
+    return Response(text=f"{request.headers.get('X-Remote-User')} {request.headers.get('X-Verified-User')}")
+
+
+@pytest.mark.parametrize("looked", [False, True])
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("kind", ["async", "def", "view"])
+def test_every_handler_sees_headers_changed_by_an_async_middleware(
+    serve: Any, pki: Any, kind: str, version: str, looked: bool
+) -> None:
+    """Also a ``def`` handler: a middleware that removes what a client must not claim protects it as well."""
+    after: list[str | None] = []
+
+    async def verify(request: AsyncRequest, handler: Any) -> Any:
+        if looked:
+            assert request.raw_headers
+        del request.headers["X-Remote-User"]
+        request.headers["X-Verified-User"] = "ada"
+        response = await handler(request)
+        after.append(request.headers.get("X-Handler"))
+        return response
+
+    app = Application(middlewares=[verify])
+    if kind == "async":
+
+        async def handler(request: AsyncRequest) -> Response:
+            return reply(request)
+
+        app.get("/")(handler)
+    elif kind == "def":
+
+        def sync_handler(request: SyncRequest) -> Response:
+            return reply(request)
+
+        app.get("/")(sync_handler)
+    else:
+
+        class Page(SyncView):
+            def get(self) -> Response:
+                return reply(self.request)
+
+        app.add_route("*", "/", Page)
+    h3 = version == "h3"
+    versions = {"h1": HTTPVersion.HTTP_1_1, "h2": HTTPVersion.HTTP_2, "h3": HTTPVersion.HTTP_3}
+    config = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=h3, http_version=versions[version])
+    server = serve(app, tls=pki.server_tls() if h3 else None, http3=h3)
+    with server as srv, SyncClient(config=config) as c:
+        assert c.get(srv.url(), headers={"X-Remote-User": "root"}).text == "None ada"
+    assert after == ["was here"]
+
+
+def test_a_def_handler_and_its_async_middleware_share_the_headers(serve: Any) -> None:
+    """Nobody has looked at them before the handler does."""
+    after: list[str | None] = []
+
+    async def look(request: AsyncRequest, handler: Any) -> Any:
+        response = await handler(request)
+        after.append(request.headers.get("X-Handler"))
+        assert (b"x-handler", b"was here") in request.raw_headers
+        return response
+
+    app = Application(middlewares=[look])
+
+    @app.get("/")
+    def handler(request: SyncRequest) -> Response:
+        return reply(request)
+
+    with serve(app) as srv, SyncClient() as c:
+        assert c.get(srv.url()).text == "None None"
+    assert after == ["was here"]

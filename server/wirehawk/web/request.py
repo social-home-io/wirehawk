@@ -938,12 +938,21 @@ class SyncRequest(Request):
         self, channel: SyncChannel, app: Application, match_info: MatchInfo, origin: AsyncRequest | None = None
     ) -> None:
         super().__init__(channel, app, match_info)
-        #: The async request that this is the blocking view of. They share the body.
+        #: The async request that this is the blocking view of. They share the body and the headers.
         self._origin = origin
         if origin is not None:
             self._config, self._prepare, self._server = origin._config, origin._prepare, origin._server
             self._state = origin.state  # created here so both share one dict
             self._body = origin._body
+            self._headers = origin._headers
+
+    @property
+    def headers(self) -> Headers:
+        # One object with the request that the middlewares have: what they change in it, this one has to show.
+        if self._headers is None:
+            origin = self._origin
+            self._headers = Headers._from_list(self._channel.exchange.headers) if origin is None else origin.headers
+        return self._headers
 
     @property
     def content(self) -> SyncBodyReader:
