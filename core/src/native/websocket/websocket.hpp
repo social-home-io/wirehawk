@@ -171,6 +171,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   void fail(uint16_t code, std::string reason);
   void queue_frame(int opcode, std::string_view payload, Payload keep, bool rsv1, DoneCb done, bool keepalive = false);
   void flush();
+  void begin_write();
   void write_timed_out();
   void end_write_timeout();
   // `aborted`: without a wait for the write in flight.

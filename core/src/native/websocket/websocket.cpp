@@ -1002,7 +1002,7 @@ void WebSocket::queue_frame(int opcode, std::string_view payload, Payload keep, 
 
 namespace {
 // For several callbacks of the application: what one throws keeps nothing from the others. The first exception
-// is thrown on when all is done.
+// is thrown on when all is done, or the one that says that there is no memory: step() ends the session then.
 class FirstThrown {
  public:
   template <class F>
@@ -1011,16 +1011,22 @@ class FirstThrown {
       f();
     }
     WH_RETHROW_FORCED_UNWIND
+    catch (const std::bad_alloc&) {
+      if (!no_memory_) thrown_ = std::current_exception();
+      no_memory_ = true;
+    }
     catch (...) {
       if (!thrown_) thrown_ = std::current_exception();
     }
   }
+  bool no_memory() const noexcept { return no_memory_; }
   void rethrow() {
     if (thrown_) std::rethrow_exception(std::exchange(thrown_, nullptr));
   }
 
  private:
   std::exception_ptr thrown_;
+  bool no_memory_ = false;
 };
 }  // namespace
 
@@ -1028,6 +1034,15 @@ void WebSocket::flush() {
   // One write at a time: also when a callback of the last one sent something.
   if (writing_ || outq_.empty() || state_ == State::closed) return;
   writing_ = true;
+  try {
+    begin_write();
+  } catch (...) {  // it never began, so nothing waits for its end; give_up() tells the senders
+    writing_ = false;
+    throw;
+  }
+}
+
+void WebSocket::begin_write() {
   inflight_.clear();
   wbufs_.clear();
   while (!outq_.empty() && inflight_.size() < 64) {
@@ -1050,6 +1065,7 @@ void WebSocket::flush() {
     });
   }
   stream_->write(wbufs_, [self](const asio::error_code& ec, size_t) {
+    if (!self->writing_) return;  // write() threw all the same
     self->writing_ = false;
     self->end_write_timeout();
     self->step([&] {
@@ -1064,7 +1080,7 @@ void WebSocket::flush() {
       }
       for (auto& o : items)
         if (o.done) callbacks.run([&] { o.done(err.copy()); });
-      self->flush();  // nothing, if it has ended
+      if (!callbacks.no_memory()) self->flush();  // nothing, if it has ended
       self->release_when_idle();
       callbacks.rethrow();
     });
