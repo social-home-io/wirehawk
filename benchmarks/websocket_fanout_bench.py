@@ -7,6 +7,7 @@ numbers are the server's alone. Each case sends the same events to every socket
 with ``send_*()``, which waits for the write only when much is queued already:
 
 * ``send_json(event)``: encoded for every socket.
+* ``send_json(event)``, all differ: as replies are, which no two sockets share.
 * ``send_text(str)``: encoded and decoded once, the ``str`` goes to every socket.
 * ``send_text(bytes)``: encoded once, the UTF-8 bytes go to every socket.
 * ``dumps + decode, send_text(str)``: what ``send_json`` did before it passed the bytes on.
@@ -21,6 +22,7 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import itertools
 import os
 import queue
 import selectors
@@ -49,6 +51,7 @@ from wirehawk.web import (
 from wirehawk.websocket import AsyncWebSocket, SyncWebSocket
 
 ROUNDS = 15
+IDS = itertools.count(1_000_000)
 #: A state change as Home Assistant sends it, about 400 bytes of ASCII.
 SMALL = {
     "id": 2,
@@ -72,7 +75,8 @@ SMALL = {
 EVENTS: dict[str, tuple[Any, int]] = {  # name: (event, messages per socket and round)
     "400 B ASCII": (SMALL, 300),
     "400 B with umlauts": ({**SMALL, "name": "Wohnzimmer Kühlschrank Tür geöffnet"}, 300),
-    "64 KiB ASCII": ({"id": 3, "type": "result", "result": [SMALL] * 150}, 40),
+    "16 KiB ASCII": ({"id": 3, "type": "result", "result": [SMALL] * 36}, 100),
+    "66 KiB ASCII": ({"id": 3, "type": "result", "result": [SMALL] * 150}, 40),
     "200 KiB ASCII": ({"id": 3, "type": "result", "result": [SMALL] * 450}, 15),
     "300 KiB ASCII": ({"id": 3, "type": "result", "result": [SMALL] * 690}, 10),
 }
@@ -162,6 +166,11 @@ async def async_json(sockets: list[AsyncWebSocket], event: Any) -> None:
         await ws.send_json(event)
 
 
+async def async_json_differ(sockets: list[AsyncWebSocket], event: Any) -> None:
+    for ws in sockets:
+        await ws.send_json(event | {"id": next(IDS)})
+
+
 async def async_once_str(sockets: list[AsyncWebSocket], event: Any) -> None:
     data = dumps(event).decode("utf-8")
     for ws in sockets:
@@ -184,6 +193,11 @@ def sync_json(sockets: list[SyncWebSocket], event: Any) -> None:
         ws.send_json(event)
 
 
+def sync_json_differ(sockets: list[SyncWebSocket], event: Any) -> None:
+    for ws in sockets:
+        ws.send_json(event | {"id": next(IDS)})
+
+
 def sync_once_str(sockets: list[SyncWebSocket], event: Any) -> None:
     data = dumps(event).decode("utf-8")
     for ws in sockets:
@@ -199,11 +213,14 @@ def sync_once_bytes(sockets: list[SyncWebSocket], event: Any) -> None:
 NAMES = (
     "dumps + decode, send_text(str) each",
     "send_json(event) each",
+    "send_json(event) each, all differ",
     "encode once, send_text(str)",
     "encode once, send_text(bytes)",
 )
-ASYNC_CASES = dict(zip(NAMES, (async_before, async_json, async_once_str, async_once_bytes), strict=True))
-SYNC_CASES = dict(zip(NAMES, (sync_before, sync_json, sync_once_str, sync_once_bytes), strict=True))
+ASYNC_CASES = dict(
+    zip(NAMES, (async_before, async_json, async_json_differ, async_once_str, async_once_bytes), strict=True)
+)
+SYNC_CASES = dict(zip(NAMES, (sync_before, sync_json, sync_json_differ, sync_once_str, sync_once_bytes), strict=True))
 
 
 # ---- async ----------------------------------------------------------------------------------------------------
@@ -254,7 +271,7 @@ async def run_async(args: argparse.Namespace) -> None:
 async def slow_async(sockets: list[AsyncWebSocket], args: argparse.Namespace) -> None:
     """One of the sockets never reads. Events for ``args.seconds``; how many reach the others?"""
     slow, healthy = sockets[-1], sockets[:-1]
-    data = dumps(EVENTS["64 KiB ASCII"][0])
+    data = dumps(EVENTS["66 KiB ASCII"][0])
     print(f"{len(healthy)} sockets that read and one that doesn't, {len(data)} bytes per event, {args.seconds} s:")
 
     # 1. Await every socket in turn: the broadcast waits for the slow one.
@@ -300,7 +317,7 @@ async def queues_async(args: argparse.Namespace) -> None:
     child = await asyncio.to_thread(spawn, server.addresses[0].port, args.sockets, 1, args.deflate)
     while len(sockets) < args.sockets + 1:
         await asyncio.sleep(0.01)
-    data = dumps(EVENTS["64 KiB ASCII"][0])
+    data = dumps(EVENTS["66 KiB ASCII"][0])
     delivered = [0] * len(sockets)
     dropped: list[int] = []
     outboxes: list[asyncio.Queue[bytes]] = [asyncio.Queue(args.queue) for _ in sockets]
@@ -385,7 +402,7 @@ def run_sync(args: argparse.Namespace) -> None:
 
 def slow_sync(sockets: list[SyncWebSocket], args: argparse.Namespace) -> None:
     healthy = sockets[:-1]
-    data = dumps(EVENTS["64 KiB ASCII"][0])
+    data = dumps(EVENTS["66 KiB ASCII"][0])
     print(f"{len(healthy)} sockets that read and one that doesn't, {len(data)} bytes per event, {args.seconds} s:")
     if not args.write_timeout:
         delivered = [0] * len(sockets)

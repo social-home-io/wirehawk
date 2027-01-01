@@ -1017,6 +1017,33 @@ void test_one_large_message_is_queued_alone() {
   CHECK(!queue(1));
 }
 
+// What is queued behind abort(), close() or end() would be dropped without a word: send() says so.
+void test_nothing_is_queued_behind_the_end() {
+  const std::vector<std::function<void(WebSocket&)>> ends = {
+      [](WebSocket& ws) { ws.abort(); },
+      [](WebSocket& ws) { ws.close(1000, "", nullptr); },
+      [](WebSocket& ws) { ws.end(1001, ""); },
+  };
+  for (const auto& end : ends) {
+    Session s(/*ping_interval=*/0, kNever);
+    end(*s.ws);  // the I/O thread hasn't got to it yet
+    auto p = Payload::from_string("x");
+    CHECK(!s.ws->try_send(WsMessage::text, p));
+    CHECK_EQ(p.size, size_t{1});
+    bool failed = false;
+    s.ws->send(WsMessage::text, std::move(p), [&](Error e) { failed = static_cast<bool>(e); });
+    s.turn();
+    CHECK(failed);
+  }
+  Session s(/*ping_interval=*/0, kNever);
+  bool refused = false;
+  s.ws->close(1, "", [&](Error e) { refused = static_cast<bool>(e); });  // no valid code: the session goes on
+  auto p = Payload::from_string("x");
+  CHECK(s.ws->try_send(WsMessage::text, p));
+  s.turn();
+  CHECK(refused);
+}
+
 // Of several threads that find nothing waiting, one queues its large message.
 void test_one_of_several_senders_queues_a_large_message() {
   for (int round = 0; round < 200; ++round) {
@@ -1318,6 +1345,7 @@ int main() {
   test_a_relay_that_stops_says_so_first(1, false, /*taken=*/false);
   test_one_large_message_is_queued_alone();
   test_one_of_several_senders_queues_a_large_message();
+  test_nothing_is_queued_behind_the_end();
   test_a_bounded_amount_waits_to_be_written();
   test_a_refused_message_counts_once_if_its_callback_throws();
   test_nothing_is_queued_after_a_failed_write();

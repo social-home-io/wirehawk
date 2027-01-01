@@ -792,8 +792,9 @@ for ws in sockets:
     await ws.send_text(payload)  # sync: ws.send_text(payload)
 ```
 
-With 30 sockets, that saves about a third of the time for an event of 400 bytes, and more than
-two thirds for one of 64 KiB. [Performance](websocket-fanout) has the numbers.
+With 30 sockets, that saves about a third of the time for an event of 400 bytes, and about three
+quarters for one of 16 or 64 KiB. Sockets that get the same object one after the other also share
+one copy of it in memory. [Performance](websocket-fanout) has the numbers.
 
 The loop above waits for each socket in turn, so one client that doesn't read holds up all
 the others, until its [write timeout](websocket-write-timeout) ends it. Where that matters,

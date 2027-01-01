@@ -242,6 +242,8 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   WsOptions opts_;
   // Atomic: closed() / close_code() are read from application threads.
   std::atomic<State> state_{State::open};
+  // abort(), close() or end() was called: try_send() queues nothing behind it that would be dropped without a word.
+  std::atomic<bool> ending_{false};
   std::atomic<uint16_t> close_code_{0};
   mutable std::mutex info_mu_;  // guards the three fields below
   bool reason_set_ = false;

@@ -9,6 +9,9 @@
 #include <condition_variable>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
 
 namespace whpy {
 
@@ -114,6 +117,44 @@ void done_sync(std::function<void(wh::WebSocket::DoneCb)> op) {
   wh::Error e = wait_slot(slot);
   if (e) raise_error(e);
 }
+
+// What try_send() queues of `data`, bytes or str, whose text is `text`.
+//
+// A broadcast sends one object to many sockets, one after the other: they share one copy. If the queues held the
+// object itself, the I/O threads would have to take the GIL to release it, which the sender, as it goes on, is
+// likely to hold. The last copy stays until another message is sent: at most WebSocket::kMaxAlone. Called under
+// the GIL.
+wh::Payload to_queue(nb::handle data, std::string_view text) {
+  constexpr size_t kSmall = 4096;  // a copy costs less than sharing
+  constexpr size_t kOnce = 40 * 1024;
+  static auto& copy = *new wh::Payload;  // not destroyed at exit: I/O threads may still run
+  static PyObject* held = nullptr;       // what `copy` is of, if that is no larger than kOnce
+  static const void* address = nullptr;  // where it was, if it is larger
+  const bool bytes = PyBytes_CheckExact(data.ptr());
+  // Not for a subclass: releasing it may run code, which could wait for the I/O thread.
+  if (text.size() <= kSmall || (text.size() <= kOnce && !bytes && !PyUnicode_CheckExact(data.ptr())))
+    return wh::Payload::from_string(std::string(text));
+  if (text.size() <= kOnce) {
+    if (held != data.ptr()) {
+      address = nullptr;
+      copy = {};
+      PyObject* const before = std::exchange(held, Py_NewRef(data.ptr()));
+      Py_XDECREF(before);
+      // The first time bytes are queued themselves, as they may not be sent again: the I/O thread, which waits
+      // for the GIL then, writes several messages when it wakes up. Larger ones are worth a wake-up each.
+      if (bytes) return to_payload(data);
+    }
+    if (!copy.owner) copy = wh::Payload::from_string(std::string(text));
+    return copy;
+  }
+  // A large object isn't kept alive, which would cost more than it saves: the next message couldn't have its
+  // memory, and the system gives new memory page by page. So another one may be at its address: compare them.
+  if (address == data.ptr() && copy.view() == text) return copy;
+  address = data.ptr();
+  copy = {};
+  Py_CLEAR(held);
+  return copy = wh::Payload::from_string(std::string(text));
+}
 }  // namespace
 
 void init_websocket(nb::module_& m) {
@@ -209,17 +250,22 @@ void init_websocket(nb::module_& m) {
       .def(
           "try_send",
           [](WsPtr ws, int opcode, nb::handle data) {
-            // Up to this size bytes are copied like a text. Otherwise the I/O thread has to take the GIL to release
-            // them, while the sender, which goes on, is likely to hold it: that costs both of them more than the copy.
-            constexpr size_t kCopied = 128 * 1024;
-            const bool bytes = PyBytes_Check(data.ptr());
-            size_t size = 0;  // of a text at least: in UTF-8 it is no shorter
-            if (bytes) size = static_cast<size_t>(PyBytes_GET_SIZE(data.ptr()));
-            if (PyUnicode_Check(data.ptr())) size = static_cast<size_t>(PyUnicode_GET_LENGTH(data.ptr()));
-            if (!ws->has_room(size)) return false;  // before the copy
-            wh::Payload p = bytes && size <= kCopied
-                                ? wh::Payload::from_string(std::string(PyBytes_AS_STRING(data.ptr()), size))
-                                : to_payload(data);
+            std::string_view v;
+            if (PyBytes_Check(data.ptr())) {
+              v = {PyBytes_AS_STRING(data.ptr()), static_cast<size_t>(PyBytes_GET_SIZE(data.ptr()))};
+            } else if (PyUnicode_Check(data.ptr())) {
+              // In UTF-8 it is no shorter: don't encode what is too long anyway.
+              if (!ws->has_room(static_cast<size_t>(PyUnicode_GET_LENGTH(data.ptr())))) return false;
+              Py_ssize_t n = 0;
+              const char* utf8 = PyUnicode_AsUTF8AndSize(data.ptr(), &n);
+              if (!utf8) throw nb::python_error();
+              v = {utf8, static_cast<size_t>(n)};
+            } else {
+              wh::Payload p = to_payload(data);
+              return ws->try_send(opcode, p);
+            }
+            if (!ws->has_room(v.size())) return false;  // before the copy
+            wh::Payload p = to_queue(data, v);
             return ws->try_send(opcode, p);
           },
           nb::arg("opcode"), nb::arg("data"), nb::sig("def try_send(self, opcode: int, data: " WH_BODY ") -> bool"),

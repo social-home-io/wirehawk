@@ -985,7 +985,7 @@ bool WebSocket::fits(size_t waiting, size_t size) noexcept {
 }
 
 bool WebSocket::try_send(int opcode, Payload& data) {
-  if (state_ != State::open) return false;
+  if (state_ != State::open || ending_) return false;
   if (opcode != WsMessage::text && opcode != WsMessage::binary) return false;  // send() may refuse it
   const size_t n = data.size + kMessageCost;
   size_t waiting = unsent_.load(std::memory_order_relaxed);
@@ -1107,15 +1107,17 @@ void WebSocket::write_timed_out() {
 void WebSocket::close(uint16_t code, std::string reason, DoneCb done) {
   auto self = shared_from_this();
   Told* const told = tell_once(done);
+  // 1005: without a code, as the peer of a relayed session did it.
+  const bool valid =
+      (code == 1005 && reason.empty()) || (valid_close_code(code) && reason.size() <= 123 && ws::valid_utf8(reason));
+  if (valid) ending_ = true;
   route(
-      [self, code, reason = std::move(reason), done = std::move(done)]() mutable {
+      [self, code, valid, reason = std::move(reason), done = std::move(done)]() mutable {
         if (self->close_sent_ || self->state_ == State::closed) {
           if (done) done({});
           return;
         }
-        // 1005: without a code, as the peer of a relayed session did it.
-        const bool bare = code == 1005 && reason.empty();
-        if ((!bare && !valid_close_code(code)) || reason.size() > 123 || !ws::valid_utf8(reason)) {
+        if (!valid) {
           if (done) done(Error::make(ErrorKind::invalid, "invalid close code or reason too long"));
           return;
         }
@@ -1166,6 +1168,7 @@ void WebSocket::end(uint16_t code, std::string reason) {
     dropped.swap(inbox_);
     inbox_bytes_ = 0;
   }
+  ending_ = true;
   auto close = [self = shared_from_this(), code, reason = std::move(reason)] {
     self->step([&] {
       if (!self->close_sent_ && self->state_ != State::closed) self->begin_close(code, reason);
@@ -1234,6 +1237,7 @@ void WebSocket::when_answered(std::function<void()> cb) {
 }
 
 void WebSocket::abort() {
+  ending_ = true;
   leave_place();  // now: the caller may open the next one before the I/O thread gets here
   auto self = shared_from_this();
   on_io([self] { self->step([&] { self->finish_close(); }); });
