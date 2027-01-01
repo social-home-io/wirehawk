@@ -298,6 +298,26 @@ def test_a_unix_socket_has_no_client() -> None:
     assert seen.scope["server"] == (path, None)
 
 
+@pytest.mark.parametrize(
+    ("config", "headers", "scheme"),
+    [
+        ({"trusted_proxies": ["127.0.0.1"], "forwarded_origin": True}, [], "http"),
+        ({"trusted_proxies": ["127.0.0.1"], "forwarded_origin": True}, [b"X-Forwarded-Proto: https"], "https"),
+        ({"public_origin": "https://shop.example"}, [], "https"),
+    ],
+)
+@pytest.mark.parametrize("host", [b"GET / HTTP/1.0\r\n", b"GET / HTTP/1.1\r\nConnection: close\r\nHost:\r\n"])
+def test_a_request_without_a_host(
+    serve: Any, pki: Any, config: dict[str, Any], headers: list[bytes], scheme: str, host: bytes
+) -> None:
+    """Such as the health check of a load balancer."""
+    seen = Seen()
+    with start(serve, pki, mounted(recording(seen)), **config) as srv:
+        data = exchange(srv, host + b"".join(h + b"\r\n" for h in headers) + b"\r\n")
+    assert data.startswith(b"HTTP/1.1 200") or data.startswith(b"HTTP/1.0 200")
+    assert seen.scope["scheme"] == scheme
+
+
 # ------------------------------------------------------------ the request's body
 @pytest.mark.parametrize("version", VERSIONS)
 def test_a_body_arrives_in_order(serve: Any, pki: Any, version: str) -> None:
@@ -681,6 +701,27 @@ def test_a_client_that_left_shows_as_aborted(serve: Any, pki: Any, caplog: pytes
         assert eventually(lambda: any("aborted" in r.getMessage() for r in caplog.records))
 
 
+def test_a_waiting_receive_ends_when_the_response_fails(serve: Any, pki: Any) -> None:
+    """The first part was the whole body, so the response is out, and the application goes on with a wrong one."""
+    seen = Seen()
+
+    async def then(scope: Scope, receive: Receive, send: Send) -> None:
+        await receive()
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"2")]})
+        await send({"type": "http.response.body", "body": b"hi", "more_body": True})
+        waiting = asyncio.ensure_future(receive())
+        await asyncio.sleep(0.05)
+        assert not waiting.done()
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+        seen.messages.append(await asyncio.wait_for(waiting, WAIT))
+
+    with start(serve, pki, mounted(recording(seen, then))) as srv, client(pki) as c:
+        assert c.get(srv.url()).content == b"hi"
+        assert seen.over.wait(WAIT)
+    assert seen.messages == [{"type": "http.disconnect"}]
+    assert seen.errors == []
+
+
 # ------------------------------------------------------------ lifespan
 class Service:
     """An application with a lifespan; ``log`` has what happened."""
@@ -753,6 +794,68 @@ def test_an_application_without_lifespan(serve: Any, pki: Any, app: Any) -> None
         start(serve, pki, service(plain, Lifespan.ON)),
     ):
         pass
+
+
+@pytest.mark.parametrize("error", [None, ValueError("no database")])
+def test_a_lifespan_that_raised_is_told(
+    serve: Any, pki: Any, caplog: pytest.LogCaptureFixture, error: Exception | None
+) -> None:
+    """It can be one the application doesn't know, or a startup that failed."""
+    caplog.set_level(logging.INFO, logger="wirehawk.asgi")
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan":
+            if error is not None:
+                raise error
+            return
+        await answer(send)
+
+    with start(serve, pki, service(app)) as srv, client(pki) as c:
+        assert c.get(srv.url()).content == b"fine"
+    lines = [r.getMessage() for r in caplog.records if r.name == "wirehawk.asgi"]
+    assert lines == ([] if error is None else [lines[0]])
+    assert error is None or "ValueError: no database" in lines[0]
+
+
+def test_one_application_on_two_mounts_has_one_lifespan(serve: Any, pki: Any) -> None:
+    asgi = Service()
+    app = Application()
+    mount_asgi(app, asgi, "/a")
+    mount_asgi(app, asgi, "/b")
+    with pytest.raises(ValueError, match="lifespan"):
+        mount_asgi(app, asgi, "/c", config=ASGIConfig(lifespan=Lifespan.ON))
+    with pytest.raises(ValueError, match="lifespan=AUTO already"):  # its requests would miss the state
+        mount_asgi(app, asgi, "/c", config=ASGIConfig(lifespan=Lifespan.OFF))
+    with start(serve, pki, app) as srv, client(pki) as c:
+        assert asgi.log == ["startup"]
+        assert c.get(srv.url() + "/a").content == b"fine"
+        assert c.get(srv.url() + "/b").content == b"fine"
+        assert c.get(srv.url() + "/c").status_code == 404
+    assert asgi.log == ["startup", "request open", "request open", "shutdown"]
+
+
+def test_a_mount_without_lifespan_comes_first(serve: Any, pki: Any) -> None:
+    asgi = Service()
+    app = Application()
+    off = ASGIConfig(lifespan=Lifespan.OFF)
+    mount_asgi(app, asgi, "/a", config=off)
+    mount_asgi(app, asgi, "/b", config=off)
+    with pytest.raises(ValueError, match="lifespan=OFF already"):
+        mount_asgi(app, asgi, "/c")
+    with start(serve, pki, app):
+        pass
+    assert asgi.log == []
+
+
+def test_a_bound_method_on_two_mounts_has_one_lifespan(serve: Any, pki: Any) -> None:
+    """Each look at the method makes another object."""
+    asgi = Service()
+    app = Application()
+    mount_asgi(app, asgi.__call__, "/a")
+    mount_asgi(app, asgi.__call__, "/b")
+    with start(serve, pki, app):
+        pass
+    assert asgi.log == ["startup", "shutdown"]
 
 
 @pytest.mark.parametrize("stop", ["failed", LookupError("a bug")])

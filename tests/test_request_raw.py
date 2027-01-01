@@ -6,6 +6,7 @@ import socket
 import sys
 import tempfile
 import threading
+from contextlib import nullcontext
 from typing import Any
 
 import pytest
@@ -18,6 +19,7 @@ from wirehawk.web import (
     AsyncRequest,
     ExecutionConfig,
     ExecutionMode,
+    HTTPBadRequest,
     ListenConfig,
     Listener,
     ListenerKind,
@@ -247,6 +249,23 @@ def test_a_def_handler_and_its_async_middleware_share_the_headers(serve: Any) ->
     with serve(app) as srv, SyncClient() as c:
         assert c.get(srv.url()).text == "None None"
     assert after == ["was here"]
+
+
+@pytest.mark.parametrize("make", MOCKS)
+def test_the_public_scheme_needs_no_host(make: Any) -> None:
+    def scheme(config: ServerConfig, *headers: tuple[str, str]) -> str:
+        request = make("GET", "/", [("Host", ""), *headers], app=Application(config=config))
+        with pytest.raises(HTTPBadRequest) if config.public_origin is None else nullcontext():
+            assert request.public_url
+        return str(request.public_scheme)
+
+    proxied = ServerConfig(trusted_proxies=["127.0.0.1"], forwarded_origin=True)
+    assert scheme(ServerConfig()) == "http"
+    assert scheme(proxied) == "http"
+    assert scheme(proxied, ("X-Forwarded-Proto", "https")) == "https"
+    assert scheme(ServerConfig(public_origin="https://shop.example")) == "https"
+    with pytest.raises(HTTPBadRequest):
+        scheme(proxied, ("X-Forwarded-Proto", "gopher"))
 
 
 @pytest.mark.parametrize("kind", ["async", "def"])

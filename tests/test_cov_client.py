@@ -696,7 +696,8 @@ def test_sync_websocket_headers_and_subprotocols(srv, cfg):
             assert ws.receive_text() == "hi"
 
 
-def test_sync_websocket_rejects_unexpected_subprotocol(srv, cfg):
+def test_sync_websocket_rejects_unexpected_subprotocol(srv, cfg, monkeypatch):
+    monkeypatch.setattr("wirehawk.web.websocket._NEGOTIATED", frozenset())  # so that this server can break the rule
     with SyncClient(cfg) as c, pytest.raises(WebSocketHandshakeError, match="unexpected subprotocol 'rogue'"):
         c.websocket(srv.url() + "/rogue-ws", subprotocols=["chat"])
 
@@ -735,7 +736,8 @@ async def test_async_connect_retries_and_closed(cfg: ClientConfig, refused_port:
         await c.get(f"http://127.0.0.1:{refused_port}/")
 
 
-async def test_async_websocket_headers_and_rogue_subprotocol(srv, cfg):
+async def test_async_websocket_headers_and_rogue_subprotocol(srv, cfg, monkeypatch):
+    monkeypatch.setattr("wirehawk.web.websocket._NEGOTIATED", frozenset())  # so that this server can break the rule
     async with AsyncClient(cfg) as c:
         ws = await c.websocket(srv.url() + "/ws", headers={"X-T": "1"}, subprotocols=["chat"], timeout=5)
         async with ws:

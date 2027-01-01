@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from wirehawk import _core
 from wirehawk.http import Headers, HeadersInput
@@ -17,6 +17,9 @@ if TYPE_CHECKING:
     from .request import Request
 
 __all__ = ["WebSocketHandshake"]
+
+#: Headers of the handshake's answer that only the server can give. In lower case.
+_NEGOTIATED: Final = frozenset({"sec-websocket-accept", "sec-websocket-protocol", "sec-websocket-extensions"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +61,10 @@ class WebSocketHandshake:
         # Each setting is taken over on its own.
         origin_check = default if config.allowed_origins is None else config
         require_origin = default.require_origin if config.require_origin is None else config.require_origin
+        extra = Headers(extra_headers).multi_items()
+        for name, _ in extra:  # first: a mistake of the handler shows with every client
+            if name.lower() in _NEGOTIATED:
+                raise ValueError(f"headers= can't have {name}: the server negotiates it")
         ex = request._channel.exchange
         h = request.headers
         out: list[tuple[str, str]] = []
@@ -94,7 +101,7 @@ class WebSocketHandshake:
                 options = negotiated
                 extensions = response
                 out.append(("Sec-WebSocket-Extensions", response))
-        out += Headers(extra_headers).multi_items()
+        out += extra
         return cls(out, options, subprotocol, extensions)
 
     @staticmethod

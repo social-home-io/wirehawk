@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import importlib.util
 import inspect
 import os
+import signal
 import sys
+import threading
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Final, cast
 
 from wirehawk.web import Application, ServerConfig
@@ -20,6 +23,8 @@ from ._types import ASGIApp, Receive, Scope, Send
 __all__ = ["AppImportError", "AppNotFoundError", "load_app", "run_asgi"]
 
 _NOT_FOUND: Final = 3  # exit status of the process that checks the name
+#: What ends this process, and with it the one that checks the name.
+_ENDS: Final = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
 class AppNotFoundError(ImportError):
@@ -43,7 +48,7 @@ def _check_module(name: str) -> None:
 
 def _takes(function: Callable[..., object], *args: object) -> bool:
     try:
-        signature = inspect.signature(function)
+        signature = inspect.signature(function, follow_wrapped=False)
     except (TypeError, ValueError):  # it has none, such as one in C: the call will tell
         return True
     try:
@@ -91,11 +96,18 @@ def load_app(target: str, *, factory: bool = False) -> ASGIApp:
     return _check_app(target, cast("Callable[[], object]", found)()) if factory else cast("ASGIApp", found)
 
 
-def _try_out(target: str, factory: bool, tell: int) -> None:  # pragma: no cover - ends with os._exit()
-    """In a process of its own: whether the name stands for something. Never returns."""
+def _try_out(target: str, factory: bool, tell: int, held: set[int]) -> None:  # pragma: no cover - ends with os._exit()
+    """In a process of its own: whether the name stands for something. Never returns.
+
+    ``held``: the signals that were blocked before the fork.
+    """
     status = 1
     try:
-        _find(target, factory)
+        for number in _ENDS:
+            if signal.getsignal(number) is not signal.SIG_IGN:
+                signal.signal(number, signal.SIG_DFL)  # no traceback next to the parent's own end
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+        load_app(target, factory=factory)
         status = 0
     except AppNotFoundError as exc:
         os.write(tell, str(exc).encode("utf-8", "replace")[:4096])
@@ -110,8 +122,34 @@ def _try_out(target: str, factory: bool, tell: int) -> None:  # pragma: no cover
             os._exit(status)  # waits for no thread of the application, runs nothing of the parent's
 
 
+@contextlib.contextmanager
+def _ending(children: list[int]) -> Iterator[None]:
+    """Take the ``children`` along if this process is told to end while it waits for them."""
+
+    def stop(number: int, _frame: object) -> None:
+        raise SystemExit(128 + number)
+
+    before = {}
+    if threading.current_thread() is threading.main_thread():
+        for number in _ENDS[1:]:
+            handler = signal.getsignal(number)
+            if handler is not None and handler is not signal.SIG_IGN:  # None: not Python's, and can't be put back
+                before[number] = signal.signal(number, stop)
+    try:
+        yield
+    except BaseException:
+        for pid in children:
+            with contextlib.suppress(ProcessLookupError, ChildProcessError):  # it ended just now
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+        raise
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+
+
 def _check_apart(target: str, factory: bool) -> None:
-    """Find a wrong name before the workers do, each of them again and again.
+    """Find a wrong name, or an application that fails, before the workers do, each of them again and again.
 
     Another process does it: what is imported in this one, if only the package
     around the module, the workers would share.
@@ -122,21 +160,29 @@ def _check_apart(target: str, factory: bool) -> None:
     sys.stderr.flush()
     read, write = os.pipe()
     try:
-        try:
-            pid = os.fork()
-            if pid == 0:
-                _try_out(target, factory, write)
-        finally:
-            os.close(write)
-        status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
-        if status == _NOT_FOUND:
-            raise AppNotFoundError(os.read(read, 4096).decode())
+        children: list[int] = []
+        with _ending(children):
+            # Held back until the process is known: a signal in between would leave it behind.
+            held: set[int] = set(signal.pthread_sigmask(signal.SIG_BLOCK, _ENDS))
+            try:
+                pid = os.fork()
+                if pid == 0:
+                    _try_out(target, factory, write, held)
+                children.append(pid)
+            finally:
+                os.close(write)
+                signal.pthread_sigmask(signal.SIG_SETMASK, held)
+            status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        if status == _NOT_FOUND and (told := os.read(read, 4096)):
+            raise AppNotFoundError(told.decode("utf-8", "replace"))
     finally:
         os.close(read)
     if status < 0:
         raise AppImportError(f"{target!r} can't be imported: the process that tried ended with signal {-status}")
-    if status:
+    if status == 1:
         raise AppImportError(f"{target!r} can't be imported: see the error above")
+    if status:
+        raise AppImportError(f"{target!r} can't be imported: the process that tried ended with status {status}")
 
 
 class _Imported:
@@ -173,7 +219,7 @@ def run_asgi(
     ``factory=True`` that of a function that makes it. With several worker
     processes each one imports it then, which is what an application with
     threads or connections of its own needs. One more process imports it
-    before, to find a mistake in the name or the module:
+    before, to find a mistake in the name or the application:
     :class:`AppNotFoundError` or :class:`AppImportError`.
 
     >>> run_asgi("shop.main:app", server_config=HardenedServerConfig(workers=WorkersConfig(processes=4)))

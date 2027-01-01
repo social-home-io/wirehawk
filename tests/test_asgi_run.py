@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import signal
 import subprocess
@@ -39,6 +40,12 @@ class Space:
 
 def make():
     return app
+
+def wrong():
+    return "text"
+
+def failing():
+    raise LookupError("no settings")
 
 class Framework:
     async def __call__(self, scope, receive, send): ...
@@ -153,6 +160,7 @@ def test_a_wrong_name_is_one_line(shop: Path, workers: str) -> None:
         (["shop_pkg.nowhere:app"], "no module 'shop_pkg.nowhere'"),
         (["shop_pkg.main:other"], "'shop_pkg.main' has no 'other'"),
         (["shop_pkg.main:text", "--factory"], "'shop_pkg.main:text' is no factory: it can't be called"),
+        (["shop_pkg.main:wrong", "--factory"], "'shop_pkg.main:wrong' is no ASGI application, but 'text'"),
         (["shop_pkg.main:make"], "'shop_pkg.main:make' does not take (scope, receive, send). Is it a factory?"),
     ):
         with Running(shop, *args, "--workers", workers, "--port", "18999") as run:
@@ -162,12 +170,19 @@ def test_a_wrong_name_is_one_line(shop: Path, workers: str) -> None:
 
 
 @pytest.mark.timeout(60)
-def test_an_application_that_fails_is_imported_once_not_in_every_worker(shop: Path) -> None:
-    with Running(shop, "shop_pkg.broken:app", "--workers", "2", "--port", "18999") as run:
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [
+        (["shop_pkg.broken:app"], "No module named 'not_installed_anywhere'"),
+        (["shop_pkg.main:failing", "--factory"], "LookupError: no settings"),
+    ],
+)
+def test_an_application_that_fails_does_so_once_not_in_every_worker(shop: Path, args: list[str], error: str) -> None:
+    with Running(shop, *args, "--workers", "2", "--port", "18999") as run:
         assert run.process.wait(WAIT) == 1
         assert run.log.count("Traceback") == 1
-        assert "No module named 'not_installed_anywhere'" in run.log
-        assert run.log.endswith("wirehawk-asgi: 'shop_pkg.broken:app' can't be imported: see the error above\n")
+        assert error in run.log
+        assert run.log.endswith(f"wirehawk-asgi: {args[0]!r} can't be imported: see the error above\n")
 
 
 # ------------------------------------------------------------ in this process
@@ -183,6 +198,87 @@ def test_a_check_that_dies(shop: Path, started: list[Any]) -> None:
     with pytest.raises(AppImportError, match="signal 9"):
         run_asgi("shop_pkg.dies:app", server_config=ServerConfig(workers=WorkersConfig(processes=2)))
     assert started == []
+
+
+def test_decorated_functions(shop: Path) -> None:
+    """What counts is the function that is called, not the one it wraps."""
+    (shop / "shop_pkg" / "wrapped.py").write_text(
+        "import functools\n"
+        "def asgi(view):\n"
+        "    @functools.wraps(view)\n"
+        "    async def app(scope, receive, send): ...\n"
+        "    return app\n"
+        "def configured(make):\n"
+        "    @functools.wraps(make)\n"
+        "    def factory(): return make('settings')\n"
+        "    return factory\n"
+        "@asgi\n"
+        "def app(request): ...\n"
+        "@configured\n"
+        "def create_app(settings): return app\n"
+    )
+    app = _run.load_app("shop_pkg.wrapped:app")
+    assert _run.load_app("shop_pkg.wrapped:create_app", factory=True) is app
+
+
+@pytest.mark.parametrize(
+    ("module", "error"),
+    [
+        ("import os\nos._exit(3)\n", "ended with status 3"),
+        (
+            "class Long:\n    __call__ = None\n    def __repr__(self): return '\u00e4' * 9999\napp = [Long()]\n",
+            "no ASGI app",
+        ),
+    ],
+)
+def test_odd_modules(shop: Path, started: list[Any], module: str, error: str) -> None:
+    (shop / "shop_pkg" / "odd.py").write_text(module, encoding="utf-8")
+    with pytest.raises(ImportError, match=error):
+        run_asgi("shop_pkg.odd:app", server_config=ServerConfig(workers=WorkersConfig(processes=2)))
+    assert started == []
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
+def test_a_stop_while_the_name_is_tried_out(shop: Path, number: signal.Signals) -> None:
+    (shop / "shop_pkg" / "slow.py").write_text(
+        "import os, time\nprint('slow in', os.getpid(), flush=True)\ntime.sleep(60)\n"
+    )
+    with Running(shop, "shop_pkg.slow:app", "--workers", "2", "--port", "18998") as run:
+        deadline = time.monotonic() + WAIT
+        while (found := re.search(r"slow in (\d+)", run.log)) is None:
+            assert time.monotonic() < deadline, run.log
+            time.sleep(0.02)
+        run.process.send_signal(number)
+        assert run.process.wait(WAIT) == 128 + number
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(found[1]), 0)
+        assert "Traceback" not in run.log
+
+
+def test_the_signals_are_as_before_the_check(shop: Path, started: list[Any]) -> None:
+    """What the process ignores stays ignored (``nohup``), and in the process that tries the name as well."""
+    (shop / "shop_pkg" / "signals.py").write_text(
+        "import signal\nfrom shop_pkg.main import app\n"
+        "assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN\n"
+        "assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL\n"
+        "assert not signal.pthread_sigmask(signal.SIG_BLOCK, [])\n"
+    )
+
+    def own(_number: int, _frame: object) -> None: ...
+
+    before = {signal.SIGHUP: signal.getsignal(signal.SIGHUP), signal.SIGTERM: signal.getsignal(signal.SIGTERM)}
+    try:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, own)
+        run_asgi("shop_pkg.signals:app", server_config=ServerConfig(workers=WorkersConfig(processes=2)))
+        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+        assert signal.getsignal(signal.SIGTERM) is own
+        assert not signal.pthread_sigmask(signal.SIG_BLOCK, [])
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+    assert len(started) == 1
 
 
 def test_names(shop: Path) -> None:
@@ -317,6 +413,7 @@ def test_event_loops(monkeypatch: pytest.MonkeyPatch) -> None:
         (["--tls-cert", "x"], "go together"),
         (["--http3"], "needs --tls-cert"),
         (["--tls-cert", "/nowhere.pem", "--tls-key", "/nowhere.key"], "/nowhere.pem"),
+        (["--tls-cert", __file__, "--tls-key", __file__], "certificate"),
         (["--workers", "0"], "processes"),
         (["--root-path", "x"], "root_path"),
         (["--trusted-proxy", "nobody"], "nobody"),

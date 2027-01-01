@@ -304,6 +304,14 @@ class Request:
         return url
 
     @property
+    def public_scheme(self) -> str:
+        """``"http"`` or ``"https"``, as the client sees it: that of :attr:`public_origin`, also without a valid host.
+
+        Raises as :attr:`public_origin` does for the headers of a proxy.
+        """
+        return self._public_authority()[0]
+
+    @property
     def public_origin(self) -> str:
         """The origin the client uses, for absolute links: ``"https://app.example"``, without a trailing slash.
 

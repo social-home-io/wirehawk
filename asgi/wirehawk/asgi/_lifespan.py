@@ -73,7 +73,15 @@ class _Run:
                 failed.__cause__ = error
                 self._started.set_exception(failed)
             else:
-                log.debug("The ASGI application doesn't support the lifespan protocol", exc_info=error)
+                if error is None:
+                    log.debug("The ASGI application doesn't support the lifespan protocol")
+                else:  # which most raise that don't, but so does a startup with a bug
+                    log.info(
+                        "Serving without lifespan: the ASGI application raised %s: %s (lifespan=ON makes it an error)",
+                        type(error).__name__,
+                        error,
+                    )
+                    log.debug("The error of the lifespan", exc_info=error)
                 self._started.set_result(None)
         elif not self._stopped.done():
             if error is not None and self._started.exception() is None:
@@ -97,20 +105,20 @@ class _Run:
 
 
 class LifespanRunner:
-    """Runs the lifespan of one application once per event loop, however many servers of it run there."""
+    """Runs the lifespan of one application once per event loop, however many mounts and servers of it are there."""
 
     def __init__(self, app: ASGIApp, mode: Lifespan) -> None:
-        self._app = app
-        self._mode = mode
+        self.app = app
+        self.mode = mode
         self._runs: dict[asyncio.AbstractEventLoop, _Run] = {}
 
     async def startup(self, _app: Application) -> None:
         loop = asyncio.get_running_loop()
         run = self._runs.get(loop)
         if run is None:
-            run = self._runs[loop] = _Run(self._app)
+            run = self._runs[loop] = _Run(self.app)
         run.users += 1
-        await run.start(self._mode)  # if this fails, the server runs the cleanup hooks as well
+        await run.start(self.mode)  # if this fails, the server runs the cleanup hooks as well
 
     async def cleanup(self, _app: Application) -> None:
         """Nothing if the startup never came that far, or failed."""

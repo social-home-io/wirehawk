@@ -318,6 +318,7 @@ Without it, the listener is the one for TCP and QUIC. Both functions take it.
 For an [adopted listener](adopted-listeners), pass
 `listener=Listener(kind=ListenerKind.ADOPTED, name="cloud")` and the address that
 `adopt_connection()` or `adopt_stream()` would be told as `remote=`.
+`request.local_address` is `127.0.0.1` with port 80, or 443 for `scheme="https"`, and `None` with these two listeners.
 
 For code that asks whether its client left, pass `disconnected=True`:
 [`request.disconnected`](client-disconnects) is then `True` from the start. A
