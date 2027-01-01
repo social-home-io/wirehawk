@@ -717,7 +717,7 @@ class EventSourceResponse(StreamResponse):
 _FileStat = os.stat_result | _core.FoundFile
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)  # not frozen: that makes each field of each response several times as expensive
 class _FilePlan:
     """What to send for a file request after conditional/range evaluation (headers are set on the response)."""
 
