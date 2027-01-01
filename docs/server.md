@@ -3111,7 +3111,8 @@ To wait for the disconnect, [use `wait_disconnected()`](wait-disconnected).
   `ClientDisconnect.CANCEL` every request is watched from the start, those of
   `def` handlers too.)
 - It stays `False` once the complete response was handed over (a `Response`
-  returned, `write_eof()` called, a `FileResponse` begun, a `ProxyResponse` complete),
+  returned, `write_eof()` called, a `FileResponse` begun, a `ProxyResponse` complete or ended
+  by its client before anybody asked),
   after `request.abort()`, and after a WebSocket was accepted: the
   [WebSocket](websockets.md) reports its own end. What happens to the connection
   after that is no news.

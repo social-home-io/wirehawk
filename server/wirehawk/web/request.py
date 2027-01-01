@@ -19,7 +19,7 @@ from wirehawk.http.url import _escape_target
 from wirehawk.tls import TLSInfo
 from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
 
-from ._channel import AsyncChannel, SyncChannel
+from ._channel import AsyncChannel, SyncChannel, take_response
 from ._fields import check_timeout
 from ._forwarded import (
     RawAddress,
@@ -685,19 +685,24 @@ class Request:
         return WebSocketHandshake.is_request(self)
 
     # ------------------------------------------------------------ respond()
-    def _check_unanswered(self, response: object) -> None:
+    def _begin_respond(self, response: object) -> None:
         if not isinstance(response, StreamResponse):
             raise TypeError(f"respond() got {type(response).__name__}, expected a Response")
         channel = self._channel
         if channel.aborted or channel.released:
             raise ConnectionClosedError("connection closed")
-        if channel.started:
+        if not take_response(channel):
             raise InvalidRequestError("response already started")
 
     def _respond_failed(self) -> None:
-        """Drop a response that began and can't go on: returned by the handler, it would be completed as it is."""
+        """Drop a response that began and can't go on: returned by the handler, it would be completed as it is.
+
+        If nothing was sent yet, another response can be.
+        """
         if self._channel.started:
             self.abort()
+        else:
+            self._channel.responding = False
 
     def _responded(self, response: StreamResponse) -> None:
         """``response`` was sent, unless the exchange was dropped or another one was faster."""
@@ -850,7 +855,7 @@ class AsyncRequest(Request):
         gone doesn't have to be noticed. A response that fails half-way is
         aborted: the client never takes it for a complete one.
         """
-        self._check_unanswered(response)
+        self._begin_respond(response)
         try:
             await response._send_async(self)
         except BaseException:
@@ -1036,7 +1041,7 @@ class SyncRequest(Request):
 
         The handler keeps its thread until it returns.
         """
-        self._check_unanswered(response)
+        self._begin_respond(response)
         try:
             response._send_sync(self)
         except BaseException:

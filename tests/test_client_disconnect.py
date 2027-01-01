@@ -30,6 +30,7 @@ import h2.events
 import h2.settings
 import pytest
 from wirehawk import _core
+from wirehawk._runtime.bridge import LoopBridge
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.exceptions import ConnectionClosedError, ReadTimeout
 from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
@@ -57,6 +58,7 @@ from wirehawk.web import (
     SyncRequest,
     UnixListenConfig,
 )
+from wirehawk.web._channel import AsyncChannel
 
 HOLD = 4.0  # how long a handler works unless something stops it
 SOON = 2.0  # within this, a disconnect has reached the handler
@@ -2130,3 +2132,22 @@ def test_a_wait_sees_the_client_leave_during_a_proxied_response(serve, kind):
         assert told.wait(5)
         more.set()
     assert seen == [(True, True)]
+
+
+async def test_a_wait_that_could_not_begin_leaves_nothing_to_wait_for() -> None:
+    """The next call asks the engine again: nobody would ever end the wait of the first."""
+
+    class Engine:
+        calls = 0
+
+        def wait_disconnected(self, _bridge: Any, future: asyncio.Future[bool]) -> None:
+            self.calls += 1
+            if self.calls == 1:
+                raise MemoryError
+            future.set_result(True)
+
+    engine: Any = Engine()
+    channel = AsyncChannel(engine, LoopBridge(asyncio.get_running_loop()))
+    with pytest.raises(MemoryError):
+        await channel.wait_disconnected(HOLD)
+    assert await channel.wait_disconnected(HOLD) is True

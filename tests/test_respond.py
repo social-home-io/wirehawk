@@ -262,30 +262,111 @@ def test_a_second_response_is_refused(serve: Any, pki: Any, form: str) -> None:
     assert len(seen) == 4
 
 
-def test_two_responses_at_the_same_time(serve: Any, pki: Any, caplog: pytest.LogCaptureFixture) -> None:
-    """One is sent, and the other call says so."""
+@pytest.mark.parametrize("kind", ["complete", "content"])
+def test_two_responses_at_the_same_time(
+    serve: Any, pki: Any, form: str, kind: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The second call fails while the first still runs its hooks, and leaves that one alone."""
     caplog.set_level(logging.INFO, logger="wirehawk.access")
-    outcome: list[object] = []
-    app = Application()
+    errors: list[BaseException] = []
+    app = application(form)
 
-    async def hook(_request: Request, _response: StreamResponse) -> None:
-        await asyncio.sleep(0)
+    def first() -> StreamResponse:
+        if kind == "complete":
+            return Response(text="first", status=201)
+        return StreamResponse(content=iter([b"fi", b"rst"]), status=201)
 
-    app.on_response_prepare.append(hook)
+    if form == "async":
+        in_hook, refused = asyncio.Event(), asyncio.Event()
 
-    @app.get("/")
-    async def handler(request: AsyncRequest) -> StreamResponse:
-        first, second = Response(status=201), Response(status=202)
-        outcome.extend(await asyncio.gather(request.respond(first), request.respond(second), return_exceptions=True))
-        return first
+        async def hook(_request: Request, _response: StreamResponse) -> None:
+            in_hook.set()
+            await asyncio.wait_for(refused.wait(), HOLD)
 
-    with start(serve, pki, app, "async") as srv, client(pki) as c:
-        status = c.get(srv.url()).status_code
-    won = [201, 202].index(status)
-    assert outcome[won] is None
-    assert isinstance(outcome[1 - won], InvalidRequestError)
+        async def handler(request: AsyncRequest) -> StreamResponse:
+            response = first()
+            sending = asyncio.create_task(request.respond(response))
+            await in_hook.wait()
+            try:
+                await asyncio.wait_for(request.respond(Response(status=202)), HOLD)
+            except Exception as exc:
+                errors.append(exc)
+            refused.set()
+            await sending
+            return response
+
+        app.on_response_prepare.append(hook)
+        app.get("/")(handler)
+    else:
+        sync_in_hook, sync_refused = threading.Event(), threading.Event()
+
+        def sync_hook(_request: Request, response: StreamResponse) -> None:
+            sync_in_hook.set()
+            assert response.status == 201, "the second response came as far as the hooks"
+            assert sync_refused.wait(HOLD)
+
+        def sync_handler(request: SyncRequest) -> StreamResponse:
+            response = first()
+            sending = threading.Thread(target=request.respond, args=(response,))
+            sending.start()
+            assert sync_in_hook.wait(HOLD)
+            try:
+                request.respond(Response(status=202))
+            except Exception as exc:
+                errors.append(exc)
+            sync_refused.set()
+            sending.join()
+            return response
+
+        app.on_response_prepare.append(sync_hook)
+        app.get("/")(sync_handler)
+
+    with start(serve, pki, app, form) as srv, client(pki) as c:
+        r = c.get(srv.url())
+        assert (r.status_code, r.text) == (201, "first")
+    assert [type(e) for e in errors] == [InvalidRequestError]
     (line,) = access_lines(caplog)
-    assert f" {status} " in line
+    assert " 201 " in line and "aborted" not in line
+
+
+def test_another_response_after_one_that_was_not_sent(serve: Any, pki: Any, form: str) -> None:
+    """A hook failed before anything was sent: that call is over, and another can answer."""
+    app = application(form)
+
+    def check(response: StreamResponse) -> None:
+        if response.status == 201:
+            raise LookupError("a hook failed")
+
+    if form == "async":
+
+        async def hook(_request: Request, response: StreamResponse) -> None:
+            check(response)
+
+        async def handler(request: AsyncRequest) -> StreamResponse:
+            with pytest.raises(LookupError):
+                await request.respond(Response(status=201))
+            response = Response(status=202)
+            await request.respond(response)
+            return response
+
+        app.on_response_prepare.append(hook)
+        app.get("/")(handler)
+    else:
+
+        def sync_hook(_request: Request, response: StreamResponse) -> None:
+            check(response)
+
+        def sync_handler(request: SyncRequest) -> StreamResponse:
+            with pytest.raises(LookupError):
+                request.respond(Response(status=201))
+            response = Response(status=202)
+            request.respond(response)
+            return response
+
+        app.on_response_prepare.append(sync_hook)
+        app.get("/")(sync_handler)
+    with start(serve, pki, app, form) as srv, client(pki) as c:
+        assert c.get(srv.url()).status_code == 202
 
 
 @pytest.mark.parametrize("version", VERSIONS)
