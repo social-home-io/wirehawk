@@ -6,6 +6,7 @@ import ast
 import asyncio
 import logging
 import socket
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -238,15 +239,16 @@ def test_behind_a_proxy(
     assert seen.scope["scheme"] == scheme
 
 
-def test_a_unix_socket_has_no_client(tmp_path: Path) -> None:
+def test_a_unix_socket_has_no_client() -> None:
     seen = Seen()
     app = mounted(recording(seen))
     server = SyncServer(app, ServerConfig(listen=[ListenConfig(host="127.0.0.1", port=0)]))
     server.start()
     try:
-        path = str(tmp_path / "s")
-        server.start_unix_listener(UnixListenConfig(path=path))
-        with socket.socket(socket.AF_UNIX) as sock:
+        # Not in tmp_path: the path of a socket has to be short.
+        with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as sock:
+            path = f"{folder}/s"
+            server.start_unix_listener(UnixListenConfig(path=path))
             sock.settimeout(WAIT)
             sock.connect(path)
             sock.sendall(get(b"/"))
