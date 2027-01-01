@@ -197,6 +197,14 @@ in the same pull request.
   with the same representative workload. Use or extend the scripts in `benchmarks/` where
   practical. Include the commands, results and tradeoffs in the PR, even for neutral
   results or regressions. Documentation, cold paths and trivial edits need no benchmark.
+- A faster common case does not pay for a slower one elsewhere. Compare with `main` in every
+  case the change can reach: both forms, sizes on each side of a limit, hits and misses, the
+  worst case, and input that repeats as well as input that differs each time. Look at the wall
+  time and at the CPU time of the caller and of the process.
+- If any case is slower than before, the change is not done. Find the cause by measuring, try
+  another design and measure again, until no case is slower and no better design is in sight.
+  Repeat runs in alternation to tell a regression from noise. If a slower case can't be
+  avoided, show the numbers and the reason, and let the maintainer decide before the merge.
 - When profiling identifies expensive Python work, move it into the C++ core
   (`core/src`) if the measured benefit justifies the complexity. Orchestration and
   application callbacks usually belong in Python.
