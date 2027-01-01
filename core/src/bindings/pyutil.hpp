@@ -250,6 +250,8 @@ struct Content {
 wh::Payload to_payload(nb::handle obj, bool borrow_small = false);
 wh::Headers to_headers(nb::handle seq);  // iterable of (name, value) str/bytes pairs
 nb::list headers_to_list(const wh::Headers& h);
+// The same as bytes, with the names in lower case.
+nb::list headers_to_raw_list(const wh::Headers& h);
 inline nb::bytes to_bytes(std::string_view s) { return nb::bytes(s.data(), s.size()); }
 
 // Wait for a SyncSlot with the GIL released, honouring Ctrl-C. Raises a

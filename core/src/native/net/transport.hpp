@@ -90,6 +90,7 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   std::string remote_address();
   uint16_t remote_port();
   std::string local_address();
+  uint16_t local_port();
 
   // The connection belongs to this listener of the server. See ListenerKind
   // for what that says about its addresses.

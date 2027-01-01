@@ -136,7 +136,8 @@ request. If it reports that its startup failed, the server doesn't start. With s
 - **`scheme`** is `https` for a TLS connection. Behind a proxy it follows `ServerConfig.public_origin`, or with
   `forwarded_origin` the proxy's `X-Forwarded-Proto`. Without one of them an application behind a TLS proxy builds `http` links.
 - **`headers`** are lower-case, in the order they came. HTTP/2 and HTTP/3 requests have a `host` as well.
-- **`server`** is `None`.
+- **`server`** is the address and port at which the connection arrived, on a Unix domain socket its path and `None`,
+  and `None` on an [adopted connection](adopted-listeners).
 - **`state`** is a copy of what the lifespan put there.
 
 Other extensions than [`websocket.http.response`](asgi-websockets), such as trailers or `pathsend`, are not offered.

@@ -1,0 +1,135 @@
+"""``request.raw_headers`` and ``request.local_address``, in both forms and over every HTTP version."""
+
+from __future__ import annotations
+
+import socket
+import tempfile
+from typing import Any
+
+import pytest
+from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
+from wirehawk.http import Address, Headers
+from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
+from wirehawk.web import (
+    AdoptedListenConfig,
+    Application,
+    AsyncRequest,
+    ExecutionConfig,
+    ExecutionMode,
+    ListenConfig,
+    Listener,
+    ListenerKind,
+    Request,
+    Response,
+    ServerConfig,
+    SyncRequest,
+    SyncServer,
+    UnixListenConfig,
+)
+
+WAIT = 5.0
+FORMS = ["async", "def", "threaded"]
+VERSIONS = ["h1", "h2", "h3"]
+MOCKS = [make_mocked_async_request, make_mocked_sync_request]
+
+
+class Seen:
+    def __init__(self) -> None:
+        self.raw: list[list[tuple[bytes, bytes]]] = []
+        self.local: list[Address | None] = []
+
+    def note(self, request: Request) -> Response:
+        self.raw.append(request.raw_headers)
+        self.local.append(request.local_address)
+        assert request.raw_headers == [
+            (n.lower().encode("latin-1"), v.encode("latin-1")) for n, v in request.headers.raw()
+        ]
+        return Response(text="fine")
+
+
+def application(form: str, seen: Seen) -> Application:
+    app = Application()
+    if form == "async":
+
+        async def handler(request: AsyncRequest) -> Response:
+            return seen.note(request)
+
+        app.get("/")(handler)
+    else:
+
+        def sync_handler(request: SyncRequest) -> Response:
+            return seen.note(request)
+
+        app.get("/")(sync_handler)
+    return app
+
+
+def mode(form: str) -> ExecutionMode:
+    return ExecutionMode.THREADED if form == "threaded" else ExecutionMode.AUTO
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("form", FORMS)
+def test_over_every_version(serve: Any, pki: Any, form: str, version: str) -> None:
+    seen = Seen()
+    h3 = version == "h3"
+    versions = {"h1": HTTPVersion.HTTP_1_1, "h2": HTTPVersion.HTTP_2, "h3": HTTPVersion.HTTP_3}
+    config = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=h3, http_version=versions[version])
+    server = serve(application(form, seen), tls=pki.server_tls() if h3 else None, http3=h3, mode=mode(form))
+    with server as srv, SyncClient(config=config) as c:
+        for _ in range(2):  # the second one on the same connection
+            assert c.get(srv.url(), headers=Headers([("X-Two", "b"), ("X-Two", "a")])).text == "fine"
+        port = srv.server.addresses[0].port
+    assert seen.local == [Address("127.0.0.1", port)] * 2
+    for raw in seen.raw:
+        assert [value for name, value in raw if name == b"x-two"] == [b"b", b"a"]
+
+
+def test_bytes_arrive_as_sent(serve: Any) -> None:
+    seen = Seen()
+    with (
+        serve(application("async", seen)) as srv,
+        socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=WAIT) as sock,
+    ):
+        sock.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nX-MiXed: Caf\xc3\xa9 \xff\r\nX-Empty:\r\n\r\n")
+        assert sock.recv(4096).endswith(b"fine")
+    assert seen.raw == [[(b"host", b"x"), (b"x-mixed", b"Caf\xc3\xa9 \xff"), (b"x-empty", b"")]]
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_no_local_address_without_an_ip_listener(form: str) -> None:
+    seen = Seen()
+    server = SyncServer(
+        application(form, seen),
+        ServerConfig(listen=[ListenConfig(host="127.0.0.1", port=0)], execution=ExecutionConfig(mode=mode(form))),
+    )
+    request = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    server.start()
+    try:
+        # Not in tmp_path: the path of a socket has to be short.
+        with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as sock:
+            server.start_unix_listener(UnixListenConfig(path=f"{folder}/s"))
+            sock.settimeout(WAIT)
+            sock.connect(f"{folder}/s")
+            sock.sendall(request)
+            assert sock.recv(4096)
+        adopted = server.start_adopted_listener(AdoptedListenConfig(name="cloud"))
+        ours, theirs = socket.socketpair()
+        with ours:
+            server.adopt_connection(adopted, theirs, remote_address="203.0.113.7")
+            ours.settimeout(WAIT)
+            ours.sendall(request)
+            assert ours.recv(4096)
+    finally:
+        server.stop()
+    assert seen.local == [None, None]
+
+
+@pytest.mark.parametrize("make", MOCKS)
+def test_mocked_requests(make: Any) -> None:
+    request = make("GET", "/", [("X-One", "Caf\u00e9"), ("x-one", "2")])
+    assert request.raw_headers == [(b"x-one", b"Caf\xe9"), (b"x-one", b"2")]
+    assert request.local_address == Address("127.0.0.1", 80)
+    assert make("GET", "/", scheme="https").local_address == Address("127.0.0.1", 443)
+    for listener in (Listener(kind=ListenerKind.UNIX, path="/run/x"), Listener(kind=ListenerKind.ADOPTED, name="x")):
+        assert make("GET", "/", listener=listener).local_address is None

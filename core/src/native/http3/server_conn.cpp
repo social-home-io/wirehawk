@@ -351,6 +351,7 @@ H3Exchange* H3ServerConn::open_request_stream(int64_t sid) {
   ex->peer.address = remote_.ip();
   ex->peer.port = remote_.port();
   ex->peer.local_address = local_.ip();
+  ex->peer.local_port = local_.port();
   ex->peer.tls = tls_info_;
   ex->head.scheme = "https";
   ex->head.version_major = 3;

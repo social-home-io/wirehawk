@@ -64,9 +64,11 @@ class _MockExchange:
         "headers",
         "keep_alive",
         "listener",
+        "local",
         "max_body_size",
         "method",
         "protocol",
+        "raw_headers",
         "remote",
         "response_claimed",
         "scheme",
@@ -92,6 +94,7 @@ class _MockExchange:
         self.method = str.__str__(method)  # Match the plain str returned by a native exchange.
         self.target = target
         self.headers = headers
+        self.raw_headers = [(n.lower().encode("latin-1"), v.encode("latin-1")) for n, v in headers]
         self.has_forwarding_headers = any(
             name.startswith("x-forwarded-") or name in ("forwarded", "x-real-ip") for name in map(str.lower, h)
         )
@@ -107,6 +110,7 @@ class _MockExchange:
         valid = cl.isascii() and cl.isdigit() and len(cl) <= _MAX_LENGTH_DIGITS
         self.content_length = int(cl) if valid else -1
         self.remote = remote
+        self.local = ("127.0.0.1", 443 if scheme == "https" else 80)  # Request.local_address
         self.listener: Listener | None = None  # Request.listener: None is the one for TCP and QUIC
         self.disconnected = False  # Request.disconnected
         self.ended = False
@@ -422,6 +426,7 @@ def _set_listener(ex: _MockExchange, listener: Listener | None, remote: RemoteIn
     if listener.kind is ListenerKind.IP:
         return
     ex.listener = listener
+    ex.local = ("", 0)  # only an IP listener has an address
     if remote is None and listener.kind is ListenerKind.UNIX:
         ex.remote = (UNIX_PEER, 0)
 

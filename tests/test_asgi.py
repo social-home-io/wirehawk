@@ -153,6 +153,7 @@ def test_the_scope_of_a_request(serve: Any, pki: Any, version: str) -> None:
     assert all(name == name.lower() and not name.startswith(b":") for name in headers)
     assert scope["client"][0] == "127.0.0.1"
     assert scope["client"][1] > 0
+    assert scope["server"] == ("127.0.0.1", srv.server.addresses[0].port)
     assert "state" not in scope
     assert seen.messages == [{"type": "http.request", "body": b"", "more_body": False}]
 
@@ -274,6 +275,7 @@ def test_a_unix_socket_has_no_client() -> None:
     finally:
         server.stop()
     assert seen.scope["client"] is None
+    assert seen.scope["server"] == (path, None)
 
 
 # ------------------------------------------------------------ the request's body

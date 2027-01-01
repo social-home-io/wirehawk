@@ -46,7 +46,9 @@ struct RequestHead {
 struct PeerInfo {
   std::string address;
   uint16_t port = 0;
+  // Where the connection arrived. Empty and 0 if its listener is no IP listener.
   std::string local_address;
+  uint16_t local_port = 0;
   std::shared_ptr<const TlsInfo> tls;  // null for plaintext
   // The listener the connection belongs to: 0 for an IP listener (TCP or
   // QUIC), otherwise the id of a Unix domain socket listener

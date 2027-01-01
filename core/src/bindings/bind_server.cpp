@@ -877,6 +877,10 @@ void init_server(nb::module_& m) {
           "headers", [](const wh::Exchange& e) { return headers_to_list(e.head.headers); },
           nb::for_getter(nb::sig("def headers(self, /) -> list[tuple[str, str]]")))
       .def_prop_ro(
+          "raw_headers", [](const wh::Exchange& e) { return headers_to_raw_list(e.head.headers); },
+          nb::for_getter(nb::sig("def raw_headers(self, /) -> list[tuple[bytes, bytes]]")),
+          "The headers as bytes, with their names in lower case. A new list each time.")
+      .def_prop_ro(
           "has_forwarding_headers",
           [](const wh::Exchange& e) {
             return std::ranges::any_of(e.head.headers,
@@ -923,6 +927,10 @@ void init_server(nb::module_& m) {
       .def_prop_ro(
           "remote", [](const wh::Exchange& e) { return nb::make_tuple(e.peer.address, e.peer.port); },
           nb::for_getter(nb::sig("def remote(self, /) -> tuple[str, int]")))
+      .def_prop_ro(
+          "local", [](const wh::Exchange& e) { return nb::make_tuple(e.peer.local_address, e.peer.local_port); },
+          nb::for_getter(nb::sig("def local(self, /) -> tuple[str, int]")),
+          "Where the connection arrived; ('', 0) if its listener is no IP listener.")
       // Only listen_unix() and open_adopted() above set a tag, so every one is a PyHandle.
       .def_prop_ro(
           "listener",

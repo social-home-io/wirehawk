@@ -83,4 +83,11 @@ std::string Transport::local_address() {
   return ec ? std::string() : ep.address().to_string();
 }
 
+uint16_t Transport::local_port() {
+  if (kind_ != ListenerKind::ip) return 0;
+  asio::error_code ec;
+  auto ep = socket().local_endpoint(ec);
+  return ec ? 0 : ep.port();
+}
+
 }  // namespace wh

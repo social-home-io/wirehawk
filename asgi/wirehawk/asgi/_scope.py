@@ -33,6 +33,15 @@ def _client(request: AsyncRequest, behind_proxy: bool) -> tuple[str, int] | None
     return host, peer.port
 
 
+def _server(request: AsyncRequest) -> tuple[str, int | None] | None:
+    """Where the connection arrived: an address and port, or a socket file and ``None``."""
+    local = request.local_address
+    if local is not None:
+        return local.host.removeprefix(_MAPPED) if "." in local.host else local.host, local.port
+    path = request.listener.path
+    return None if path is None else (path, None)
+
+
 def connection_scope(request: AsyncRequest, root_path: str, prefix: str) -> dict[str, Any]:
     """The part of the scope that HTTP requests and WebSockets have in common.
 
@@ -40,8 +49,8 @@ def connection_scope(request: AsyncRequest, root_path: str, prefix: str) -> dict
     """
     config = request.server.config
     version = _VERSIONS[request.http_version]
-    headers = [(name.lower().encode("latin-1"), value.encode("latin-1")) for name, value in request.headers.raw()]
-    if version in _WITH_AUTHORITY and "host" not in request.headers:
+    headers = request.raw_headers
+    if version in _WITH_AUTHORITY and all(name != b"host" for name, _ in headers):
         headers.insert(0, (b"host", request.host.encode("latin-1")))
     return {
         "http_version": version,
@@ -52,5 +61,5 @@ def connection_scope(request: AsyncRequest, root_path: str, prefix: str) -> dict
         "root_path": root_path + prefix,
         "headers": headers,
         "client": _client(request, bool(config.trusted_proxies)),
-        "server": None,
+        "server": _server(request),
     }

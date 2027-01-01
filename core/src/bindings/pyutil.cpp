@@ -275,4 +275,21 @@ nb::list headers_to_list(const wh::Headers& h) {
   return nb::steal<nb::list>(list);
 }
 
+nb::list headers_to_raw_list(const wh::Headers& h) {
+  nb::object list = nb::steal(PyList_New(static_cast<Py_ssize_t>(h.size())));
+  if (!list) throw nb::python_error();
+  Py_ssize_t i = 0;
+  for (const auto& [k, v] : h) {
+    nb::object name = nb::steal(PyBytes_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(k.size())));
+    nb::object value = nb::steal(PyBytes_FromStringAndSize(v.data(), static_cast<Py_ssize_t>(v.size())));
+    nb::object field = nb::steal(PyTuple_New(2));
+    if (!name || !value || !field) throw nb::python_error();
+    std::ranges::transform(k, PyBytes_AsString(name.ptr()), wh::ascii_lower);
+    PyTuple_SetItem(field.ptr(), 0, name.release().ptr());
+    PyTuple_SetItem(field.ptr(), 1, value.release().ptr());
+    PyList_SetItem(list.ptr(), i++, field.release().ptr());
+  }
+  return nb::borrow<nb::list>(list);
+}
+
 }  // namespace whpy

@@ -121,6 +121,8 @@ struct H1Callbacks {
     c->cur_ = std::make_shared<H1Exchange>(c->t_->io(), c->core_->engine, c->shared_from_this());
     c->cur_->peer.address = c->t_->remote_address();
     c->cur_->peer.port = c->t_->remote_port();
+    c->cur_->peer.local_address = c->local_addr_;
+    c->cur_->peer.local_port = c->local_port_;
     c->cur_->peer.tls = c->tls_;
     c->cur_->peer.listener = c->t_->listener();
     c->cur_->peer.listener_tag = c->t_->listener_tag();
@@ -397,6 +399,8 @@ void H1ServerConn::resize_buffer(size_t cap) {
 }
 
 void H1ServerConn::start(std::string initial) {
+  local_addr_ = t_->local_address();
+  local_port_ = t_->local_port();
   std::weak_ptr<H1ServerConn> weak = shared_from_this();
   deadline_.on_expire([weak] {
     if (auto s = weak.lock()) s->step([&] { s->on_deadline(); });
