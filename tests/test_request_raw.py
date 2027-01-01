@@ -5,6 +5,7 @@ from __future__ import annotations
 import socket
 import sys
 import tempfile
+import threading
 from typing import Any
 
 import pytest
@@ -25,8 +26,10 @@ from wirehawk.web import (
     ServerConfig,
     SyncRequest,
     SyncServer,
+    SyncView,
     UnixListenConfig,
 )
+from wirehawk.web._dispatch import _sync_view
 
 WAIT = 5.0
 FORMS = ["async", "def", "threaded"]
@@ -167,3 +170,144 @@ def test_mocked_requests(make: Any) -> None:
     assert make("GET", "/", scheme="https").local_address == Address("127.0.0.1", 443)
     for listener in (Listener(kind=ListenerKind.UNIX, path="/run/x"), Listener(kind=ListenerKind.ADOPTED, name="x")):
         assert make("GET", "/", listener=listener).local_address is None
+
+
+# ------------------------------------------------------------ headers changed by a middleware
+def reply(request: Request) -> Response:
+    """What the handler sees, in every way it can look."""
+    raw = dict(request.raw_headers)
+    assert (b"x-remote-user" in raw) is ("x-remote-user" in request.headers)
+    request.headers["X-Handler"] = "was here"
+    return Response(text=f"{request.headers.get('X-Remote-User')} {request.headers.get('X-Verified-User')}")
+
+
+@pytest.mark.parametrize("looked", [False, True])
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("kind", ["async", "def", "view"])
+def test_every_handler_sees_headers_changed_by_an_async_middleware(
+    serve: Any, pki: Any, kind: str, version: str, looked: bool
+) -> None:
+    """Also a ``def`` handler: a middleware that removes what a client must not claim protects it as well."""
+    after: list[str | None] = []
+
+    async def verify(request: AsyncRequest, handler: Any) -> Any:
+        if looked:
+            assert request.raw_headers
+        del request.headers["X-Remote-User"]
+        request.headers["X-Verified-User"] = "ada"
+        response = await handler(request)
+        after.append(request.headers.get("X-Handler"))
+        return response
+
+    app = Application(middlewares=[verify])
+    if kind == "async":
+
+        async def handler(request: AsyncRequest) -> Response:
+            return reply(request)
+
+        app.get("/")(handler)
+    elif kind == "def":
+
+        def sync_handler(request: SyncRequest) -> Response:
+            return reply(request)
+
+        app.get("/")(sync_handler)
+    else:
+
+        class Page(SyncView):
+            def get(self) -> Response:
+                return reply(self.request)
+
+        app.add_route("*", "/", Page)
+    h3 = version == "h3"
+    versions = {"h1": HTTPVersion.HTTP_1_1, "h2": HTTPVersion.HTTP_2, "h3": HTTPVersion.HTTP_3}
+    config = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=h3, http_version=versions[version])
+    server = serve(app, tls=pki.server_tls() if h3 else None, http3=h3)
+    with server as srv, SyncClient(config=config) as c:
+        assert c.get(srv.url(), headers={"X-Remote-User": "root"}).text == "None ada"
+    assert after == ["was here"]
+
+
+def test_a_def_handler_and_its_async_middleware_share_the_headers(serve: Any) -> None:
+    """Nobody has looked at them before the handler does."""
+    after: list[str | None] = []
+
+    async def look(request: AsyncRequest, handler: Any) -> Any:
+        response = await handler(request)
+        after.append(request.headers.get("X-Handler"))
+        assert (b"x-handler", b"was here") in request.raw_headers
+        return response
+
+    app = Application(middlewares=[look])
+
+    @app.get("/")
+    def handler(request: SyncRequest) -> Response:
+        return reply(request)
+
+    with serve(app) as srv, SyncClient() as c:
+        assert c.get(srv.url()).text == "None None"
+    assert after == ["was here"]
+
+
+@pytest.mark.parametrize("kind", ["async", "def"])
+def test_every_handler_sees_cookies_changed_by_an_async_middleware(serve: Any, kind: str) -> None:
+    """Also if the middleware had read the cookies before."""
+    after: list[dict[str, str]] = []
+
+    async def verify(request: AsyncRequest, handler: Any) -> Any:
+        assert request.cookies == {"role": "admin"}
+        assert request.cookies is request.cookies  # parsed once
+        del request.headers["Cookie"]
+        response = await handler(request)
+        after.append(dict(request.cookies))
+        return response
+
+    def look(request: Request) -> Response:
+        before = dict(request.cookies)
+        request.headers["Cookie"] = "lang=en"
+        return Response(text=f"{before} {dict(request.cookies)}")
+
+    app = Application(middlewares=[verify])
+    if kind == "async":
+
+        async def handler(request: AsyncRequest) -> Response:
+            return look(request)
+
+        app.get("/")(handler)
+    else:
+
+        def sync_handler(request: SyncRequest) -> Response:
+            return look(request)
+
+        app.get("/")(sync_handler)
+    with serve(app) as srv, SyncClient() as c:
+        assert c.get(srv.url(), headers={"Cookie": "role=admin"}).text == "{} {'lang': 'en'}"
+    assert after == [{"lang": "en"}]
+
+
+@pytest.mark.parametrize("first", ["origin", "view"])
+def test_two_threads_that_read_the_headers_first_get_the_same(monkeypatch: pytest.MonkeyPatch, first: str) -> None:
+    """A middleware that gave up on a ``def`` handler runs next to it."""
+    origin = make_mocked_async_request("GET", "/", headers={"X-Remote-User": "root"})
+    view = _sync_view(origin)
+    one, other = (origin, view) if first == "origin" else (view, origin)
+    make = Headers._from_list
+    seen: list[Headers] = []
+
+    def interrupted(fields: Any) -> Headers:
+        monkeypatch.setattr(Headers, "_from_list", make)
+        thread = threading.Thread(target=lambda: seen.append(other.headers))
+        thread.start()
+        thread.join()
+        return make(fields)
+
+    monkeypatch.setattr(Headers, "_from_list", interrupted)
+    assert one.headers is seen[0]
+    assert origin.headers is view.headers
+
+
+def test_raw_headers_of_the_view_follow_the_middleware() -> None:
+    origin = make_mocked_async_request("GET", "/", headers={"X-Remote-User": "root"})
+    view = _sync_view(origin)
+    del origin.headers["X-Remote-User"]  # the view has not looked at its headers yet
+    assert b"x-remote-user" not in dict(view.raw_headers)
