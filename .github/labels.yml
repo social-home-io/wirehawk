@@ -45,6 +45,9 @@
 - name: server
   color: "c5def5"
   description: wirehawk-server
+- name: asgi
+  color: "c5def5"
+  description: wirehawk-asgi
 - name: testing
   color: "c5def5"
   description: pytest-wirehawk

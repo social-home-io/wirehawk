@@ -47,46 +47,6 @@ bool valid_key(std::string_view key) {
          outlen == 16;
 }
 
-// UTF-8 validation per RFC 3629 (well-formed byte sequences, Table 3-7 of
-// the Unicode standard), with an 8-byte ASCII fast path.
-bool valid_utf8(std::string_view s) noexcept {
-  const auto* p = reinterpret_cast<const uint8_t*>(s.data());
-  const size_t n = s.size();
-  size_t i = 0;
-  auto cont = [&](size_t k, uint8_t lo = 0x80, uint8_t hi = 0xBF) { return p[k] >= lo && p[k] <= hi; };
-  while (i < n) {
-    while (i + 8 <= n) {
-      uint64_t w;
-      std::memcpy(&w, p + i, 8);
-      if (w & 0x8080808080808080ull) break;
-      i += 8;
-    }
-    if (i >= n) break;
-    const uint8_t c = p[i];
-    if (c < 0x80) {
-      ++i;
-    } else if (c >= 0xC2 && c <= 0xDF) {
-      if (i + 1 >= n || !cont(i + 1)) return false;
-      i += 2;
-    } else if (c >= 0xE0 && c <= 0xEF) {
-      if (i + 2 >= n) return false;
-      const uint8_t lo = c == 0xE0 ? 0xA0 : 0x80;  // no overlongs
-      const uint8_t hi = c == 0xED ? 0x9F : 0xBF;  // no surrogates
-      if (!cont(i + 1, lo, hi) || !cont(i + 2)) return false;
-      i += 3;
-    } else if (c >= 0xF0 && c <= 0xF4) {
-      if (i + 3 >= n) return false;
-      const uint8_t lo = c == 0xF0 ? 0x90 : 0x80;  // no overlongs
-      const uint8_t hi = c == 0xF4 ? 0x8F : 0xBF;  // <= U+10FFFF
-      if (!cont(i + 1, lo, hi) || !cont(i + 2) || !cont(i + 3)) return false;
-      i += 4;
-    } else {
-      return false;
-    }
-  }
-  return true;
-}
-
 void apply_mask(char* data, size_t n, const uint8_t key[4], size_t offset) noexcept {
   uint8_t k[8];
   for (int i = 0; i < 8; ++i) k[i] = key[(offset + static_cast<size_t>(i)) & 3];

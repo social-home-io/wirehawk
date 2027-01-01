@@ -877,6 +877,10 @@ void init_server(nb::module_& m) {
           "headers", [](const wh::Exchange& e) { return headers_to_list(e.head.headers); },
           nb::for_getter(nb::sig("def headers(self, /) -> list[tuple[str, str]]")))
       .def_prop_ro(
+          "raw_headers", [](const wh::Exchange& e) { return headers_to_raw_list(e.head.headers); },
+          nb::for_getter(nb::sig("def raw_headers(self, /) -> list[tuple[bytes, bytes]]")),
+          "The headers as bytes, with their names in lower case. A new list each time.")
+      .def_prop_ro(
           "has_forwarding_headers",
           [](const wh::Exchange& e) {
             return std::ranges::any_of(e.head.headers,
@@ -923,6 +927,10 @@ void init_server(nb::module_& m) {
       .def_prop_ro(
           "remote", [](const wh::Exchange& e) { return nb::make_tuple(e.peer.address, e.peer.port); },
           nb::for_getter(nb::sig("def remote(self, /) -> tuple[str, int]")))
+      .def_prop_ro(
+          "local", [](const wh::Exchange& e) { return nb::make_tuple(e.peer.local_address, e.peer.local_port); },
+          nb::for_getter(nb::sig("def local(self, /) -> tuple[str, int]")),
+          "Where the connection arrived; ('', 0) if its listener is no IP listener.")
       // Only listen_unix() and open_adopted() above set a tag, so every one is a PyHandle.
       .def_prop_ro(
           "listener",
@@ -951,6 +959,23 @@ void init_server(nb::module_& m) {
           "took none of the response for its write timeout), 'listener stopped' (the server closed the "
           "connection), 'ended by the application' (end()) or 'connection closed' (nothing says who ended it). Empty "
           "until then.")
+      .def(
+          "wait_disconnected",
+          [](ExPtr ex, std::shared_ptr<Bridge> b, nb::handle fut) {
+            ex->when_settled([b, f = ref(fut)](bool gone) {
+              post_settle(b, f, [gone](nb::handle fu) { resolve(fu, nb::bool_(gone)); });
+            });
+          },
+          nb::arg("bridge"), nb::arg("future"),
+          nb::sig("def wait_disconnected(self, bridge: Bridge, future: " WH_FUTURE("bool") ") -> None"),
+          "The future: True once `disconnected` is, False once it can't become True any more.")
+      .def(
+          "wait_disconnected_sync",
+          [](ExPtr ex, std::optional<double> timeout) -> bool {
+            return wait_slot_for(ex->settled_slot(), timeout).value_or(false);
+          },
+          nb::arg("timeout") = nb::none(),
+          "Blocks as long as the future of `wait_disconnected` would be pending, or for `timeout` seconds: False then.")
       .def_prop_ro("response_claimed", &wh::Exchange::response_claimed,
                    "A response (or WebSocket) was accepted for sending. One with an invalid head never is.")
       .def(

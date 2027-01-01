@@ -97,6 +97,12 @@ and the access log. The option is off by default, because a path such as
 `/files/a%2Fb` is valid and some APIs use it. It is on in
 [`HardenedServerConfig`](security-profile.md).
 
+`request.headers` has the headers as text. `request.raw_headers` is a list of
+`(name, value)` pairs in bytes, names in lower case and values as sent, for code that
+passes them on in this shape or computes a signature over them. What a middleware changes in
+`request.headers` is changed in `request.raw_headers` as well; a value with characters outside of Latin-1 then is a `UnicodeEncodeError`. Both are the same
+in `AsyncRequest` and `SyncRequest`.
+
 Also included: routing with `{param}` / `{param:regex}`, middlewares,
 `AsyncStreamResponse` / `SyncStreamResponse`, `FileResponse` (ETag,
 Last-Modified, Range), safe static
@@ -926,6 +932,13 @@ and a name stands for its IPv6 addresses. That holds for TCP and HTTP/3; if the
 system can't do it, the start fails with a `BindError`. If one of the addresses can't be
 bound, for example because the port is in use, the start fails. All of them get the same port, also with `port=0`, and
 `server.addresses` has one entry per `ListenConfig`.
+
+`request.local_address` is the address and port at which a request's connection
+arrived, also if the server listens on all interfaces. It is the same in both
+forms, and `None` on a [Unix domain socket](unix-listeners) and an
+[adopted connection](adopted-listeners), and over HTTP/3 on a listener for all interfaces, except on Linux. On a `"::"` listener
+the address of an IPv4 connection can have the form `::ffff:192.0.2.1`. Behind a proxy it is where the proxy connected to, not the
+address in the client's URL.
 
 (plain-http)=
 ### HTTP and HTTPS side by side
@@ -2409,6 +2422,11 @@ handlers there), blocking middlewares in `THREADED` mode. The server refuses
 a middleware of the other form when it starts, with a `TypeError` that names
 the mode it needs.
 
+What a middleware changes in `request.headers` is changed for the rest of the
+chain and the handler, `def` handlers behind an async middleware included, and
+`request.raw_headers` and `request.cookies` follow. So a
+middleware can remove headers that a client must not send, or add what it verified.
+
 ::::{tab-set}
 
 :::{tab-item} Async
@@ -2842,9 +2860,14 @@ Both classes behave the same:
   client has its whole response: nothing is aborted, the replacement is
   dropped and the access log shows the stream's status. Sync and async
   handlers and middlewares behave alike.
-- Writes are flow controlled: `write()` returns once the chunk was handed
-  over, waiting while the client is slow. `content=` is flow controlled, too,
-  [a few chunks at a time](streamed-content).
+- Writes are flow controlled: `write()` sends its chunk at once and waits while the
+  client is slow. Small chunks in quick succession are taken
+  [a few at a time](streamed-content) without a wait, as those of `content=` are. If
+  one of them can't be sent because the client is gone, the next `write()` that
+  waits or `write_eof()` raises the `ConnectionClosedError`. With a `Content-Length`
+  header each `write()` waits, so a chunk beyond that length is the error of its own
+  call. Once `write_eof()`
+  returned, all chunks were handed to the connection.
 
 A blocked `SyncStreamResponse.write()` holds its worker thread, and the pool
 of handler threads is finite (`execution.handler_threads`, by default
@@ -2890,29 +2913,31 @@ annotations that accept any response (handlers, middlewares, views,
 directly: to send a body by hand, use the streaming class of the handler's form.
 
 (streamed-content)=
-### How far `content=` runs ahead
+### How far a streamed response runs ahead
 
-The server sends each chunk of `content=`, and each event of an
-`EventSourceResponse`, as soon as it gets it. It never joins chunks and never
+The server sends each chunk of `content=`, each event of an
+`EventSourceResponse` and each chunk given to `write()` as soon as it gets it. It never joins chunks and never
 holds one back for the next. It doesn't wait for every chunk to be written
-before it asks for the next one, though, since a wait costs more than sending
-a small chunk. The same rules hold for async and sync content, in both execution modes:
+before it takes the next one, though, since a wait costs more than sending
+a small chunk. The same rules hold for the async and the sync form, in both execution modes:
 
 - **Memory.** At most 16 chunks with 64 KiB together are handed over without
   waiting. The next one is waited for, and so is every chunk above 64 KiB. For a
   client that stops reading, a response so holds at most 64 KiB and one chunk
   of its content, next to what the connection itself has taken.
-  The [write timeout](#timeouts) runs as for `write()`.
+  The [write timeout](#timeouts) runs meanwhile.
 - **Slow content.** The server takes chunks like that for 10 ms after its last
-  wait. Events that come further apart are waited for one by one, so the first
-  one that fails because the client is gone stops the content.
-- **Fast content** can be asked for up to 16 more chunks before a failed one stops it.
+  wait. Chunks that come further apart are waited for one by one, so the first
+  one that fails because the client is gone stops the content, or is the `write()` that raises.
+  Within these 10 ms `await write()` doesn't give way to other tasks. A handler that computes between its chunks
+  and awaits nothing else holds the event loop for that long.
+- **Fast content** can be asked for up to 16 more chunks before a failed one stops it, and
+  up to 16 calls of `write()` can return before one raises.
 - **Order.** Chunks are sent in the order they were yielded. If the content
   raises an exception or calls `request.abort()`, the chunks handed over ahead
   are sent before the response is dropped, for at most 5 seconds if the client
   doesn't take them. Over HTTP/3 this doesn't cover a chunk that was waited
-  for: dropping the stream can discard the part of it that is still in transit,
-  as after `write()`. An HTTP/1.0 response without `Content-Length` ends with a
+  for: dropping the stream can discard the part of it that is still in transit. An HTTP/1.0 response without `Content-Length` ends with a
   TCP reset, which can discard what is still in the socket's send buffer. A
   server that stops waits for these chunks too, within the same 5 seconds.
 - **Errors.** An exception that the content raises is the error of the
@@ -2920,8 +2945,76 @@ a small chunk. The same rules hold for async and sync content, in both execution
   the error is logged even if the client was gone already. If the content goes
   on or ends instead, the first chunk that could not be sent is the error.
 
-To act once a chunk was handed to the connection, use `write()` of
-`AsyncStreamResponse` or `SyncStreamResponse`, which waits for each.
+(respond)=
+## Going on after the response: `request.respond()`
+
+A handler usually returns its response last. `request.respond(response)` sends it
+at once, complete, and the handler goes on: for work that the client need not wait
+for. Return the same response at the end; it isn't sent again.
+
+::::{tab-set}
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import Application, AsyncRequest, Response, json_response
+
+app = Application()
+
+
+@app.post("/orders")
+async def order(request: AsyncRequest) -> Response:
+    number = await save(await request.json())
+    response = json_response({"number": number}, status=201)
+    await request.respond(response)
+    await send_confirmation(number)
+    return response
+```
+
+:::
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import Application, Response, SyncRequest, json_response
+
+app = Application()
+
+
+@app.post("/orders")
+def order(request: SyncRequest) -> Response:
+    number = save(request.json())
+    response = json_response({"number": number}, status=201)
+    request.respond(response)
+    send_confirmation(number)  # keeps this thread until it is done
+    return response
+```
+
+:::
+::::
+
+Both forms behave the same, in both execution modes and for every response that a
+handler can return, also one with `content=` and a `FileResponse`:
+
+- The connection serves its next request meanwhile.
+- The request counts as running until the handler returns. `stop()` waits for it, up to
+  `shutdown_grace`, and it keeps its place in `max_requests_per_client`. The access log has its
+  line then, with the time of the whole handler.
+- A later error is logged, as is every error of a handler, and the client notices nothing. The work
+  isn't tried again, and a server that is killed loses it: work that must not get lost belongs into a queue.
+- The handler is no longer cancelled when the client leaves, also with `ClientDisconnect.CANCEL`.
+- Middlewares get the response when the handler returns, too late to change it. The
+  `on_response_prepare` hooks run before it is sent, and only once.
+- Read the body of the request before.
+- Return the response at the end as well: a handler that returns `None` is logged as an error. Another
+  response, or an `HTTPException`, is dropped without a word, since the client has the first one.
+- It takes response objects only. For an `HTTPException` pass its `to_response()`.
+- A client that left isn't always noticed: a `Response` is handed over all the same, while one with `content=`
+  raises `ConnectionClosedError`. Catch that around `respond()` if the work has to be done in any case.
+- A response that fails half-way, for example because its `content=` raises, is aborted, also if the handler catches the error.
+- A second response is an `InvalidRequestError`; one after `request.abort()` a
+  `ConnectionClosedError`. A response that can't be sent, for example for a header with a
+  line break, raises what it raises when it is returned (`ValueError`), and another one can follow.
 
 ## HTTP exceptions
 
@@ -2975,12 +3068,12 @@ Writing a streamed response (`AsyncStreamResponse.write()` or
 `ConnectionClosedError` then. The handler need not catch it: it isn't
 [logged as an error](error-log). A generator or async generator passed as
 `StreamResponse(content=...)` stops at the first failed write and is closed
-right away, so its `finally` blocks run. (Content that yields chunks in quick
+right away, so its `finally` blocks run. (Chunks in quick
 succession may be a [few chunks further](streamed-content) by then.)
 
 A handler that waits for something else, such as a long poll, a camera stream
 between two frames or a request to another server, writes nothing and so
-notices nothing. There are two ways to tell it. Both work in every execution
+notices nothing. It can ask, wait or be cancelled. All three work in every execution
 mode and over HTTP/1.1, HTTP/2 and HTTP/3, with and without TLS.
 
 ### Asking: `request.disconnected`
@@ -3010,9 +3103,7 @@ def next_update(request: SyncRequest) -> Response:
 ```
 
 An `async def` handler reads the same property (`if request.disconnected:`).
-There is no method that waits for the disconnect: an `async def` handler that
-wants to stop at once is better cancelled (below), and a `def` handler can't
-wait for two things at a time anyway.
+To wait for the disconnect, [use `wait_disconnected()`](wait-disconnected).
 
 - A request is watched from the first time the property is read, so that
   read answers `False` even if the client is already gone. Ask again, as the
@@ -3020,7 +3111,8 @@ wait for two things at a time anyway.
   `ClientDisconnect.CANCEL` every request is watched from the start, those of
   `def` handlers too.)
 - It stays `False` once the complete response was handed over (a `Response`
-  returned, `write_eof()` called, a `FileResponse` or `ProxyResponse` begun),
+  returned, `write_eof()` called, a `FileResponse` begun, a `ProxyResponse` complete or ended
+  by its client before anybody asked),
   after `request.abort()`, and after a WebSocket was accepted: the
   [WebSocket](websockets.md) reports its own end. What happens to the connection
   after that is no news.
@@ -3030,6 +3122,69 @@ wait for two things at a time anyway.
   as well: nobody is left to answer. The property does not say why.
   The error of a failed read or write names a write timeout; otherwise it may only say
   that the connection closed.
+
+(wait-disconnected)=
+### Waiting: `request.wait_disconnected()`
+
+`wait_disconnected(timeout=None)` waits until the client goes away and returns
+`True`. It returns `False` after `timeout` seconds, or once the client can't go
+away any more because the response was handed over, a WebSocket was accepted or
+the request was aborted. So a wait never outlives its request. The same rules
+as for `request.disconnected` apply, and a request is watched from the first call.
+
+`False` so has two meanings. After the response every call returns it at once, so a loop such as
+`while not request.wait_disconnected(timeout=5)` that goes on after `request.respond()` needs an end of its own.
+
+::::{tab-set}
+:::{tab-item} Async
+:sync: async
+
+Next to the work, in a task of its own. This stops a query that nobody waits for
+any more, in one handler and without `ClientDisconnect.CANCEL`:
+
+```python
+import asyncio
+
+from wirehawk.web import Application, AsyncRequest, Response, json_response
+
+app = Application()
+
+
+@app.get("/report")
+async def report(request: AsyncRequest) -> Response:
+    work = asyncio.create_task(build_report())
+    left = asyncio.create_task(request.wait_disconnected())
+    await asyncio.wait([work, left], return_when=asyncio.FIRST_COMPLETED)
+    if not work.done():
+        work.cancel()
+        return Response(status=204)  # discarded: nobody is left to read it
+    return json_response(work.result())
+```
+
+:::
+:::{tab-item} Sync
+:sync: sync
+
+As a pause that ends early. This sends a reading every five seconds, and stops at
+once when the client leaves, not only at the next failed write:
+
+```python
+from wirehawk.web import Application, SyncRequest, SyncStreamResponse
+
+app = Application()
+
+
+@app.get("/temperature")
+def temperature(request: SyncRequest) -> SyncStreamResponse:
+    response = SyncStreamResponse(content_type="text/plain")
+    response.prepare(request)
+    while not request.wait_disconnected(timeout=5):
+        response.write(f"{read_sensor()}\n")
+    return response
+```
+
+:::
+::::
 
 ### Cancelling: `ClientDisconnect.CANCEL`
 
@@ -3177,9 +3332,10 @@ shows only by its timeouts, in every HTTP version.
 ### Cost
 
 With the default `CONTINUE`, and for requests that never read
-`request.disconnected`, nothing is added per request but one flag that the
-engine sets and one check when the request ends. Reading the property costs one
-message to the request's I/O thread, the first time. With `CANCEL` the engine
+`request.disconnected` or call `wait_disconnected()`, nothing is added per request
+but one flag that the engine sets and two checks when the request ends. Reading
+the property costs one message to the request's I/O thread, the first time, and
+so does waiting. With `CANCEL` the engine
 watches each request without a message between threads (on HTTP/1.1 it starts
 the read that would otherwise start after the response), and a handler that
 waits is entered in one dictionary. [Performance](disconnect-performance) has

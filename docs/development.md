@@ -7,8 +7,8 @@ peers); CI and the wheel builds install the same files.
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
-pip install -r requirements-dev.txt
-pip install -e ./core -e ./client -e ./server -e ./pytest-plugin
+pip install -r requirements-dev.txt -r tests/requirements-asgi.txt
+pip install -e ./core -e ./client -e ./server -e ./asgi -e ./pytest-plugin
 pip install --no-build-isolation ./connectors/snitun
 python -m pytest -n 4
 ```

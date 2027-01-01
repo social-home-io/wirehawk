@@ -29,7 +29,8 @@ from wirehawk import ConnectionClosedError, WebSocketClosed, WebSocketError, Wir
 from wirehawk.client import AsyncClient, ClientConfig, ConnectionPool, SyncClient, TLSConfig
 from wirehawk.client._pool import PoolGroup
 from wirehawk.client.config import TLSContextCache
-from wirehawk.web import Application, AsyncRequest, ServerTimeouts, SyncRequest, WebSocketConfig, WSMsgType
+from wirehawk.exceptions import WebSocketHandshakeError
+from wirehawk.web import Application, AsyncRequest, Response, ServerTimeouts, SyncRequest, WebSocketConfig, WSMsgType
 from wirehawk.websocket import WebSocket, validate_close
 
 CFG = ClientConfig(trust_env=False)
@@ -1830,14 +1831,16 @@ TWO = pytest.mark.parametrize("fields", [("a", "b"), ("a", "a"), ("", "a"), ("a"
 
 
 @TWO
-def test_a_server_may_choose_one_subprotocol_only_sync(serve, fields):
+def test_a_server_may_choose_one_subprotocol_only_sync(serve, fields, monkeypatch):
+    monkeypatch.setattr("wirehawk.web.websocket._NEGOTIATED", frozenset())  # so that this server can break the rule
     with serve(subprotocols(*fields)) as srv, SyncClient(config=CFG) as c:
         with pytest.raises(WirehawkError, match="Sec-WebSocket-Protocol in handshake response"):
             c.websocket(ws_url(srv, "/"), subprotocols=["a", "b"])
 
 
 @TWO
-async def test_a_server_may_choose_one_subprotocol_only_async(serve, fields):
+async def test_a_server_may_choose_one_subprotocol_only_async(serve, fields, monkeypatch):
+    monkeypatch.setattr("wirehawk.web.websocket._NEGOTIATED", frozenset())  # so that this server can break the rule
     with serve(subprotocols(*fields)) as srv:
         async with AsyncClient(config=CFG) as c:
             with pytest.raises(WirehawkError, match="Sec-WebSocket-Protocol in handshake response"):
@@ -2192,3 +2195,36 @@ def test_set_max_message_size_refuses_other_values(serve, size, error, match):
                 ws.set_max_message_size(size)
             assert ws.receive(timeout=5).type is WSMsgType.CLOSE
     assert [type(e) for e in raised] == [error, error]
+
+
+@pytest.mark.parametrize("name", ["Sec-WebSocket-Accept", "sec-websocket-protocol", "Sec-WebSocket-Extensions"])
+@pytest.mark.parametrize("kind", ["async", "sync"])
+def test_headers_of_the_handshake_itself_are_refused(serve, kind, name):
+    """They would contradict what was negotiated."""
+    errors: list[str] = []
+    app = Application()
+    if kind == "async":
+
+        @app.get("/")
+        async def handler(request: AsyncRequest) -> Response:
+            with pytest.raises(ValueError, match="(?i)" + name) as info:
+                await request.websocket(headers={name: "x"})
+            errors.append(str(info.value))
+            return Response(status=409)
+
+    else:
+
+        @app.get("/")
+        def sync_handler(request: SyncRequest) -> Response:
+            with pytest.raises(ValueError, match="(?i)" + name) as info:
+                request.websocket(headers={name: "x"})
+            errors.append(str(info.value))
+            return Response(status=409)
+
+    with serve(app) as srv, SyncClient() as c:
+        with pytest.raises(WebSocketHandshakeError) as info:
+            c.websocket(srv.url().replace("http", "ws", 1)).__enter__()
+        assert info.value.status_code == 409
+        # Whatever the client sent: here it is no handshake at all.
+        assert c.get(srv.url()).status_code == 409
+    assert len(errors) == 2

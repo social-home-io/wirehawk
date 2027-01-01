@@ -104,6 +104,7 @@ redirects, use the properties below. The
 | | |
 | --- | --- |
 | `request.public_origin` | The scheme, host and port the client uses, as a `str` without a trailing slash: `"https://app.example"` |
+| `request.public_scheme` | Its `"http"` or `"https"`, also for a request without a `Host` |
 | `request.public_url` | The same with the request's path and query, as a `URL` |
 
 Both are properties of `AsyncRequest` and `SyncRequest`. By default, they are

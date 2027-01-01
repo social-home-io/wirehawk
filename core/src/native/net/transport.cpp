@@ -76,11 +76,12 @@ uint16_t Transport::remote_port() {
   return ec ? 0 : ep.port();
 }
 
-std::string Transport::local_address() {
+std::pair<std::string, uint16_t> Transport::local_endpoint() {
   if (kind_ != ListenerKind::ip) return {};
   asio::error_code ec;
   auto ep = socket().local_endpoint(ec);
-  return ec ? std::string() : ep.address().to_string();
+  if (ec) return {};
+  return {ep.address().to_string(), ep.port()};
 }
 
 }  // namespace wh

@@ -1,13 +1,15 @@
 """WebSocket echo over loopback: messages per second, latency and the server's CPU time per message.
 
-``python benchmarks/websocket_echo_bench.py [--mode auto|threaded] [--sockets 1,8] [--messages 20000] [--rounds 3]``
+``python benchmarks/websocket_echo_bench.py [--mode auto|threaded|asgi|uvicorn]
+[--sockets 1,8] [--messages 20000] [--rounds 3]``
 
 The server runs in a child process, so its CPU time (user and system, all of its
 threads) is the server's alone; this process is the client. Every socket sends a
 400-byte text message, waits for the echo and sends the next one, so ``--sockets 1``
 measures the latency of one round trip and more sockets the throughput. ``auto``
 serves with an ``async def`` handler on the event loop, ``threaded`` with a ``def``
-handler on a handler thread. Compare runs on the same machine only.
+handler on a handler thread. ``asgi`` and ``uvicorn`` serve one ASGI application
+with ``wirehawk.asgi`` and with uvicorn, both on uvloop. Compare runs on the same machine only.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 from statistics import median
 
@@ -67,14 +70,55 @@ ECHO = bytes([0x81, 126]) + struct.pack(">H", len(MESSAGE)) + MESSAGE
 # ---- the child: the server ---------------------------------------------------------------------------------
 
 
+async def asgi_echo(scope, receive, send) -> None:  # type: ignore[no-untyped-def]
+    await receive()
+    await send({"type": "websocket.accept"})
+    while (message := await receive())["type"] == "websocket.receive":
+        await send({"type": "websocket.send", "text": message["text"]})
+
+
+def serve_uvicorn() -> None:
+    import uvicorn
+
+    sock = socket.create_server(("127.0.0.1", 0))
+    server = uvicorn.Server(
+        uvicorn.Config(
+            asgi_echo,
+            loop="uvloop",
+            lifespan="off",
+            log_level="warning",
+            ws_ping_interval=None,
+            ws_per_message_deflate=False,
+        )
+    )
+
+    def stop() -> None:
+        sys.stdin.read()
+        server.should_exit = True
+
+    threading.Thread(target=stop, daemon=True).start()
+    print(sock.getsockname()[1], flush=True)
+    server.run(sockets=[sock])
+
+
 def serve(mode: str, sockets: int) -> None:
+    if mode == "uvicorn":
+        serve_uvicorn()
+        return
+    loop_factory = None
+    if mode == "asgi":
+        import uvloop
+
+        loop_factory = uvloop.new_event_loop
     threaded = mode == "threaded"
     app = Application()
     config = ServerConfig(
         listen=[ListenConfig(host="127.0.0.1", port=0)],
         access_log=AccessLogConfig(enabled=False),
         execution=ExecutionConfig(
-            mode=ExecutionMode.THREADED if threaded else ExecutionMode.AUTO, handler_threads=sockets + 4
+            mode=ExecutionMode.THREADED if threaded else ExecutionMode.AUTO,
+            handler_threads=sockets + 4,
+            loop_factory=loop_factory,
         ),
         websocket=WebSocketConfig(ping_interval=None, compression=False),
     )
@@ -86,6 +130,10 @@ def serve(mode: str, sockets: int) -> None:
                 for message in ws:
                     ws.send_text(message.data)
 
+    elif mode == "asgi":
+        from wirehawk.asgi import ASGIConfig, Lifespan, mount_asgi
+
+        mount_asgi(app, asgi_echo, config=ASGIConfig(lifespan=Lifespan.OFF))
     else:
 
         @app.websocket("/echo")
@@ -202,7 +250,7 @@ def run(mode: str, sockets: int, messages: int, rounds: int) -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--mode", choices=["auto", "threaded"], action="append")
+    p.add_argument("--mode", choices=["auto", "threaded", "asgi", "uvicorn"], action="append")
     p.add_argument("--sockets", default="1,8", help="comma-separated numbers of sockets (default 1,8)")
     p.add_argument("--messages", type=int, default=20000, help="messages per round, all sockets together")
     p.add_argument("--rounds", type=int, default=3, help="rounds per case; the median is reported")

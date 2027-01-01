@@ -74,7 +74,7 @@ build-verbosity = 1
 # temporary directory, so nothing is imported from the source tree.
 test-command = [
   'python -c "import wirehawk, wirehawk._core as c; print(wirehawk.__version__, c.tls_library)"',
-  "python -m pip install {project}/client {project}/server {project}/pytest-plugin -r {project}/requirements-test.txt",
+  "python -m pip install {project}/client {project}/server {project}/asgi {project}/pytest-plugin -r {project}/requirements-test.txt",
   "python -m pytest {project}/tests {project}/pytest-plugin/tests -c {project}/pytest.ini --rootdir {project} -p no:cacheprovider -q -x -n 4",
 ]
 

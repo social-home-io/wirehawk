@@ -1,6 +1,10 @@
 """Hello-world servers for load testing: ``python servers.py <impl> <port>``.
 
-impl: wirehawk-async | wirehawk-sync | wirehawk-threaded | aiohttp
+impl: wirehawk-async | wirehawk-sync | wirehawk-threaded | aiohttp, and for the same ASGI
+application: asgi-wirehawk | asgi-uvicorn | fastapi-wirehawk | fastapi-uvicorn (FastAPI with a
+``BaseHTTPMiddleware``; uvicorn with httptools and uvloop)
+
+``/stream`` writes ten chunks of 100 bytes by hand (``write()``).
 
 ``WH_UNIX=/run/bench.sock`` makes a wirehawk server listen on that Unix domain
 socket as well (one process), for ``client_bench.py --unix``.
@@ -23,11 +27,13 @@ def wirehawk(port: int, mode: str) -> None:
     from wirehawk.web import (
         AccessLogConfig,
         Application,
+        AsyncStreamResponse,
         ExecutionConfig,
         ExecutionMode,
         ListenConfig,
         Response,
         ServerConfig,
+        SyncStreamResponse,
         WorkersConfig,
         json_response,
     )
@@ -73,6 +79,14 @@ def wirehawk(port: int, mode: str) -> None:
         async def echo(request):
             return Response(body=await request.read())
 
+        @app.get("/stream")
+        async def stream(request):
+            resp = AsyncStreamResponse()
+            await resp.prepare(request)
+            for _ in range(10):
+                await resp.write(b"x" * 100)
+            return resp
+
         @app.get("/wait")
         async def wait(request):
             await asyncio.sleep(0)  # the task doesn't finish at once
@@ -90,6 +104,14 @@ def wirehawk(port: int, mode: str) -> None:
         @app.post("/echo")
         def echo(request):
             return Response(body=request.read())
+
+        @app.get("/stream")
+        def stream(request):
+            resp = SyncStreamResponse()
+            resp.prepare(request)
+            for _ in range(10):
+                resp.write(b"x" * 100)
+            return resp
 
         @app.get("/wait")
         def wait(request):
@@ -143,9 +165,72 @@ def aiohttp_server(port: int) -> None:
     )
 
 
+async def asgi_app(scope, receive, send):
+    """The routes of the other servers, without a framework."""
+    if scope["type"] != "http":
+        raise NotImplementedError(scope["type"])
+    path, headers, body = scope["path"], [(b"content-type", b"text/plain")], b"Hello, World!"
+    if path == "/stream":
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        for _ in range(10):
+            await send({"type": "http.response.body", "body": b"x" * 100, "more_body": True})
+        await send({"type": "http.response.body"})
+        return
+    if path == "/echo":
+        body, more = b"", True
+        while more:
+            message = await receive()
+            body += message.get("body", b"")
+            more = message.get("more_body", False)
+    headers.append((b"content-length", str(len(body)).encode()))
+    await send({"type": "http.response.start", "status": 200, "headers": headers})
+    await send({"type": "http.response.body", "body": body})
+
+
+def fastapi_app():
+    from fastapi import FastAPI
+    from starlette.middleware.base import BaseHTTPMiddleware
+
+    app = FastAPI()
+
+    @app.get("/")
+    async def hello():
+        return {"message": "Hello, World!"}
+
+    async def passing(request, call_next):
+        return await call_next(request)
+
+    app.add_middleware(BaseHTTPMiddleware, dispatch=passing)
+    return app
+
+
+def asgi_server(port: int, app: object, server: str) -> None:
+    if server == "uvicorn":
+        import uvicorn
+
+        uvicorn.run(app, host="127.0.0.1", port=port, loop="uvloop", http="httptools", access_log=False)
+        return
+    import uvloop
+    from wirehawk.asgi import mount_asgi
+    from wirehawk.web import AccessLogConfig, Application, ExecutionConfig, ListenConfig, ServerConfig
+
+    outer = Application(
+        config=ServerConfig(
+            listen=[ListenConfig(host="127.0.0.1", port=port)],
+            execution=ExecutionConfig(loop_factory=uvloop.new_event_loop),
+            access_log=AccessLogConfig(enabled=False),
+        )
+    )
+    mount_asgi(outer, app)
+    outer.run()
+
+
 if __name__ == "__main__":
     impl, port = sys.argv[1], int(sys.argv[2])
     if impl == "aiohttp":
         aiohttp_server(port)
+    elif impl.startswith(("asgi-", "fastapi-")):
+        kind, _, name = impl.partition("-")
+        asgi_server(port, asgi_app if kind == "asgi" else fastapi_app(), name)
     else:
         wirehawk(port, impl.removeprefix("wirehawk-"))

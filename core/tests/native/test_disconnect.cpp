@@ -115,6 +115,42 @@ void test_h1_close(bool with_callback, bool half_close) {
   srv.stop(0.05);
 }
 
+// when_settled() and its slot: every waiter is told once, whichever way it ends.
+void test_settled(bool gone, bool with_callback) {
+  auto engine = Engine::create(1);
+  Parked parked;
+  TestServer srv(engine, ServerConfig{}, parked.handler(with_callback));
+  int fd = connect_to(srv.port);
+  send_all(fd, kGet);
+  auto ex = parked.wait();
+  CHECK(ex != nullptr);
+  if (!ex) return;
+  std::atomic<int> yes{0}, no{0};
+  auto count = [&](bool g) { ++(g ? yes : no); };
+  ex->when_settled(count);
+  ex->when_settled(count);
+  auto slot = ex->settled_slot();
+  CHECK(slot == ex->settled_slot());
+  CHECK(!slot->wait_for(std::chrono::milliseconds(50)));
+  CHECK_EQ(yes.load() + no.load(), 0);
+  if (gone) {
+    ::close(fd);
+  } else {
+    ex->respond(200, {}, Payload::from_string("ok"), nullptr);
+    CHECK(read_until(fd, "ok").find("ok") != std::string::npos);
+  }
+  CHECK(slot->wait_for(std::chrono::seconds(5)));
+  CHECK_EQ(slot->take(), gone);
+  CHECK(eventually([&] { return yes.load() + no.load() == 2; }));
+  ex->when_settled(count);  // known already: at once
+  CHECK(eventually([&] { return yes.load() + no.load() == 3; }));
+  CHECK_EQ(yes.load(), gone ? 3 : 0);
+  CHECK(eventually([&] { return parked.gone.load() == (gone && with_callback ? 1 : 0); }));
+  if (!gone) ::close(fd);
+  srv.stop(0.05);
+  CHECK_EQ(yes.load() + no.load(), 3);
+}
+
 // A watch asked for after the client left answers at the next question, and a callback at once.
 void test_h1_gone_before_the_watch() {
   auto engine = Engine::create(1);
@@ -486,6 +522,9 @@ int main(int argc, char** argv) {
   std::fprintf(stderr, "[h1 close]\n");
   for (bool with_callback : {false, true})
     for (bool half_close : {false, true}) test_h1_close(with_callback, half_close);
+  std::fprintf(stderr, "[settled]\n");
+  for (bool gone : {false, true})
+    for (bool with_callback : {false, true}) test_settled(gone, with_callback);
   std::fprintf(stderr, "[h1 gone before the watch]\n");
   test_h1_gone_before_the_watch();
   std::fprintf(stderr, "[h1 nothing after the response]\n");

@@ -321,6 +321,7 @@ void Exchange::peer_lost() {
   // application's, and that comes back here.
   gone_watched_ = false;
   auto gone = std::exchange(on_gone_, {});
+  auto waiting = std::exchange(settled_, {});
   const bool over = response_over_.load(std::memory_order_relaxed);
   // What one of them throws keeps nothing from the other: neither gets a second call.
   std::exception_ptr thrown;
@@ -333,7 +334,10 @@ void Exchange::peer_lost() {
   }
   if (!over) {  // complete, upgraded or aborted: no loss
     set_gone();
+    tell_settled(std::move(waiting), true);
     if (gone) gone(keep);
+  } else {
+    tell_settled(std::move(waiting), false);
   }
   if (thrown) std::rethrow_exception(thrown);
 }
@@ -366,13 +370,53 @@ void Exchange::watch_gone(GoneCb gone) {
       if (gone) gone(self);
       return;
     }
-    self->gone_watched_ = true;
     if (gone) self->on_gone_ = std::move(gone);
-    if (self->attached())
-      self->on_watch_peer();
-    else
-      self->peer_lost();
+    self->start_gone_watch();
   });
+}
+
+void Exchange::start_gone_watch() {
+  gone_watched_ = true;
+  if (attached())
+    on_watch_peer();
+  else
+    peer_lost();
+}
+
+void Exchange::when_settled(SettledCb settled) {
+  gone_asked_.test_and_set(std::memory_order_relaxed);
+  Told* const told = tell_once<bool>(settled, [](SettledCb& fn) { fn(true); });
+  on_io(
+      [self = shared_from_this(), settled = std::move(settled)](bool live) mutable {
+        if (self->gone_.load(std::memory_order_acquire)) return settled(true);
+        if (self->response_over_.load(std::memory_order_relaxed)) return settled(false);
+        if (!live) {  // as in watch_gone()
+          self->lost_to(Loss::stopped);
+          self->set_gone();
+          return settled(true);
+        }
+        self->settled_.push_back(std::move(settled));
+        self->start_gone_watch();
+      },
+      told);
+}
+
+std::shared_ptr<SyncSlot<bool>> Exchange::settled_slot() {
+  std::call_once(settled_once_, [this] {
+    auto slot = std::make_shared<SyncSlot<bool>>();
+    when_settled([slot](bool gone) { slot->set(gone); });
+    settled_slot_ = std::move(slot);
+  });
+  return settled_slot_;
+}
+
+void Exchange::tell_settled(std::vector<SettledCb> waiting, bool gone) noexcept {
+  for (auto& settled : waiting) {
+    try {
+      settled(gone);
+    } catch (...) {  // no memory to tell this one: the others still are
+    }
+  }
 }
 
 void Exchange::read_body(ChunkCb cb) {

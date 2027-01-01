@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import enum
+import threading
 import weakref
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, wait
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
     from ._reports import Reports
     from .active import ActiveRequest
 
-__all__ = ["AsyncChannel", "Cancellable", "Loss", "SyncChannel"]
+__all__ = ["AsyncChannel", "Cancellable", "Loss", "SyncChannel", "take_response"]
 
 HeaderList = Sequence[tuple[str, str]]
 
@@ -31,6 +32,8 @@ HeaderList = Sequence[tuple[str, str]]
 _AHEAD_SECONDS = 0.01
 #: How often a thread that waits for the event loop looks whether it still runs.
 _LOOP_CHECK_SECONDS = 1.0
+#: Held to take :attr:`AsyncChannel.responding`: several threads can answer one request.
+_taking = threading.Lock()
 
 
 def _respond(
@@ -50,6 +53,19 @@ def _respond(
         channel.finished = True
     elif not channel.finished and not channel.aborted:
         channel.abort()  # a worker claimed the stream after the dispatcher's last check
+
+
+def take_response(channel: AsyncChannel | SyncChannel) -> bool:
+    """Whether the caller is the one ``respond()`` that answers: not if another one does or did.
+
+    The engine decides only when the head is sent. Before that come hooks and
+    file reads, in which a second response must not get as far as to disturb the first.
+    """
+    with _taking:
+        if channel.responding or channel.started:
+            return False
+        channel.responding = True
+        return True
 
 
 def _lost(channel: AsyncChannel | SyncChannel, exc: ConnectionClosedError) -> None:
@@ -144,6 +160,7 @@ class AsyncChannel:
         "_bridge",
         "_collecting",
         "_ex",
+        "_gone",
         "_loop",
         "_native",
         "_pending_read",
@@ -159,6 +176,7 @@ class AsyncChannel:
         "prepare_state",
         "released",
         "reports",
+        "responding",
         "response",
         "scope",
         "watched",
@@ -196,10 +214,14 @@ class AsyncChannel:
         #: The native wait for the whole body (:meth:`collect`), until a caller saw its end.
         self._collecting: asyncio.Future[None] | None = None
         self._ahead_until = 0.0  # write_ahead() takes chunks until then
+        #: The native wait of :meth:`wait_disconnected`, which all its callers share.
+        self._gone: asyncio.Future[bool] | None = None
         #: (response, state) of the on_response_prepare step (see response.py).
         self.prepare_state: tuple[Any, int] | None = None
         #: The response whose head was sent (see response.py): the access log reports it.
         self.response: Any = None
+        #: A ``request.respond()`` has the request: it runs, or sent its response.
+        self.responding = False
         #: Where the dispatcher keeps this exchange's task, to cancel it if the client goes away
         #: (``ClientDisconnect.CANCEL``); None: it doesn't.
         self.watched: Cancellable | None = None
@@ -458,6 +480,18 @@ class AsyncChannel:
         finally:
             del fut
 
+    async def wait_disconnected(self, timeout: float | None) -> bool:
+        fut = self._gone
+        if fut is None:
+            fut = self._loop.create_future()
+            self._ex.wait_disconnected(self._native, fut)
+            self._gone = fut  # not before: without the native wait nobody would ever end it
+        try:
+            async with asyncio.timeout(timeout):
+                return await wait_kept(fut)
+        except TimeoutError:
+            return False
+
     def abort(self, connection: bool = False) -> None:
         self.aborted = True
         self._ex.abort(connection)
@@ -478,6 +512,7 @@ class SyncChannel:
         "_parent",
         "_prepare_state",
         "_released",
+        "_responding",
         "_response",
         "_websocket",
         "head_result",
@@ -502,6 +537,7 @@ class SyncChannel:
         self.reports = parent.reports if parent is not None else None
         self._aborted = False
         self._finished = False
+        self._responding = False
         self._lost: weakref.ref[ConnectionClosedError] | None = None
         self._body_timeout: weakref.ref[ReadTimeout] | None = None
         self._released = False
@@ -597,6 +633,18 @@ class SyncChannel:
             self._response = value
         else:
             self._parent.response = value
+
+    @property
+    def responding(self) -> bool:
+        """A ``respond()`` has the request, through this view or the async request it belongs to."""
+        return self._responding if self._parent is None else self._parent.responding
+
+    @responding.setter
+    def responding(self, value: bool) -> None:
+        if self._parent is None:
+            self._responding = value
+        else:
+            self._parent.responding = value
 
     @property
     def prepare_state(self) -> tuple[Any, int] | None:
@@ -754,6 +802,9 @@ class SyncChannel:
         except ConnectionClosedError as exc:
             _lost(self, exc)
             raise
+
+    def wait_disconnected(self, timeout: float | None) -> bool:
+        return self._ex.wait_disconnected_sync(timeout)
 
     def abort(self, connection: bool = False) -> None:
         self.aborted = True

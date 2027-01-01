@@ -64,6 +64,7 @@ class _MockExchange:
         "headers",
         "keep_alive",
         "listener",
+        "local",
         "max_body_size",
         "method",
         "protocol",
@@ -107,6 +108,7 @@ class _MockExchange:
         valid = cl.isascii() and cl.isdigit() and len(cl) <= _MAX_LENGTH_DIGITS
         self.content_length = int(cl) if valid else -1
         self.remote = remote
+        self.local = ("127.0.0.1", 443 if scheme == "https" else 80)  # Request.local_address
         self.listener: Listener | None = None  # Request.listener: None is the one for TCP and QUIC
         self.disconnected = False  # Request.disconnected
         self.ended = False
@@ -130,6 +132,10 @@ class _MockExchange:
 
     def set_body_total_timeout(self, seconds: float) -> None:
         self.body_total_timeout = seconds
+
+    @property
+    def raw_headers(self) -> list[tuple[bytes, bytes]]:
+        return [(name.lower().encode("latin-1"), value.encode("latin-1")) for name, value in self.headers]
 
     @property
     def has_inline_body(self) -> bool:
@@ -182,6 +188,7 @@ class _MockAsyncChannel(AsyncChannel):
         self._reading = False
         self.released = False
         self.prepare_state = None
+        self.responding = False
         self.response = None
         self.aborted = False
         self.finished = False
@@ -219,6 +226,9 @@ class _MockAsyncChannel(AsyncChannel):
 
     async def accept_websocket(self, headers: HeaderList, options: _core.WsOptions) -> _core.WebSocket:
         raise RuntimeError(_WEBSOCKET_REFUSED)
+
+    async def wait_disconnected(self, timeout: float | None) -> bool:
+        return self._ex.disconnected  # it changes by nothing that a wait would see
 
     def abort(self, connection: bool = False) -> None:
         self.aborted = True
@@ -262,6 +272,9 @@ class _MockSyncChannel(SyncChannel):
 
     def accept_websocket(self, headers: HeaderList, options: _core.WsOptions) -> _core.WebSocket:
         raise RuntimeError(_WEBSOCKET_REFUSED)
+
+    def wait_disconnected(self, timeout: float | None) -> bool:
+        return self._ex.disconnected
 
     def abort(self, connection: bool = False) -> None:
         self.aborted = True
@@ -308,7 +321,8 @@ def make_mocked_async_request(
       for one on an adopted listener, with the address that
       ``adopt_connection()`` would be told as ``remote``.
     * ``disconnected``: :attr:`~wirehawk.web.Request.disconnected`, for code
-      that asks whether its client went away. It never changes by itself.
+      that asks whether its client went away. It never changes by itself, so
+      ``request.wait_disconnected()`` returns it at once, whatever its timeout.
 
     A response can be prepared and written: its output is discarded, but an
     invalid status or header raises the :class:`ValueError` a server raises.
@@ -415,6 +429,7 @@ def _set_listener(ex: _MockExchange, listener: Listener | None, remote: RemoteIn
     if listener.kind is ListenerKind.IP:
         return
     ex.listener = listener
+    ex.local = ("", 0)  # only an IP listener has an address
     if remote is None and listener.kind is ListenerKind.UNIX:
         ex.remote = (UNIX_PEER, 0)
 

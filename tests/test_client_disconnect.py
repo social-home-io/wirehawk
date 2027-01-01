@@ -30,8 +30,10 @@ import h2.events
 import h2.settings
 import pytest
 from wirehawk import _core
+from wirehawk._runtime.bridge import LoopBridge
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.exceptions import ConnectionClosedError, ReadTimeout
+from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
 from wirehawk.web import (
     AccessLogConfig,
     AdoptedListenConfig,
@@ -56,6 +58,7 @@ from wirehawk.web import (
     SyncRequest,
     UnixListenConfig,
 )
+from wirehawk.web._channel import AsyncChannel
 
 HOLD = 4.0  # how long a handler works unless something stops it
 SOON = 2.0  # within this, a disconnect has reached the handler
@@ -1825,3 +1828,326 @@ def test_native_hook_needs_the_loop_bridge():
             _core.Server(engine, ServerConfig().to_native(), lambda ex: None, None, on_disconnect=hook)
     finally:
         engine.stop()
+
+
+# ------------------------------------------------------------ Request.wait_disconnected()
+def waiting_app(probe: Probe, what: ClientDisconnect, mode: ExecutionMode = ExecutionMode.AUTO) -> Application:
+    """Handlers that wait for the client's leaving, and for nothing else."""
+    app = Application(config=config(what))
+
+    async def wait_async(request: AsyncRequest) -> Response:
+        probe.entered.set()
+        try:
+            if await request.wait_disconnected(timeout=HOLD):
+                assert request.disconnected
+                probe.saw_disconnect.set()
+        finally:
+            probe.left.set()
+        return Response(text="done")
+
+    @app.route("*", "/sync")
+    def wait_sync(request: SyncRequest) -> Response:
+        probe.entered.set()
+        try:
+            if request.wait_disconnected(timeout=HOLD):
+                assert request.disconnected
+                probe.saw_disconnect.set()
+        finally:
+            probe.left.set()
+        return Response(text="done")
+
+    if mode is not ExecutionMode.THREADED:
+        app.add_route("*", "/async", wait_async)
+    return app
+
+
+@pytest.mark.parametrize("peer", PEERS)
+def test_async_handler_waits_for_the_disconnect(serve, pki, caplog, peer):
+    probe = Probe()
+    with start(serve, pki, waiting_app(probe, CONTINUE), PEERS[peer]) as srv:
+        PEERS[peer].run(srv, pki, "/async", probe)
+        assert probe.saw_disconnect.wait(SOON), "the wait did not end"
+        assert settled(srv)
+    assert problems(caplog) == []
+
+
+@pytest.mark.parametrize("what", [CANCEL, CONTINUE], ids=["cancel", "continue"])
+@pytest.mark.parametrize("mode", list(ExecutionMode), ids=["auto", "threaded"])
+@pytest.mark.parametrize("peer", PEERS)
+def test_def_handler_waits_for_the_disconnect(serve, pki, caplog, peer, mode, what):
+    probe = Probe()
+    with start(serve, pki, waiting_app(probe, what, mode), PEERS[peer], mode) as srv:
+        PEERS[peer].run(srv, pki, "/sync", probe)
+        assert probe.saw_disconnect.wait(SOON), "the wait did not end"
+    assert problems(caplog) == []
+
+
+def test_waiting_does_not_take_the_cancellation_away(serve, pki, caplog):
+    # Both watch the exchange: the server's hook for CANCEL, and a task of the handler.
+    probe = Probe()
+    app = Application(config=config(CANCEL))
+    seen: list[bool] = []
+    told = threading.Event()
+
+    async def watch(request: AsyncRequest) -> None:
+        seen.append(await request.wait_disconnected())
+        told.set()
+
+    @app.get("/async")
+    async def handler(request: AsyncRequest) -> Response:
+        task = asyncio.create_task(watch(request))
+        await asyncio.sleep(0)
+        probe.entered.set()
+        try:
+            await asyncio.sleep(HOLD)
+        except asyncio.CancelledError:
+            probe.cancelled.set()
+            raise
+        finally:
+            probe.left.set()
+            await asyncio.wait([task], timeout=1)
+        return Response()
+
+    with start(serve, pki, app) as srv:
+        PEERS["h1-close"].run(srv, pki, "/async", probe)
+        assert probe.cancelled.wait(SOON)
+        assert told.wait(SOON)
+    assert seen == [True]
+
+
+class End:
+    """How a handler is done with its response."""
+
+    RESPOND, STREAM, ABORT = "respond", "stream", "abort"
+
+
+@pytest.mark.parametrize("how", [End.RESPOND, End.STREAM, End.ABORT])
+@pytest.mark.parametrize("watch_first", [True, False], ids=["before", "after"])
+def test_async_wait_ends_with_the_response(serve, how, watch_first):
+    """It doesn't wait on for the end of a connection that stays open."""
+    app = Application()
+    answers: list[bool] = []
+    waits: list[asyncio.Task[bool]] = []
+    told = threading.Event()
+
+    def done(task: asyncio.Task[bool]) -> None:
+        answers.append(task.result())
+        told.set()
+
+    def watch(request: AsyncRequest) -> None:
+        waits.append(asyncio.create_task(request.wait_disconnected()))
+        waits[0].add_done_callback(done)
+
+    @app.get("/")
+    async def handler(request: AsyncRequest) -> StreamResponse:
+        if watch_first:
+            watch(request)
+            await asyncio.sleep(0)
+        if how == End.ABORT:
+            request.abort()
+            result: StreamResponse = Response()
+        elif how == End.STREAM:
+            result = AsyncStreamResponse()
+            await result.prepare(request)
+            await result.write("x")
+            await result.write_eof()
+        else:
+            result = Response(text="x")
+        if not watch_first:
+            asyncio.get_running_loop().call_later(0.05, watch, request)
+        return result
+
+    with serve(app) as srv, socket.create_connection(_addr(srv), timeout=5) as s:
+        s.sendall(_h1_request("/"))
+        assert told.wait(SOON), "the wait went on"
+        assert answers == [False]
+
+
+@pytest.mark.parametrize("mode", list(ExecutionMode), ids=["auto", "threaded"])
+def test_sync_wait_ends_with_the_response(serve, mode):
+    app = Application()
+    answers: list[bool] = []
+    threads: list[threading.Thread] = []
+
+    @app.get("/")
+    def handler(request: SyncRequest) -> Response:
+        threads.extend(
+            threading.Thread(target=lambda: answers.append(request.wait_disconnected()), daemon=True) for _ in range(3)
+        )
+        for thread in threads:
+            thread.start()
+        time.sleep(0.05)
+        return Response(text="x")
+
+    with serve(app, mode=mode) as srv, socket.create_connection(_addr(srv), timeout=5) as s:
+        s.sendall(_h1_request("/"))
+        assert s.recv(100).startswith(b"HTTP/1.1 200")
+        for thread in threads:
+            thread.join(SOON)
+        assert answers == [False] * 3
+
+
+def test_wait_ends_when_a_websocket_is_accepted(serve):
+    app = Application()
+    answers: list[bool] = []
+
+    @app.get("/")
+    async def handler(request: AsyncRequest):
+        task = asyncio.create_task(request.wait_disconnected())
+        await asyncio.sleep(0)
+        ws = await request.websocket()
+        answers.append(await asyncio.wait_for(task, SOON))
+        await ws.close()
+        return ws
+
+    with serve(app) as srv, SyncClient(config=ClientConfig(trust_env=False)) as client:
+        with client.websocket(srv.url() + "/") as ws:
+            assert ws.receive().close_code == 1000
+    assert answers == [False]
+
+
+def test_waits_that_give_up_disturb_no_other(serve):
+    app = Application()
+    answers: list[object] = []
+
+    @app.get("/")
+    async def handler(request: AsyncRequest) -> Response:
+        gone = 0
+        began = time.monotonic()
+        answers.append(await request.wait_disconnected(timeout=0.05))
+        answers.append(0.04 < time.monotonic() - began < 2)
+        for _ in range(20):
+            gone += await request.wait_disconnected(timeout=0.001)
+        gave_up = asyncio.create_task(request.wait_disconnected())
+        stays = asyncio.create_task(request.wait_disconnected(timeout=0.1))
+        await asyncio.sleep(0.01)
+        gave_up.cancel()
+        answers.append((await asyncio.gather(gave_up, stays, return_exceptions=True))[1])
+        answers.append((gave_up.cancelled(), gone))
+        return Response(text="ok")
+
+    @app.get("/sync")
+    def blocking(request: SyncRequest) -> Response:
+        began = time.monotonic()
+        answers.append(request.wait_disconnected(timeout=0.05))
+        answers.append(0.04 < time.monotonic() - began < 2)
+        return Response(text="ok")
+
+    with serve(app) as srv, SyncClient(config=ClientConfig(trust_env=False)) as client:
+        assert client.get(srv.url() + "/").text == "ok"
+        assert answers == [False, True, False, (True, 0)]
+        answers.clear()
+        assert client.get(srv.url() + "/sync").text == "ok"
+        assert answers == [False, True]
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), True, "1"])
+def test_wait_checks_its_timeout(timeout):
+    wrong = TypeError if isinstance(timeout, (bool, str)) else ValueError
+    with pytest.raises(wrong, match="timeout must be a"):
+        make_mocked_sync_request("GET", "/").wait_disconnected(timeout)
+    with pytest.raises(wrong, match="timeout must be a"):
+        asyncio.run(make_mocked_async_request("GET", "/").wait_disconnected(timeout))
+
+
+@pytest.mark.parametrize("gone", [True, False])
+def test_mocked_requests_answer_at_once(gone):
+    assert make_mocked_sync_request("GET", "/", disconnected=gone).wait_disconnected() is gone
+    assert asyncio.run(make_mocked_async_request("GET", "/", disconnected=gone).wait_disconnected()) is gone
+
+
+def test_server_stop_ends_the_wait(serve):
+    """What the server ends itself leaves nobody to answer either."""
+    app = Application(config=config(CONTINUE))
+    probe = Probe()
+    answers: list[bool] = []
+
+    @app.get("/")
+    def handler(request: SyncRequest) -> Response:
+        probe.entered.set()
+        answers.append(request.wait_disconnected())
+        probe.left.set()
+        return Response()
+
+    with serve(app) as srv:
+        s = socket.create_connection(_addr(srv), timeout=5)
+        s.sendall(_h1_request("/"))
+        assert probe.entered.wait(5)
+    assert probe.left.wait(SOON)
+    assert answers == [True]
+    s.close()
+
+
+@pytest.mark.parametrize("kind", ["async", "def"])
+def test_a_wait_sees_the_client_leave_during_a_proxied_response(serve, kind):
+    """As ``disconnected`` does: the relay drops the exchange then, which is no answer of the application's."""
+    seen: list[tuple[bool, bool]] = []
+    told, more = threading.Event(), threading.Event()
+    clients: list[AsyncClient | SyncClient] = []
+    upstream, app = Application(), Application()
+
+    @upstream.get("/")
+    def endless(_request: SyncRequest) -> StreamResponse:
+        def chunks():
+            yield b"first"
+            more.wait(10)
+            yield b"last"
+
+        return StreamResponse(content=chunks())
+
+    if kind == "async":
+        tasks: list[asyncio.Task[None]] = []
+
+        async def watch(request: AsyncRequest) -> None:
+            left = await request.wait_disconnected(timeout=10)
+            seen.append((left, request.disconnected))
+            told.set()
+
+        @app.get("/")
+        async def handler(request: AsyncRequest) -> ProxyResponse:
+            clients.append(AsyncClient())
+            tasks.append(asyncio.create_task(watch(request)))
+            await asyncio.sleep(0)
+            return ProxyResponse(clients[0], up.url() + "/")
+
+    else:
+
+        @app.get("/")
+        def sync_handler(request: SyncRequest) -> ProxyResponse:
+            def watch() -> None:
+                left = request.wait_disconnected(timeout=10)
+                seen.append((left, request.disconnected))
+                told.set()
+
+            clients.append(SyncClient())
+            threading.Thread(target=watch).start()
+            return ProxyResponse(clients[0], up.url() + "/")
+
+    with serve(upstream) as up, serve(app) as srv:
+        with socket.create_connection(_addr(srv), timeout=10) as s:
+            s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            data = b""
+            while b"first" not in data:
+                data += s.recv(4096)
+        assert told.wait(5)
+        more.set()
+    assert seen == [(True, True)]
+
+
+async def test_a_wait_that_could_not_begin_leaves_nothing_to_wait_for() -> None:
+    """The next call asks the engine again: nobody would ever end the wait of the first."""
+
+    class Engine:
+        calls = 0
+
+        def wait_disconnected(self, _bridge: Any, future: asyncio.Future[bool]) -> None:
+            self.calls += 1
+            if self.calls == 1:
+                raise MemoryError
+            future.set_result(True)
+
+    engine: Any = Engine()
+    channel = AsyncChannel(engine, LoopBridge(asyncio.get_running_loop()))
+    with pytest.raises(MemoryError):
+        await channel.wait_disconnected(HOLD)
+    assert await channel.wait_disconnected(HOLD) is True

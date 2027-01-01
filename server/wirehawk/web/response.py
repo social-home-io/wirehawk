@@ -87,6 +87,7 @@ class StreamResponse:
     """
 
     __slots__ = (
+        "_ahead",
         "_channel",
         "_content",
         "_cookies",
@@ -122,6 +123,7 @@ class StreamResponse:
         self._channel: Any = None
         self._prepared = False
         self._eof = False
+        self._ahead = False  # write() may hand over chunks without a wait
         self._write_timeout: float | None = None
 
     # ------------------------------------------------------------ metadata
@@ -322,6 +324,8 @@ class StreamResponse:
             return False
         ch = self._channel = request._channel
         self._prepared = True
+        # write(): one chunk too many for the length is the error of that call, not of a later one.
+        self._ahead = "content-length" not in self.headers
         try:
             accepted = await ch.start(self.status, self._head(request), self._write_timeout)
         except WirehawkError:  # some are a ValueError as well
@@ -348,6 +352,8 @@ class StreamResponse:
             return False
         ch = self._channel = request._channel
         self._prepared = True
+        # write(): one chunk too many for the length is the error of that call, not of a later one.
+        self._ahead = "content-length" not in self.headers
         try:
             accepted = ch.start(self.status, self._head(request), self._write_timeout)
         except WirehawkError:  # some are a ValueError as well
@@ -490,12 +496,22 @@ class AsyncStreamResponse(StreamResponse):
             await self._start_async(request)
 
     async def write(self, data: bytes | str) -> None:
+        """Send a chunk, at once and after those before it.
+
+        It waits while the client is slow to read. Like chunks of ``content=``,
+        a few small ones in quick succession are taken without a wait: if one
+        of those fails because the client is gone, a later ``write()`` or
+        ``write_eof()`` raises the :class:`ConnectionClosedError`. With a
+        ``Content-Length`` every chunk is waited for.
+        """
         if not self._prepared:
             raise RuntimeError("call prepare() before write()")
         if self._eof:
             raise RuntimeError("response already finished")
         if data:
-            await self._channel.write(data.encode() if isinstance(data, str) else data)
+            chunk = data.encode() if isinstance(data, str) else data
+            if not (self._ahead and self._channel.write_ahead(chunk)):
+                await self._channel.write(chunk)
 
     async def write_eof(self, trailers: HeadersInput = None) -> None:
         if self._eof:
@@ -520,7 +536,7 @@ class SyncStreamResponse(StreamResponse):
 
         resp = SyncStreamResponse()
         resp.prepare(request)
-        resp.write(b"...")  # returns once the chunk was handed over (waits while the client is slow)
+        resp.write(b"...")  # waits while the client is slow
         resp.write_eof()
     """
 
@@ -537,12 +553,15 @@ class SyncStreamResponse(StreamResponse):
             self._start_sync(request)
 
     def write(self, data: bytes | str) -> None:
+        """Send a chunk (see :meth:`AsyncStreamResponse.write`); blocks while the client is slow to read."""
         if not self._prepared:
             raise RuntimeError("call prepare() before write()")
         if self._eof:
             raise RuntimeError("response already finished")
         if data:
-            self._channel.write(data.encode() if isinstance(data, str) else data)
+            chunk = data.encode() if isinstance(data, str) else data
+            if not (self._ahead and self._channel.write_ahead(chunk)):
+                self._channel.write(chunk)
 
     def write_eof(self, trailers: HeadersInput = None) -> None:
         if self._eof:

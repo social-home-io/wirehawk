@@ -1021,6 +1021,12 @@ class Exchange:
     def headers(self, /) -> list[tuple[str, str]]: ...
 
     @property
+    def raw_headers(self, /) -> list[tuple[bytes, bytes]]:
+        """
+        The headers as bytes, with their names in lower case. A new list each time.
+        """
+
+    @property
     def has_forwarding_headers(self) -> bool:
         """
         Whether there is a field that only a trusted proxy may send. Makes no list of the headers.
@@ -1067,6 +1073,12 @@ class Exchange:
     def remote(self, /) -> tuple[str, int]: ...
 
     @property
+    def local(self, /) -> tuple[str, int]:
+        """
+        Where the connection arrived; ('', 0) if its listener is no IP listener.
+        """
+
+    @property
     def listener(self, /) -> object | None:
         """
         None: an IP listener; otherwise the `listener` given to Server.listen_unix(), and `remote` is ('::', 0). The exchange keeps the object alive.
@@ -1085,6 +1097,16 @@ class Exchange:
     def loss(self) -> str:
         """
         Why, once `disconnected` is true: 'client disconnected', 'response write timeout' (the client took none of the response for its write timeout), 'listener stopped' (the server closed the connection), 'ended by the application' (end()) or 'connection closed' (nothing says who ended it). Empty until then.
+        """
+
+    def wait_disconnected(self, bridge: Bridge, future: asyncio.Future[bool]) -> None:
+        """
+        The future: True once `disconnected` is, False once it can't become True any more.
+        """
+
+    def wait_disconnected_sync(self, timeout: float | None = None) -> bool:
+        """
+        Blocks as long as the future of `wait_disconnected` would be pending, or for `timeout` seconds: False then.
         """
 
     @property

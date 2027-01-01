@@ -36,6 +36,10 @@ config = HardenedServerConfig(limits=limits)
 The same goes for `timeouts`: `ServerTimeouts(body_read=30)` has no `body_total`, and
 `replace(HardenedServerConfig().timeouts, body_read=30)` keeps it.
 
+For an [ASGI application](asgi.md) the profile holds as well. Its security headers are added to what the
+application sends, unless it sends them itself. Two of its limits are often too strict there: uploads over
+1 MiB, and browsers' WebSockets until you list their origin.
+
 For uploads larger than 1 MiB, raise both limits on the route:
 `max_body_size=...` and `body_total_timeout=...`.
 

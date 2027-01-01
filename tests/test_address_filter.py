@@ -199,10 +199,15 @@ class FakeDNS:
         self.slow = slow or {}
         self.calls: list[str] = []
         self._lock = threading.Lock()
+        self.resolver = _dns.SystemResolver(self)
+        #: Clear it to hold the lookups until it is set again.
+        self.go_on = threading.Event()
+        self.go_on.set()
 
     def __call__(self, host: str) -> tuple[IP, ...]:
         with self._lock:
             self.calls.append(host)
+        self.go_on.wait(10)
         time.sleep(self.slow.get(host, 0.0))
         if host not in self.table:
             raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
@@ -213,9 +218,8 @@ class FakeDNS:
 def fake_dns(monkeypatch: pytest.MonkeyPatch) -> Callable[..., FakeDNS]:
     def install(table: dict[str, list[str]], slow: dict[str, float] | None = None) -> FakeDNS:
         fake = FakeDNS(table, slow)
-        resolver = _dns.SystemResolver(fake)
-        monkeypatch.setattr(sync_client, "system_resolver", resolver)
-        monkeypatch.setattr(async_client, "system_resolver", resolver)
+        monkeypatch.setattr(sync_client, "system_resolver", fake.resolver)
+        monkeypatch.setattr(async_client, "system_resolver", fake.resolver)
         return fake
 
     return install
@@ -769,16 +773,18 @@ def test_dns_cache_unit() -> None:
 async def test_lookup_joined_after_clear_is_not_cached(serve, kind: str, fake_dns) -> None:
     # A request made right after clear_dns_cache() may join a lookup that
     # started before the clear: it uses that answer, but must not cache it.
-    dns = fake_dns({"svc.test": ["127.0.0.1"]}, slow={"svc.test": 0.4})
+    dns = fake_dns({"svc.test": ["127.0.0.1"]})
+    dns.go_on.clear()
+    inflight = dns.resolver._inflight
     with serve(make_app()) as srv:
         url = f"http://svc.test:{port_of(srv.url())}/"
         async with driver(kind, address_filter=lambda h, a, p: True) as c:
             early = asyncio.ensure_future(c.get(url))
-            await asyncio.sleep(0.15)  # the lookup is running
-            assert dns.calls == ["svc.test"]
+            await asyncio.to_thread(_wait_until, lambda: dns.calls == ["svc.test"])  # the lookup is running
             c.client.clear_dns_cache()
             joined = asyncio.ensure_future(c.get(url))
-            await asyncio.sleep(0.05)
+            await asyncio.to_thread(_wait_until, lambda: inflight["svc.test"].waiters == 2)
+            dns.go_on.set()
             assert (await early).status_code == 200 and (await joined).status_code == 200
             assert dns.calls == ["svc.test"]  # joined, not a second lookup
             assert (await c.get(url)).status_code == 200

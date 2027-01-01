@@ -11,8 +11,10 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "base/common.hpp"
@@ -248,6 +250,8 @@ struct Content {
 wh::Payload to_payload(nb::handle obj, bool borrow_small = false);
 wh::Headers to_headers(nb::handle seq);  // iterable of (name, value) str/bytes pairs
 nb::list headers_to_list(const wh::Headers& h);
+// The same as bytes, with the names in lower case.
+nb::list headers_to_raw_list(const wh::Headers& h);
 inline nb::bytes to_bytes(std::string_view s) { return nb::bytes(s.data(), s.size()); }
 
 // Wait for a SyncSlot with the GIL released, honouring Ctrl-C. Raises a
@@ -255,22 +259,34 @@ inline nb::bytes to_bytes(std::string_view s) { return nb::bytes(s.data(), s.siz
 // be completed).
 template <class T>
 T wait_slot(const std::shared_ptr<wh::SyncSlot<T>>& slot);
+// The same for at most `seconds` (none: no limit); nullopt: the time is up.
+template <class T>
+std::optional<T> wait_slot_for(const std::shared_ptr<wh::SyncSlot<T>>& slot, std::optional<double> seconds);
 
 }  // namespace whpy
 
 // ---- template implementation
 namespace whpy {
 template <class T>
-T wait_slot(const std::shared_ptr<wh::SyncSlot<T>>& slot) {
+std::optional<T> wait_slot_for(const std::shared_ptr<wh::SyncSlot<T>>& slot, std::optional<double> seconds) {
+  using Seconds = std::chrono::duration<double>;
+  const auto from = seconds ? wh::Clock::now() : wh::Clock::time_point();
   for (;;) {
+    Seconds step = std::chrono::milliseconds(200);
+    if (seconds) step = std::clamp(Seconds(*seconds - Seconds(wh::Clock::now() - from).count()), Seconds(0), step);
     bool ready;
     {
       GilRelease r;
-      ready = slot->wait_for(std::chrono::milliseconds(200));
+      ready = slot->wait_for(step);
     }
     if (ready) return slot->take();
     if (PyErr_CheckSignals() != 0) throw nb::python_error();
     check_running();
+    if (seconds && Seconds(wh::Clock::now() - from).count() >= *seconds) return std::nullopt;
   }
+}
+template <class T>
+T wait_slot(const std::shared_ptr<wh::SyncSlot<T>>& slot) {
+  return *wait_slot_for(slot, std::nullopt);
 }
 }  // namespace whpy

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import weakref
 from collections.abc import AsyncIterator, Hashable, Iterator, Mapping, Sequence
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
@@ -10,15 +11,15 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 from urllib.parse import unquote
 
 from wirehawk import _core
-from wirehawk.exceptions import InvalidRequestError
-from wirehawk.http import URL, Address, Headers, http_version_label
+from wirehawk.exceptions import ConnectionClosedError, InvalidRequestError
+from wirehawk.http import URL, Address, Headers, HeadersInput, http_version_label
 from wirehawk.http.charset import text_codec
 from wirehawk.http.cookies import parse_cookie_headers
 from wirehawk.http.url import _escape_target
 from wirehawk.tls import TLSInfo
 from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
 
-from ._channel import AsyncChannel, SyncChannel
+from ._channel import AsyncChannel, SyncChannel, take_response
 from ._fields import check_timeout
 from ._forwarded import (
     RawAddress,
@@ -44,6 +45,7 @@ from .multipart import (
     SyncMultipartReader,
     _parse_content_type,
 )
+from .response import StreamResponse
 from .routing import _ENCODED_SLASH, MatchInfo, _check_body_size
 from .streams import AsyncBodyReader, BodyReader, SyncBodyReader
 from .websocket import WebSocketHandshake
@@ -54,6 +56,10 @@ if TYPE_CHECKING:
     from .server import Server
 
 __all__ = ["AsyncRequest", "Request", "SyncRequest"]
+
+#: Held to keep the headers that a request made first: a ``def`` handler's thread and the event loop
+#: (a middleware that gave up on the handler) may look at them at the same time.
+_first_headers = threading.Lock()
 
 _PERCENT_2F = re.compile("%2[Ff]")
 
@@ -68,6 +74,24 @@ def _decode_path(raw: str) -> str:
         # percent-encoded, so unquote(request.url.path) == request.path).
         return unquote(raw.encode("latin-1"))
     return unquote(raw) if "%" in raw else raw
+
+
+def _target_parts(raw_path: str, qs: str) -> tuple[str, str, str]:
+    """``raw_path``, ``query_string`` and ``path`` of a request whose target has these before and after the ``?``."""
+    if not qs.isascii() or "#" in qs:
+        # "#" (any protocol) or raw non-ASCII bytes (HTTP/2, HTTP/3; the
+        # engine passes bytes as Latin-1): percent-encoded as in
+        # request.url.query, so query values decode as UTF-8 like the path.
+        qs = _escape_target(qs)
+    path = raw_path if "%" not in raw_path and raw_path.isascii() else _decode_path(raw_path)
+    return raw_path, qs, path
+
+
+def _routing_path(raw_path: str, path: str) -> str:
+    """``path``, the decoded ``raw_path``, for the router, which tells an encoded slash from a separator."""
+    if "%2F" not in raw_path and "%2f" not in raw_path:
+        return path
+    return _ENCODED_SLASH.join(map(_decode_path, _PERCENT_2F.split(raw_path)))
 
 
 class Request:
@@ -88,6 +112,7 @@ class Request:
         "_channel",
         "_config",
         "_content",
+        "_cookie_fields",
         "_cookies",
         "_headers",
         "_path",
@@ -103,7 +128,14 @@ class Request:
         "match_info",
     )
 
-    def __init__(self, channel: AsyncChannel | SyncChannel, app: Application, match_info: MatchInfo) -> None:
+    def __init__(
+        self,
+        channel: AsyncChannel | SyncChannel,
+        app: Application,
+        match_info: MatchInfo,
+        parts: tuple[str, str, str] | None = None,
+    ) -> None:
+        """``parts``: what :func:`_target_parts` made of the target, if the caller has it."""
         if type(self) is Request:
             raise TypeError(
                 "Request is the common base of the two request forms; the server passes an AsyncRequest "
@@ -124,21 +156,16 @@ class Request:
         self._url: URL | None = None
         self._headers: Headers | None = None
         self._cookies: dict[str, str] | None = None
+        self._cookie_fields: list[str] | None = None  # the headers that they were parsed from
         self._query: dict[str, str] | None = None
         self._body: bytes | None = None  # request.read()'s result
         self._content: AsyncBodyReader | SyncBodyReader | None = None
         #: The accepted WebSocket; the dispatcher closes it when the handler exits.
         self._websocket: AsyncWebSocket | SyncWebSocket | None = None
-        target = channel.exchange.target
-        raw_path, sep, qs = target.partition("?")
-        self._raw_path = raw_path
-        if not qs.isascii() or "#" in qs:
-            # "#" (any protocol) or raw non-ASCII bytes (HTTP/2, HTTP/3; the
-            # engine passes bytes as Latin-1): percent-encoded as in
-            # request.url.query, so query values decode as UTF-8 like the path.
-            qs = _escape_target(qs)
-        self._query_string = qs if sep else ""
-        self._path = _decode_path(raw_path)
+        if parts is None:
+            raw_path, _, qs = channel.exchange.target.partition("?")
+            parts = _target_parts(raw_path, qs)
+        self._raw_path, self._query_string, self._path = parts
 
     def _accepted(self, ws: AsyncWebSocket | SyncWebSocket) -> None:
         self._websocket = ws
@@ -148,9 +175,7 @@ class Request:
 
     def _routing_path(self) -> str:
         """:attr:`path` for the router, which tells an encoded slash from a separator."""
-        if "%2" not in self._raw_path:
-            return self._path
-        return _ENCODED_SLASH.join(map(_decode_path, _PERCENT_2F.split(self._raw_path)))
+        return self._path if "%" not in self._raw_path else _routing_path(self._raw_path, self._path)
 
     # ------------------------------------------------------------ per-request state
     @property
@@ -296,6 +321,14 @@ class Request:
         return url
 
     @property
+    def public_scheme(self) -> str:
+        """``"http"`` or ``"https"``, as the client sees it: that of :attr:`public_origin`, also without a valid host.
+
+        Raises as :attr:`public_origin` does for the headers of a proxy.
+        """
+        return self._public_authority()[0]
+
+    @property
     def public_origin(self) -> str:
         """The origin the client uses, for absolute links: ``"https://app.example"``, without a trailing slash.
 
@@ -355,8 +388,25 @@ class Request:
     @property
     def headers(self) -> Headers:
         if self._headers is None:
-            self._headers = Headers._from_list(self._channel.exchange.headers)
+            made = Headers._from_list(self._channel.exchange.headers)
+            with _first_headers:
+                if self._headers is None:
+                    self._headers = made
         return self._headers
+
+    @property
+    def raw_headers(self) -> list[tuple[bytes, bytes]]:
+        """:attr:`headers` as bytes: names in lower case, values as sent, in the order of arrival.
+
+        What a middleware changed in :attr:`headers` is changed here as well.
+        For code that hands them on in this shape, such as a signature check
+        or an adapter to another interface: it costs less than encoding
+        :attr:`headers`. A new list each time.
+        """
+        if self._headers is None:
+            return self._channel.exchange.raw_headers
+        # Somebody has them, and may have changed them.
+        return [(name.lower().encode("latin-1"), value.encode("latin-1")) for name, value in self._headers.raw()]
 
     @property
     def content_type(self) -> str:
@@ -461,8 +511,10 @@ class Request:
 
     @property
     def cookies(self) -> Mapping[str, str]:
-        if self._cookies is None:
-            self._cookies = parse_cookie_headers(self.headers.get_all("cookie"))
+        fields = self.headers.get_all("cookie")
+        if self._cookies is None or fields != self._cookie_fields:  # a middleware may have changed the headers
+            self._cookies = parse_cookie_headers(fields)
+            self._cookie_fields = fields
         return self._cookies
 
     # ------------------------------------------------------------ connection
@@ -470,6 +522,17 @@ class Request:
     def remote_address(self) -> Address:
         """The peer's address: the client's or a proxy's, see :attr:`client_ip`."""
         return Address.from_native(self._channel.exchange.remote)
+
+    @property
+    def local_address(self) -> Address | None:
+        """The address and port of this machine at which the connection arrived.
+
+        ``None`` on a Unix domain socket and on an adopted connection, which
+        have none, and where the system doesn't tell: over HTTP/3 on a
+        listener for all interfaces, except on Linux. Behind a proxy it is where the proxy connected to.
+        """
+        local = self._channel.exchange.local
+        return Address.from_native(local) if local[0] else None
 
     @property
     def client_ip(self) -> IPv4Address | IPv6Address:
@@ -619,9 +682,10 @@ class Request:
         reset by the client, lost, or closed by the server) while the handler
         still owed the response. It stays ``False`` once the complete response
         was handed over (a ``Response`` returned, ``write_eof()`` called, a
-        file or proxied response started), a WebSocket was accepted (which
-        reports its own end) or the request was aborted: what happens to the
-        connection after that is no news.
+        file response started, a proxied one complete or ended by its client
+        before anybody asked), a WebSocket was accepted (which reports its own
+        end) or the request was aborted: what happens to the connection after
+        that is no news.
 
         A request is watched from the first time this is read, so that read
         answers ``False`` even if the client is gone already: ask again, as a
@@ -645,6 +709,35 @@ class Request:
     @property
     def is_websocket(self) -> bool:
         return WebSocketHandshake.is_request(self)
+
+    # ------------------------------------------------------------ respond()
+    def _begin_respond(self, response: object) -> None:
+        if not isinstance(response, StreamResponse):
+            raise TypeError(f"respond() got {type(response).__name__}, expected a Response")
+        channel = self._channel
+        if channel.aborted or channel.released:
+            raise ConnectionClosedError("connection closed")
+        if not take_response(channel):
+            raise InvalidRequestError("response already started")
+
+    def _respond_failed(self) -> None:
+        """Drop a response that began and can't go on: returned by the handler, it would be completed as it is.
+
+        If nothing was sent yet, another response can be.
+        """
+        if self._channel.started:
+            self.abort()
+        else:
+            self._channel.responding = False
+
+    def _responded(self, response: StreamResponse) -> None:
+        """``response`` was sent, unless the exchange was dropped or another one was faster."""
+        channel = self._channel
+        if channel.aborted or channel.released:
+            raise ConnectionClosedError("connection closed")
+        if channel.response is not None and channel.response is not response:
+            raise InvalidRequestError("response already started")
+        channel.response = response  # the access log reports it, whatever the handler does from here on
 
     # ------------------------------------------------------------ body
     def _reader(self) -> BodyReader:
@@ -743,6 +836,59 @@ class AsyncRequest(Request):
     async def post(self) -> FormData:
         return self._form(await self.read())
 
+    async def wait_disconnected(self, timeout: float | None = None) -> bool:
+        """Wait until the client goes away; ``True`` then, as :attr:`disconnected`.
+
+        ``False``: ``timeout`` seconds passed, or the client can't go away any
+        more, because the complete response was handed over, a WebSocket was
+        accepted or the request was aborted. ``timeout=None`` waits as long as
+        it takes.
+
+        For a handler that waits for something else meanwhile, next to it in a
+        task of its own. Any number of tasks can wait, and a cancelled one
+        disturbs no other. A request is watched from the first call.
+
+        >>> work = asyncio.create_task(build_report())
+        >>> left = asyncio.create_task(request.wait_disconnected())
+        >>> await asyncio.wait([work, left], return_when=asyncio.FIRST_COMPLETED)
+
+        Once it can't happen any more, every call returns ``False`` at once:
+        a loop that goes on after the response needs an end of its own.
+        """
+        return await self._channel.wait_disconnected(None if timeout is None else check_timeout("timeout", timeout))
+
+    async def respond(self, response: StreamResponse) -> None:
+        """Send the complete ``response`` now, while the handler goes on: for work that the client need not wait for.
+
+        Takes every response a handler can return, also one with ``content=``,
+        and does the same with it. Return it from the handler as well: it isn't
+        sent again. Middlewares see it only then, too late to change it.
+
+        >>> async def order(request: AsyncRequest) -> Response:
+        ...     response = json_response({"accepted": True}, status=202)
+        ...     await request.respond(response)
+        ...     await send_confirmation()
+        ...     return response
+
+        Until the handler returns, the request counts as running: for
+        ``stop()``, for ``max_requests_per_client`` and for the access log,
+        which tells the time of both. An error from then on is logged and
+        changes nothing for the client. Read the request's body before.
+
+        :class:`InvalidRequestError`: a response was started already.
+        :class:`ConnectionClosedError`: the request was aborted, or the client
+        left while a response with ``content=`` was sent. A client that is
+        gone doesn't have to be noticed. A response that fails half-way is
+        aborted: the client never takes it for a complete one.
+        """
+        self._begin_respond(response)
+        try:
+            await response._send_async(self)
+        except BaseException:
+            self._respond_failed()
+            raise
+        self._responded(response)
+
     async def iter_chunks(self) -> AsyncIterator[bytes]:
         """Stream the body as it arrives (consumes it, unless :meth:`read` kept it already)."""
         if self._body is not None:
@@ -818,7 +964,7 @@ class AsyncRequest(Request):
         *,
         subprotocols: Sequence[str] = (),
         config: WebSocketConfig | None = None,
-        headers: Mapping[str, str] | None = None,
+        headers: HeadersInput = None,
     ) -> AsyncWebSocket:
         """Accept a WebSocket upgrade (HTTP/1.1 Upgrade, or extended CONNECT on HTTP/2 and HTTP/3).
 
@@ -826,6 +972,7 @@ class AsyncRequest(Request):
         preference; the first one the client offered is selected. ``config``
         replaces the application's ``ServerConfig.websocket``, except for its
         ``allowed_origins`` and ``require_origin`` where it has none of its own.
+        ``headers`` are sent with the acceptance; pairs can repeat a name, such as ``Set-Cookie``.
         """
         hs = WebSocketHandshake.negotiate(self, subprotocols, config, headers)
         native = await self._channel.accept_websocket(hs.response_headers, hs.options)
@@ -848,15 +995,36 @@ class SyncRequest(Request):
     _content: SyncBodyReader | None
 
     def __init__(
-        self, channel: SyncChannel, app: Application, match_info: MatchInfo, origin: AsyncRequest | None = None
+        self,
+        channel: SyncChannel,
+        app: Application,
+        match_info: MatchInfo,
+        parts: tuple[str, str, str] | None = None,
+        origin: AsyncRequest | None = None,
     ) -> None:
-        super().__init__(channel, app, match_info)
-        #: The async request that this is the blocking view of. They share the body.
+        super().__init__(channel, app, match_info, parts)
+        #: The async request that this is the blocking view of. They share the body and the headers.
         self._origin = origin
         if origin is not None:
             self._config, self._prepare, self._server = origin._config, origin._prepare, origin._server
             self._state = origin.state  # created here so both share one dict
             self._body = origin._body
+            self._headers = origin._headers
+
+    @property
+    def headers(self) -> Headers:
+        # One object with the request that the middlewares have: what they change in it, this one has to show.
+        if self._headers is None:
+            origin = self._origin
+            if origin is None:
+                return super().headers
+            self._headers = origin.headers
+        return self._headers
+
+    @property
+    def raw_headers(self) -> list[tuple[bytes, bytes]]:
+        origin = self._origin
+        return super().raw_headers if origin is None else origin.raw_headers
 
     @property
     def content(self) -> SyncBodyReader:
@@ -888,6 +1056,29 @@ class SyncRequest(Request):
 
     def post(self) -> FormData:
         return self._form(self.read())
+
+    def wait_disconnected(self, timeout: float | None = None) -> bool:
+        """Block until the client goes away (see :meth:`AsyncRequest.wait_disconnected`).
+
+        With ``timeout`` it is a pause that ends early when nobody waits for the response any more:
+
+        >>> while not request.wait_disconnected(timeout=1):
+        ...     response.write(reading())
+        """
+        return self._channel.wait_disconnected(None if timeout is None else check_timeout("timeout", timeout))
+
+    def respond(self, response: StreamResponse) -> None:
+        """Send the complete ``response`` now, while the handler goes on (see :meth:`AsyncRequest.respond`).
+
+        The handler keeps its thread until it returns.
+        """
+        self._begin_respond(response)
+        try:
+            response._send_sync(self)
+        except BaseException:
+            self._respond_failed()
+            raise
+        self._responded(response)
 
     def iter_chunks(self) -> Iterator[bytes]:
         if self._body is not None:
@@ -935,7 +1126,7 @@ class SyncRequest(Request):
         *,
         subprotocols: Sequence[str] = (),
         config: WebSocketConfig | None = None,
-        headers: Mapping[str, str] | None = None,
+        headers: HeadersInput = None,
     ) -> SyncWebSocket:
         hs = WebSocketHandshake.negotiate(self, subprotocols, config, headers)
         native = self._channel.accept_websocket(hs.response_headers, hs.options)

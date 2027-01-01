@@ -48,7 +48,7 @@ from .login import BanScope
 from .plain_http import PlainHTTP, PlainHTTPOption, ToHTTPS
 from .rate_limit import Limits, RateLimit, Tiered, count
 from .refusals import RefusalReason
-from .request import AsyncRequest, Request, SyncRequest
+from .request import AsyncRequest, Request, SyncRequest, _routing_path, _target_parts
 from .response import Response, StreamResponse, request_json_codec
 from .routing import (
     AsyncRouteHandler,
@@ -619,6 +619,9 @@ class AsyncDispatcher(_DispatchBase):
         #: Finds static files. These threads never take the GIL, so they don't compete with the event loop.
         self.files = _core.FileWorkers(self.config.execution.resolved_handler_threads)
         self.chain = self._build_chain()
+        #: Whether nothing but a route can need the async form of a request: no middleware, and no hook
+        #: (one may change the server's own answers, which then go through a task).
+        self.direct = self.chain is None and not self.hooked
         #: The tasks to cancel when their client goes away. Empty unless
         #: ``ServerConfig.client_disconnect`` is ``CANCEL``.
         self.cancellable = Cancellable()
@@ -739,9 +742,38 @@ class AsyncDispatcher(_DispatchBase):
             raise _NotStarted(ex.loss)
         return function(request)
 
+    def _runs_in_worker(self, route: Route, ex: _core.Exchange) -> bool:
+        """Whether nothing is to be awaited before the ``def`` handler of ``route``: see :meth:`_run_sync`."""
+        return not (
+            route._static is not None
+            or route._awaited_links is not None
+            or self.guards(route)
+            or ((limits := self.limits_of(route)) is not None and limits.awaits)
+            or (route.body is _COMPLETE and (route._signature is not None or _body_missing(ex)))
+        )
+
     # Called by the native bridge, on the loop thread, once per request.
     def __call__(self, ex: _core.Exchange) -> None:
-        request = AsyncRequest(AsyncChannel(ex, self.bridge), self.app, MatchInfo())
+        # One table for the whole request: routes that change meanwhile (runtime_routes) don't split it.
+        table = self.router._table
+        target = ex.target
+        path, _, query = target.partition("?")
+        if "%" not in path and "#" not in query and target.isascii():  # most targets: nothing to decode
+            parts = path, query, path
+        else:
+            parts = _target_parts(path, query)
+            path = _routing_path(path, parts[2])
+        match = table.resolve(ex.method, path)
+        route = match.route
+        # Decided once, before the checks. They are the same for both forms and use only what Request has:
+        # nothing here may wait for the client, as this is the loop's thread.
+        handler = self.chain
+        in_worker = route is not None and not route.is_async and handler is None and self._runs_in_worker(route, ex)
+        request: AsyncRequest | SyncRequest
+        if in_worker and self.direct:  # nobody needs the async form: the handler gets this request
+            request = SyncRequest(SyncChannel(ex), self.app, MatchInfo(), parts)
+        else:
+            request = AsyncRequest(AsyncChannel(ex, self.bridge), self.app, MatchInfo(), parts)
         request._config, request._prepare, request._server = self.config, self.prepare, self.server
         if self.access_log is not None and ex.version == "2":
             request._channel.log_bridge = self.bridge.native
@@ -749,45 +781,43 @@ class AsyncDispatcher(_DispatchBase):
         if self.strict and (refusal := self.refusal(request)) is not None:
             self._answer(request, refusal)
             return
-        # One table for the whole request: routes that change meanwhile (runtime_routes) don't split it.
-        table = self.router._table
         if (self.cors or table.cors) and (preflight := self.preflight(request, table)) is not None:
             self._answer(request, preflight)
             return
-        match, handler = table.resolve(ex.method, request._routing_path()), self.chain
         if (self.bars or table.bars) and (refusal := self.barred(request, match)) is not None:
             self._answer(request, refusal)
             return
-        route = match.route
         if route is not None:
             _apply_options(ex, route)  # before middlewares, which may change them again
         elif self.decoys is not None:
-            self.decoys.note(request, request._routing_path())
+            self.decoys.note(request, path)
         request.match_info._set(match)
-        if handler is None:  # no middlewares: answer unmatched requests and sync handlers right here
+        if in_worker:
+            # In a context of its own, or what this request sets would reach the next one in the thread's queue.
+            self.workers.submit(contextvars.copy_context().run, self._run_sync, request, route)
+            return
+        if TYPE_CHECKING:  # no assert: this is the fast path
+            assert isinstance(request, AsyncRequest)
+        if handler is None:  # no middlewares: answer unmatched requests right here
             if route is None:
                 self._answer(request, self.no_route(request, match.allowed))
                 return
             if (
-                route._static is not None
+                not route.is_async
+                or route._static is not None
+                or route.signed is not None
                 or self.guards(route)
-                or ((limits := self.limits_of(route)) is not None and (route.is_async or limits.awaits))
-                or (route.body is _COMPLETE and (route._signature is not None or _waits_for_body(request, route)))
+                or self.limits_of(route) is not None
+                or (route.body is _COMPLETE and (route._signature is not None or _body_missing(ex)))
             ):
-                handler = self._call_route
-            elif not route.is_async and route._awaited_links is None:
-                # In a context of its own, or what this request sets would reach the next one in the thread's queue.
-                self.workers.submit(contextvars.copy_context().run, self._run_sync, request, route)
-                return
-            elif route.signed is not None:
                 handler = self._call_route
             else:
                 handler = cast("AsyncRouteHandler", route.call)
         self._start(request, handler)
 
-    def _answer(self, request: AsyncRequest, response: Response) -> None:
+    def _answer(self, request: AsyncRequest | SyncRequest, response: Response) -> None:
         """Send the server's own answer: no middleware or handler runs."""
-        if self.hooked:  # it goes through the hooks: needs a task
+        if self.hooked and isinstance(request, AsyncRequest):  # (always) it goes through the hooks: needs a task
 
             async def answer(_request: AsyncRequest) -> Response:
                 return response
@@ -838,7 +868,8 @@ class AsyncDispatcher(_DispatchBase):
             if not request._channel.aborted:  # aborted: the result is ignored
                 response = self.finalize(request, result)
                 if response is not None:
-                    await response._send_async(request)
+                    if request._channel.response is not response or not request._channel.finished:  # respond() sent it
+                        await response._send_async(request)
                 else:  # WebSocket handler returned: end the session if it did not
                     await self._close_websocket(request, CloseCode.NORMAL)
         except asyncio.CancelledError:
@@ -906,10 +937,10 @@ class AsyncDispatcher(_DispatchBase):
                     return response
                 response = fallback
 
-    def _run_sync(self, request: AsyncRequest, route: Route) -> None:
+    def _run_sync(self, request: AsyncRequest | SyncRequest, route: Route) -> None:
         """Plain handler without middlewares or a login: the whole exchange runs in the worker thread."""
         _handler_thread.dispatcher = self
-        sreq = _sync_view(request)
+        sreq = request if isinstance(request, SyncRequest) else _sync_view(request)
         start = time.perf_counter()
         response: StreamResponse | None = None
         token = request_json_codec.set(self.codec) if self.codec is not None else None
@@ -925,7 +956,8 @@ class AsyncDispatcher(_DispatchBase):
             if not sreq._channel.aborted:
                 response = self.finalize(sreq, result)
                 if response is not None:
-                    response._send_sync(sreq)
+                    if sreq._channel.response is not response or not sreq._channel.finished:  # respond() sent it
+                        response._send_sync(sreq)
                 else:
                     _close_websocket_sync(sreq, CloseCode.NORMAL)
         except HookCancelled:
@@ -1084,7 +1116,8 @@ class ThreadedDispatcher(_DispatchBase):
             if not request._channel.aborted:
                 response = self.finalize(request, result)
                 if response is not None:
-                    response._send_sync(request)
+                    if request._channel.response is not response or not request._channel.finished:  # respond() sent it
+                        response._send_sync(request)
                 else:
                     _close_websocket_sync(request, CloseCode.NORMAL)
         except HookCancelled:
@@ -1111,9 +1144,10 @@ def _is_in(address: RawAddress, networks: CheckedNetworks) -> bool:
 
 def _waits_for_body(request: Request, route: Route) -> bool:
     """Whether the body must arrive before the handler of ``route`` starts (``BodyDelivery.COMPLETE``)."""
-    if route.body is not _COMPLETE or request._body is not None:
-        return False
-    ex = request._channel.exchange
+    return route.body is _COMPLETE and request._body is None and _body_missing(request._channel.exchange)
+
+
+def _body_missing(ex: _core.Exchange) -> bool:
     return not ex.body_complete and ex.method != "CONNECT"  # a view's tunnel has no end
 
 
@@ -1171,7 +1205,8 @@ def _raise_unmatched(request: Request) -> NoReturn:
 def _sync_view(request: AsyncRequest) -> SyncRequest:
     """A blocking view of an async request (shares state, match info and the body)."""
     channel = SyncChannel(request._channel.exchange, request._channel)
-    return SyncRequest(channel, request.app, request.match_info, request)
+    parts = request._raw_path, request._query_string, request._path
+    return SyncRequest(channel, request.app, request.match_info, parts, request)
 
 
 def _abort(request: Request) -> None:

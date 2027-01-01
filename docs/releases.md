@@ -1,13 +1,13 @@
 # Versioning and releases
 
-All six distributions are released together with one
+All seven distributions are released together with one
 [CalVer](https://calver.org/) version, `YYYY.M.D` without zero padding: the
 UTC release date, e.g. `2026.12.19`. A further release on the same day adds a
 fourth number, `YYYY.M.D.PATCH` (`2026.12.19.1`, `2026.12.19.2`, ...). Betas
 append `bN` (`2026.12.19b1`). All of these are valid PEP 440 versions and sort
 correctly on PyPI. The distributions pin each other exactly
 (`wirehawk-client` requires `wirehawk-core==` the same version, and so on).
-The sixth is the connector plugin `wirehawk-plugin-snitun`
+The last one is the connector plugin `wirehawk-plugin-snitun`
 (`connectors/snitun`): it requires `wirehawk-server==` the same version,
 and has `wirehawk-core==` that version as a build requirement, for the header
 it compiles against.
@@ -64,8 +64,8 @@ distribution on PyPI needs its own trusted publisher; for this one it is the
 repository `social-home-io/wirehawk`, workflow `wheels.yml`, environment
 `pypi`, the same as for the others.
 
-Before the first release that includes it, create the PyPI project's trusted
-publisher (a "pending publisher" is enough). The base packages are uploaded
+Before the first release that includes it, or `wirehawk-asgi`, create the PyPI project's trusted
+publisher for it (a "pending publisher" is enough). The base packages are uploaded
 first: if the plugin's upload then fails for want of the publisher, that
 release has `wirehawk[snitun]` pointing at a distribution PyPI does not have,
 until the publisher exists and the failed job has been run again.

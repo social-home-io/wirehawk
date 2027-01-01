@@ -7,6 +7,7 @@
 #include <charconv>
 #include <cstdint>
 #include <cstring>
+#include <tuple>
 
 #include "base/unwind.hpp"
 #include "server/request_head.hpp"
@@ -121,6 +122,8 @@ struct H1Callbacks {
     c->cur_ = std::make_shared<H1Exchange>(c->t_->io(), c->core_->engine, c->shared_from_this());
     c->cur_->peer.address = c->t_->remote_address();
     c->cur_->peer.port = c->t_->remote_port();
+    c->cur_->peer.local_address = c->local_addr_;
+    c->cur_->peer.local_port = c->local_port_;
     c->cur_->peer.tls = c->tls_;
     c->cur_->peer.listener = c->t_->listener();
     c->cur_->peer.listener_tag = c->t_->listener_tag();
@@ -397,6 +400,7 @@ void H1ServerConn::resize_buffer(size_t cap) {
 }
 
 void H1ServerConn::start(std::string initial) {
+  std::tie(local_addr_, local_port_) = t_->local_endpoint();
   std::weak_ptr<H1ServerConn> weak = shared_from_this();
   deadline_.on_expire([weak] {
     if (auto s = weak.lock()) s->step([&] { s->on_deadline(); });

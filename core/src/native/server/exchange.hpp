@@ -6,10 +6,12 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 #include "base/common.hpp"
 #include "base/io.hpp"
@@ -44,7 +46,9 @@ struct RequestHead {
 struct PeerInfo {
   std::string address;
   uint16_t port = 0;
+  // Where the connection arrived. Empty and 0 if its listener is no IP listener.
   std::string local_address;
+  uint16_t local_port = 0;
   std::shared_ptr<const TlsInfo> tls;  // null for plaintext
   // The listener the connection belongs to: 0 for an IP listener (TCP or
   // QUIC), otherwise the id of a Unix domain socket listener
@@ -161,6 +165,7 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   using ChunkCb = std::function<void(Payload chunk, bool eof, Error err)>;
   using WsCb = std::function<void(std::shared_ptr<WebSocket>, Error)>;
   using GoneCb = std::function<void(const std::shared_ptr<Exchange>&)>;
+  using SettledCb = std::function<void(bool gone)>;
 
   // Received body bytes are sealed into one chunk at this size (or when a
   // reader takes them): many tiny DATA frames must not become many heap
@@ -285,6 +290,15 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // already did. Replaces a former callback. Never called for an exchange
   // whose response is over, and dropped with the exchange.
   void on_disconnect(GoneCb gone);
+  // Call `settled` once when it is known whether the client went away: true
+  // when disconnected() turns true, false when that can't happen any more
+  // (see above). At once if it is known already. Each call adds a callback, and
+  // leaves that of on_disconnect() alone. Dropped without being told, for lack
+  // of memory, `settled` is called with true: the connection ends then.
+  void when_settled(SettledCb settled);
+  // The same for threads that block: one slot for all of them, which gets its
+  // value once. The first call starts watching.
+  std::shared_ptr<SyncSlot<bool>> settled_slot();
   // Why: Loss::none until disconnected() is true (and set before a callback runs).
   Loss loss() const noexcept { return gone_why_.load(std::memory_order_acquire); }
   virtual const char* http_version() const noexcept = 0;
@@ -517,8 +531,13 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   std::function<void()> lost_;  // watch_peer()
   // disconnected() / on_disconnect()
   void watch_gone(GoneCb gone);
+  void start_gone_watch();  // I/O thread
   // The application is done with the response: its client can't be lost any more.
-  void response_over() noexcept { response_over_.store(true, std::memory_order_relaxed); }
+  void response_over() noexcept {
+    response_over_.store(true, std::memory_order_relaxed);
+    if (!settled_.empty()) tell_settled(std::exchange(settled_, {}), false);
+  }
+  static void tell_settled(std::vector<SettledCb> waiting, bool gone) noexcept;
   std::atomic_flag gone_asked_{};  // somebody started the watch
   std::atomic<bool> gone_{false};
   std::atomic<Loss> gone_why_{Loss::none};  // written before gone_
@@ -529,7 +548,10 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // I/O thread: accept_websocket() is under way or has succeeded (`ended`: end() came in between).
   enum class Upgrade : uint8_t { none, accepting, ended };
   Upgrade websocket_ = Upgrade::none;
-  GoneCb on_gone_;  // I/O thread
+  GoneCb on_gone_;                  // I/O thread
+  std::vector<SettledCb> settled_;  // I/O thread: when_settled()
+  std::once_flag settled_once_;
+  std::shared_ptr<SyncSlot<bool>> settled_slot_;  // set once
   std::atomic<double> body_timeout_{0};
   std::atomic<double> body_total_{0};
   // I/O thread: for body_total_

@@ -92,7 +92,8 @@ throughput is the same as without the feature, within what two runs differ by
 (a few percent). So it is with `CANCEL` for an `async def` handler that waits:
 the engine watches without a message between threads, and Python only notes the
 task. The same goes for `def` handlers in both modes: a thread asks once before
-it starts the handler. A `def` handler that reads `request.disconnected` without `CANCEL` sends
+it starts the handler. A `def` handler that reads `request.disconnected` or calls
+`request.wait_disconnected()` without `CANCEL` sends
 one message to its I/O thread, which cost about 7% of the requests per second
 of a hello-world handler in threaded mode.
 
@@ -378,3 +379,16 @@ The server is a child process, and the script reports messages per second, the l
 round trip and the CPU time of the server process per message (user and system, all threads).
 Each socket sends a 400-byte text message, waits for the echo and sends the next one, so one
 socket shows the latency and more sockets the throughput. Compare runs on the same machine only.
+
+## Received WebSocket messages
+
+Every text message is checked for valid UTF-8, 16 bytes at a time on ARM and on x86-64 with SSSE3, which
+all but the oldest of these processors have. To measure what a server spends on the messages it receives, run
+
+```bash
+python benchmarks/websocket_receive_bench.py                # async def handler
+python benchmarks/websocket_receive_bench.py --form sync    # def handler
+```
+
+It prints the time and the CPU time of the server process per message, for texts in several languages
+and sizes. Large texts that aren't ASCII still cost more: decoding them takes longer.

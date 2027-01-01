@@ -40,6 +40,7 @@ from wirehawk.web import (
     AsyncMultipartReader,
     AsyncRequest,
     AsyncServer,
+    AsyncStreamResponse,
     AsyncView,
     AsyncWebSocket,
     BanList,
@@ -70,6 +71,7 @@ from wirehawk.web import (
     SyncMultipartReader,
     SyncRequest,
     SyncServer,
+    SyncStreamResponse,
     SyncView,
     SyncWebSocket,
     UnixListenConfig,
@@ -248,6 +250,11 @@ def base_has_no_form_methods(request: Request, reader: BodyReader, server: Serve
 
 # ---------------------------------------------------------------- requests and bodies
 async def async_request(request: AsyncRequest) -> Response:
+    await request.respond(Response(text="sent"))
+    await request.respond(AsyncStreamResponse(content=[b"x"]))
+    request.respond("text")  # type: ignore[arg-type, unused-coroutine]
+    assert_type(await request.wait_disconnected(), bool)
+    assert_type(await request.wait_disconnected(timeout=1), bool)
     describe(request)
     assert_type(await request.read(), bytes)
     assert_type(request.content, AsyncBodyReader)
@@ -263,6 +270,7 @@ async def async_request(request: AsyncRequest) -> Response:
         assert_type(await part.read(), bytes)
     async for p in reader:
         assert_type(p, AsyncBodyPartReader)
+    await request.websocket(headers=[("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")])
     ws = await request.websocket()
     assert_type(ws, AsyncWebSocket)
     ws_state(ws)
@@ -270,6 +278,11 @@ async def async_request(request: AsyncRequest) -> Response:
 
 
 def sync_request(request: SyncRequest) -> Response:
+    request.respond(Response(text="sent"))
+    request.respond(SyncStreamResponse(content=[b"x"]))
+    request.respond("text")  # type: ignore[arg-type]
+    assert_type(request.wait_disconnected(), bool)
+    assert_type(request.wait_disconnected(timeout=1), bool)
     describe(request)
     assert_type(request.read(), bytes)
     assert_type(request.content, SyncBodyReader)
@@ -285,6 +298,7 @@ def sync_request(request: SyncRequest) -> Response:
         assert_type(part.read(), bytes)
     for p in reader:
         assert_type(p, SyncBodyPartReader)
+    request.websocket(headers=[("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")])
     ws = request.websocket()
     assert_type(ws, SyncWebSocket)
     ws_state(ws)

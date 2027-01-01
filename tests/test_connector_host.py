@@ -466,8 +466,10 @@ def test_a_fork_child_leaves_the_attachment_to_the_parent(form: str) -> None:
     """In a child of fork() the attachment is the parent's: nothing of it is called, waited for or freed."""
     script = textwrap.dedent(
         """
-        import importlib.util, os, signal, sys, threading, time, warnings
+        import faulthandler, importlib.util, os, signal, sys, threading, time, warnings
 
+        # If it hangs, say where: the stacks of all threads, before the limit of the test (see #551).
+        faulthandler.dump_traceback_later(float(sys.argv[4]), exit=True)
         warnings.simplefilter("ignore", DeprecationWarning)  # fork() with threads
         spec = importlib.util.spec_from_file_location("connector_plugin", sys.argv[1])
         t = importlib.util.module_from_spec(spec)
@@ -534,7 +536,7 @@ def test_a_fork_child_leaves_the_attachment_to_the_parent(form: str) -> None:
     )
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
     proc = subprocess.run(
-        [sys.executable, "-c", script, __file__, form, "4"],
+        [sys.executable, "-c", script, __file__, form, "4", "8"],
         capture_output=True,
         text=True,
         timeout=9,
