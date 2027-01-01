@@ -327,16 +327,20 @@ class StreamResponse:
         # write(): one chunk too many for the length is the error of that call, not of a later one.
         self._ahead = "content-length" not in self.headers
         try:
-            accepted = await ch.start(self.status, self._head(request), self._write_timeout)
+            head = self._head(request)
+            self._claiming(ch)
+            accepted = await ch.start(self.status, head, self._write_timeout)
         except WirehawkError:  # some are a ValueError as well
             raise
         except (TypeError, ValueError):  # an invalid head: nothing was sent
             self._prepared = False
+            if ch.responding is self:
+                ch.claiming = False
             raise
         if not accepted:
             if not send:
                 raise InvalidRequestError("response already started")
-            request.abort()
+            self._lost(request)
             return False
         ch.response = self
         if not send:
@@ -355,16 +359,20 @@ class StreamResponse:
         # write(): one chunk too many for the length is the error of that call, not of a later one.
         self._ahead = "content-length" not in self.headers
         try:
-            accepted = ch.start(self.status, self._head(request), self._write_timeout)
+            head = self._head(request)
+            self._claiming(ch)
+            accepted = ch.start(self.status, head, self._write_timeout)
         except WirehawkError:  # some are a ValueError as well
             raise
         except (TypeError, ValueError):  # an invalid head: nothing was sent
             self._prepared = False
+            if ch.responding is self:
+                ch.claiming = False
             raise
         if not accepted:
             if not send:
                 raise InvalidRequestError("response already started")
-            request.abort()
+            self._lost(request)
             return False
         ch.response = self
         if not send:
@@ -372,7 +380,7 @@ class StreamResponse:
         return True
 
     def _abort_started(self, request: Request) -> bool:
-        """Whether another response already started on this exchange; it is then aborted.
+        """Whether another response already started on this exchange; it is then given up (:meth:`_lost`).
 
         Its head (and maybe part of its body) is out, so this one cannot be
         sent any more, and silently dropping it would leave the client waiting
@@ -381,6 +389,7 @@ class StreamResponse:
         connection (HTTP/1.x) or stream (HTTP/2, HTTP/3) is reset and the
         access log shows ``aborted``. If the other response was complete
         already, nothing is aborted and the access log shows that one.
+        ``request.respond()`` can tell its caller, so there the other one goes on.
 
         The send paths check this at the start and again right before the
         head goes out, with no ``await`` in between: a stream may start while
@@ -388,8 +397,26 @@ class StreamResponse:
         """
         if self._prepared or not request._channel.started:
             return False
-        request.abort()
+        self._lost(request)
         return True
+
+    def _claiming(self, channel: AsyncChannel | SyncChannel) -> None:
+        """Right before the head goes out and something is awaited: a ``respond()`` that fails from here on aborts."""
+        if channel.responding is self:
+            channel.claiming = True
+
+    def _lost(self, request: Request) -> None:
+        """Another response has the exchange: see :meth:`_abort_started`."""
+        channel = request._channel
+        if channel.responding is self:
+            channel.responding = None  # respond() raises
+        elif not channel.finished and not channel.aborted:
+            request.abort()
+
+    def _hand_over(self, request: Request, status: int, headers: list[tuple[str, str]], body: Any) -> None:
+        """The complete response to the engine. A worker may have been faster since the last look."""
+        if not request._channel.respond(status, headers, body, self._write_timeout):
+            self._lost(request)
 
     # ------------------------------------------------------------ closing a body
     async def _aclose_content(self) -> None:
@@ -618,8 +645,8 @@ class Response(StreamResponse):
         if self._abort_started(request):  # again: a stream may have started while the hooks ran
             return
         self._prepared = self._eof = True
-        ch = request._channel
-        ch.respond(self.status, self._head(request), self.body, self._write_timeout)
+        if not request._channel.respond(self.status, self._head(request), self.body, self._write_timeout):
+            self._lost(request)  # a worker was faster since the last look
 
     async def _send_async(self, request: AsyncRequest) -> None:
         if self._abort_started(request):
@@ -980,6 +1007,7 @@ class FileResponse(StreamResponse):
         if self._abort_started(request):
             return False
         self._prepared = self._eof = True
+        self._claiming(request._channel)
         return True
 
     def _chunk_size(self, request: Request) -> int:
@@ -1158,7 +1186,7 @@ class FileResponse(StreamResponse):
                 if plan.status == 206 and data is not None and len(data) < plan.length:
                     request.abort()  # truncated meanwhile: it is not what Content-Range says
                     return
-                ch.respond(status, headers, None if status == 304 else data, self._write_timeout)
+                self._hand_over(request, status, headers, None if status == 304 else data)
                 return
             chunk_size = self._chunk_size(request)
             if self._sent_by_connection(ch, status, headers, plan.length):
@@ -1166,13 +1194,13 @@ class FileResponse(StreamResponse):
                 if file is not None:
                     file.close_now()  # the connection has its own descriptor
                 if not await ch.respond_file(status, headers, body, self._write_timeout):
-                    request.abort()
+                    self._lost(request)
                 return
             if found is not None:
                 file = _ExecutorFile(asyncio.get_running_loop(), self._open_found(found, plan.offset))
             assert file is not None
             if not await ch.start(status, headers, self._write_timeout):
-                request.abort()
+                self._lost(request)
                 return
             for head, offset, length in plan.parts:
                 if not ch.write_ahead(head):
@@ -1220,7 +1248,7 @@ class FileResponse(StreamResponse):
                 if plan.status == 206 and data is not None and len(data) < plan.length:
                     request.abort()  # truncated meanwhile: it is not what Content-Range says
                     return
-                ch.respond(status, headers, None if status == 304 else data, self._write_timeout)
+                self._hand_over(request, status, headers, None if status == 304 else data)
                 return
             chunk_size = self._chunk_size(request)
             if self._sent_by_connection(ch, status, headers, plan.length):
@@ -1228,13 +1256,13 @@ class FileResponse(StreamResponse):
                 if file is not None:
                     file.close()  # the connection has its own descriptor
                 if not ch.respond_file(status, headers, body, self._write_timeout):
-                    request.abort()
+                    self._lost(request)
                 return
             if found is not None:
                 file = self._open_found(found, plan.offset)
             assert file is not None
             if not ch.start(status, headers, self._write_timeout):
-                request.abort()
+                self._lost(request)
                 return
             reader = SyncFileReader(file)
             for head, offset, length in plan.parts:

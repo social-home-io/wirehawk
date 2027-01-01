@@ -17,6 +17,7 @@ from urllib.parse import quote
 from wirehawk import _core
 from wirehawk.exceptions import (
     ConnectionClosedError,
+    InvalidRequestError,
     PayloadTooLargeError,
     ReadTimeout,
     TimeoutException,
@@ -566,7 +567,7 @@ class ProxyResponse(StreamResponse):
                 await self._arun_hooks(prep, request)
             if not self._abort_started(request):
                 self._prepared = self._eof = True
-                request._channel.respond(self.status, self._head(request), body, self._write_timeout)
+                self._hand_over(request, self.status, self._head(request), body)
             return
         try:
             self._set_head(101, head.headers)
@@ -576,10 +577,14 @@ class ProxyResponse(StreamResponse):
                 return
             handshake = self._accept(request, upstream)
             ch = request._channel
+            self._claiming(ch)
             try:
                 native = await ch.accept_websocket(handshake.response_headers, handshake.options)
             except ConnectionClosedError:  # the client is gone
                 request.abort()
+                return
+            except InvalidRequestError:  # another response was faster
+                self._lost(request)
                 return
             ws = AsyncWebSocket(native, ch._bridge, subprotocol=handshake.subprotocol, extensions=handshake.extensions)
             request._accepted(ws)
@@ -610,7 +615,7 @@ class ProxyResponse(StreamResponse):
                 self._run_hooks(prep, request)
             if not self._abort_started(request):
                 self._prepared = self._eof = True
-                request._channel.respond(self.status, self._head(request), body, self._write_timeout)
+                self._hand_over(request, self.status, self._head(request), body)
             return
         try:
             self._set_head(101, head.headers)
@@ -619,10 +624,14 @@ class ProxyResponse(StreamResponse):
             if self._abort_started(request):
                 return
             handshake = self._accept(request, upstream)
+            self._claiming(request._channel)
             try:
                 native = request._channel.accept_websocket(handshake.response_headers, handshake.options)
             except ConnectionClosedError:
                 request.abort()
+                return
+            except InvalidRequestError:
+                self._lost(request)
                 return
             ws = SyncWebSocket(native, subprotocol=handshake.subprotocol, extensions=handshake.extensions)
             request._accepted(ws)
@@ -671,10 +680,13 @@ class ProxyResponse(StreamResponse):
                 data = cast(Any, upstream).read()
                 if inspect.isawaitable(data):  # an AsyncResponse; a mock's body is complete
                     data = await data
-                ch.respond(self.status, self._head(request), data, self._write_timeout)
-            elif not await ch.relay(self.status, self._head(request), stream, self._write_timeout):
-                stream.cancel()
-                request.abort()
+                self._hand_over(request, self.status, self._head(request), data)
+            else:
+                head = self._head(request)
+                self._claiming(ch)
+                if not await ch.relay(self.status, head, stream, self._write_timeout):
+                    stream.cancel()
+                    self._lost(request)
         except WirehawkError as exc:
             self._broke_off(request, exc)
         finally:
@@ -717,10 +729,13 @@ class ProxyResponse(StreamResponse):
             stream = self._native_stream(upstream)
             ch = request._channel
             if stream is None:
-                ch.respond(self.status, self._head(request), upstream.read(), self._write_timeout)
-            elif not ch.relay(self.status, self._head(request), stream, self._write_timeout):
-                stream.cancel()
-                request.abort()
+                self._hand_over(request, self.status, self._head(request), upstream.read())
+            else:
+                head = self._head(request)
+                self._claiming(ch)
+                if not ch.relay(self.status, head, stream, self._write_timeout):
+                    stream.cancel()
+                    self._lost(request)
         except WirehawkError as exc:
             self._broke_off(request, exc)
         finally:
@@ -728,9 +743,12 @@ class ProxyResponse(StreamResponse):
 
     def _broke_off(self, request: Request, exc: WirehawkError) -> None:
         """The body ended early. After the head there is no other answer: the exchange was aborted."""
-        if not request._channel.started:
+        channel = request._channel
+        if not channel.started:
             raise exc
         self._report(request, exc)
+        if channel.responding is self and not channel.claiming:
+            self._lost(request)  # it was another response that started
 
 
 async def _in_thread[R](call: Callable[[], R], discard: Callable[[asyncio.Future[R]], None]) -> R:

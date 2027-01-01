@@ -38,7 +38,8 @@ _taking = threading.Lock()
 
 def _respond(
     channel: AsyncChannel | SyncChannel, status: int, headers: HeaderList, body: Any, write_timeout: float | None
-) -> None:
+) -> bool:
+    """``False``: another response was started before."""
     bridge = channel.log_bridge
     if bridge is None:
         accepted = channel.exchange.respond(status, headers, body, write_timeout=write_timeout)
@@ -51,20 +52,19 @@ def _respond(
             channel.head_result = result
     if accepted:
         channel.finished = True
-    elif not channel.finished and not channel.aborted:
-        channel.abort()  # a worker claimed the stream after the dispatcher's last check
+    return accepted
 
 
-def take_response(channel: AsyncChannel | SyncChannel) -> bool:
+def take_response(channel: AsyncChannel | SyncChannel, response: Any) -> bool:
     """Whether the caller is the one ``respond()`` that answers: not if another one does or did.
 
     The engine decides only when the head is sent. Before that come hooks and
     file reads, in which a second response must not get as far as to disturb the first.
     """
     with _taking:
-        if channel.responding or channel.started:
+        if channel.responding is not None or channel.started:
             return False
-        channel.responding = True
+        channel.responding, channel.claiming = response, False
         return True
 
 
@@ -168,6 +168,7 @@ class AsyncChannel:
         "aborted",
         "active",
         "body_timeout",
+        "claiming",
         "finished",
         "head_result",
         "leave",
@@ -220,8 +221,10 @@ class AsyncChannel:
         self.prepare_state: tuple[Any, int] | None = None
         #: The response whose head was sent (see response.py): the access log reports it.
         self.response: Any = None
-        #: A ``request.respond()`` has the request: it runs, or sent its response.
-        self.responding = False
+        #: What a ``request.respond()`` that runs is sending; None as soon as another response was faster.
+        self.responding: Any = None
+        #: That response has the exchange, or is about to get it: if it fails, nothing else can be sent.
+        self.claiming = False
         #: Where the dispatcher keeps this exchange's task, to cancel it if the client goes away
         #: (``ClientDisconnect.CANCEL``); None: it doesn't.
         self.watched: Cancellable | None = None
@@ -275,9 +278,12 @@ class AsyncChannel:
         finally:
             del error  # its traceback holds this frame
 
-    def respond(self, status: int, headers: HeaderList, body: Any, write_timeout: float | None = None) -> None:
-        """Send a complete response (fire-and-forget; errors surface as aborted connections)."""
-        _respond(self, status, headers, body, write_timeout)
+    def respond(self, status: int, headers: HeaderList, body: Any, write_timeout: float | None = None) -> bool:
+        """Send a complete response (fire-and-forget; errors surface as aborted connections).
+
+        ``False``: another one was started.
+        """
+        return _respond(self, status, headers, body, write_timeout)
 
     @property
     def waits_for_body(self) -> bool:
@@ -505,6 +511,7 @@ class SyncChannel:
         "_active",
         "_ahead_until",
         "_body_timeout",
+        "_claiming",
         "_ex",
         "_finished",
         "_leave",
@@ -537,7 +544,8 @@ class SyncChannel:
         self.reports = parent.reports if parent is not None else None
         self._aborted = False
         self._finished = False
-        self._responding = False
+        self._responding: Any = None
+        self._claiming = False
         self._lost: weakref.ref[ConnectionClosedError] | None = None
         self._body_timeout: weakref.ref[ReadTimeout] | None = None
         self._released = False
@@ -635,16 +643,28 @@ class SyncChannel:
             self._parent.response = value
 
     @property
-    def responding(self) -> bool:
-        """A ``respond()`` has the request, through this view or the async request it belongs to."""
+    def responding(self) -> Any:
+        """What a ``respond()`` is sending, through this view or the async request it belongs to."""
         return self._responding if self._parent is None else self._parent.responding
 
     @responding.setter
-    def responding(self, value: bool) -> None:
+    def responding(self, value: Any) -> None:
         if self._parent is None:
             self._responding = value
         else:
             self._parent.responding = value
+
+    @property
+    def claiming(self) -> bool:
+        """What :attr:`responding` sends has the exchange, or is about to get it."""
+        return self._claiming if self._parent is None else self._parent.claiming
+
+    @claiming.setter
+    def claiming(self, value: bool) -> None:
+        if self._parent is None:
+            self._claiming = value
+        else:
+            self._parent.claiming = value
 
     @property
     def prepare_state(self) -> tuple[Any, int] | None:
@@ -689,8 +709,8 @@ class SyncChannel:
         if value and self._parent is not None:
             self._parent.finished = True
 
-    def respond(self, status: int, headers: HeaderList, body: Any, write_timeout: float | None = None) -> None:
-        _respond(self, status, headers, body, write_timeout)
+    def respond(self, status: int, headers: HeaderList, body: Any, write_timeout: float | None = None) -> bool:
+        return _respond(self, status, headers, body, write_timeout)
 
     def read(self) -> bytes:
         parent = self._parent

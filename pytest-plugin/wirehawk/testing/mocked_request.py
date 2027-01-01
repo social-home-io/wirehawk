@@ -188,7 +188,8 @@ class _MockAsyncChannel(AsyncChannel):
         self._reading = False
         self.released = False
         self.prepare_state = None
-        self.responding = False
+        self.responding = None
+        self.claiming = False
         self.response = None
         self.aborted = False
         self.finished = False
@@ -200,9 +201,10 @@ class _MockAsyncChannel(AsyncChannel):
     def can_send_file(self) -> bool:
         return False
 
-    def respond(self, status: int, headers: HeaderList, body: Any, write_timeout: float | None = None) -> None:
+    def respond(self, status: int, headers: HeaderList, body: Any, write_timeout: float | None = None) -> bool:
         _claim(self, status, headers)
         self.finished = True
+        return True
 
     async def read(self) -> bytes:
         return b""  # the body is inline (taken by the request): EOF
@@ -246,9 +248,10 @@ class _MockSyncChannel(SyncChannel):
     def can_send_file(self) -> bool:
         return False
 
-    def respond(self, status: int, headers: HeaderList, body: Any, write_timeout: float | None = None) -> None:
+    def respond(self, status: int, headers: HeaderList, body: Any, write_timeout: float | None = None) -> bool:
         _claim(self, status, headers)
         self.finished = True
+        return True
 
     def read(self) -> bytes:
         return b""
