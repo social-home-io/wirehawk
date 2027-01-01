@@ -21,7 +21,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-uvloop = ["uvloop>=0.22"]  # a faster event loop: the command line uses it if it is there
+uvloop = ["uvloop>=0.22; sys_platform != 'win32' and platform_python_implementation == 'CPython'"]  # a faster event loop: the command line uses it if it is there
 
 [project.scripts]
 wirehawk-asgi = "wirehawk.asgi.__main__:main"

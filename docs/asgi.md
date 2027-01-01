@@ -45,12 +45,12 @@ wirehawk-asgi shop.main:app --port 8000
 | `--factory` | | `module:name` is a function that returns the application |
 | `--host`, `--port` | `127.0.0.1`, `8000` | The address to listen on |
 | `--tls-cert`, `--tls-key` | | HTTPS, with HTTP/2; `--http3` adds HTTP/3 |
-| `--workers` | `1` | Processes that share the port |
-| `--trusted-proxy` | | A reverse proxy, as address or network, whose `X-Forwarded-For`, `-Proto` and `-Host` are believed; can be repeated. **No proxy is trusted by default**, not even one on this machine. |
+| `--workers` | `1` | Processes that share the port. More than one need a fixed `--port` |
+| `--trusted-proxy` | | A reverse proxy, as address or network, whose `X-Forwarded-For`, `-Proto` and `-Host` are believed; can be repeated. **No proxy is trusted by default**, not even one on this machine. The proxy has to set or remove all three: a value that is not valid is answered with 400 |
 | `--root-path`, `--lifespan` | | [See below](asgi-settings) |
 | `--loop` | `auto` | `asyncio`, `uvloop`, or uvloop if it is installed: `pip install "wirehawk-asgi[uvloop]"` |
 | `--hardened` | | [`HardenedServerConfig`](security-profile.md) |
-| `--no-access-log`, `--log-level` | `info` | What is logged, to the standard error output |
+| `--no-access-log`, `--log-level` | `info` | What is logged, to the standard error output. From `warning` on, the access log and the address it listens on are left out |
 
 A production server behind a proxy on the same machine:
 
@@ -75,8 +75,14 @@ run_asgi(
 ```
 
 It blocks until SIGINT or SIGTERM. Given the name of the application, each worker process imports it for itself, so that no
-thread, lock or database connection is shared between them. The command line always does that. From asyncio code,
+thread, lock or database connection is shared between them. The command line always does that. Before the workers start,
+one more process imports it to find a mistake: the start then fails with an `AppNotFoundError` (a wrong name) or an
+`AppImportError` (an error of the application, which is printed), and not in every worker. A factory is not called
+for that. From asyncio code,
 mount the application and use an [`AsyncServer`](server.md).
+
+The current directory comes first in the module search path, as with `python -m`, so don't start the server in a
+directory others can write to.
 
 There is no option that restarts the server when a file changes. Options for a Unix domain socket are missing as
 well: start a server in Python and call `start_unix_listener()`.

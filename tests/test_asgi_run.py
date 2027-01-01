@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from wirehawk.asgi import ASGIConfig, Lifespan, __main__, _run, run_asgi
+from wirehawk.asgi import AppImportError, AppNotFoundError, ASGIConfig, Lifespan, __main__, _run, run_asgi
 from wirehawk.client import SyncClient
 from wirehawk.web import HardenedServerConfig, ServerConfig, WorkersConfig
 
@@ -50,7 +50,7 @@ text = "text"
 @pytest.fixture
 def shop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     (tmp_path / "shop_pkg").mkdir()
-    (tmp_path / "shop_pkg" / "__init__.py").write_text("")
+    (tmp_path / "shop_pkg" / "__init__.py").write_text("import os\nprint('package in', os.getpid(), flush=True)\n")
     (tmp_path / "shop_pkg" / "main.py").write_text(MODULE)
     (tmp_path / "shop_pkg" / "broken.py").write_text("import not_installed_anywhere\n")
     (tmp_path / "shop_pkg" / "wrong.py").write_text("raise ImportError('of its own')\n")
@@ -132,7 +132,7 @@ def test_each_worker_imports_the_application(shop: Path) -> None:
         shop, "shop_pkg.main:make", "--factory", "--port", str(port), "--workers", "2", "--no-access-log"
     ) as run:
         deadline = time.monotonic() + WAIT
-        while run.log.count("imported in") < 2 and time.monotonic() < deadline:
+        while run.log.count("imported in") < 3 and time.monotonic() < deadline:
             time.sleep(0.02)
         url = run.url()
         with SyncClient() as c:
@@ -141,6 +141,7 @@ def test_each_worker_imports_the_application(shop: Path) -> None:
         imported = set(re.findall(r"imported in (\d+)", run.log))
         assert pid in imported
         assert str(run.process.pid) not in imported
+        assert set(re.findall(r"package in (\d+)", run.log)) == imported  # its parent package neither
         assert run.stop() == 0
         assert "GET /" not in run.log
 
@@ -148,12 +149,42 @@ def test_each_worker_imports_the_application(shop: Path) -> None:
 @pytest.mark.timeout(60)
 @pytest.mark.parametrize("workers", ["1", "2"])
 def test_a_wrong_name_is_one_line(shop: Path, workers: str) -> None:
-    with Running(shop, "shop_pkg.nowhere:app", "--workers", workers) as run:
+    for args, error in (
+        (["shop_pkg.nowhere:app"], "no module 'shop_pkg.nowhere'"),
+        (["shop_pkg.main:other"], "'shop_pkg.main' has no 'other'"),
+        (["shop_pkg.main:text", "--factory"], "'shop_pkg.main:text' is no factory: it can't be called"),
+        (["shop_pkg.main:make"], "'shop_pkg.main:make' does not take (scope, receive, send). Is it a factory?"),
+    ):
+        with Running(shop, *args, "--workers", workers, "--port", "18999") as run:
+            assert run.process.wait(WAIT) == 1
+            lines = [x for x in run.log.splitlines() if not re.fullmatch(r"(package|imported) in \d+", x)]
+            assert lines == [f"wirehawk-asgi: {error}"]
+
+
+@pytest.mark.timeout(60)
+def test_an_application_that_fails_is_imported_once_not_in_every_worker(shop: Path) -> None:
+    with Running(shop, "shop_pkg.broken:app", "--workers", "2", "--port", "18999") as run:
         assert run.process.wait(WAIT) == 1
-        assert run.log == "wirehawk-asgi: no module 'shop_pkg.nowhere'\n"
+        assert run.log.count("Traceback") == 1
+        assert "No module named 'not_installed_anywhere'" in run.log
+        assert run.log.endswith("wirehawk-asgi: 'shop_pkg.broken:app' can't be imported: see the error above\n")
 
 
 # ------------------------------------------------------------ in this process
+def test_an_application_without_a_signature(shop: Path) -> None:
+    (shop / "shop_pkg" / "native.py").write_text(
+        "class Native:\n    __signature__ = 1\n    def __call__(self, *_): ...\n\napp = Native()\n"
+    )
+    assert callable(_run.load_app("shop_pkg.native:app"))
+
+
+def test_a_check_that_dies(shop: Path, started: list[Any]) -> None:
+    (shop / "shop_pkg" / "dies.py").write_text("import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n")
+    with pytest.raises(AppImportError, match="signal 9"):
+        run_asgi("shop_pkg.dies:app", server_config=ServerConfig(workers=WorkersConfig(processes=2)))
+    assert started == []
+
+
 def test_names(shop: Path) -> None:
     import shop_pkg.main as main  # type: ignore[import-not-found]
 
@@ -177,10 +208,12 @@ def test_names(shop: Path) -> None:
         ("shop_pkg.main:text", False, "no ASGI application"),
         ("shop_pkg.main:Framework", False, "no ASGI application"),
         ("shop_pkg.main:text", True, "no factory"),
+        ("shop_pkg.main:make", False, "Is it a factory"),
+        ("shop_pkg.main:app", True, "needs arguments"),
     ],
 )
 def test_names_of_nothing(shop: Path, target: str, factory: bool, error: str) -> None:
-    with pytest.raises(_run.AppNotFoundError, match=error):
+    with pytest.raises(AppNotFoundError, match=error):
         _run.load_app(target, factory=factory)
 
 
@@ -188,7 +221,7 @@ def test_names_of_nothing(shop: Path, target: str, factory: bool, error: str) ->
 def test_an_error_of_the_application_keeps_its_traceback(shop: Path, module: str) -> None:
     with pytest.raises(ImportError) as info:
         _run.load_app(f"shop_pkg.{module}:app")
-    assert not isinstance(info.value, _run.AppNotFoundError)
+    assert not isinstance(info.value, AppNotFoundError)
 
 
 @pytest.fixture
@@ -215,7 +248,7 @@ def test_run_asgi(shop: Path, started: list[Any]) -> None:
 
 async def test_the_import_in_a_worker(shop: Path, started: list[Any]) -> None:
     run_asgi("shop_pkg.main:app", server_config=ServerConfig(workers=WorkersConfig(processes=2)))
-    assert "shop_pkg.main" not in sys.modules
+    assert "shop_pkg" not in sys.modules
     (app,) = started
     await app.startup()
     await app.startup()
@@ -272,10 +305,9 @@ def test_event_loops(monkeypatch: pytest.MonkeyPatch) -> None:
             raise NotImplementedError
 
     monkeypatch.setitem(sys.modules, "uvloop", Fake)
-    monkeypatch.setattr("importlib.util.find_spec", lambda _name: object())
     assert loop("auto") is Fake.new_event_loop
     assert loop("uvloop") is Fake.new_event_loop
-    monkeypatch.setattr("importlib.util.find_spec", lambda _name: None)
+    monkeypatch.setitem(sys.modules, "uvloop", None)  # also if it is there and can't be imported
     assert loop("auto") is None
 
 
@@ -284,6 +316,7 @@ def test_event_loops(monkeypatch: pytest.MonkeyPatch) -> None:
     [
         (["--tls-cert", "x"], "go together"),
         (["--http3"], "needs --tls-cert"),
+        (["--tls-cert", "/nowhere.pem", "--tls-key", "/nowhere.key"], "/nowhere.pem"),
         (["--workers", "0"], "processes"),
         (["--root-path", "x"], "root_path"),
         (["--trusted-proxy", "nobody"], "nobody"),

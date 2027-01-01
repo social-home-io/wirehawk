@@ -5,14 +5,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import enum
-import importlib.util
 import logging
 import os
 import sys
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from wirehawk.exceptions import BindError
+from wirehawk.exceptions import BindError, TLSError
 from wirehawk.tls import TLSConfig
 from wirehawk.web import (
     AccessLogConfig,
@@ -24,7 +23,7 @@ from wirehawk.web import (
 )
 
 from ._config import ASGIConfig, Lifespan
-from ._run import AppNotFoundError, run_asgi
+from ._run import AppImportError, AppNotFoundError, run_asgi
 
 __all__ = ["main"]
 
@@ -81,10 +80,14 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _loop_factory(loop: _Loop) -> Callable[[], asyncio.AbstractEventLoop] | None:
-    if loop is _Loop.ASYNCIO or (loop is _Loop.AUTO and importlib.util.find_spec("uvloop") is None):
+    if loop is _Loop.ASYNCIO:
         return None
-    import uvloop
-
+    try:
+        import uvloop
+    except ImportError:
+        if loop is _Loop.UVLOOP:
+            raise
+        return None
     factory: Callable[[], asyncio.AbstractEventLoop] = uvloop.new_event_loop
     return factory
 
@@ -94,6 +97,10 @@ def _server_config(args: argparse.Namespace) -> ServerConfig:
         raise ValueError("--tls-cert and --tls-key go together")
     if args.http3 and args.tls_cert is None:
         raise ValueError("--http3 needs --tls-cert and --tls-key")
+    for file in (args.tls_cert, args.tls_key):
+        if file is not None:
+            with open(file, "rb"):  # a wrong name is better found here than in every worker
+                pass
     tls = None if args.tls_cert is None else TLSConfig(cert_file=args.tls_cert, key_file=args.tls_key)
     settings: dict[str, Any] = {
         "listen": [ListenConfig(host=args.host, port=args.port, tls=tls, http3=args.http3)],
@@ -113,14 +120,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         config = ASGIConfig(root_path=args.root_path, lifespan=args.lifespan)
         server_config = _server_config(args)
-    except (ValueError, ImportError) as exc:
+    except (ValueError, ImportError, OSError) as exc:
         parser.error(str(exc))
     logging.basicConfig(level=args.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if (here := os.getcwd()) not in sys.path:  # the script's own folder is there in its place
         sys.path.insert(0, here)
     try:
         run_asgi(args.app, factory=args.factory, config=config, server_config=server_config)
-    except (AppNotFoundError, BindError) as exc:  # others need their traceback
+    except (AppImportError, AppNotFoundError, BindError, TLSError) as exc:  # others need their traceback
         sys.exit(f"{parser.prog}: {exc}")
 
 
