@@ -1636,3 +1636,9 @@ def scan_forwarded(headers: list[tuple[str, str]], peer: str, trusted: bytes, ho
     address (``strict``: also one beyond the client). ``trusted`` has 18 bytes
     per network: IP version, prefix length, address padded with zeros.
     """
+
+def _header_first[T](items: list[tuple[str, str]], name: str, missing: T, /) -> str | T: ...
+
+def _header_all(items: list[tuple[str, str]], name: str, /) -> list[str]: ...
+
+def _header_without(items: list[tuple[str, str]], name: str, /) -> list[tuple[str, str]]: ...

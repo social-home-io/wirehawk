@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping, MutableMapping
 from typing import TypeAlias, overload
 
+from .. import _core
+
 __all__ = ["Headers", "HeadersInput"]
 
 HeadersInput: TypeAlias = "Headers | Mapping[str, str] | Iterable[tuple[str, str]] | None"
@@ -47,36 +49,25 @@ class Headers(MutableMapping[str, str]):
         return h
 
     # ------------------------------------------------------------ mapping API
-    # Lookups compare the length of a name first: most fields differ in it, and lowercasing every name is
-    # what a lookup would spend its time on. The length of the key as given, so that a name is always found
-    # as it was stored: lower case can be longer (not in ASCII, which is all that a field name may be).
+    # The lookups are native: in Python, lowercasing the name of every field takes most of the time.
     def __getitem__(self, key: str) -> str:
-        k, size = key.lower(), len(key)
-        for name, value in self._items:
-            if len(name) == size and name.lower() == k:
-                return value
-        raise KeyError(key)
+        value = _core._header_first(self._items, key, None)
+        if value is None:
+            raise KeyError(key)
+        return value
 
     def __setitem__(self, key: str, value: str) -> None:
-        k, size = key.lower(), len(key)
-        self._items = [(n, v) for n, v in self._items if len(n) != size or n.lower() != k]
+        self._items = _core._header_without(self._items, key)
         self._items.append((key, str(value)))
 
     def __delitem__(self, key: str) -> None:
-        k, size = key.lower(), len(key)
-        before = len(self._items)
-        self._items = [(n, v) for n, v in self._items if len(n) != size or n.lower() != k]
-        if len(self._items) == before:
+        items = _core._header_without(self._items, key)
+        if len(items) == len(self._items):
             raise KeyError(key)
+        self._items = items
 
     def __contains__(self, key: object) -> bool:
-        if not isinstance(key, str):
-            return False
-        k, size = key.lower(), len(key)
-        for name, _ in self._items:  # noqa: SIM110  # faster than any()
-            if len(name) == size and name.lower() == k:
-                return True
-        return False
+        return isinstance(key, str) and _core._header_first(self._items, key, None) is not None
 
     def __iter__(self) -> Iterator[str]:
         seen: set[str] = set()
@@ -104,17 +95,12 @@ class Headers(MutableMapping[str, str]):
     @overload
     def get(self, key: str, default: str) -> str: ...
     def get(self, key: str, default: str | None = None) -> str | None:
-        k, size = key.lower(), len(key)
-        for name, value in self._items:
-            if len(name) == size and name.lower() == k:
-                return value
-        return default
+        return _core._header_first(self._items, key, default)
 
     # ------------------------------------------------------- multi-value API
     def get_all(self, key: str) -> list[str]:
         """Every value for ``key`` in order of appearance."""
-        k, size = key.lower(), len(key)
-        return [v for n, v in self._items if len(n) == size and n.lower() == k]
+        return _core._header_all(self._items, key)
 
     def add(self, key: str, value: str) -> None:
         """Append a field without removing existing ones."""
