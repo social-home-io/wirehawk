@@ -367,7 +367,7 @@ def add_writer(app: Application, kind: str, chunks: Callable[[], Iterator[bytes]
     app.get("/")(stream if kind == "async" else sync_stream)
 
 
-@pytest.mark.parametrize("kind", ["async", "sync"])
+@pytest.mark.parametrize("kind", ["async", "sync", "threaded"])
 @pytest.mark.parametrize(
     ("size", "ahead"), [(1, WINDOW_CHUNKS), (10_000, WINDOW_BYTES // 10_000), (WINDOW_BYTES + 1, 0)]
 )
@@ -377,7 +377,7 @@ def test_write_has_the_window_of_content(serve, pki, kind, size, ahead):
     log: list[object] = []
     app = Application()
     add_writer(app, kind, lambda: (b"x" * size for _ in range(WINDOW_CHUNKS * 2)), log)
-    with start(serve, pki, app, "agen", timeouts=ServerTimeouts(write=1.0)) as srv:
+    with start(serve, pki, app, kind if kind == "threaded" else "agen", timeouts=ServerTimeouts(write=1.0)) as srv:
         stalled = RawH2(srv, "/", window=0)  # takes not one byte of the body
         assert eventually(lambda: len(log) == ahead)
         assert stable(lambda: len(log)) == ahead
@@ -386,14 +386,14 @@ def test_write_has_the_window_of_content(serve, pki, kind, size, ahead):
         assert log == [*range(ahead), "closed"]
 
 
-@pytest.mark.parametrize("kind", ["async", "sync"])
+@pytest.mark.parametrize("kind", ["async", "sync", "threaded"])
 @pytest.mark.usefixtures("always_ahead")
 def test_write_eof_reports_a_chunk_that_was_not_sent(serve, pki, kind):
     """No write() follows to raise the error."""
     log: list[object] = []
     app = Application()
     add_writer(app, kind, lambda: iter([b"x"] * 3), log)
-    with start(serve, pki, app, "agen", timeouts=ServerTimeouts(write=1.0)) as srv:
+    with start(serve, pki, app, kind if kind == "threaded" else "agen", timeouts=ServerTimeouts(write=1.0)) as srv:
         RawH2(srv, "/", window=0).body()
         assert eventually(lambda: log[-1:] == ["closed"])
         assert log == [0, 1, 2, "closed"]
@@ -404,21 +404,56 @@ def test_write_eof_reports_a_chunk_that_was_not_sent(serve, pki, kind):
         assert log == [0, 1, 2, "eof"]
 
 
-@pytest.mark.parametrize("kind", ["async", "sync"])
+@pytest.mark.parametrize("kind", ["async", "sync", "threaded"])
 def test_slow_writes_wait_for_their_chunk(serve, pki, monkeypatch, kind):
     """So the first one after the client left is the one that fails."""
     monkeypatch.setattr(_channel, "_AHEAD_SECONDS", 0.0)  # every chunk comes too late
     log: list[object] = []
     app = Application()
     add_writer(app, kind, lambda: iter([b"x"] * 3), log)
-    with start(serve, pki, app, "agen", timeouts=ServerTimeouts(write=1.0)) as srv:
+    with start(serve, pki, app, kind if kind == "threaded" else "agen", timeouts=ServerTimeouts(write=1.0)) as srv:
         RawH2(srv, "/", window=0).body()
         assert eventually(lambda: log[-1:] == ["closed"])
         assert log == ["closed"]
 
 
+@pytest.mark.parametrize("ends", [True, False])
 @pytest.mark.parametrize("version", VERSIONS)
-@pytest.mark.parametrize("kind", ["async", "sync"])
+@pytest.mark.parametrize("kind", ["async", "sync", "threaded"])
+@pytest.mark.usefixtures("always_ahead")
+def test_written_chunks_arrive_in_order(serve, pki, kind, version, ends):
+    """Small and large ones mixed, with ``write_eof()`` or ended by the server when the handler returns."""
+    sizes = [1, 10, 70_000, 1, 1, 65_536, 65_537, 3, 200_000, *range(1, 40)]
+    chunks = [bytes([i % 251]) * size for i, size in enumerate(sizes)]
+    app = Application()
+
+    async def stream(request: AsyncRequest) -> StreamResponse:
+        response = AsyncStreamResponse()
+        await response.prepare(request)
+        for chunk in chunks:
+            await response.write(chunk)
+        if ends:
+            await response.write_eof()
+        return response
+
+    def sync_stream(request: SyncRequest) -> StreamResponse:
+        response = SyncStreamResponse()
+        response.prepare(request)
+        for chunk in chunks:
+            response.write(chunk)
+        if ends:
+            response.write_eof()
+        return response
+
+    app.get("/")(stream if kind == "async" else sync_stream)
+    form = kind if kind == "threaded" else "agen"
+    with start(serve, pki, app, form, version) as srv, client(pki, version) as c:
+        for _ in range(2):
+            assert c.get(srv.url()).content == b"".join(chunks)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("kind", ["async", "sync", "threaded"])
 @pytest.mark.usefixtures("always_ahead")
 def test_a_write_beyond_the_content_length_fails_itself(serve, pki, kind, version):
     """And costs nothing else: the response that was declared is complete."""

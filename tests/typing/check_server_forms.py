@@ -71,6 +71,7 @@ from wirehawk.web import (
     SyncMultipartReader,
     SyncRequest,
     SyncServer,
+    SyncStreamResponse,
     SyncView,
     SyncWebSocket,
     UnixListenConfig,
@@ -278,6 +279,7 @@ async def async_request(request: AsyncRequest) -> Response:
 
 def sync_request(request: SyncRequest) -> Response:
     request.respond(Response(text="sent"))
+    request.respond(SyncStreamResponse(content=[b"x"]))
     request.respond("text")  # type: ignore[arg-type]
     assert_type(request.wait_disconnected(), bool)
     assert_type(request.wait_disconnected(timeout=1), bool)

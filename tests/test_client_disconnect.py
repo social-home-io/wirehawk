@@ -2074,3 +2074,59 @@ def test_server_stop_ends_the_wait(serve):
     assert probe.left.wait(SOON)
     assert answers == [True]
     s.close()
+
+
+@pytest.mark.parametrize("kind", ["async", "def"])
+def test_a_wait_sees_the_client_leave_during_a_proxied_response(serve, kind):
+    """As ``disconnected`` does: the relay drops the exchange then, which is no answer of the application's."""
+    seen: list[tuple[bool, bool]] = []
+    told, more = threading.Event(), threading.Event()
+    clients: list[AsyncClient | SyncClient] = []
+    upstream, app = Application(), Application()
+
+    @upstream.get("/")
+    def endless(_request: SyncRequest) -> StreamResponse:
+        def chunks():
+            yield b"first"
+            more.wait(10)
+            yield b"last"
+
+        return StreamResponse(content=chunks())
+
+    if kind == "async":
+        tasks: list[asyncio.Task[None]] = []
+
+        async def watch(request: AsyncRequest) -> None:
+            left = await request.wait_disconnected(timeout=10)
+            seen.append((left, request.disconnected))
+            told.set()
+
+        @app.get("/")
+        async def handler(request: AsyncRequest) -> ProxyResponse:
+            clients.append(AsyncClient())
+            tasks.append(asyncio.create_task(watch(request)))
+            await asyncio.sleep(0)
+            return ProxyResponse(clients[0], up.url() + "/")
+
+    else:
+
+        @app.get("/")
+        def sync_handler(request: SyncRequest) -> ProxyResponse:
+            def watch() -> None:
+                left = request.wait_disconnected(timeout=10)
+                seen.append((left, request.disconnected))
+                told.set()
+
+            clients.append(SyncClient())
+            threading.Thread(target=watch).start()
+            return ProxyResponse(clients[0], up.url() + "/")
+
+    with serve(upstream) as up, serve(app) as srv:
+        with socket.create_connection(_addr(srv), timeout=10) as s:
+            s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            data = b""
+            while b"first" not in data:
+                data += s.recv(4096)
+        assert told.wait(5)
+        more.set()
+    assert seen == [(True, True)]

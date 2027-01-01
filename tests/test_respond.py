@@ -28,6 +28,7 @@ from wirehawk.web import (
     FileResponse,
     Request,
     Response,
+    ServerLimits,
     ServerTimeouts,
     StreamResponse,
     SyncRequest,
@@ -259,6 +260,94 @@ def test_a_second_response_is_refused(serve: Any, pki: Any, form: str) -> None:
         assert c.get(srv.url()).text == "first"
         assert c.get(srv.url()).text == "first"
     assert len(seen) == 4
+
+
+def test_two_responses_at_the_same_time(serve: Any, pki: Any, caplog: pytest.LogCaptureFixture) -> None:
+    """One is sent, and the other call says so."""
+    caplog.set_level(logging.INFO, logger="wirehawk.access")
+    outcome: list[object] = []
+    app = Application()
+
+    async def hook(_request: Request, _response: StreamResponse) -> None:
+        await asyncio.sleep(0)
+
+    app.on_response_prepare.append(hook)
+
+    @app.get("/")
+    async def handler(request: AsyncRequest) -> StreamResponse:
+        first, second = Response(status=201), Response(status=202)
+        outcome.extend(await asyncio.gather(request.respond(first), request.respond(second), return_exceptions=True))
+        return first
+
+    with start(serve, pki, app, "async") as srv, client(pki) as c:
+        status = c.get(srv.url()).status_code
+    won = [201, 202].index(status)
+    assert outcome[won] is None
+    assert isinstance(outcome[1 - won], InvalidRequestError)
+    (line,) = access_lines(caplog)
+    assert f" {status} " in line
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_stream_that_fails_is_never_completed(
+    serve: Any, pki: Any, form: str, version: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Also if the handler catches the error and returns the response."""
+    caplog.set_level(logging.INFO, logger="wirehawk.access")
+
+    def broken() -> Any:
+        yield b"part"
+        raise RuntimeError("the content failed")
+
+    app = application(form)
+    if form == "async":
+
+        async def handler(request: AsyncRequest) -> StreamResponse:
+            response = StreamResponse(content=broken())
+            with pytest.raises(RuntimeError, match="the content failed"):
+                await request.respond(response)
+            return response
+
+        app.get("/")(handler)
+    else:
+
+        def sync_handler(request: SyncRequest) -> StreamResponse:
+            response = StreamResponse(content=broken())
+            with pytest.raises(RuntimeError, match="the content failed"):
+                request.respond(response)
+            return response
+
+        app.get("/")(sync_handler)
+    with start(serve, pki, app, form, version) as srv, client(pki, version) as c, pytest.raises(WirehawkError):
+        c.get(srv.url())
+    (line,) = access_lines(caplog)
+    assert " aborted " in line
+
+
+def test_it_keeps_its_place_among_the_requests_of_a_client(serve: Any, pki: Any, form: str) -> None:
+    steps, app = Steps(), application(form)
+    add(app, form, "/", lambda _: Response(text="fine"), steps)
+    app.get("/next")(lambda request: Response(text="next"))
+    with start(serve, pki, app, form, limits=ServerLimits(max_requests_per_client=1)) as srv, client(pki) as c:
+        assert c.get(srv.url()).text == "fine"
+        assert c.get(srv.url() + "/next").status_code == 429
+        steps.go_on.set()
+        assert steps.over.wait(HOLD)
+        deadline = time.monotonic() + HOLD
+        while (status := c.get(srv.url() + "/next").status_code) == 429 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert status == 200
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_head_request(serve: Any, pki: Any, form: str, version: str) -> None:
+    steps, app = Steps(), application(form)
+    steps.go_on.set()
+    add(app, form, "/", lambda _: Response(text="fine"), steps)
+    with start(serve, pki, app, form, version) as srv, client(pki, version) as c:
+        for _ in range(2):
+            answer = c.head(srv.url())
+            assert (answer.status_code, answer.headers["content-length"], answer.content) == (200, "4", b"")
 
 
 def test_a_response_that_cannot_be_sent_leaves_room_for_another(serve: Any, pki: Any, form: str) -> None:

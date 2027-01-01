@@ -464,8 +464,9 @@ class AsyncChannel:
     async def wait_disconnected(self, timeout: float | None) -> bool:
         fut = self._gone
         if fut is None:
-            fut = self._gone = self._loop.create_future()
+            fut = self._loop.create_future()
             self._ex.wait_disconnected(self._native, fut)
+            self._gone = fut  # not before: without the native wait nobody would ever end it
         try:
             async with asyncio.timeout(timeout):
                 return await wait_kept(fut)

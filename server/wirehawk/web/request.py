@@ -657,7 +657,7 @@ class Request:
         reset by the client, lost, or closed by the server) while the handler
         still owed the response. It stays ``False`` once the complete response
         was handed over (a ``Response`` returned, ``write_eof()`` called, a
-        file or proxied response started), a WebSocket was accepted (which
+        file response started, a proxied one complete), a WebSocket was accepted (which
         reports its own end) or the request was aborted: what happens to the
         connection after that is no news.
 
@@ -694,11 +694,18 @@ class Request:
         if channel.started:
             raise InvalidRequestError("response already started")
 
+    def _respond_failed(self) -> None:
+        """Drop a response that began and can't go on: returned by the handler, it would be completed as it is."""
+        if self._channel.started:
+            self.abort()
+
     def _responded(self, response: StreamResponse) -> None:
-        """``response`` was sent, unless the exchange was dropped meanwhile."""
+        """``response`` was sent, unless the exchange was dropped or another one was faster."""
         channel = self._channel
         if channel.aborted or channel.released:
             raise ConnectionClosedError("connection closed")
+        if channel.response is not None and channel.response is not response:
+            raise InvalidRequestError("response already started")
         channel.response = response  # the access log reports it, whatever the handler does from here on
 
     # ------------------------------------------------------------ body
@@ -810,8 +817,12 @@ class AsyncRequest(Request):
         task of its own. Any number of tasks can wait, and a cancelled one
         disturbs no other. A request is watched from the first call.
 
-        >>> async with asyncio.TaskGroup() as tasks:
-        ...     left = tasks.create_task(request.wait_disconnected())
+        >>> work = asyncio.create_task(build_report())
+        >>> left = asyncio.create_task(request.wait_disconnected())
+        >>> await asyncio.wait([work, left], return_when=asyncio.FIRST_COMPLETED)
+
+        Once it can't happen any more, every call returns ``False`` at once:
+        a loop that goes on after the response needs an end of its own.
         """
         return await self._channel.wait_disconnected(None if timeout is None else check_timeout("timeout", timeout))
 
@@ -834,11 +845,17 @@ class AsyncRequest(Request):
         changes nothing for the client. Read the request's body before.
 
         :class:`InvalidRequestError`: a response was started already.
-        :class:`ConnectionClosedError`: the request was aborted. A client that
-        is gone doesn't have to be noticed.
+        :class:`ConnectionClosedError`: the request was aborted, or the client
+        left while a response with ``content=`` was sent. A client that is
+        gone doesn't have to be noticed. A response that fails half-way is
+        aborted: the client never takes it for a complete one.
         """
         self._check_unanswered(response)
-        await response._send_async(self)
+        try:
+            await response._send_async(self)
+        except BaseException:
+            self._respond_failed()
+            raise
         self._responded(response)
 
     async def iter_chunks(self) -> AsyncIterator[bytes]:
@@ -1020,7 +1037,11 @@ class SyncRequest(Request):
         The handler keeps its thread until it returns.
         """
         self._check_unanswered(response)
-        response._send_sync(self)
+        try:
+            response._send_sync(self)
+        except BaseException:
+            self._respond_failed()
+            raise
         self._responded(response)
 
     def iter_chunks(self) -> Iterator[bytes]:
