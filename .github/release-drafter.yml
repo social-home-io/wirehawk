@@ -96,5 +96,7 @@ autolabeler:
     files: ["client/**"]
   - label: server
     files: ["server/**"]
+  - label: asgi
+    files: ["asgi/**"]
   - label: testing
     files: ["pytest-plugin/**"]

@@ -1,0 +1,79 @@
+"""An ASGI application as routes of a wirehawk application."""
+
+from __future__ import annotations
+
+import inspect
+from typing import Any, Final, Unpack
+
+from wirehawk.web import Application, AsyncRequest, RouteOptions, StreamResponse
+
+from ._config import ASGIConfig, Lifespan
+from ._http import HTTPExchange
+from ._lifespan import LifespanRunner
+from ._scope import connection_scope
+from ._types import ASGIApp
+
+__all__ = ["mount_asgi"]
+
+_ASGI_HTTP: Final = {"version": "3.0", "spec_version": "2.3"}
+
+
+class _Mount:
+    """One ASGI application under one path."""
+
+    def __init__(self, asgi_app: ASGIApp, prefix: str, config: ASGIConfig) -> None:
+        self._app = asgi_app
+        self._prefix = prefix
+        self._root_path = config.root_path
+        self.lifespan = None if config.lifespan is Lifespan.OFF else LifespanRunner(asgi_app, config.lifespan)
+
+    async def handle(self, request: AsyncRequest) -> StreamResponse:
+        scope = connection_scope(request, self._root_path, self._prefix)
+        scope["type"] = "http"
+        scope["asgi"] = _ASGI_HTTP.copy()
+        scope["method"] = request.method
+        self._add_state(scope)
+        return await HTTPExchange(request).run(self._app, scope)
+
+    def _add_state(self, scope: dict[str, Any]) -> None:
+        if self.lifespan is not None and (state := self.lifespan.state()) is not None:
+            scope["state"] = state
+
+
+def mount_asgi(
+    app: Application,
+    asgi_app: ASGIApp,
+    path: str = "/",
+    *,
+    config: ASGIConfig | None = None,
+    **options: Unpack[RouteOptions],
+) -> None:
+    """Serve ``asgi_app`` under ``path`` of ``app``, next to the routes, middlewares and other mounts it has.
+
+    >>> app = Application(config=HardenedServerConfig())
+    >>> mount_asgi(app, fastapi_app, "/api", max_body_size=10 * 2**20)
+
+    Routes registered before win over the mount, those after it don't. The
+    application finds ``path`` in its ``root_path``. ``options`` are those of
+    any route (:meth:`Application.route <wirehawk.web.Application.route>`) and
+    hold for all its requests.
+
+    Not in threaded mode: an ASGI application needs an event loop, so the
+    server refuses to start there.
+    """
+    if inspect.isclass(asgi_app):
+        raise TypeError(f"mount_asgi() needs an ASGI application, not the class {asgi_app.__name__}: create it first")
+    if not callable(asgi_app):
+        raise TypeError(f"mount_asgi() needs an ASGI application, not {type(asgi_app).__name__}")
+    if not path.startswith("/"):
+        raise ValueError(f"path must start with '/', got {path!r}")
+    prefix = path.rstrip("/")
+    if "{" in prefix or "%" in prefix or not prefix.isascii():
+        raise ValueError(f"path must be plain ASCII text without parameters, got {path!r}")
+    mount = _Mount(asgi_app, prefix, config or ASGIConfig())
+    if prefix:
+        app.add_route("*", prefix, mount.handle, **options)
+    app.add_route("*", prefix + "/{path:.*}", mount.handle, **options)
+    if mount.lifespan is not None:
+        app.on_startup.append(mount.lifespan.startup)
+        app.on_cleanup.append(mount.lifespan.cleanup)
