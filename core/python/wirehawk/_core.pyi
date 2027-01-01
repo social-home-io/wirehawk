@@ -1087,6 +1087,16 @@ class Exchange:
         Why, once `disconnected` is true: 'client disconnected', 'response write timeout' (the client took none of the response for its write timeout), 'listener stopped' (the server closed the connection), 'ended by the application' (end()) or 'connection closed' (nothing says who ended it). Empty until then.
         """
 
+    def wait_disconnected(self, bridge: Bridge, future: asyncio.Future[bool]) -> None:
+        """
+        The future: True once `disconnected` is, False once it can't become True any more.
+        """
+
+    def wait_disconnected_sync(self, timeout: float | None = None) -> bool:
+        """
+        Blocks as long as the future of `wait_disconnected` would be pending, or for `timeout` seconds: False then.
+        """
+
     @property
     def response_claimed(self) -> bool:
         """

@@ -2980,7 +2980,7 @@ succession may be a [few chunks further](streamed-content) by then.)
 
 A handler that waits for something else, such as a long poll, a camera stream
 between two frames or a request to another server, writes nothing and so
-notices nothing. There are two ways to tell it. Both work in every execution
+notices nothing. It can ask, wait or be cancelled. All three work in every execution
 mode and over HTTP/1.1, HTTP/2 and HTTP/3, with and without TLS.
 
 ### Asking: `request.disconnected`
@@ -3010,9 +3010,7 @@ def next_update(request: SyncRequest) -> Response:
 ```
 
 An `async def` handler reads the same property (`if request.disconnected:`).
-There is no method that waits for the disconnect: an `async def` handler that
-wants to stop at once is better cancelled (below), and a `def` handler can't
-wait for two things at a time anyway.
+To wait for the disconnect, [use `wait_disconnected()`](wait-disconnected).
 
 - A request is watched from the first time the property is read, so that
   read answers `False` even if the client is already gone. Ask again, as the
@@ -3030,6 +3028,66 @@ wait for two things at a time anyway.
   as well: nobody is left to answer. The property does not say why.
   The error of a failed read or write names a write timeout; otherwise it may only say
   that the connection closed.
+
+(wait-disconnected)=
+### Waiting: `request.wait_disconnected()`
+
+`wait_disconnected(timeout=None)` waits until the client goes away and returns
+`True`. It returns `False` after `timeout` seconds, or once the client can't go
+away any more because the response was handed over, a WebSocket was accepted or
+the request was aborted. So a wait never outlives its request. The same rules
+as for `request.disconnected` apply, and a request is watched from the first call.
+
+::::{tab-set}
+:::{tab-item} Async
+:sync: async
+
+Next to the work, in a task of its own. This stops a query that nobody waits for
+any more, in one handler and without `ClientDisconnect.CANCEL`:
+
+```python
+import asyncio
+
+from wirehawk.web import Application, AsyncRequest, Response, json_response
+
+app = Application()
+
+
+@app.get("/report")
+async def report(request: AsyncRequest) -> Response:
+    work = asyncio.create_task(build_report())
+    left = asyncio.create_task(request.wait_disconnected())
+    await asyncio.wait([work, left], return_when=asyncio.FIRST_COMPLETED)
+    if not work.done():
+        work.cancel()
+        return Response(status=204)  # discarded: nobody is left to read it
+    return json_response(work.result())
+```
+
+:::
+:::{tab-item} Sync
+:sync: sync
+
+As a pause that ends early. This sends a reading every five seconds, and stops at
+once when the client leaves, not only at the next failed write:
+
+```python
+from wirehawk.web import Application, SyncRequest, SyncStreamResponse
+
+app = Application()
+
+
+@app.get("/temperature")
+def temperature(request: SyncRequest) -> SyncStreamResponse:
+    response = SyncStreamResponse(content_type="text/plain")
+    response.prepare(request)
+    while not request.wait_disconnected(timeout=5):
+        response.write(f"{read_sensor()}\n")
+    return response
+```
+
+:::
+::::
 
 ### Cancelling: `ClientDisconnect.CANCEL`
 
@@ -3177,9 +3235,10 @@ shows only by its timeouts, in every HTTP version.
 ### Cost
 
 With the default `CONTINUE`, and for requests that never read
-`request.disconnected`, nothing is added per request but one flag that the
-engine sets and one check when the request ends. Reading the property costs one
-message to the request's I/O thread, the first time. With `CANCEL` the engine
+`request.disconnected` or call `wait_disconnected()`, nothing is added per request
+but one flag that the engine sets and two checks when the request ends. Reading
+the property costs one message to the request's I/O thread, the first time, and
+so does waiting. With `CANCEL` the engine
 watches each request without a message between threads (on HTTP/1.1 it starts
 the read that would otherwise start after the response), and a handler that
 waits is entered in one dictionary. [Performance](disconnect-performance) has

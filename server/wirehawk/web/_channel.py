@@ -144,6 +144,7 @@ class AsyncChannel:
         "_bridge",
         "_collecting",
         "_ex",
+        "_gone",
         "_loop",
         "_native",
         "_pending_read",
@@ -196,6 +197,8 @@ class AsyncChannel:
         #: The native wait for the whole body (:meth:`collect`), until a caller saw its end.
         self._collecting: asyncio.Future[None] | None = None
         self._ahead_until = 0.0  # write_ahead() takes chunks until then
+        #: The native wait of :meth:`wait_disconnected`, which all its callers share.
+        self._gone: asyncio.Future[bool] | None = None
         #: (response, state) of the on_response_prepare step (see response.py).
         self.prepare_state: tuple[Any, int] | None = None
         #: The response whose head was sent (see response.py): the access log reports it.
@@ -457,6 +460,17 @@ class AsyncChannel:
             raise
         finally:
             del fut
+
+    async def wait_disconnected(self, timeout: float | None) -> bool:
+        fut = self._gone
+        if fut is None:
+            fut = self._gone = self._loop.create_future()
+            self._ex.wait_disconnected(self._native, fut)
+        try:
+            async with asyncio.timeout(timeout):
+                return await wait_kept(fut)
+        except TimeoutError:
+            return False
 
     def abort(self, connection: bool = False) -> None:
         self.aborted = True
@@ -754,6 +768,9 @@ class SyncChannel:
         except ConnectionClosedError as exc:
             _lost(self, exc)
             raise
+
+    def wait_disconnected(self, timeout: float | None) -> bool:
+        return self._ex.wait_disconnected_sync(timeout)
 
     def abort(self, connection: bool = False) -> None:
         self.aborted = True
