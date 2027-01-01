@@ -194,7 +194,8 @@ void test_connects_and_reports_a_unix_peer() {
       CHECK(c.transport->is_unix());
       CHECK(c.transport->remote_address() == kUnixPeerAddress);
       CHECK(c.transport->remote_port() == 0);
-      CHECK(c.transport->local_address().empty());
+      const auto local = c.transport->local_endpoint();
+      CHECK(local.first.empty() && local.second == 0);
       CHECK(c.transport->listener() == 0);
       CHECK(c.transport->is_open());
     });

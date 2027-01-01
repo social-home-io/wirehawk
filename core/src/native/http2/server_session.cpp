@@ -3,6 +3,7 @@
 // server_exchange.cpp; design notes in server_session_impl.hpp.
 #include <algorithm>
 #include <limits>
+#include <tuple>
 #include <utility>
 
 #include "base/unwind.hpp"
@@ -198,7 +199,7 @@ nghttp2_ssize Impl::read_cb(nghttp2_session* ng, int32_t id, uint8_t*, size_t le
 void Impl::start(std::string initial) {
   peer_addr = t->remote_address();
   peer_port = t->remote_port();
-  local_addr = t->local_address();
+  std::tie(local_addr, local_port) = t->local_endpoint();
   peer_listener = t->listener();
   peer_listener_tag = t->listener_tag();
   const auto& h2c = cfg.http2;
@@ -692,6 +693,7 @@ void Impl::on_begin_request(int32_t id) {
   ex.peer.address = peer_addr;
   ex.peer.port = peer_port;
   ex.peer.local_address = local_addr;
+  ex.peer.local_port = local_port;
   ex.peer.listener = peer_listener;
   ex.peer.listener_tag = peer_listener_tag;
   ex.peer.tls = tls;

@@ -1021,6 +1021,12 @@ class Exchange:
     def headers(self, /) -> list[tuple[str, str]]: ...
 
     @property
+    def raw_headers(self, /) -> list[tuple[bytes, bytes]]:
+        """
+        The headers as bytes, with their names in lower case. A new list each time.
+        """
+
+    @property
     def has_forwarding_headers(self) -> bool:
         """
         Whether there is a field that only a trusted proxy may send. Makes no list of the headers.
@@ -1065,6 +1071,12 @@ class Exchange:
 
     @property
     def remote(self, /) -> tuple[str, int]: ...
+
+    @property
+    def local(self, /) -> tuple[str, int]:
+        """
+        Where the connection arrived; ('', 0) if its listener is no IP listener.
+        """
 
     @property
     def listener(self, /) -> object | None:

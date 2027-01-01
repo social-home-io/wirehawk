@@ -360,6 +360,20 @@ class Request:
         return self._headers
 
     @property
+    def raw_headers(self) -> list[tuple[bytes, bytes]]:
+        """:attr:`headers` as bytes: names in lower case, values as sent, in the order of arrival.
+
+        What a middleware changed in :attr:`headers` is changed here as well.
+        For code that hands them on in this shape, such as a signature check
+        or an adapter to another interface: it costs less than encoding
+        :attr:`headers`. A new list each time.
+        """
+        if self._headers is None:
+            return self._channel.exchange.raw_headers
+        # Somebody has them, and may have changed them.
+        return [(name.lower().encode("latin-1"), value.encode("latin-1")) for name, value in self._headers.raw()]
+
+    @property
     def content_type(self) -> str:
         ct = self.headers.get("content-type")
         return _parse_content_type(ct)[0] if ct else ""
@@ -471,6 +485,17 @@ class Request:
     def remote_address(self) -> Address:
         """The peer's address: the client's or a proxy's, see :attr:`client_ip`."""
         return Address.from_native(self._channel.exchange.remote)
+
+    @property
+    def local_address(self) -> Address | None:
+        """The address and port of this machine at which the connection arrived.
+
+        ``None`` on a Unix domain socket and on an adopted connection, which
+        have none, and where the system doesn't tell: over HTTP/3 on a
+        listener for all interfaces, except on Linux. Behind a proxy it is where the proxy connected to.
+        """
+        local = self._channel.exchange.local
+        return Address.from_native(local) if local[0] else None
 
     @property
     def client_ip(self) -> IPv4Address | IPv6Address:

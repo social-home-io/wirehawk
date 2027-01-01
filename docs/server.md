@@ -97,6 +97,12 @@ and the access log. The option is off by default, because a path such as
 `/files/a%2Fb` is valid and some APIs use it. It is on in
 [`HardenedServerConfig`](security-profile.md).
 
+`request.headers` has the headers as text. `request.raw_headers` is a list of
+`(name, value)` pairs in bytes, names in lower case and values as sent, for code that
+passes them on in this shape or computes a signature over them. What a middleware changes in
+`request.headers` is changed in `request.raw_headers` as well. Both are the same
+in `AsyncRequest` and `SyncRequest`.
+
 Also included: routing with `{param}` / `{param:regex}`, middlewares,
 `AsyncStreamResponse` / `SyncStreamResponse`, `FileResponse` (ETag,
 Last-Modified, Range), safe static
@@ -926,6 +932,13 @@ and a name stands for its IPv6 addresses. That holds for TCP and HTTP/3; if the
 system can't do it, the start fails with a `BindError`. If one of the addresses can't be
 bound, for example because the port is in use, the start fails. All of them get the same port, also with `port=0`, and
 `server.addresses` has one entry per `ListenConfig`.
+
+`request.local_address` is the address and port at which a request's connection
+arrived, also if the server listens on all interfaces. It is the same in both
+forms, and `None` on a [Unix domain socket](unix-listeners) and an
+[adopted connection](adopted-listeners), and over HTTP/3 on a listener for all interfaces, except on Linux. On a `"::"` listener
+the address of an IPv4 connection can have the form `::ffff:192.0.2.1`. Behind a proxy it is where the proxy connected to, not the
+address in the client's URL.
 
 (plain-http)=
 ### HTTP and HTTPS side by side

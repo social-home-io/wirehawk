@@ -120,6 +120,9 @@ class H1ServerConn final : public ServerConnection, public std::enable_shared_fr
   std::shared_ptr<ServerCore> core_;
   std::shared_ptr<Transport> t_;
   std::shared_ptr<const TlsInfo> tls_;
+  // The same for every request of the connection, so the socket is asked once.
+  std::string local_addr_;
+  uint16_t local_port_ = 0;
   const ServerConfig& cfg_;
   // Whether responses advertise the server's HTTP/3 listener (ServerConfig::alt_svc):
   // not on an adopted connection, see ListenerKind::adopted.

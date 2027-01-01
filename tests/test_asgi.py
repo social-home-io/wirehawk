@@ -153,8 +153,29 @@ def test_the_scope_of_a_request(serve: Any, pki: Any, version: str) -> None:
     assert all(name == name.lower() and not name.startswith(b":") for name in headers)
     assert scope["client"][0] == "127.0.0.1"
     assert scope["client"][1] > 0
+    assert scope["server"] == ("127.0.0.1", srv.server.addresses[0].port)
     assert "state" not in scope
     assert seen.messages == [{"type": "http.request", "body": b"", "more_body": False}]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_headers_changed_by_a_middleware(serve: Any, pki: Any, version: str) -> None:
+    """One that removes what a client must not claim protects the application as well."""
+    seen = Seen()
+
+    async def verify(request: AsyncRequest, handler: Any) -> Any:
+        del request.headers["X-Remote-User"]
+        request.headers["X-Verified-User"] = "ada"
+        return await handler(request)
+
+    app = Application(middlewares=[verify])
+    mount_asgi(app, recording(seen), config=OFF)
+    with start(serve, pki, app, version) as srv, client(pki, version) as c:
+        assert c.get(srv.url(), headers={"X-Remote-User": "root"}).content == b"fine"
+    headers = dict(seen.scope["headers"])
+    assert b"x-remote-user" not in headers
+    assert headers[b"x-verified-user"] == b"ada"
+    assert b"host" in headers
 
 
 def test_raw_bytes_arrive_as_they_were_sent(serve: Any, pki: Any) -> None:
@@ -274,6 +295,7 @@ def test_a_unix_socket_has_no_client() -> None:
     finally:
         server.stop()
     assert seen.scope["client"] is None
+    assert seen.scope["server"] == (path, None)
 
 
 # ------------------------------------------------------------ the request's body
