@@ -27,7 +27,7 @@ import h2.events
 import h2.settings
 import pytest
 from wirehawk.client import ClientConfig, HTTPVersion, Limits, SyncClient
-from wirehawk.exceptions import ConnectionClosedError, WirehawkError
+from wirehawk.exceptions import ConnectionClosedError, InvalidRequestError, WirehawkError
 from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
 from wirehawk.web import (
     AccessLogConfig,
@@ -413,6 +413,41 @@ def test_slow_writes_wait_for_their_chunk(serve, pki, monkeypatch, kind):
         RawH2(srv, "/", window=0).body()
         assert eventually(lambda: log[-1:] == ["closed"])
         assert log == ["closed"]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("kind", ["async", "sync"])
+@pytest.mark.usefixtures("always_ahead")
+def test_a_write_beyond_the_content_length_fails_itself(serve, pki, kind, version):
+    """And costs nothing else: the response that was declared is complete."""
+    errors: list[object] = []
+    app = Application()
+    headers = {"Content-Length": "4"}
+
+    async def stream(request: AsyncRequest) -> StreamResponse:
+        response = AsyncStreamResponse(headers=headers)
+        await response.prepare(request)
+        await response.write(b"abcd")
+        with pytest.raises(InvalidRequestError, match="declared Content-Length"):
+            await response.write(b"more")
+        await response.write_eof()
+        errors.append(None)
+        return response
+
+    def sync_stream(request: SyncRequest) -> StreamResponse:
+        response = SyncStreamResponse(headers=headers)
+        response.prepare(request)
+        response.write(b"abcd")
+        with pytest.raises(InvalidRequestError, match="declared Content-Length"):
+            response.write(b"more")
+        response.write_eof()
+        errors.append(None)
+        return response
+
+    app.get("/")(stream if kind == "async" else sync_stream)
+    with start(serve, pki, app, "agen", version) as srv, client(pki, version) as c:
+        assert c.get(srv.url()).content == b"abcd"
+        assert eventually(lambda: errors == [None])
 
 
 # ------------------------------------------------------- a client that is gone

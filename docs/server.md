@@ -2846,7 +2846,9 @@ Both classes behave the same:
   client is slow. Small chunks in quick succession are taken
   [a few at a time](streamed-content) without a wait, as those of `content=` are. If
   one of them can't be sent because the client is gone, the next `write()` that
-  waits or `write_eof()` raises the `ConnectionClosedError`. Once `write_eof()`
+  waits or `write_eof()` raises the `ConnectionClosedError`. With a `Content-Length`
+  header each `write()` waits, so a chunk beyond that length is the error of its own
+  call. Once `write_eof()`
   returned, all chunks were handed to the connection.
 
 A blocked `SyncStreamResponse.write()` holds its worker thread, and the pool
