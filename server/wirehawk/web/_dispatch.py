@@ -838,7 +838,8 @@ class AsyncDispatcher(_DispatchBase):
             if not request._channel.aborted:  # aborted: the result is ignored
                 response = self.finalize(request, result)
                 if response is not None:
-                    await response._send_async(request)
+                    if request._channel.response is not response or not request._channel.finished:  # respond() sent it
+                        await response._send_async(request)
                 else:  # WebSocket handler returned: end the session if it did not
                     await self._close_websocket(request, CloseCode.NORMAL)
         except asyncio.CancelledError:
@@ -925,7 +926,8 @@ class AsyncDispatcher(_DispatchBase):
             if not sreq._channel.aborted:
                 response = self.finalize(sreq, result)
                 if response is not None:
-                    response._send_sync(sreq)
+                    if sreq._channel.response is not response or not sreq._channel.finished:  # respond() sent it
+                        response._send_sync(sreq)
                 else:
                     _close_websocket_sync(sreq, CloseCode.NORMAL)
         except HookCancelled:
@@ -1084,7 +1086,8 @@ class ThreadedDispatcher(_DispatchBase):
             if not request._channel.aborted:
                 response = self.finalize(request, result)
                 if response is not None:
-                    response._send_sync(request)
+                    if request._channel.response is not response or not request._channel.finished:  # respond() sent it
+                        response._send_sync(request)
                 else:
                     _close_websocket_sync(request, CloseCode.NORMAL)
         except HookCancelled:

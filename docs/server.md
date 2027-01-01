@@ -2925,6 +2925,71 @@ a small chunk. The same rules hold for the async and the sync form, in both exec
   the error is logged even if the client was gone already. If the content goes
   on or ends instead, the first chunk that could not be sent is the error.
 
+(respond)=
+## Going on after the response: `request.respond()`
+
+A handler usually returns its response last. `request.respond(response)` sends it
+at once, complete, and the handler goes on: for work that the client need not wait
+for. Return the same response at the end; it isn't sent again.
+
+::::{tab-set}
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import Application, AsyncRequest, Response, json_response
+
+app = Application()
+
+
+@app.post("/orders")
+async def order(request: AsyncRequest) -> Response:
+    number = await save(await request.json())
+    response = json_response({"number": number}, status=201)
+    await request.respond(response)
+    await send_confirmation(number)
+    return response
+```
+
+:::
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import Application, Response, SyncRequest, json_response
+
+app = Application()
+
+
+@app.post("/orders")
+def order(request: SyncRequest) -> Response:
+    number = save(request.json())
+    response = json_response({"number": number}, status=201)
+    request.respond(response)
+    send_confirmation(number)  # keeps this thread until it is done
+    return response
+```
+
+:::
+::::
+
+Both forms behave the same, in both execution modes and for every response that a
+handler can return, also one with `content=` and a `FileResponse`:
+
+- The connection serves its next request meanwhile.
+- The request counts as running until the handler returns. `stop()` waits for it, up to
+  `shutdown_grace`, and it keeps its place in `max_requests_per_client`. The access log has its
+  line then, with the time of the whole handler.
+- A later error is logged, as is every error of a handler, and the client notices nothing. The work
+  isn't tried again, and a server that is killed loses it: work that must not get lost belongs into a queue.
+- The handler is no longer cancelled when the client leaves, also with `ClientDisconnect.CANCEL`.
+- Middlewares get the response when the handler returns, too late to change it. The
+  `on_response_prepare` hooks run before it is sent, and only once.
+- Read the body of the request before.
+- A second response is an `InvalidRequestError`; one after `request.abort()` a
+  `ConnectionClosedError`. A response that can't be sent, for example for a header with a
+  line break, raises what it raises when it is returned (`ValueError`), and another one can follow.
+
 ## HTTP exceptions
 
 Handlers can raise or return `HTTPException` subclasses named as in aiohttp
