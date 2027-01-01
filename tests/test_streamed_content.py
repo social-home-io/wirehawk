@@ -399,6 +399,8 @@ def test_write_eof_reports_a_chunk_that_was_not_sent(serve, pki, kind):
         assert log == [0, 1, 2, "closed"]
         log.clear()
         assert RawH2(srv, "/").body() == b"xxx"
+        # The client has the end of the body before write_eof() returns to the handler.
+        assert eventually(lambda: log[-1:] == ["eof"])
         assert log == [0, 1, 2, "eof"]
 
 
