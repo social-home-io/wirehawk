@@ -118,12 +118,20 @@ void done_sync(std::function<void(wh::WebSocket::DoneCb)> op) {
   if (e) raise_error(e);
 }
 
+// What a send that waits hands to the I/O thread, which is likely to release it. Not an object of a subclass of
+// bytes: its __del__ could wait for that very thread.
+wh::Payload to_send(nb::handle data) {
+  if (!PyBytes_Check(data.ptr()) || PyBytes_CheckExact(data.ptr())) return to_payload(data);
+  return wh::Payload::from_string(
+      std::string(PyBytes_AS_STRING(data.ptr()), static_cast<size_t>(PyBytes_GET_SIZE(data.ptr()))));
+}
+
 // What try_send() queues of `data`, bytes or str, whose text is `text`.
 //
 // A broadcast sends one object to many sockets, one after the other: they share one copy. If the queues held the
 // object itself, the I/O threads would have to take the GIL to release it, which the sender, as it goes on, is
-// likely to hold. The last copy stays until another message is sent: at most WebSocket::kMaxAlone. Called under
-// the GIL.
+// likely to hold. The last copy, and the object if it is small, stay until another message over kSmall is queued:
+// at most WebSocket::kMaxAlone. Called under the GIL.
 wh::Payload to_queue(nb::handle data, std::string_view text) {
   constexpr size_t kSmall = 4096;  // a copy costs less than sharing
   constexpr size_t kOnce = 40 * 1024;
@@ -131,7 +139,7 @@ wh::Payload to_queue(nb::handle data, std::string_view text) {
   static PyObject* held = nullptr;       // what `copy` is of, if that is no larger than kOnce
   static const void* address = nullptr;  // where it was, if it is larger
   const bool bytes = PyBytes_CheckExact(data.ptr());
-  // Not for a subclass: releasing it may run code, which could wait for the I/O thread.
+  // Not for a subclass: see to_send().
   if (text.size() <= kSmall || (text.size() <= kOnce && !bytes && !PyUnicode_CheckExact(data.ptr())))
     return wh::Payload::from_string(std::string(text));
   if (text.size() <= kOnce) {
@@ -241,7 +249,7 @@ void init_websocket(nb::module_& m) {
       .def(
           "send",
           [](WsPtr ws, int opcode, nb::handle data, std::shared_ptr<Bridge> b, nb::handle fut) {
-            wh::Payload p = to_payload(data);
+            wh::Payload p = to_send(data);
             done_to_future(b, fut, [&](wh::WebSocket::DoneCb cb) { ws->send(opcode, std::move(p), std::move(cb)); });
           },
           nb::arg("opcode"), nb::arg("data"), nb::arg("bridge"), nb::arg("future").none(),
@@ -273,7 +281,7 @@ void init_websocket(nb::module_& m) {
       .def(
           "send_sync",
           [](WsPtr ws, int opcode, nb::handle data) {
-            wh::Payload p = to_payload(data);
+            wh::Payload p = to_send(data);
             done_sync([&](wh::WebSocket::DoneCb cb) { ws->send(opcode, std::move(p), std::move(cb)); });
           },
           nb::arg("opcode"), nb::arg("data"), nb::sig("def send_sync(self, opcode: int, data: " WH_BODY ") -> None"))

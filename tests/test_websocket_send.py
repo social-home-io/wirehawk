@@ -484,3 +484,69 @@ async def test_the_io_thread_releases_no_subclass_of_bytes(serve, form, side, si
 
     sender = await Pair(serve, form, side).run(use if form == "async" else use_sync, peer)
     assert released == [sender] * 20
+
+
+@FORMS
+@SIDES
+@pytest.mark.parametrize("kind", ["too large", "behind another"])
+async def test_nor_if_the_send_waits(serve, form, side, kind):
+    """The write is done, and its sender goes on, before the I/O thread drops what it wrote."""
+    released: list[int] = []
+
+    class Data(bytes):
+        def __del__(self) -> None:
+            released.append(threading.get_ident())
+
+    async def peer(ws: AsyncWebSocket) -> None:
+        async for _ in ws:
+            pass
+
+    async def use(ws: AsyncWebSocket) -> int:
+        for _ in range(40):
+            if kind == "behind another":
+                await ws.send_bytes(bytes(ALONE))
+            await ws.send_bytes(Data(LARGE if kind == "too large" else 5000))
+        await ws.ping()
+        return threading.get_ident()
+
+    def use_sync(ws: SyncWebSocket) -> int:
+        for _ in range(40):
+            if kind == "behind another":
+                ws.send_bytes(bytes(ALONE))
+            ws.send_bytes(Data(LARGE if kind == "too large" else 5000))
+        ws.ping()
+        return threading.get_ident()
+
+    sender = await Pair(serve, form, side).run(use if form == "async" else use_sync, peer)
+    assert released == [sender] * 40
+
+
+@FORMS
+@SIDES
+@pytest.mark.parametrize("size", [1, 20_000, ALONE])
+async def test_a_send_while_close_runs_raises(serve, form, side, size):
+    """What is sent behind the close frame would never arrive."""
+    got: list[int] = []
+    done = asyncio.Event()
+
+    async def peer(ws: AsyncWebSocket) -> None:
+        got.extend([len(msg.data) async for msg in ws])
+        done.set()
+
+    async def use(ws: AsyncWebSocket) -> None:
+        await ws.send_bytes(b"before")
+        closing = asyncio.create_task(ws.close())
+        await asyncio.sleep(0)
+        with pytest.raises(WirehawkError):
+            await ws.send_bytes(bytes(size))
+        await closing
+
+    def use_sync(ws: SyncWebSocket) -> None:
+        ws.send_bytes(b"before")
+        ws.close()
+        with pytest.raises(WirehawkError):
+            ws.send_bytes(bytes(size))
+
+    await Pair(serve, form, side).run(use if form == "async" else use_sync, peer)
+    await done.wait()
+    assert got == [6]

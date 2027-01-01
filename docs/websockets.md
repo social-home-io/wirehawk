@@ -794,7 +794,8 @@ for ws in sockets:
 
 With 30 sockets, that saves about a third of the time for an event of 400 bytes, and about three
 quarters for one of 16 or 64 KiB. Sockets that get the same object one after the other also share
-one copy of it in memory. [Performance](websocket-fanout) has the numbers.
+one copy of it in memory. The copy of the last message over 4 KiB, of at most 256 KiB for the whole
+process, stays in memory until the next one is queued. [Performance](websocket-fanout) has the numbers.
 
 The loop above waits for each socket in turn, so one client that doesn't read holds up all
 the others, until its [write timeout](websocket-write-timeout) ends it. Where that matters,
@@ -828,7 +829,8 @@ delivered: the next `send_*()` raises `ConnectionClosedError` or
 that a message arrived needs an answer from the peer.
 
 `close()` sends what is queued first, at most for `close_timeout`; so does closing
-the client, and a server's handler that returns. `abort()` drops it, and so does a
+the client, and a server's handler that returns. That can be 256 KiB: with the default of
+5 seconds, a peer that reads less than about 50 KB a second may not get all of it. `abort()` drops it, and so does a
 program that ends without closing the socket or its client: use `with` or
 `async with`. After 32 sends in a row that didn't wait, an async one gives other
 tasks a turn.
