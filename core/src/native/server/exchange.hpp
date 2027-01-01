@@ -535,9 +535,9 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // The application is done with the response: its client can't be lost any more.
   void response_over() noexcept {
     response_over_.store(true, std::memory_order_relaxed);
-    if (!settled_.empty()) tell_settled(false);
+    if (!settled_.empty()) tell_settled(std::exchange(settled_, {}), false);
   }
-  void tell_settled(bool gone) noexcept;
+  static void tell_settled(std::vector<SettledCb> waiting, bool gone) noexcept;
   std::atomic_flag gone_asked_{};  // somebody started the watch
   std::atomic<bool> gone_{false};
   std::atomic<Loss> gone_why_{Loss::none};  // written before gone_

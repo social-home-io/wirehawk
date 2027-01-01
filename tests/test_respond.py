@@ -28,6 +28,7 @@ from wirehawk.web import (
     FileResponse,
     Request,
     Response,
+    ServerLimits,
     ServerTimeouts,
     StreamResponse,
     SyncRequest,
@@ -259,6 +260,175 @@ def test_a_second_response_is_refused(serve: Any, pki: Any, form: str) -> None:
         assert c.get(srv.url()).text == "first"
         assert c.get(srv.url()).text == "first"
     assert len(seen) == 4
+
+
+@pytest.mark.parametrize("kind", ["complete", "content"])
+def test_two_responses_at_the_same_time(
+    serve: Any, pki: Any, form: str, kind: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The second call fails while the first still runs its hooks, and leaves that one alone."""
+    caplog.set_level(logging.INFO, logger="wirehawk.access")
+    errors: list[BaseException] = []
+    app = application(form)
+
+    def first() -> StreamResponse:
+        if kind == "complete":
+            return Response(text="first", status=201)
+        return StreamResponse(content=iter([b"fi", b"rst"]), status=201)
+
+    if form == "async":
+        in_hook, refused = asyncio.Event(), asyncio.Event()
+
+        async def hook(_request: Request, _response: StreamResponse) -> None:
+            in_hook.set()
+            await asyncio.wait_for(refused.wait(), HOLD)
+
+        async def handler(request: AsyncRequest) -> StreamResponse:
+            response = first()
+            sending = asyncio.create_task(request.respond(response))
+            await in_hook.wait()
+            try:
+                await asyncio.wait_for(request.respond(Response(status=202)), HOLD)
+            except Exception as exc:
+                errors.append(exc)
+            refused.set()
+            await sending
+            return response
+
+        app.on_response_prepare.append(hook)
+        app.get("/")(handler)
+    else:
+        sync_in_hook, sync_refused = threading.Event(), threading.Event()
+
+        def sync_hook(_request: Request, response: StreamResponse) -> None:
+            sync_in_hook.set()
+            assert response.status == 201, "the second response came as far as the hooks"
+            assert sync_refused.wait(HOLD)
+
+        def sync_handler(request: SyncRequest) -> StreamResponse:
+            response = first()
+            sending = threading.Thread(target=request.respond, args=(response,))
+            sending.start()
+            assert sync_in_hook.wait(HOLD)
+            try:
+                request.respond(Response(status=202))
+            except Exception as exc:
+                errors.append(exc)
+            sync_refused.set()
+            sending.join()
+            return response
+
+        app.on_response_prepare.append(sync_hook)
+        app.get("/")(sync_handler)
+
+    with start(serve, pki, app, form) as srv, client(pki) as c:
+        r = c.get(srv.url())
+        assert (r.status_code, r.text) == (201, "first")
+    assert [type(e) for e in errors] == [InvalidRequestError]
+    (line,) = access_lines(caplog)
+    assert " 201 " in line and "aborted" not in line
+
+
+def test_another_response_after_one_that_was_not_sent(serve: Any, pki: Any, form: str) -> None:
+    """A hook failed before anything was sent: that call is over, and another can answer."""
+    app = application(form)
+
+    def check(response: StreamResponse) -> None:
+        if response.status == 201:
+            raise LookupError("a hook failed")
+
+    if form == "async":
+
+        async def hook(_request: Request, response: StreamResponse) -> None:
+            check(response)
+
+        async def handler(request: AsyncRequest) -> StreamResponse:
+            with pytest.raises(LookupError):
+                await request.respond(Response(status=201))
+            response = Response(status=202)
+            await request.respond(response)
+            return response
+
+        app.on_response_prepare.append(hook)
+        app.get("/")(handler)
+    else:
+
+        def sync_hook(_request: Request, response: StreamResponse) -> None:
+            check(response)
+
+        def sync_handler(request: SyncRequest) -> StreamResponse:
+            with pytest.raises(LookupError):
+                request.respond(Response(status=201))
+            response = Response(status=202)
+            request.respond(response)
+            return response
+
+        app.on_response_prepare.append(sync_hook)
+        app.get("/")(sync_handler)
+    with start(serve, pki, app, form) as srv, client(pki) as c:
+        assert c.get(srv.url()).status_code == 202
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_stream_that_fails_is_never_completed(
+    serve: Any, pki: Any, form: str, version: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Also if the handler catches the error and returns the response."""
+    caplog.set_level(logging.INFO, logger="wirehawk.access")
+
+    def broken() -> Any:
+        yield b"part"
+        raise RuntimeError("the content failed")
+
+    app = application(form)
+    if form == "async":
+
+        async def handler(request: AsyncRequest) -> StreamResponse:
+            response = StreamResponse(content=broken())
+            with pytest.raises(RuntimeError, match="the content failed"):
+                await request.respond(response)
+            return response
+
+        app.get("/")(handler)
+    else:
+
+        def sync_handler(request: SyncRequest) -> StreamResponse:
+            response = StreamResponse(content=broken())
+            with pytest.raises(RuntimeError, match="the content failed"):
+                request.respond(response)
+            return response
+
+        app.get("/")(sync_handler)
+    with start(serve, pki, app, form, version) as srv, client(pki, version) as c, pytest.raises(WirehawkError):
+        c.get(srv.url())
+    (line,) = access_lines(caplog)
+    assert " aborted " in line
+
+
+def test_it_keeps_its_place_among_the_requests_of_a_client(serve: Any, pki: Any, form: str) -> None:
+    steps, app = Steps(), application(form)
+    add(app, form, "/", lambda _: Response(text="fine"), steps)
+    app.get("/next")(lambda request: Response(text="next"))
+    with start(serve, pki, app, form, limits=ServerLimits(max_requests_per_client=1)) as srv, client(pki) as c:
+        assert c.get(srv.url()).text == "fine"
+        assert c.get(srv.url() + "/next").status_code == 429
+        steps.go_on.set()
+        assert steps.over.wait(HOLD)
+        deadline = time.monotonic() + HOLD
+        while (status := c.get(srv.url() + "/next").status_code) == 429 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert status == 200
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_head_request(serve: Any, pki: Any, form: str, version: str) -> None:
+    steps, app = Steps(), application(form)
+    steps.go_on.set()
+    add(app, form, "/", lambda _: Response(text="fine"), steps)
+    with start(serve, pki, app, form, version) as srv, client(pki, version) as c:
+        for _ in range(2):
+            answer = c.head(srv.url())
+            assert (answer.status_code, answer.headers["content-length"], answer.content) == (200, "4", b"")
 
 
 def test_a_response_that_cannot_be_sent_leaves_room_for_another(serve: Any, pki: Any, form: str) -> None:

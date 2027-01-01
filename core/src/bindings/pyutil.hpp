@@ -270,7 +270,7 @@ namespace whpy {
 template <class T>
 std::optional<T> wait_slot_for(const std::shared_ptr<wh::SyncSlot<T>>& slot, std::optional<double> seconds) {
   using Seconds = std::chrono::duration<double>;
-  const auto from = wh::Clock::now();
+  const auto from = seconds ? wh::Clock::now() : wh::Clock::time_point();
   for (;;) {
     Seconds step = std::chrono::milliseconds(200);
     if (seconds) step = std::clamp(Seconds(*seconds - Seconds(wh::Clock::now() - from).count()), Seconds(0), step);

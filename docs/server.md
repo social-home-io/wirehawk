@@ -2929,6 +2929,8 @@ a small chunk. The same rules hold for the async and the sync form, in both exec
 - **Slow content.** The server takes chunks like that for 10 ms after its last
   wait. Chunks that come further apart are waited for one by one, so the first
   one that fails because the client is gone stops the content, or is the `write()` that raises.
+  Within these 10 ms `await write()` doesn't give way to other tasks. A handler that computes between its chunks
+  and awaits nothing else holds the event loop for that long.
 - **Fast content** can be asked for up to 16 more chunks before a failed one stops it, and
   up to 16 calls of `write()` can return before one raises.
 - **Order.** Chunks are sent in the order they were yielded. If the content
@@ -3004,6 +3006,12 @@ handler can return, also one with `content=` and a `FileResponse`:
 - Middlewares get the response when the handler returns, too late to change it. The
   `on_response_prepare` hooks run before it is sent, and only once.
 - Read the body of the request before.
+- Return the response at the end as well: a handler that returns `None` is logged as an error. Another
+  response, or an `HTTPException`, is dropped without a word, since the client has the first one.
+- It takes response objects only. For an `HTTPException` pass its `to_response()`.
+- A client that left isn't always noticed: a `Response` is handed over all the same, while one with `content=`
+  raises `ConnectionClosedError`. Catch that around `respond()` if the work has to be done in any case.
+- A response that fails half-way, for example because its `content=` raises, is aborted, also if the handler catches the error.
 - A second response is an `InvalidRequestError`; one after `request.abort()` a
   `ConnectionClosedError`. A response that can't be sent, for example for a header with a
   line break, raises what it raises when it is returned (`ValueError`), and another one can follow.
@@ -3103,7 +3111,8 @@ To wait for the disconnect, [use `wait_disconnected()`](wait-disconnected).
   `ClientDisconnect.CANCEL` every request is watched from the start, those of
   `def` handlers too.)
 - It stays `False` once the complete response was handed over (a `Response`
-  returned, `write_eof()` called, a `FileResponse` or `ProxyResponse` begun),
+  returned, `write_eof()` called, a `FileResponse` begun, a `ProxyResponse` complete or ended
+  by its client before anybody asked),
   after `request.abort()`, and after a WebSocket was accepted: the
   [WebSocket](websockets.md) reports its own end. What happens to the connection
   after that is no news.
@@ -3122,6 +3131,9 @@ To wait for the disconnect, [use `wait_disconnected()`](wait-disconnected).
 away any more because the response was handed over, a WebSocket was accepted or
 the request was aborted. So a wait never outlives its request. The same rules
 as for `request.disconnected` apply, and a request is watched from the first call.
+
+`False` so has two meanings. After the response every call returns it at once, so a loop such as
+`while not request.wait_disconnected(timeout=5)` that goes on after `request.respond()` needs an end of its own.
 
 ::::{tab-set}
 :::{tab-item} Async

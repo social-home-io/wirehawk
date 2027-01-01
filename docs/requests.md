@@ -433,7 +433,7 @@ lost too), HTTP/2 resets the stream (`RST_STREAM`
 requests on an HTTP/2 or HTTP/3 connection go on unless you pass
 `connection=True` (`GOAWAY` / `CONNECTION_CLOSE`). The first call counts (a
 later `connection=True` does not escalate). Chunks of a response's `content=`
-that were [handed over ahead](server.md#streamed-content) are sent first, for
+or of `write()` that were [handed over ahead](server.md#streamed-content) are sent first, for
 at most 5 seconds if the client doesn't take them. Once the complete response was
 handed over (`write_eof()` returned) `abort()` does nothing; an abort racing
 that completion from another thread is best effort (it may be reported as
@@ -467,7 +467,7 @@ async def blob(request: AsyncRequest) -> StreamResponse:
 ```
 
 To learn that the client dropped the request, see
-[client disconnects](client-disconnects): `request.disconnected`, and
+[client disconnects](client-disconnects): `request.disconnected`, `request.wait_disconnected()` and
 cancellation of `async def` handlers.
 
 ## Typed state keys

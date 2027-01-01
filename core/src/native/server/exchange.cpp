@@ -321,6 +321,7 @@ void Exchange::peer_lost() {
   // application's, and that comes back here.
   gone_watched_ = false;
   auto gone = std::exchange(on_gone_, {});
+  auto waiting = std::exchange(settled_, {});
   const bool over = response_over_.load(std::memory_order_relaxed);
   // What one of them throws keeps nothing from the other: neither gets a second call.
   std::exception_ptr thrown;
@@ -333,8 +334,10 @@ void Exchange::peer_lost() {
   }
   if (!over) {  // complete, upgraded or aborted: no loss
     set_gone();
-    tell_settled(true);
+    tell_settled(std::move(waiting), true);
     if (gone) gone(keep);
+  } else {
+    tell_settled(std::move(waiting), false);
   }
   if (thrown) std::rethrow_exception(thrown);
 }
@@ -407,8 +410,8 @@ std::shared_ptr<SyncSlot<bool>> Exchange::settled_slot() {
   return settled_slot_;
 }
 
-void Exchange::tell_settled(bool gone) noexcept {
-  for (auto& settled : std::exchange(settled_, {})) {
+void Exchange::tell_settled(std::vector<SettledCb> waiting, bool gone) noexcept {
+  for (auto& settled : waiting) {
     try {
       settled(gone);
     } catch (...) {  // no memory to tell this one: the others still are
