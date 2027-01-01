@@ -47,30 +47,36 @@ class Headers(MutableMapping[str, str]):
         return h
 
     # ------------------------------------------------------------ mapping API
+    # Lookups compare the length of a name first: most fields differ in it, and lowercasing every name is
+    # what a lookup would spend its time on. The length of the key as given, so that a name is always found
+    # as it was stored: lower case can be longer (not in ASCII, which is all that a field name may be).
     def __getitem__(self, key: str) -> str:
-        k = key.lower()
+        k, size = key.lower(), len(key)
         for name, value in self._items:
-            if name.lower() == k:
+            if len(name) == size and name.lower() == k:
                 return value
         raise KeyError(key)
 
     def __setitem__(self, key: str, value: str) -> None:
-        k = key.lower()
-        self._items = [(n, v) for n, v in self._items if n.lower() != k]
+        k, size = key.lower(), len(key)
+        self._items = [(n, v) for n, v in self._items if len(n) != size or n.lower() != k]
         self._items.append((key, str(value)))
 
     def __delitem__(self, key: str) -> None:
-        k = key.lower()
+        k, size = key.lower(), len(key)
         before = len(self._items)
-        self._items = [(n, v) for n, v in self._items if n.lower() != k]
+        self._items = [(n, v) for n, v in self._items if len(n) != size or n.lower() != k]
         if len(self._items) == before:
             raise KeyError(key)
 
     def __contains__(self, key: object) -> bool:
         if not isinstance(key, str):
             return False
-        k = key.lower()
-        return any(n.lower() == k for n, _ in self._items)
+        k, size = key.lower(), len(key)
+        for name, _ in self._items:  # noqa: SIM110  # faster than any()
+            if len(name) == size and name.lower() == k:
+                return True
+        return False
 
     def __iter__(self) -> Iterator[str]:
         seen: set[str] = set()
@@ -98,17 +104,17 @@ class Headers(MutableMapping[str, str]):
     @overload
     def get(self, key: str, default: str) -> str: ...
     def get(self, key: str, default: str | None = None) -> str | None:
-        k = key.lower()
+        k, size = key.lower(), len(key)
         for name, value in self._items:
-            if name.lower() == k:
+            if len(name) == size and name.lower() == k:
                 return value
         return default
 
     # ------------------------------------------------------- multi-value API
     def get_all(self, key: str) -> list[str]:
         """Every value for ``key`` in order of appearance."""
-        k = key.lower()
-        return [v for n, v in self._items if n.lower() == k]
+        k, size = key.lower(), len(key)
+        return [v for n, v in self._items if len(n) == size and n.lower() == k]
 
     def add(self, key: str, value: str) -> None:
         """Append a field without removing existing ones."""
