@@ -32,6 +32,7 @@ from wirehawk.web import (
     ServerTimeouts,
     StreamResponse,
     SyncRequest,
+    SyncStreamResponse,
 )
 
 #: ``async def``, ``def``, ``def`` behind an async middleware, threaded mode.
@@ -327,6 +328,126 @@ def test_two_responses_at_the_same_time(
     assert [type(e) for e in errors] == [InvalidRequestError]
     (line,) = access_lines(caplog)
     assert " 201 " in line and "aborted" not in line
+
+
+@pytest.mark.parametrize("hook_fails", [False, True])
+@pytest.mark.parametrize("kind", ["complete", "content", "file"])
+def test_a_stream_that_started_meanwhile_is_left_alone(
+    serve: Any, pki: Any, form: str, kind: str, hook_fails: bool, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``prepare()`` in another task, while ``respond()`` runs its hooks: the head that is sent first wins."""
+    caplog.set_level(logging.INFO, logger="wirehawk.access")
+    (tmp_path / "file").write_bytes(b"x" * 100)
+    errors: list[BaseException] = []
+    app = application(form)
+
+    def late() -> StreamResponse:
+        if kind == "complete":
+            return Response(text="late", status=202)
+        if kind == "content":
+            return StreamResponse(content=iter([b"late"]), status=202)
+        return FileResponse(tmp_path / "file", headers={"X-Late": "1"})
+
+    def is_late(response: StreamResponse) -> bool:
+        return response.status == 202 or "X-Late" in response.headers
+
+    if form == "async":
+        in_hook, streaming = asyncio.Event(), asyncio.Event()
+
+        async def hook(_request: Request, response: StreamResponse) -> None:
+            if is_late(response):
+                in_hook.set()
+                await asyncio.wait_for(streaming.wait(), HOLD)
+                if hook_fails:
+                    raise LookupError("a hook failed")
+
+        async def handler(request: AsyncRequest) -> StreamResponse:
+            responding = asyncio.create_task(request.respond(late()))
+            await in_hook.wait()
+            stream = AsyncStreamResponse(status=201)
+            await stream.prepare(request)
+            await stream.write(b"str")
+            streaming.set()
+            try:
+                await responding
+            except Exception as exc:
+                errors.append(exc)
+            await stream.write(b"eam")
+            await stream.write_eof()
+            return stream
+
+        app.on_response_prepare.append(hook)
+        app.get("/")(handler)
+    else:
+        sync_in_hook, sync_streaming = threading.Event(), threading.Event()
+
+        def sync_hook(_request: Request, response: StreamResponse) -> None:
+            if is_late(response):
+                sync_in_hook.set()
+                assert sync_streaming.wait(HOLD)
+                if hook_fails:
+                    raise LookupError("a hook failed")
+
+        def sync_handler(request: SyncRequest) -> StreamResponse:
+            def respond() -> None:
+                try:
+                    request.respond(late())
+                except Exception as exc:
+                    errors.append(exc)
+
+            responding = threading.Thread(target=respond)
+            responding.start()
+            assert sync_in_hook.wait(HOLD)
+            stream = SyncStreamResponse(status=201)
+            stream.prepare(request)
+            stream.write(b"str")
+            sync_streaming.set()
+            responding.join()
+            stream.write(b"eam")
+            stream.write_eof()
+            return stream
+
+        app.on_response_prepare.append(sync_hook)
+        app.get("/")(sync_handler)
+    with start(serve, pki, app, form) as srv, client(pki) as c:
+        r = c.get(srv.url())
+        assert (r.status_code, r.content) == (201, b"stream")
+    assert [type(e) for e in errors] == [LookupError if hook_fails else InvalidRequestError]
+    (line,) = access_lines(caplog)
+    assert " 201 " in line and "aborted" not in line
+
+
+@pytest.mark.parametrize("kind", ["complete", "content"])
+def test_another_thread_is_faster_by_a_moment(serve: Any, pki: Any, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    """The stream starts after the last look of ``respond()``: the engine refuses the second head."""
+    errors: list[BaseException] = []
+    app = Application()
+
+    @app.get("/")
+    def handler(request: SyncRequest) -> StreamResponse:
+        stream = SyncStreamResponse(status=201)
+        late = Response(status=202) if kind == "complete" else StreamResponse(content=iter([b"late"]), status=202)
+        head = late._head
+
+        def prepare_first(req: Request) -> Any:
+            stream.prepare(request)
+            stream.write(b"str")
+            return head(req)
+
+        monkeypatch.setattr(type(late), "_head", lambda self, req: prepare_first(req) if self is late else head(req))
+        monkeypatch.setattr(SyncStreamResponse, "_head", lambda self, req: [("Content-Length", "6")])
+        try:
+            request.respond(late)
+        except Exception as exc:
+            errors.append(exc)
+        stream.write(b"eam")
+        stream.write_eof()
+        return stream
+
+    with start(serve, pki, app, "threaded") as srv, client(pki) as c:
+        r = c.get(srv.url())
+        assert (r.status_code, r.content) == (201, b"stream")
+    assert [type(e) for e in errors] == [InvalidRequestError]
 
 
 def test_another_response_after_one_that_was_not_sent(serve: Any, pki: Any, form: str) -> None:

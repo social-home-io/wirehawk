@@ -700,26 +700,30 @@ class Request:
         channel = self._channel
         if channel.aborted or channel.released:
             raise ConnectionClosedError("connection closed")
-        if not take_response(channel):
+        if not take_response(channel, response):
             raise InvalidRequestError("response already started")
 
-    def _respond_failed(self) -> None:
+    def _respond_failed(self, response: StreamResponse) -> None:
         """Drop a response that began and can't go on: returned by the handler, it would be completed as it is.
 
-        If nothing was sent yet, another response can be.
+        If nothing of it was sent yet, another response can be, or is already.
         """
-        if self._channel.started:
+        channel = self._channel
+        if channel.responding is not response:
+            return
+        if channel.started and response._prepared:
             self.abort()
         else:
-            self._channel.responding = False
+            channel.responding = None
 
     def _responded(self, response: StreamResponse) -> None:
         """``response`` was sent, unless the exchange was dropped or another one was faster."""
         channel = self._channel
         if channel.aborted or channel.released:
             raise ConnectionClosedError("connection closed")
-        if channel.response is not None and channel.response is not response:
+        if channel.responding is not response:
             raise InvalidRequestError("response already started")
+        channel.responding = None  # from here on, that it started keeps others away
         channel.response = response  # the access log reports it, whatever the handler does from here on
 
     # ------------------------------------------------------------ body
@@ -868,7 +872,7 @@ class AsyncRequest(Request):
         try:
             await response._send_async(self)
         except BaseException:
-            self._respond_failed()
+            self._respond_failed(response)
             raise
         self._responded(response)
 
@@ -1054,7 +1058,7 @@ class SyncRequest(Request):
         try:
             response._send_sync(self)
         except BaseException:
-            self._respond_failed()
+            self._respond_failed(response)
             raise
         self._responded(response)
 

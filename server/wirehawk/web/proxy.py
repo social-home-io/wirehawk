@@ -566,7 +566,7 @@ class ProxyResponse(StreamResponse):
                 await self._arun_hooks(prep, request)
             if not self._abort_started(request):
                 self._prepared = self._eof = True
-                request._channel.respond(self.status, self._head(request), body, self._write_timeout)
+                self._hand_over(request, self.status, self._head(request), body)
             return
         try:
             self._set_head(101, head.headers)
@@ -610,7 +610,7 @@ class ProxyResponse(StreamResponse):
                 self._run_hooks(prep, request)
             if not self._abort_started(request):
                 self._prepared = self._eof = True
-                request._channel.respond(self.status, self._head(request), body, self._write_timeout)
+                self._hand_over(request, self.status, self._head(request), body)
             return
         try:
             self._set_head(101, head.headers)
@@ -671,10 +671,10 @@ class ProxyResponse(StreamResponse):
                 data = cast(Any, upstream).read()
                 if inspect.isawaitable(data):  # an AsyncResponse; a mock's body is complete
                     data = await data
-                ch.respond(self.status, self._head(request), data, self._write_timeout)
+                self._hand_over(request, self.status, self._head(request), data)
             elif not await ch.relay(self.status, self._head(request), stream, self._write_timeout):
                 stream.cancel()
-                request.abort()
+                self._lost(request)
         except WirehawkError as exc:
             self._broke_off(request, exc)
         finally:
@@ -717,10 +717,10 @@ class ProxyResponse(StreamResponse):
             stream = self._native_stream(upstream)
             ch = request._channel
             if stream is None:
-                ch.respond(self.status, self._head(request), upstream.read(), self._write_timeout)
+                self._hand_over(request, self.status, self._head(request), upstream.read())
             elif not ch.relay(self.status, self._head(request), stream, self._write_timeout):
                 stream.cancel()
-                request.abort()
+                self._lost(request)
         except WirehawkError as exc:
             self._broke_off(request, exc)
         finally:

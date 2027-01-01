@@ -2424,7 +2424,8 @@ the mode it needs.
 
 What a middleware changes in `request.headers` is changed for the rest of the
 chain and the handler, `def` handlers behind an async middleware included, and
-`request.raw_headers` and `request.cookies` follow. So a
+`request.raw_headers` and `request.cookies` follow. `request.host` and `request.url`
+stay as the client sent them, also if the `Host` header is changed. So a
 middleware can remove headers that a client must not send, or add what it verified.
 
 ::::{tab-set}
@@ -3012,8 +3013,9 @@ handler can return, also one with `content=` and a `FileResponse`:
 - A client that left isn't always noticed: a `Response` is handed over all the same, while one with `content=`
   raises `ConnectionClosedError`. Catch that around `respond()` if the work has to be done in any case.
 - A response that fails half-way, for example because its `content=` raises, is aborted, also if the handler catches the error.
-- A second response is an `InvalidRequestError`; one after `request.abort()` a
-  `ConnectionClosedError`. A response that can't be sent, for example for a header with a
+- A second response is an `InvalidRequestError`, and the first one goes on. That holds for a stream
+  that another task started with `prepare()` as well: the response whose head is sent first counts.
+  One after `request.abort()` is a `ConnectionClosedError`. A response that can't be sent, for example for a header with a
   line break, raises what it raises when it is returned (`ValueError`), and another one can follow.
 
 ## HTTP exceptions

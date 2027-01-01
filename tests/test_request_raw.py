@@ -330,3 +330,35 @@ def test_raw_headers_of_the_view_follow_the_middleware() -> None:
     view = _sync_view(origin)
     del origin.headers["X-Remote-User"]  # the view has not looked at its headers yet
     assert b"x-remote-user" not in dict(view.raw_headers)
+
+
+@pytest.mark.parametrize("looked", [False, True])
+@pytest.mark.parametrize("kind", ["async", "def"])
+def test_host_and_url_are_those_that_the_client_sent(serve: Any, kind: str, looked: bool) -> None:
+    """Whatever a middleware makes of the ``Host`` header, and whether anybody looked before."""
+
+    async def rewrite(request: AsyncRequest, handler: Any) -> Any:
+        if looked:
+            assert request.url.host == "sent.example"
+        request.headers["Host"] = "changed.example"
+        return await handler(request)
+
+    def look(request: Request) -> Response:
+        return Response(text=f"{request.headers['Host']} {request.host} {request.url.host} {request.public_url.host}")
+
+    app = Application(middlewares=[rewrite])
+    if kind == "async":
+
+        async def handler(request: AsyncRequest) -> Response:
+            return look(request)
+
+        app.get("/")(handler)
+    else:
+
+        def sync_handler(request: SyncRequest) -> Response:
+            return look(request)
+
+        app.get("/")(sync_handler)
+    with serve(app) as srv, SyncClient() as c:
+        text = c.get(srv.url(), headers={"Host": "sent.example"}).text
+    assert text == "changed.example sent.example sent.example sent.example"
