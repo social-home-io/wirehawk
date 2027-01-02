@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import functools
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
 from wirehawk import TotalTimeout
 from wirehawk.client import AsyncClient, Auth, ClientConfig, FunctionAuth, Request, SyncClient, Timeout
 from wirehawk.client.auth import AuthFlow
+from wirehawk.http import URL, Headers
 from wirehawk.testing import MockResponse, MockRouter
 from wirehawk.web import Application, Response, SyncRequest
 
@@ -251,3 +253,40 @@ async def test_mocked_requests() -> None:
         async with AsyncClient(CFG, auth=Tokens().sign) as c:
             await c.get("https://api.example/")
     assert route.calls[0].request.headers["authorization"] == "Bearer 1"
+
+
+@dataclass(slots=True)
+class TaggedRequest(Request):
+    tag: str = ""
+
+
+class Plain(Request):  # without slots
+    pass
+
+
+@pytest.mark.parametrize("form", ["sync", "async"])
+async def test_a_subclass_of_request_stays_one(serve: Any, form: str) -> None:
+    """The function gets the request that the application made, with what it added."""
+    seen: list[Any] = []
+
+    def sign(request: Request) -> Request:
+        seen.append(request)
+        request.headers["X-Api-Key"] = "secret"
+        return request
+
+    with serve(make_app()) as srv:
+        tagged = TaggedRequest("GET", URL.parse(srv.url() + "/"), Headers({"X-Own": "1"}), tag="report")
+        plain = Plain("GET", tagged.url)
+        plain.note = "kept"  # type: ignore[attr-defined]
+        for request in (tagged, plain):
+            if form == "async":
+                async with AsyncClient(CFG) as c:
+                    response: Any = await c.send(request, auth=sign)
+            else:
+                with SyncClient(CFG) as sync_client:
+                    response = sync_client.send(request, auth=sign)
+            assert response.status_code == 200
+            assert type(response.request) is type(request)
+            assert "x-api-key" not in request.headers  # it stays as the caller made it
+    assert [type(r) for r in seen] == [TaggedRequest, Plain]
+    assert seen[0].tag == "report" and seen[0].headers["x-own"] == "1" and seen[1].note == "kept"
