@@ -52,7 +52,9 @@ class ResponseCompressor:
         The response stays as it is: requests may share it, and each client accepts other codings. It keeps
         the result for the next of them.
         """
-        body = response.body
+        body, kept = response.body, response._compressed
+        if kept is not None and kept[0] is not body:  # it was replaced: nobody needs the old one
+            kept = response._compressed = None
         if not accept_encoding or len(body) < self.config.min_size or response.status in (204, 206, 304):
             return None
         h = response.headers
@@ -67,8 +69,7 @@ class ResponseCompressor:
         level = self.config.level
         if type(body) is not bytes:  # the application may change it in place
             return coding, _core.encode(coding, bytes(body), level)
-        kept = response._compressed
-        if kept is None or kept[0] is not body:
+        if kept is None:
             kept = response._compressed = body, {}
         data = kept[1].get((coding, level))
         if data is None:

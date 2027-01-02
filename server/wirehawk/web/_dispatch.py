@@ -69,6 +69,7 @@ if TYPE_CHECKING:
     from ._reports import Reports
     from .app import Application
     from .config import ServerConfig
+    from .response import CodedBody
     from .server import Server
     from .signed_links import SignedLinks
 
@@ -542,7 +543,10 @@ class _DispatchBase:
 
     def log_access(self, request: Request, response: StreamResponse | None, start: float) -> None:
         """Log the finished exchange (and release its channel's response records, see :func:`_release`)."""
-        sent = _release(request)
+        sent, as_sent = _release(request), request._channel.sent
+        if as_sent is not None:
+            request._channel.sent = None  # code that keeps the request needs no body
+            sent = self._as_sent(response if sent is None else sent, as_sent)
         logger = self.access_log
         if logger is None:
             return
@@ -563,6 +567,13 @@ class _DispatchBase:
             result.add_done_callback(completed)
             return
         self._write_access(logger, request, response, sent, start)
+
+    def _as_sent(self, response: StreamResponse | None, sent: StreamResponse | CodedBody) -> StreamResponse | None:
+        """What the client got, for the access log: the copy of a file's response, or ``response`` compressed."""
+        if isinstance(sent, StreamResponse):
+            return sent
+        # The line of the server's own shows nothing of that.
+        return response._as_sent(sent) if self.access_formatter and isinstance(response, Response) else response
 
     def _write_access(
         self,

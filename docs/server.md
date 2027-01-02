@@ -170,7 +170,8 @@ don't trust may then be able to change the directories on the path.
   `FileResponse("404.html", status=404)` always has its body.
 
 An application may keep a `FileResponse` and return it for many requests, also at the same time. Each one gets its own
-answer, and the status and headers of the kept object stay as you set them.
+answer, and the status and headers of the kept object stay as you set them. Keep only those that you make: one that
+`StaticFiles` returned to you may be of a compressed file ([`precompressed`](precompressed-files)) that not every client accepts.
 
 The `ETag`, the length and the content always belong to the same file, also if it is replaced while the
 response is prepared. To replace a file safely, write a new one and rename it: a file that is changed in place may be sent
@@ -2686,7 +2687,8 @@ compression are both disabled, it skips this step entirely.
   explicitly. If requests share a `Response`, the hooks run once for each
   request that sends it and mutate the shared object. Compression doesn't: each
   client gets a coding that it accepts. Of a `FileResponse`, each request sends a
-  copy, and the hooks get that copy: what they change is for that request only.
+  copy, and the hooks get that copy: what they change is for that request only. If
+  its head is refused as invalid and the handler sends the response again, they get the new copy.
 - If a hook is cancelled, the server drops the exchange and logs it as
   `aborted` without retrying the hooks. This applies to normal responses and
   error pages in both sync and async handlers.

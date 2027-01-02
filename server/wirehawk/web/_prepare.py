@@ -107,7 +107,7 @@ class ResponsePrepare:
         if app._response_prepare is prep:
             app._response_prepare = None
 
-    def _compress(self, request: Request, response: StreamResponse) -> CodedBody | None:
+    def compress(self, request: Request, response: StreamResponse) -> CodedBody | None:
         if self.compressor is not None and type(response) is Response:
             return self.compressor.apply(response, request.headers.get("accept-encoding"))
         return None
@@ -122,7 +122,7 @@ class ResponsePrepare:
                 if result is not None and inspect.isawaitable(result):
                     await result
             _validate(response, before, reason_before, status_before)
-        return self._compress(request, response)
+        return self.compress(request, response)
 
     def run_sync(self, request: SyncRequest, response: StreamResponse) -> CodedBody | None:
         """Run the hooks in a worker thread; async hooks run on :attr:`loop` while it waits."""
@@ -134,7 +134,7 @@ class ResponsePrepare:
                 if result is not None and inspect.isawaitable(result):
                     self._wait(result)
             _validate(response, before, reason_before, status_before)
-        return self._compress(request, response)
+        return self.compress(request, response)
 
     def _wait(self, awaitable: Awaitable[Any]) -> None:
         coro: Coroutine[Any, Any, Any] = awaitable if inspect.iscoroutine(awaitable) else _await(awaitable)

@@ -293,13 +293,17 @@ class StreamResponse:
             ch.prepare_state = ch.response = None
             raise ConnectionClosedError("connection closed")
 
-    def _enter_hooks(self, request: Request) -> bool:
-        """Whether the prepare step still has to run for this request (raises if it failed or is running)."""
+    def _enter_hooks(self, request: Request, again: bool) -> bool:
+        """Whether the hooks still have to run for this request (raises if they failed or are running).
+
+        ``again``: they do for each copy that is made of the response. There is a second one if the head of
+        the first was refused as invalid, and the handler repaired the response.
+        """
         ch = request._channel
         state = ch.prepare_state
         if state is not None and state[0] is self:
             if state[1] == _HOOKS_DONE:
-                return False
+                return again
             raise RuntimeError("response not sendable: an on_response_prepare hook failed or is still running")
         ch.prepare_state = (self, _HOOKS_RUNNING)  # stays so if a hook raises
         self._check_released(request)
@@ -311,22 +315,26 @@ class StreamResponse:
         """Run the hooks on ``sent``, the copy of this response for the request (if it makes one).
 
         Returns the body if it was compressed for the request."""
-        coded = None
-        if not request._channel.aborted and self._enter_hooks(request):
-            coded = await prep.run_async(request, sent or self)
-            request._channel.prepare_state = (self, _HOOKS_DONE)
-            self._check_released(request)
+        if request._channel.aborted:
+            return None
+        if not self._enter_hooks(request, sent is not None):
+            return prep.compress(request, self)
+        coded = await prep.run_async(request, self if sent is None else sent)
+        request._channel.prepare_state = (self, _HOOKS_DONE)
+        self._check_released(request)
         return coded
 
     def _run_hooks(
         self, prep: ResponsePrepare, request: SyncRequest, sent: StreamResponse | None = None
     ) -> CodedBody | None:
         """As :meth:`_arun_hooks`."""
-        coded = None
-        if not request._channel.aborted and self._enter_hooks(request):
-            coded = prep.run_sync(request, sent or self)
-            request._channel.prepare_state = (self, _HOOKS_DONE)
-            self._check_released(request)
+        if request._channel.aborted:
+            return None
+        if not self._enter_hooks(request, sent is not None):
+            return prep.compress(request, self)
+        coded = prep.run_sync(request, self if sent is None else sent)
+        request._channel.prepare_state = (self, _HOOKS_DONE)
+        self._check_released(request)
         return coded
 
     # ------------------------------------------------------------ starting the response
@@ -670,6 +678,18 @@ class Response(StreamResponse):
         coding, body = (None, self.body) if coded is None else coded
         if not request._channel.respond(self.status, self._head(request, coding), body, self._write_timeout):
             self._lost(request)  # a worker was faster since the last look
+        elif coded is not None:
+            request._channel.sent = coded
+
+    def _as_sent(self, coded: CodedBody) -> Response:
+        """The response as a client got it, for the access log."""
+        sent = copy.copy(self)
+        sent.headers = self.headers.copy()
+        coding, sent.body = coded
+        vary = ", ".join(sent.headers.get_all("vary"))
+        sent.headers["Content-Encoding"] = coding
+        sent.headers["Vary"] = f"{vary}, Accept-Encoding" if vary else "Accept-Encoding"
+        return sent
 
     async def _send_async(self, request: AsyncRequest) -> None:
         if self._abort_started(request):
@@ -1052,12 +1072,12 @@ class FileResponse(StreamResponse):
                 return body  # truncated meanwhile: no other part may take its place
         return body + plan.end
 
-    def _claim(self, request: Request) -> bool:
+    def _claim(self, request: Request, sent: FileResponse) -> bool:
         """Right before the head goes out: ``False`` if another response started meanwhile (the plan,
         the hooks or the read were awaited) and the exchange was aborted for it."""
         if self._abort_started(request):
             return False
-        self._prepared = self._eof = True
+        self._prepared = self._eof = sent._prepared = sent._eof = True
         self._claiming(request._channel)
         return True
 
@@ -1239,7 +1259,7 @@ class FileResponse(StreamResponse):
                 await self._arun_hooks(prep, request, sent)
             status, headers = sent.status, sent._head(request)
             ch = request._channel
-            if not self._claim(request):
+            if not self._claim(request, sent):
                 return
             if (file is None and found is None) or status == 304:
                 if plan.status == 206 and data is not None and len(data) < plan.length:
@@ -1247,6 +1267,8 @@ class FileResponse(StreamResponse):
                     return
                 if not ch.respond(status, headers, None if status == 304 else data, sent._write_timeout):
                     self._lost(request)  # a worker was faster since the last look
+                else:
+                    ch.sent = sent
                 return
             chunk_size = sent._chunk_size(request)
             if self._sent_by_connection(ch, status, headers, plan.length):
@@ -1255,6 +1277,8 @@ class FileResponse(StreamResponse):
                     file.close_now()  # the connection has its own descriptor
                 if not await ch.respond_file(status, headers, body, sent._write_timeout):
                     self._lost(request)
+                else:
+                    ch.sent = sent
                 return
             if found is not None:
                 file = _ExecutorFile(asyncio.get_running_loop(), self._open_found(found, plan.offset))
@@ -1262,6 +1286,7 @@ class FileResponse(StreamResponse):
             if not await ch.start(status, headers, sent._write_timeout):
                 self._lost(request)
                 return
+            ch.sent = sent
             for head, offset, length in plan.parts:
                 if not ch.write_ahead(head):
                     await ch.write(head)
@@ -1301,7 +1326,7 @@ class FileResponse(StreamResponse):
                 self._run_hooks(prep, request, sent)
             status, headers = sent.status, sent._head(request)
             ch = request._channel
-            if not self._claim(request):
+            if not self._claim(request, sent):
                 return
             if (file is None and found is None) or status == 304:
                 if plan.status == 206 and data is not None and len(data) < plan.length:
@@ -1309,6 +1334,8 @@ class FileResponse(StreamResponse):
                     return
                 if not ch.respond(status, headers, None if status == 304 else data, sent._write_timeout):
                     self._lost(request)  # a worker was faster since the last look
+                else:
+                    ch.sent = sent
                 return
             chunk_size = sent._chunk_size(request)
             if self._sent_by_connection(ch, status, headers, plan.length):
@@ -1317,6 +1344,8 @@ class FileResponse(StreamResponse):
                     file.close()  # the connection has its own descriptor
                 if not ch.respond_file(status, headers, body, sent._write_timeout):
                     self._lost(request)
+                else:
+                    ch.sent = sent
                 return
             if found is not None:
                 file = self._open_found(found, plan.offset)
@@ -1324,6 +1353,7 @@ class FileResponse(StreamResponse):
             if not ch.start(status, headers, sent._write_timeout):
                 self._lost(request)
                 return
+            ch.sent = sent
             reader = SyncFileReader(file)
             for head, offset, length in plan.parts:
                 if not ch.write_ahead(head):
@@ -1351,14 +1381,23 @@ def _discard_prepared(preparing: asyncio.Future[tuple[_FilePlan, bytes | None, _
         file.close_soon()
 
 
+class _Types:
+    """The tables of :mod:`mimetypes`."""
+
+    #: Whether they are complete. ``mimetypes.inited`` is true from the moment that starts to load them.
+    loaded = False
+
+
 def _guess_type(name: str) -> tuple[str | None, str | None]:
     """``mimetypes.guess_type()`` for a file name. That one parses it as a URL first, which takes most of its time."""
-    if mimetypes.inited and ":" not in name:
+    if _Types.loaded and ":" not in name:
         ext = os.path.splitext(name)[1]
         low = ext.lower()
         if low not in mimetypes.suffix_map and ext not in mimetypes.encodings_map:
             return mimetypes.types_map.get(low), None
-    return mimetypes.guess_type(name)
+    guessed = mimetypes.guess_type(name)  # loads them itself if another thread is not ready with that
+    _Types.loaded = True
+    return guessed
 
 
 @functools.lru_cache(maxsize=1024)

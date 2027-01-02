@@ -191,6 +191,7 @@ class _MockAsyncChannel(AsyncChannel):
         self.responding = None
         self.claiming = False
         self.response = None
+        self.sent = None
         self.aborted = False
         self.finished = False
         self.lost = None
