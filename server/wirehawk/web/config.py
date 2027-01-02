@@ -384,6 +384,7 @@ class HTTP2Config:
 
     enabled: bool = True
     cleartext: bool = True  # h2c (prior knowledge) on plaintext listeners
+    # A request whose stream was reset keeps its place until its handler ended: others get REFUSED_STREAM.
     max_concurrent_streams: int = 128
     initial_window_size: int = 1024 * 1024
     # Also bounds the streamed request-body bytes buffered per connection:

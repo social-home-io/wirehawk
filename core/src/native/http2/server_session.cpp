@@ -863,6 +863,10 @@ void Impl::on_stream_close(int32_t id, uint32_t code) {
   if (s->conn_owed) nghttp2_session_consume_connection(ng, s->conn_owed);
   Error err = h2_closed_error("stream closed");
   try {
+    if (s->ex && s->dispatched && !s->end_sent) {
+      if (!left_behind) left_behind = std::make_shared<std::atomic<uint32_t>>(0);
+      s->ex->leave_behind(left_behind);
+    }
     if (code != NGHTTP2_NO_ERROR) err.message = "stream reset (" + std::string(nghttp2_http2_strerror(code)) + ")";
     std::vector<h2::DoneFn> dones;
     s->out.fail_all(dones);
@@ -893,6 +897,11 @@ void Impl::schedule_dispatch(SStream* s) {
 void Impl::dispatch(int32_t id) {
   SStream* s = find(id);
   if (!s || s->dispatched || !s->ex || closed) return;  // e.g. reset before dispatch
+  if (const uint32_t n = left_behind ? left_behind->load(std::memory_order_relaxed) : 0;
+      n > 0 && n + streams.size() > cfg.http2.max_concurrent_streams) {
+    reset_stream(id, NGHTTP2_REFUSED_STREAM);  // the client may send it again
+    return;
+  }
   s->dispatched = true;
   auto ex = s->ex;
   if (!ex->body_complete && s->in_eof && !ex->body_failed() && ex->body_queued() <= cfg.limits.inline_body_limit &&
