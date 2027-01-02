@@ -4,9 +4,14 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <csignal>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <future>
 #include <memory>
+#include <string>
+#include <string_view>
 
 #include "server/server.hpp"
 
@@ -48,19 +53,20 @@ struct Fixture {
   }
 };
 
-}  // namespace
-
-extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+// What the server answers to these bytes.
+std::string exchange(const uint8_t* data, size_t size) {
   static Fixture fx;
   int sv[2];
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 0;
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return {};
   auto& io = fx.engine->at(0);
   std::promise<void> started;
   io.submit([&, fd = sv[1]] {
     asio::ip::tcp::socket sock(io.context());
     asio::error_code ec;
     sock.assign(asio::ip::tcp::v4(), fd, ec);
-    if (!ec) fx.core->serve_tcp(io, std::move(sock), {asio::ip::address_v4::loopback(), 1}, nullptr, {});
+    wh::ConnectionSlots slots;
+    slots.pending = fx.core->hold(0);  // as from a listener: a connection without it is closed at once
+    if (!ec) fx.core->serve_tcp(io, std::move(sock), {asio::ip::address_v4::loopback(), 1}, nullptr, std::move(slots));
     started.set_value();
   });
   started.get_future().wait();
@@ -72,12 +78,34 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     off += static_cast<size_t>(n);
   }
   ::shutdown(sv[0], SHUT_WR);
+  std::string answer;
   char buf[16384];
   for (int rounds = 0; rounds < 50; ++rounds) {  // drain responses until EOF (bounded)
     pollfd p{sv[0], POLLIN, 0};
     if (::poll(&p, 1, 100) <= 0) break;
-    if (::read(sv[0], buf, sizeof buf) <= 0) break;
+    ssize_t n = ::read(sv[0], buf, sizeof buf);
+    if (n <= 0) break;
+    answer.append(buf, static_cast<size_t>(n));
   }
   ::close(sv[0]);
+  return answer;
+}
+
+}  // namespace
+
+extern "C" int LLVMFuzzerInitialize(int*, char***) {
+  ::signal(SIGPIPE, SIG_IGN);  // the server may close first
+  // Without an answer to this the harness tests nothing, and would not show it.
+  constexpr std::string_view kRequest = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+  const std::string answer = exchange(reinterpret_cast<const uint8_t*>(kRequest.data()), kRequest.size());
+  if (!answer.starts_with("HTTP/1.1 200 ")) {
+    std::fprintf(stderr, "fuzz_server_conn: the server does not answer: \"%s\"\n", answer.c_str());
+    std::abort();
+  }
+  return 0;
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+  exchange(data, size);
   return 0;
 }

@@ -797,7 +797,7 @@ class _FilePlan:
 class FileResponse(StreamResponse):
     """Send a file, or the ranges of it that a client asks for, with Last-Modified/ETag validation."""
 
-    __slots__ = ("_coded", "_known", "_own", "chunk_size", "path")
+    __slots__ = ("_below", "_coded", "_known", "_own", "chunk_size", "path")
 
     INLINE_LIMIT = 256 * 1024  # smaller files are sent in a single respond()
     MAX_RANGES = 32  # a request for more gets the whole file: each one takes a read of its own
@@ -818,6 +818,8 @@ class FileResponse(StreamResponse):
         self.chunk_size = chunk_size
         #: For the next send: which ``path``, and what StaticFiles found there (see ``_read_ahead()``).
         self._known: tuple[Path, _core.FoundFile] | None = None
+        #: Which ``path`` StaticFiles found, and the directory that it must not leave, nor follow a symlink in.
+        self._below: tuple[Path, Path] | None = None
         #: The ``ETag`` and ``Last-Modified`` of the file at the last look at it. Any others are the handler's.
         self._own: tuple[str, str] | None = None
         #: Which ``path`` is a file that StaticFiles found next to the one asked for: its coding and the original name.
@@ -839,6 +841,7 @@ class FileResponse(StreamResponse):
             sent._write_timeout = self._write_timeout
             sent.path = self.path
             sent.chunk_size = self.chunk_size
+            sent._below = self._below
             sent._coded = self._coded
             sent._own = None
         else:  # with what a subclass added
@@ -866,7 +869,18 @@ class FileResponse(StreamResponse):
             return -1
         return min(cls.INLINE_LIMIT, chunk_size or request._config.file_chunk_size)
 
-    def _stat(self) -> os.stat_result:
+    def _names(self) -> tuple[bytes, bytes] | None:
+        """The directory and the path below it, for a file that only the native code may look up again."""
+        if (below := self._below) is None or below[0] is not self.path:  # (another path was set since)
+            return None
+        root = os.fsencode(below[1])
+        return root, os.fsencode(below[0])[len(root) :]  # a slash at the beginning does no harm
+
+    def _stat(self) -> _FileStat:
+        if (names := self._names()) is not None:
+            if (found := _core.find_file(*names, None, -1)) is None:
+                raise HTTPNotFound()
+            return found
         try:
             st = os.stat(self.path)
         except OSError as exc:
@@ -875,8 +889,20 @@ class FileResponse(StreamResponse):
             raise HTTPNotFound()
         return st
 
-    def _open(self) -> int:
-        """A descriptor of the file. Its metadata and content come from there: the path may lead to another one soon."""
+    def _open(self, known: tuple[Path, _core.FoundFile] | None = None) -> int:
+        """A descriptor of the file. Its metadata and content come from there: the path may lead to another one soon.
+
+        ``known``: what StaticFiles found, without opening it."""
+        if (below := self._below) is not None and below[0] is self.path:
+            if known is not None and known[0] is self.path:
+                fd = known[1].open()  # still in the directory where it was found
+            else:
+                names = self._names()
+                assert names is not None
+                fd = _core.open_file(*names)
+            if fd is None:
+                raise HTTPNotFound()
+            return fd
         try:
             return os.open(self.path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)  # a pipe would block
         except OSError:
@@ -1101,21 +1127,21 @@ class FileResponse(StreamResponse):
         return cls._reader(fd, offset)
 
     def _prepare_file(
-        self, request: Request, compared: bool = False
+        self, request: Request, known: tuple[Path, _core.FoundFile] | None = None
     ) -> tuple[_FilePlan, bytes | None, BinaryIO | None]:
         """The plan with its small body read, or with the file opened at its offset (one trip to a worker thread).
 
-        ``compared``: a conditional request needs the file, as StaticFiles found it."""
+        ``known``: what StaticFiles found, if a conditional request needs the file after all."""
         if request.method == "HEAD":
             return self._plan(request, self._stat()), None, None
         rh = request.headers
         if (
-            not compared
+            known is None
             and (rh.get("if-none-match") is not None or rh.get("if-modified-since") is not None)
             and (unchanged := self._unchanged(request, self._stat())) is not None  # without opening the file
         ):
             return unchanged, None, None
-        fd = self._open()
+        fd = self._open(known)
         try:
             plan = self._plan(request, os.fstat(fd))
             large = plan.length > min(self.INLINE_LIMIT, self._chunk_size(request))
@@ -1176,7 +1202,7 @@ class FileResponse(StreamResponse):
         data: bytes | _core.Content | None
         file: _ExecutorFile | None = None
         found: _core.FoundFile | None = None
-        compared = sent._known is not None
+        first = sent._known
         if (known := sent._at_hand(request)) is not None:
             plan, data, found = known
         else:
@@ -1185,7 +1211,7 @@ class FileResponse(StreamResponse):
             loop = asyncio.get_running_loop()
 
             def prepare() -> tuple[_FilePlan, bytes | None, _ExecutorFile | None]:
-                plan, data, opened = sent._prepare_file(request, compared)
+                plan, data, opened = sent._prepare_file(request, first)
                 return plan, data, _ExecutorFile(loop, opened) if opened is not None else None
 
             preparing = loop.run_in_executor(None, prepare)
@@ -1253,11 +1279,11 @@ class FileResponse(StreamResponse):
         data: bytes | _core.Content | None
         file: BinaryIO | None = None
         found: _core.FoundFile | None = None
-        compared = sent._known is not None
+        first = sent._known
         if (known := sent._at_hand(request)) is not None:
             plan, data, found = known
         else:
-            plan, data, file = sent._prepare_file(request, compared)
+            plan, data, file = sent._prepare_file(request, first)
         try:
             sent.status = plan.status
             prep = request._prepare

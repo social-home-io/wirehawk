@@ -126,9 +126,9 @@ bool descend(Fd& dir, std::string_view path, size_t depth, std::string& buf) {
   return true;
 }
 
-// What `path` is, without following a symlink; `dir` becomes the directory of
-// its last part, `name`. An empty path is `dir` itself.
-bool walk(Fd& dir, std::string_view path, std::string& name, struct stat& st) {
+// `dir` becomes the directory of the last part of `path`, `name`, without following
+// a symlink. An empty path is `dir` itself. False if there is no such directory.
+bool enter(Fd& dir, std::string_view path, std::string& name) {
   if (path.find('\0') != std::string_view::npos) return false;
   std::string_view first, last;
   size_t parts = 0;
@@ -145,7 +145,13 @@ bool walk(Fd& dir, std::string_view path, std::string& name, struct stat& st) {
     if (!descend(dir, parents, parts - 1, name)) return found_nothing();
   }
   name = parts ? last : ".";
-  return ::fstatat(dir.get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 || found_nothing();
+  return true;
+}
+
+// The same, and what `path` is, itself no symlink to follow either.
+bool walk(Fd& dir, std::string_view path, std::string& name, struct stat& st) {
+  return enter(dir, path, name) &&
+         (::fstatat(dir.get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 || found_nothing());
 }
 
 void describe(FoundFile& f, const struct stat& st) {
@@ -228,23 +234,54 @@ std::optional<FoundFile> find_file(const std::string& root, const std::string& p
     v.is_index = f.is_index;
     v.variant = static_cast<int>(i);
     describe(v, other);
-    if (max_read < 0) return v;
+    if (max_read < 0) {
+      v.dir = std::move(dir);
+      v.name = sibling;
+      return v;
+    }
     Fd file = open_at(dir.get(), sibling.c_str(), kRead);
     if (!file || ::fstat(file.get(), &other) != 0 || !S_ISREG(other.st_mode)) continue;
     describe(v, other);
     if (take(v, std::move(file), max_read)) return v;
   }
   describe(f, st);
-  if (max_read < 0) return f;
-  Fd file = open_at(dir.get(), name.c_str(), kRead);
-  if (!file) {
-    if (errno == ELOOP) return std::nullopt;  // a symlink did
-    return f;                                 // sending it finds out again, and reports it
+  if (max_read >= 0) {
+    Fd file = open_at(dir.get(), name.c_str(), kRead);
+    if (!file && errno == ELOOP) return std::nullopt;  // a symlink did
+    if (file) {                                        // otherwise sending it finds out again, and reports it
+      if (::fstat(file.get(), &st) != 0 || !S_ISREG(st.st_mode)) return std::nullopt;
+      describe(f, st);  // of what is read
+      if (take(f, std::move(file), max_read)) return f;
+    }
   }
-  if (::fstat(file.get(), &st) != 0 || !S_ISREG(st.st_mode)) return std::nullopt;
-  describe(f, st);  // of what is read
-  take(f, std::move(file), max_read);
+  f.dir = std::move(dir);
+  f.name = std::move(name);
   return f;
+}
+
+Fd open_file(const std::string& root, const std::string& path) {
+  Fd dir = open_at(AT_FDCWD, root.c_str(), kDirectory);
+  std::string name;
+  if (!(dir || found_nothing()) || !enter(dir, path, name)) return Fd();
+  return open_file(dir, name);
+}
+
+Fd open_file(const Fd& dir, const std::string& name) {
+  Fd file = open_at(dir.get(), name.c_str(), kRead);
+  if (!file && errno == EWOULDBLOCK) {  // somebody has a lease on it: wait for its end
+    struct stat st{};
+    if (::fstatat(dir.get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) return Fd();
+    file = open_at(dir.get(), name.c_str(), kRead & ~O_NONBLOCK);
+  }
+  if (!file) {
+    if (errno == ENXIO) return Fd();  // a socket
+    if (errno == EACCES || errno == EPERM) throw std::system_error(errno, std::generic_category(), "static file");
+    found_nothing();
+    return Fd();
+  }
+  struct stat st{};
+  if (::fstat(file.get(), &st) != 0 || !S_ISREG(st.st_mode)) return Fd();
+  return file;
 }
 
 }  // namespace wh

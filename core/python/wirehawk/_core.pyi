@@ -863,7 +863,12 @@ class FoundFile:
     def is_open(self) -> bool: ...
 
     def close(self) -> None:
-        """Close the file if it is still open."""
+        """Close the file, or its directory, if it is still open."""
+
+    def open(self) -> int | None:
+        """
+        As open_file(), once, if find_file() neither read nor opened it: from the directory where that found it.
+        """
 
     def range(self, offset: int, length: int, chunk_size: int) -> FileRange:
         """
@@ -873,6 +878,11 @@ class FoundFile:
 def find_file(root: bytes, path: bytes, index: bytes | None, max_read: int, variants: Sequence[str] = []) -> FoundFile | None:
     """
     The regular file `path` below the directory `root` (`index`: if that is a directory, this one in it), without following symlinks. Its content comes with it if it has at most `max_read` bytes; a larger one is open (-1: neither). The first file next to it with one of the suffixes `variants` takes its place. Blocks.
+    """
+
+def open_file(root: bytes, path: bytes) -> int | None:
+    """
+    A descriptor of the regular file `path` below the directory `root`, opened without following symlinks; the caller closes it. None: there is no such file. Blocks.
     """
 
 def _openat2(state: int | None = None) -> int | None:

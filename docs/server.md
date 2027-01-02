@@ -144,7 +144,12 @@ neither way follows a symlink or leaves the directory.
 
 A static file that is replaced on disk after it was found is still sent whole, as it was then and
 with its own `ETag`. (Only for a request with `If-None-Match` or `If-Modified-Since` that needs the file after
-all, it is opened again.)
+all, it is opened later, from the directory where it was found and without following a symlink.)
+
+The path that a subclass of `StaticFiles` returns from its own `resolve()` is treated the same way if it is below the
+directory: a symlink on it is a 404. There are two exceptions, where the file is opened by its path and symlinks are
+followed: a path elsewhere, and with `follow_symlinks=True` a path that is not the one from `super().resolve()`. Nobody you
+don't trust may then be able to change the directories on the path.
 
 (file-conditions)=
 `FileResponse` and static files answer conditional requests as RFC 9110 describes, in both server forms:

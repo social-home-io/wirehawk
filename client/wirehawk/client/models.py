@@ -67,6 +67,18 @@ class Request:
     def __repr__(self) -> str:
         return _repr_with_url(self, "url")
 
+    def _copy(self) -> Request:
+        """One with headers of its own. Several times as fast as ``dataclasses.replace()``."""
+        return Request(
+            self.method,
+            self.url,
+            self.headers.copy(),
+            self.content,
+            self.timeout,
+            self.http_version,
+            self.fresh_connection,
+        )
+
 
 @dataclass(slots=True, repr=False)
 class _ForwardRequest(Request):
