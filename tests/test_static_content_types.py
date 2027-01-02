@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import mimetypes
+import threading
 from pathlib import Path
 from typing import Any
 
 import pytest
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import Application, ExecutionMode, StaticFiles
+from wirehawk.web import response as _response
+from wirehawk.web.response import _guess_type
 
 CFG = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1)
 TYPES = {".ts": "video/mp2t", ".HTML": "text/html; charset=utf-8", ".gz": "application/x-own"}
@@ -88,3 +92,70 @@ def test_invalid_types_are_refused_at_once(root, types: Any, error):
 def test_only_a_mapping(root):
     with pytest.raises(TypeError, match="content_types"):
         StaticFiles(root, content_types=[(".ts", "video/mp2t")])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("loaded", [False, True])
+def test_the_type_is_that_of_mimetypes(monkeypatch, loaded):
+    """Also in the cases that FileResponse doesn't look up itself, and for a type that is added late."""
+    mimetypes.init()
+    monkeypatch.setitem(mimetypes.types_map, ".late", "text/late")
+    monkeypatch.setattr(_response._Types, "loaded", loaded)
+    names = [
+        "a.txt",
+        "A.HTML",
+        "a.b.css",
+        "a.tar.gz",
+        "a.tgz",
+        "a.svgz",
+        "a.js.br",
+        "a.Z",
+        "a.z",
+        ".txt",
+        "..txt",
+        "a",
+        "a.",
+    ]
+    names += [
+        "a.unknown",
+        "http:a.txt",
+        "data:text/x,a.png",
+        "a.txt?b.css",
+        "a b.png",
+        "\u00e9.pdf",
+        "a.late",
+        "a.LATE",
+    ]
+    for name in names:
+        assert _guess_type(name) == mimetypes.guess_type(name), name
+
+
+def test_types_are_right_while_another_thread_loads_the_tables(monkeypatch, tmp_path):
+    """``mimetypes.inited`` is true from the moment that starts."""
+    table = tmp_path / "mime.types"
+    table.write_text("application/x-own own\n")
+    loading, go_on = threading.Event(), threading.Event()
+    read = mimetypes.MimeTypes.read
+
+    def slow(self: Any, *args: Any) -> None:
+        if threading.current_thread() is first:
+            loading.set()
+            assert go_on.wait(5)
+        read(self, *args)
+
+    for name in ("suffix_map", "encodings_map", "types_map", "common_types"):
+        monkeypatch.setattr(mimetypes, name, getattr(mimetypes, name).copy())
+    monkeypatch.setattr(mimetypes, "_db", None)
+    monkeypatch.setattr(mimetypes, "inited", False)
+    monkeypatch.setattr(mimetypes, "knownfiles", [str(table)])
+    monkeypatch.setattr(mimetypes.MimeTypes, "read", slow)
+    monkeypatch.setattr(_response._Types, "loaded", False)
+    first = threading.Thread(target=mimetypes.init)
+    first.start()
+    try:
+        assert loading.wait(5)
+        assert mimetypes.inited
+        assert [_guess_type("a.own") for _ in range(2)] == [("application/x-own", None)] * 2
+    finally:
+        go_on.set()
+        first.join()
+    assert _guess_type("a.own") == ("application/x-own", None)

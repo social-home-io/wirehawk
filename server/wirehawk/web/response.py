@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import functools
 import inspect
 import io
@@ -52,6 +53,7 @@ __all__ = [
 ]
 
 BodyChunks = Iterable[bytes | str] | AsyncIterable[bytes | str]
+CodedBody = tuple[str, bytes]  # a body that was compressed for one request, after its coding
 
 #: The JSON codec of the application handling the current request
 #: (``ServerConfig.json``); set by the dispatcher, read by :func:`json_response`.
@@ -259,12 +261,18 @@ class StreamResponse:
             items.extend(("Set-Cookie", c.header_value()) for c in self._cookies.values())
         return items
 
-    def _head(self, request: Request) -> list[tuple[str, str]]:
+    def _head(self, request: Request, coding: str | None = None) -> list[tuple[str, str]]:
         """The headers to send as the answer to ``request``: with security and CORS policies applied.
 
-        They are not stored on the response, which other requests may share.
+        ``coding``: how the body was compressed for this request. They are not stored on the response,
+        which other requests may share.
         """
         items = self._wire_headers()
+        if coding is not None:
+            vary = ", ".join([v for k, v in items if k.lower() == "vary"])
+            items = [item for item in items if item[0].lower() != "vary"]
+            items.append(("Content-Encoding", coding))
+            items.append(("Vary", f"{vary}, Accept-Encoding" if vary else "Accept-Encoding"))
         preset = request._config.security_headers
         if preset is not None:
             items += preset._missing(items, tls=preset.hsts is not None and request.secure)
@@ -285,29 +293,50 @@ class StreamResponse:
             ch.prepare_state = ch.response = None
             raise ConnectionClosedError("connection closed")
 
-    def _enter_hooks(self, request: Request) -> bool:
-        """Whether the prepare step still has to run for this request (raises if it failed or is running)."""
+    def _enter_hooks(self, request: Request, again: bool) -> bool:
+        """Whether the hooks still have to run for this request (raises if they failed or are running).
+
+        ``again``: they do for each copy that is made of the response. There is a second one if the head of
+        the first was refused as invalid, and the handler repaired the response.
+        """
         ch = request._channel
         state = ch.prepare_state
         if state is not None and state[0] is self:
-            if state[1] == _HOOKS_DONE:
+            if state[1] == _HOOKS_DONE and not again:
                 return False
-            raise RuntimeError("response not sendable: an on_response_prepare hook failed or is still running")
+            if state[1] != _HOOKS_DONE:
+                raise RuntimeError("response not sendable: an on_response_prepare hook failed or is still running")
         ch.prepare_state = (self, _HOOKS_RUNNING)  # stays so if a hook raises
         self._check_released(request)
         return True
 
-    async def _arun_hooks(self, prep: ResponsePrepare, request: AsyncRequest) -> None:
-        if not request._channel.aborted and self._enter_hooks(request):
-            await prep.run_async(request, self)
-            request._channel.prepare_state = (self, _HOOKS_DONE)
-            self._check_released(request)
+    async def _arun_hooks(
+        self, prep: ResponsePrepare, request: AsyncRequest, sent: StreamResponse | None = None
+    ) -> CodedBody | None:
+        """Run the hooks on ``sent``, the copy of this response for the request (if it makes one).
 
-    def _run_hooks(self, prep: ResponsePrepare, request: SyncRequest) -> None:
-        if not request._channel.aborted and self._enter_hooks(request):
-            prep.run_sync(request, self)
-            request._channel.prepare_state = (self, _HOOKS_DONE)
-            self._check_released(request)
+        Returns the body if it was compressed for the request."""
+        if request._channel.aborted:
+            return None
+        if not self._enter_hooks(request, sent is not None):
+            return prep.compress(request, self)
+        coded = await prep.run_async(request, self if sent is None else sent)
+        request._channel.prepare_state = (self, _HOOKS_DONE)
+        self._check_released(request)
+        return coded
+
+    def _run_hooks(
+        self, prep: ResponsePrepare, request: SyncRequest, sent: StreamResponse | None = None
+    ) -> CodedBody | None:
+        """As :meth:`_arun_hooks`."""
+        if request._channel.aborted:
+            return None
+        if not self._enter_hooks(request, sent is not None):
+            return prep.compress(request, self)
+        coded = prep.run_sync(request, self if sent is None else sent)
+        request._channel.prepare_state = (self, _HOOKS_DONE)
+        self._check_released(request)
+        return coded
 
     # ------------------------------------------------------------ starting the response
     async def _start_async(self, request: AsyncRequest, *, send: bool = False) -> bool:
@@ -609,7 +638,7 @@ class SyncStreamResponse(StreamResponse):
 class Response(StreamResponse):
     """A response with a complete body."""
 
-    __slots__ = ("_from_http_exception", "body")
+    __slots__ = ("_compressed", "_from_http_exception", "body")
 
     def __init__(
         self,
@@ -632,6 +661,8 @@ class Response(StreamResponse):
             content_type = f"{content_type}; charset={charset}"
         super().__init__(status=status, reason=reason, headers=headers, content_type=content_type)
         self._from_http_exception = False
+        #: The body that was compressed, and the results by coding and level (see ``ResponseCompressor``).
+        self._compressed: tuple[bytes, dict[tuple[str, int], bytes]] | None = None
         self.body: bytes | bytearray | memoryview = body if body is not None else b""
 
     @property
@@ -641,28 +672,37 @@ class Response(StreamResponse):
         label = _parse_content_type(content_type)[1].get("charset") if content_type else None
         return bytes(self.body).decode(text_codec(label) or "utf-8", errors="replace")
 
-    def _respond(self, request: Request) -> None:
+    def _respond(self, request: Request, coded: CodedBody | None = None) -> None:
         if self._abort_started(request):  # again: a stream may have started while the hooks ran
             return
         self._prepared = self._eof = True
-        if not request._channel.respond(self.status, self._head(request), self.body, self._write_timeout):
+        coding, body = (None, self.body) if coded is None else coded
+        if not request._channel.respond(self.status, self._head(request, coding), body, self._write_timeout):
             self._lost(request)  # a worker was faster since the last look
+        elif coded is not None:
+            request._channel.sent = coded
+
+    def _as_sent(self, coded: CodedBody) -> Response:
+        """The response as a client got it, for the access log."""
+        sent = copy.copy(self)
+        sent.headers = self.headers.copy()
+        coding, sent.body = coded
+        vary = ", ".join(sent.headers.get_all("vary"))
+        sent.headers["Content-Encoding"] = coding
+        sent.headers["Vary"] = f"{vary}, Accept-Encoding" if vary else "Accept-Encoding"
+        return sent
 
     async def _send_async(self, request: AsyncRequest) -> None:
         if self._abort_started(request):
             return
         prep = request._prepare
-        if prep is not None:
-            await self._arun_hooks(prep, request)
-        self._respond(request)
+        self._respond(request, None if prep is None else await self._arun_hooks(prep, request))
 
     def _send_sync(self, request: SyncRequest) -> None:
         if self._abort_started(request):
             return
         prep = request._prepare
-        if prep is not None:
-            self._run_hooks(prep, request)
-        self._respond(request)
+        self._respond(request, None if prep is None else self._run_hooks(prep, request))
 
 
 def json_response(
@@ -778,7 +818,7 @@ class _FilePlan:
 class FileResponse(StreamResponse):
     """Send a file, or the ranges of it that a client asks for, with Last-Modified/ETag validation."""
 
-    __slots__ = ("_coded", "_known", "_own", "_undo", "chunk_size", "path")
+    __slots__ = ("_below", "_coded", "_known", "_own", "chunk_size", "path")
 
     INLINE_LIMIT = 256 * 1024  # smaller files are sent in a single respond()
     MAX_RANGES = 32  # a request for more gets the whole file: each one takes a read of its own
@@ -799,13 +839,39 @@ class FileResponse(StreamResponse):
         self.chunk_size = chunk_size
         #: For the next send: which ``path``, and what StaticFiles found there (see ``_read_ahead()``).
         self._known: tuple[Path, _core.FoundFile] | None = None
-        #: The ``ETag`` and ``Last-Modified`` of the file at the last send. Any others are the handler's.
+        #: Which ``path`` StaticFiles found, and the directory that it must not leave, nor follow a symlink in.
+        self._below: tuple[Path, Path] | None = None
+        #: The ``ETag`` and ``Last-Modified`` of the file at the last look at it. Any others are the handler's.
         self._own: tuple[str, str] | None = None
         #: Which ``path`` is a file that StaticFiles found next to the one asked for: its coding and the original name.
         self._coded: tuple[Path, str, str] | None = None
-        #: What the last send changed for its request only (see ``_restore()``): the status before and after, and
-        #: the content type before and after if several ranges were sent.
-        self._undo: tuple[int, int, tuple[str, str] | None] | None = None
+
+    def _copy(self) -> FileResponse:
+        """What one request is answered with: requests may share this response, also at the same time.
+
+        The plan, the headers of the file and the hooks only change the copy. It takes over what
+        StaticFiles found, which counts for one send.
+        """
+        cls = type(self)
+        if cls is FileResponse:
+            sent = cls.__new__(cls)
+            sent.status = self.status
+            sent._reason = self._reason
+            sent._content = sent._channel = None
+            sent._ahead = False
+            sent._write_timeout = self._write_timeout
+            sent.path = self.path
+            sent.chunk_size = self.chunk_size
+            sent._below = self._below
+            sent._coded = self._coded
+            sent._own = None
+        else:  # with what a subclass added
+            sent = copy.copy(self)
+        sent._prepared = sent._eof = False
+        sent.headers = self.headers.copy()
+        sent._cookies = None if self._cookies is None else dict(self._cookies)
+        sent._known, self._known = self._known, None
+        return sent
 
     @classmethod
     def _read_ahead(cls, request: Request, chunk_size: int | None) -> int:
@@ -824,7 +890,19 @@ class FileResponse(StreamResponse):
             return -1
         return min(cls.INLINE_LIMIT, chunk_size or request._config.file_chunk_size)
 
-    def _stat(self) -> os.stat_result:
+    def _names(self) -> tuple[bytes, bytes] | None:
+        """The directory and the path below it, for a file that only the native code may look up again."""
+        if (below := self._below) is None or below[0] is not self.path:  # (another path was set since)
+            return None
+        root = os.fsencode(below[1])
+        return root, os.fsencode(below[0])[len(root) :]  # a slash at the beginning does no harm
+
+    def _stat(self) -> _FileStat:
+        if (names := self._names()) is not None:
+            if (found := _core.find_file(*names, None, -1)) is None:
+                raise HTTPNotFound()
+            found.close()  # only its metadata counts
+            return found
         try:
             st = os.stat(self.path)
         except OSError as exc:
@@ -833,8 +911,20 @@ class FileResponse(StreamResponse):
             raise HTTPNotFound()
         return st
 
-    def _open(self) -> int:
-        """A descriptor of the file. Its metadata and content come from there: the path may lead to another one soon."""
+    def _open(self, known: tuple[Path, _core.FoundFile] | None = None) -> int:
+        """A descriptor of the file. Its metadata and content come from there: the path may lead to another one soon.
+
+        ``known``: what StaticFiles found, without opening it."""
+        if (below := self._below) is not None and below[0] is self.path:
+            if known is not None and known[0] is self.path:
+                fd = known[1].open()  # still in the directory where it was found
+            else:
+                names = self._names()
+                assert names is not None
+                fd = _core.open_file(*names)
+            if fd is None:
+                raise HTTPNotFound()
+            return fd
         try:
             return os.open(self.path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)  # a pipe would block
         except OSError:
@@ -849,7 +939,7 @@ class FileResponse(StreamResponse):
             etag = f'{etag[:-1]}-{coded[1]}"'  # the original may have the same time and size
         headers, own = self.headers, self._own
         self._own = etag, modified
-        if own is not None:  # sent before: those are of the file as it was
+        if own is not None:  # the file was replaced since the first look
             for name, value in (("ETag", own[0]), ("Last-Modified", own[1])):
                 if headers.get(name) == value:
                     del headers[name]
@@ -885,7 +975,7 @@ class FileResponse(StreamResponse):
         if (coded := self._coded) is not None and coded[0] is self.path:
             _, headers["Content-Encoding"], name = coded
         if "content-type" not in headers:
-            ctype, enc = mimetypes.guess_type(name)
+            ctype, enc = _guess_type(name)
             # A compressed file (foo.json.gz) is served as the archive it is:
             # with Content-Encoding the client would transparently unpack it
             # and save / interpret the content under the .gz name.
@@ -894,28 +984,12 @@ class FileResponse(StreamResponse):
             )
         headers.setdefault("Accept-Ranges", "bytes")
 
-    def _restore(self) -> None:
-        """Undo what a 206 or 304 changed in a response that is sent again, unless somebody changed it since."""
-        assert self._undo is not None
-        (status, sent, types), self._undo = self._undo, None
-        if self.status == sent:
-            self.status = status
-        if sent == 206:
-            self.headers.pop("Content-Range", None)
-            self.headers.pop("Content-Length", None)
-        if types is not None and self.headers.get("Content-Type") == types[1]:
-            self.headers["Content-Type"] = types[0]
-
-    def _not_modified(self) -> _FilePlan:
-        self._undo = self.status, 304, None
-        return _FilePlan(304)
-
     def _unchanged(self, request: Request, st: _FileStat) -> _FilePlan | None:
         """The plan if ``st`` of a regular file is all it takes, for a 304."""
         if self._precondition(request, *self._set_validators(st)) != 304:
             return None
         self._describe()
-        return self._not_modified()
+        return _FilePlan(304)
 
     def _plan(self, request: Request, st: _FileStat) -> _FilePlan:
         if not stat.S_ISREG(st.st_mode):
@@ -925,7 +999,7 @@ class FileResponse(StreamResponse):
         etag, modified = self._set_validators(st)
         condition = self._precondition(request, etag, modified)
         if condition == 304:
-            return self._not_modified()
+            return _FilePlan(304)
         if condition is not None:
             raise HTTPPreconditionFailed(headers=self._error_headers())
         rh = request.headers
@@ -950,7 +1024,6 @@ class FileResponse(StreamResponse):
                     return plan
             elif byte_range is not None:
                 headers["Content-Range"] = f"bytes {byte_range.start}-{byte_range.end}/{size}"
-                self._undo = self.status, 206, None
                 return self._sized(206, byte_range.start, byte_range.length)
         return self._sized(self.status, 0, size)
 
@@ -974,9 +1047,8 @@ class FileResponse(StreamResponse):
             parts.append((head, part.start, part.length))
             length += len(head) + part.length
             before = "\r\n"
-        headers["Content-Type"] = multipart = f"multipart/byteranges; boundary={boundary}"
+        headers["Content-Type"] = f"multipart/byteranges; boundary={boundary}"
         headers["Content-Length"] = str(length)
-        self._undo = self.status, 206, (content_type, multipart)
         return _FilePlan(206, ranges[0].start, length, tuple(parts), end)
 
     def _sized(self, status: int, offset: int, length: int) -> _FilePlan:
@@ -1001,12 +1073,12 @@ class FileResponse(StreamResponse):
                 return body  # truncated meanwhile: no other part may take its place
         return body + plan.end
 
-    def _claim(self, request: Request) -> bool:
+    def _claim(self, request: Request, sent: FileResponse) -> bool:
         """Right before the head goes out: ``False`` if another response started meanwhile (the plan,
         the hooks or the read were awaited) and the exchange was aborted for it."""
         if self._abort_started(request):
             return False
-        self._prepared = self._eof = True
+        self._prepared = self._eof = sent._prepared = sent._eof = True
         self._claiming(request._channel)
         return True
 
@@ -1022,7 +1094,10 @@ class FileResponse(StreamResponse):
         anew. It counts once: a response that is sent again looks at the file again.
         """
         known, self._known = self._known, None
-        if known is None or known[0] is not self.path:  # (another path was set since)
+        if known is None:
+            return None
+        if known[0] is not self.path:  # (another path was set since)
+            known[1].close()
             return None
         st = known[1]
         content = st.content
@@ -1034,15 +1109,21 @@ class FileResponse(StreamResponse):
             if plan.status == 206:
                 content = content.part(plan.offset, plan.length)
             return plan, None if plan.status == 304 else content, None
-        if request.method == "HEAD":
-            return self._plan(request, st), None, None
-        if not st.is_open:  # a conditional request, or an async handler asked for the file
-            return None if (unchanged := self._unchanged(request, st)) is None else (unchanged, None, None)
+        # What is open is closed here if it isn't handed on: a traceback that somebody keeps would hold it.
+        keep = False
         try:
-            return self._plan(request, st), None, st
-        except BaseException:
-            st.close()
-            raise
+            if request.method == "HEAD":
+                return self._plan(request, st), None, None
+            if not st.is_open:  # a conditional request, or an async handler asked for the file
+                unchanged = self._unchanged(request, st)
+                keep = unchanged is None  # for the caller, who opens the file
+                return None if unchanged is None else (unchanged, None, None)
+            plan = self._plan(request, st)
+            keep = True
+            return plan, None, st
+        finally:
+            if not keep:
+                st.close()
 
     @staticmethod
     def _range(
@@ -1077,21 +1158,21 @@ class FileResponse(StreamResponse):
         return cls._reader(fd, offset)
 
     def _prepare_file(
-        self, request: Request, compared: bool = False
+        self, request: Request, known: tuple[Path, _core.FoundFile] | None = None
     ) -> tuple[_FilePlan, bytes | None, BinaryIO | None]:
         """The plan with its small body read, or with the file opened at its offset (one trip to a worker thread).
 
-        ``compared``: a conditional request needs the file, as StaticFiles found it."""
+        ``known``: what StaticFiles found, if a conditional request needs the file after all."""
         if request.method == "HEAD":
             return self._plan(request, self._stat()), None, None
         rh = request.headers
         if (
-            not compared
+            known is None
             and (rh.get("if-none-match") is not None or rh.get("if-modified-since") is not None)
             and (unchanged := self._unchanged(request, self._stat())) is not None  # without opening the file
         ):
             return unchanged, None, None
-        fd = self._open()
+        fd = self._open(known)
         try:
             plan = self._plan(request, os.fstat(fd))
             large = plan.length > min(self.INLINE_LIMIT, self._chunk_size(request))
@@ -1148,13 +1229,12 @@ class FileResponse(StreamResponse):
     async def _send_async(self, request: AsyncRequest) -> None:
         if self._abort_started(request):
             return
-        if self._undo is not None:
-            self._restore()
+        sent = self._copy()
         data: bytes | _core.Content | None
         file: _ExecutorFile | None = None
         found: _core.FoundFile | None = None
-        compared = self._known is not None
-        if (known := self._at_hand(request)) is not None:
+        first = sent._known
+        if (known := sent._at_hand(request)) is not None:
             plan, data, found = known
         else:
             # File system calls (stat, open, read) run in the default executor:
@@ -1162,46 +1242,59 @@ class FileResponse(StreamResponse):
             loop = asyncio.get_running_loop()
 
             def prepare() -> tuple[_FilePlan, bytes | None, _ExecutorFile | None]:
-                plan, data, opened = self._prepare_file(request, compared)
+                plan, data, opened = sent._prepare_file(request, first)
                 return plan, data, _ExecutorFile(loop, opened) if opened is not None else None
 
-            preparing = loop.run_in_executor(None, prepare)
+            try:
+                preparing = loop.run_in_executor(None, prepare)
+            except BaseException:
+                _close_known(first)
+                raise
             try:
                 plan, data, file = await asyncio.shield(preparing)
             except asyncio.CancelledError:
-                preparing.add_done_callback(_discard_prepared)
+                preparing.add_done_callback(functools.partial(_discard_prepared, first))
+                raise
+            except BaseException:
+                _close_known(first)
                 raise
             finally:
                 del preparing  # it holds the error, whose traceback holds this frame
         try:
-            self.status = plan.status
+            sent.status = plan.status
             prep = request._prepare
             if prep is not None:  # the hooks see the final metadata (type, ETag, length, range)
-                await self._arun_hooks(prep, request)
-            status, headers = self.status, self._head(request)
+                await self._arun_hooks(prep, request, sent)
+            status, headers = sent.status, sent._head(request)
             ch = request._channel
-            if not self._claim(request):
+            if not self._claim(request, sent):
                 return
             if (file is None and found is None) or status == 304:
                 if plan.status == 206 and data is not None and len(data) < plan.length:
                     request.abort()  # truncated meanwhile: it is not what Content-Range says
                     return
-                self._hand_over(request, status, headers, None if status == 304 else data)
+                if not ch.respond(status, headers, None if status == 304 else data, sent._write_timeout):
+                    self._lost(request)  # a worker was faster since the last look
+                else:
+                    ch.sent = sent
                 return
-            chunk_size = self._chunk_size(request)
+            chunk_size = sent._chunk_size(request)
             if self._sent_by_connection(ch, status, headers, plan.length):
                 body = self._range(plan, found or file, chunk_size)
                 if file is not None:
                     file.close_now()  # the connection has its own descriptor
-                if not await ch.respond_file(status, headers, body, self._write_timeout):
+                if not await ch.respond_file(status, headers, body, sent._write_timeout):
                     self._lost(request)
+                else:
+                    ch.sent = sent
                 return
             if found is not None:
                 file = _ExecutorFile(asyncio.get_running_loop(), self._open_found(found, plan.offset))
             assert file is not None
-            if not await ch.start(status, headers, self._write_timeout):
+            if not await ch.start(status, headers, sent._write_timeout):
                 self._lost(request)
                 return
+            ch.sent = sent
             for head, offset, length in plan.parts:
                 if not ch.write_ahead(head):
                     await ch.write(head)
@@ -1225,45 +1318,50 @@ class FileResponse(StreamResponse):
     def _send_sync(self, request: SyncRequest) -> None:
         if self._abort_started(request):
             return
-        if self._undo is not None:
-            self._restore()
+        sent = self._copy()
         data: bytes | _core.Content | None
         file: BinaryIO | None = None
         found: _core.FoundFile | None = None
-        compared = self._known is not None
-        if (known := self._at_hand(request)) is not None:
+        first = sent._known
+        if (known := sent._at_hand(request)) is not None:
             plan, data, found = known
         else:
-            plan, data, file = self._prepare_file(request, compared)
+            plan, data, file = sent._prepare_file(request, first)
         try:
-            self.status = plan.status
+            sent.status = plan.status
             prep = request._prepare
             if prep is not None:  # the hooks see the final metadata (type, ETag, length, range)
-                self._run_hooks(prep, request)
-            status, headers = self.status, self._head(request)
+                self._run_hooks(prep, request, sent)
+            status, headers = sent.status, sent._head(request)
             ch = request._channel
-            if not self._claim(request):
+            if not self._claim(request, sent):
                 return
             if (file is None and found is None) or status == 304:
                 if plan.status == 206 and data is not None and len(data) < plan.length:
                     request.abort()  # truncated meanwhile: it is not what Content-Range says
                     return
-                self._hand_over(request, status, headers, None if status == 304 else data)
+                if not ch.respond(status, headers, None if status == 304 else data, sent._write_timeout):
+                    self._lost(request)  # a worker was faster since the last look
+                else:
+                    ch.sent = sent
                 return
-            chunk_size = self._chunk_size(request)
+            chunk_size = sent._chunk_size(request)
             if self._sent_by_connection(ch, status, headers, plan.length):
                 body = self._range(plan, found or file, chunk_size)
                 if file is not None:
                     file.close()  # the connection has its own descriptor
-                if not ch.respond_file(status, headers, body, self._write_timeout):
+                if not ch.respond_file(status, headers, body, sent._write_timeout):
                     self._lost(request)
+                else:
+                    ch.sent = sent
                 return
             if found is not None:
                 file = self._open_found(found, plan.offset)
             assert file is not None
-            if not ch.start(status, headers, self._write_timeout):
+            if not ch.start(status, headers, sent._write_timeout):
                 self._lost(request)
                 return
+            ch.sent = sent
             reader = SyncFileReader(file)
             for head, offset, length in plan.parts:
                 if not ch.write_ahead(head):
@@ -1285,10 +1383,41 @@ class FileResponse(StreamResponse):
                 file.close()
 
 
-def _discard_prepared(preparing: asyncio.Future[tuple[_FilePlan, bytes | None, _ExecutorFile | None]]) -> None:
-    """The response was cancelled while its file was opened: close it."""
-    if not preparing.cancelled() and preparing.exception() is None and (file := preparing.result()[2]) is not None:
+def _close_known(known: tuple[Path, _core.FoundFile] | None) -> None:
+    """The file was not prepared, and the executor may not even have begun with it. A traceback that somebody
+    keeps would hold what StaticFiles found. Does nothing if that was used."""
+    if known is not None:
+        known[1].close()
+
+
+def _discard_prepared(
+    known: tuple[Path, _core.FoundFile] | None,
+    preparing: asyncio.Future[tuple[_FilePlan, bytes | None, _ExecutorFile | None]],
+) -> None:
+    """The response was cancelled while its file was opened: close it, or what was ``known`` if that failed."""
+    if preparing.cancelled() or preparing.exception() is not None:
+        _close_known(known)
+    elif preparing.exception() is None and (file := preparing.result()[2]) is not None:
         file.close_soon()
+
+
+class _Types:
+    """The tables of :mod:`mimetypes`."""
+
+    #: Whether they are complete. ``mimetypes.inited`` is true from the moment that starts to load them.
+    loaded = False
+
+
+def _guess_type(name: str) -> tuple[str | None, str | None]:
+    """``mimetypes.guess_type()`` for a file name. That one parses it as a URL first, which takes most of its time."""
+    if _Types.loaded and ":" not in name:
+        ext = os.path.splitext(name)[1]
+        low = ext.lower()
+        if low not in mimetypes.suffix_map and ext not in mimetypes.encodings_map:
+            return mimetypes.types_map.get(low), None
+    guessed = mimetypes.guess_type(name)  # loads them itself if another thread is not ready with that
+    _Types.loaded = True
+    return guessed
 
 
 @functools.lru_cache(maxsize=1024)

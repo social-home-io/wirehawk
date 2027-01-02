@@ -144,7 +144,12 @@ neither way follows a symlink or leaves the directory.
 
 A static file that is replaced on disk after it was found is still sent whole, as it was then and
 with its own `ETag`. (Only for a request with `If-None-Match` or `If-Modified-Since` that needs the file after
-all, it is opened again.)
+all, it is opened later, from the directory where it was found and without following a symlink.)
+
+The path that a subclass of `StaticFiles` returns from its own `resolve()` is treated the same way if it is below the
+directory: a symlink on it is a 404. There are two exceptions, where the file is opened by its path and symlinks are
+followed: a path elsewhere, and with `follow_symlinks=True` a path that is not the one from `super().resolve()`. Nobody you
+don't trust may then be able to change the directories on the path.
 
 (file-conditions)=
 `FileResponse` and static files answer conditional requests as RFC 9110 describes, in both server forms:
@@ -163,6 +168,10 @@ all, it is opened again.)
   whenever the content changes, or clients keep the old file.
 - Conditions only apply to GET and HEAD, and to responses with a 2xx status: an error page sent with
   `FileResponse("404.html", status=404)` always has its body.
+
+An application may keep a `FileResponse` and return it for many requests, also at the same time. Each one gets its own
+answer, and the status and headers of the kept object stay as you set them. Keep only those that you make: one that
+`StaticFiles` returned to you may be of a compressed file ([`precompressed`](precompressed-files)) that not every client accepts.
 
 The `ETag`, the length and the content always belong to the same file, also if it is replaced while the
 response is prepared. To replace a file safely, write a new one and rename it: a file that is changed in place may be sent
@@ -2676,7 +2685,10 @@ compression are both disabled, it skips this step entirely.
   `HTTPException` bodies and the debug 500 page.
 - Changing `status` updates the reason phrase unless you set `reason=`
   explicitly. If requests share a `Response`, the hooks run once for each
-  request that sends it and mutate the shared object.
+  request that sends it and mutate the shared object. Compression doesn't: each
+  client gets a coding that it accepts. Of a `FileResponse`, each request sends a
+  copy, and the hooks get that copy: what they change is for that request only. If
+  its head is refused as invalid and the handler sends the response again, they get the new copy.
 - If a hook is cancelled, the server drops the exchange and logs it as
   `aborted` without retrying the hooks. This applies to normal responses and
   error pages in both sync and async handlers.

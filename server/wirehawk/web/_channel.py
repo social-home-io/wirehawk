@@ -180,6 +180,7 @@ class AsyncChannel:
         "responding",
         "response",
         "scope",
+        "sent",
         "watched",
         "websocket",
     )
@@ -221,6 +222,9 @@ class AsyncChannel:
         self.prepare_state: tuple[Any, int] | None = None
         #: The response whose head was sent (see response.py): the access log reports it.
         self.response: Any = None
+        #: What the client got of it, if that is not the response itself, for the access log: the copy of a
+        #: FileResponse, or the coding and the compressed body of a Response.
+        self.sent: Any = None
         #: What a ``request.respond()`` that runs is sending; None as soon as another response was faster.
         self.responding: Any = None
         #: That response has the exchange, or is about to get it: if it fails, nothing else can be sent.
@@ -521,6 +525,7 @@ class SyncChannel:
         "_released",
         "_responding",
         "_response",
+        "_sent",
         "_websocket",
         "head_result",
         "log_bridge",
@@ -554,6 +559,7 @@ class SyncChannel:
         self._websocket: _core.WebSocket | None = None
         self._prepare_state: tuple[Any, int] | None = None
         self._response: Any = None
+        self._sent: Any = None
 
     @property
     def exchange(self) -> _core.Exchange:
@@ -641,6 +647,18 @@ class SyncChannel:
             self._response = value
         else:
             self._parent.response = value
+
+    @property
+    def sent(self) -> Any:
+        """(see AsyncChannel), shared with the async request."""
+        return self._sent if self._parent is None else self._parent.sent
+
+    @sent.setter
+    def sent(self, value: Any) -> None:
+        if self._parent is None:
+            self._sent = value
+        else:
+            self._parent.sent = value
 
     @property
     def responding(self) -> Any:

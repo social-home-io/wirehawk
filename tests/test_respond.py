@@ -712,12 +712,15 @@ def test_another_thread_is_faster_by_a_moment(serve: Any, pki: Any, monkeypatch:
         late = Response(status=202) if kind == "complete" else StreamResponse(content=iter([b"late"]), status=202)
         head = late._head
 
-        def prepare_first(req: Request) -> Any:
+        def prepare_first(req: Request, *coding: Any) -> Any:
             stream.prepare(request)
             stream.write(b"str")
-            return head(req)
+            return head(req, *coding)
 
-        monkeypatch.setattr(type(late), "_head", lambda self, req: prepare_first(req) if self is late else head(req))
+        def replaced(self: Any, req: Request, *coding: Any) -> Any:
+            return (prepare_first if self is late else head)(req, *coding)
+
+        monkeypatch.setattr(type(late), "_head", replaced)
         monkeypatch.setattr(SyncStreamResponse, "_head", lambda self, req: [("Content-Length", "6")])
         try:
             request.respond(late)
