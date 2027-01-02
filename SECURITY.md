@@ -25,6 +25,5 @@ We close reports that we can't reproduce. You can add the missing details later.
 
 ## How to report
 
-Report it privately through
-[GitHub's vulnerability reporting](https://github.com/social-home-io/wirehawk/security/advisories/new).
+Send it by email to [security@wirehawk.net](mailto:security@wirehawk.net).
 Please don't open a public issue or pull request for it before a fix is released.
