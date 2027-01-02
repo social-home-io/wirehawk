@@ -25,6 +25,7 @@
 
 #include <nghttp2/nghttp2.h>
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -94,6 +95,9 @@ class H2Exchange final : public Exchange {
  public:
   H2Exchange(IoThread& io, std::weak_ptr<Engine> engine, std::shared_ptr<H2ServerSession> owner, Impl* impl, int32_t id)
       : Exchange(io, std::move(engine)), owner_(std::move(owner)), impl_(impl), id_(id) {}
+  ~H2Exchange() override {
+    if (left_behind_) left_behind_->fetch_sub(1, std::memory_order_relaxed);
+  }
 
   const char* http_version() const noexcept override { return "2"; }
   bool attached() const noexcept override { return impl_ != nullptr; }
@@ -102,6 +106,11 @@ class H2Exchange final : public Exchange {
     impl_ = nullptr;
   }
   int32_t id() const noexcept { return id_; }
+  // The stream ended before the response did: counted until the application drops the exchange, in any thread.
+  void leave_behind(std::shared_ptr<std::atomic<uint32_t>> count) noexcept {
+    count->fetch_add(1, std::memory_order_relaxed);
+    left_behind_ = std::move(count);
+  }
 
  protected:
   void do_respond(int status, Headers headers, Payload body, DoneCb done, bool notify_head) override;
@@ -122,6 +131,7 @@ class H2Exchange final : public Exchange {
   std::shared_ptr<H2ServerSession> owner_;
   Impl* impl_;
   int32_t id_;
+  std::shared_ptr<std::atomic<uint32_t>> left_behind_;  // the session's, see leave_behind()
 };
 
 // -------------------------------------------------------------------- Impl
@@ -183,6 +193,11 @@ struct H2ServerSession::Impl {
   double batch_write_timeout = 0;
   Clock::time_point rst_window{};
   uint32_t rst_count = 0;
+  // Exchanges whose stream was reset, by either side, while the application worked on them. They take
+  // places of max_concurrent_streams: a client could otherwise start any number of handlers by
+  // resetting its streams, or by making the session reset them. Null until there is one.
+  std::shared_ptr<std::atomic<uint32_t>> left_behind;
+  uint32_t admitted = 0;       // open streams whose request went to the application
   bool fault_counted = false;  // an error that may be why the connection closes
 
   std::shared_ptr<H2ServerSession> self() { return owner->shared_from_this(); }
