@@ -46,7 +46,7 @@ from .addresses import (
     literal_address,
     normalize_address,
 )
-from .auth import Auth, BasicAuth, FunctionAuth, NoAuth
+from .auth import Auth, BasicAuth, BearerAuth, DigestAuth, FunctionAuth, NoAuth
 from .config import (
     NO_TIMEOUT,
     ClientConfig,
@@ -160,6 +160,8 @@ class ClientOptions(ConnectionPoolOptions, total=False):
 #: Headers that belong to the original origin: dropped on any origin change
 #: (an explicit Host would otherwise send the old name to the new server).
 _STRIP_ON_REDIRECT = ("authorization", "cookie", "host", "proxy-authorization")
+#: They set Authorization and nothing else, which a redirect to another origin drops anyway.
+_ONLY_AUTHORIZATION = (BasicAuth, BearerAuth, DigestAuth)
 
 
 def _shown_unix_path(path: object) -> str:
@@ -814,6 +816,9 @@ class Client:
         """Sans-I/O driver: yields requests to send, receives responses (all of the client's form)."""
         history: list[Response] = []
         no_auth = type(auth) is NoAuth
+        # Any other may add or change what it likes. It gets a copy, so that a redirect starts
+        # from the request without that: nobody knows which of its headers are secret.
+        on_copy = type(auth) not in _ONLY_AUTHORIZATION
         auth_origin = request.url.origin
         while True:
             # Credentials belong to the origin they were given for: never run
@@ -823,7 +828,7 @@ class Client:
             if no_auth:  # fast path: no auth generator
                 response = yield request
             else:
-                auth_gen = auth.auth_flow(request)
+                auth_gen = auth.auth_flow(request._copy() if on_copy else request)
                 outgoing = next(auth_gen)
                 while True:
                     response = yield outgoing
