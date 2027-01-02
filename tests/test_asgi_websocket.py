@@ -209,6 +209,28 @@ def test_a_refused_handshake(serve: Any, how: str, caplog: pytest.LogCaptureFixt
     assert bool(errors_logged(caplog)) is (status == 500)
 
 
+def test_an_encoded_slash_does_not_lead_past_another_mount(serve: Any) -> None:
+    seen = Seen()
+    app = Application()
+    lifespan = ASGIConfig(lifespan=Lifespan.OFF)
+
+    async def asgi(scope: Scope, receive: Receive, send: Send) -> None:
+        seen.scope = scope
+        await echo(scope, receive, send)
+
+    mount_asgi(app, asgi, "/lan", config=lifespan, networks=["192.0.2.0/24"])
+    mount_asgi(app, asgi, config=lifespan)
+    with serve(app) as srv, client() as c:
+        for path, status in (("/lan/x", 403), ("/lan%2Fx", 404)):
+            with pytest.raises(WebSocketHandshakeError) as info, c.websocket(address(srv, path)):
+                pass
+            assert info.value.status_code == status
+        with c.websocket(address(srv, "/a%2Fb")) as ws:  # no other mount has it
+            ws.send_text("hi")
+            assert ws.receive_text() == "hi"
+    assert seen.scope["path"] == "/a/b"
+
+
 def test_a_refusal_that_fails_ends_a_waiting_receive(serve: Any) -> None:
     """A hook of the server's application raises: nobody will answer the handshake any more."""
     told: list[str] = []

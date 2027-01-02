@@ -111,8 +111,9 @@ mount_asgi(app, api, max_body_size=20 * 1024 * 1024)
 - The path is not taken off: the application gets it in `path` and in `root_path`, as ASGI says, and
   the frameworks route by the rest.
 - An encoded slash (`%2F`) is [no separator](server.md) for wirehawk's routes, but applications see the decoded path, where
-  it is one. A request whose decoded path belongs to another route or mount is answered with 404: in the
-  example, `/admin%2Fusers` doesn't reach `api`. Other paths with an encoded slash reach the application.
+  it is one. A request whose decoded path belongs to another route or mount is answered with 404: with the
+  mounts of the example, `/admin%2Fusers` never reaches `api`. Other paths with an encoded slash reach the
+  application, unless [`strict_paths`](strict-paths) is on, as in the `HardenedServerConfig` of the example: then each of them is a 404.
 - `options` are those of any route, such as `max_body_size`, `body_read_timeout`, `write_timeout`,
   `networks`, `cors` and `auth_policy`. They hold for all requests of the mount.
 - The middlewares of `app` are around the application. They see its response when it has returned, too
