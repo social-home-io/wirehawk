@@ -1202,14 +1202,16 @@ class FileResponse(StreamResponse):
 
             try:
                 preparing = loop.run_in_executor(None, prepare)
-            except BaseException:  # nobody else closes it, and a traceback that somebody keeps would hold it
-                if first is not None:
-                    first[1].close()
+            except BaseException:
+                _close_known(first)
                 raise
             try:
                 plan, data, file = await asyncio.shield(preparing)
             except asyncio.CancelledError:
                 preparing.add_done_callback(functools.partial(_discard_prepared, first))
+                raise
+            except BaseException:
+                _close_known(first)
                 raise
             finally:
                 del preparing  # it holds the error, whose traceback holds this frame
@@ -1325,14 +1327,20 @@ class FileResponse(StreamResponse):
                 file.close()
 
 
+def _close_known(known: tuple[Path, _core.FoundFile] | None) -> None:
+    """The file was not prepared, and the executor may not even have begun with it. A traceback that somebody
+    keeps would hold what StaticFiles found. Does nothing if that was used."""
+    if known is not None:
+        known[1].close()
+
+
 def _discard_prepared(
     known: tuple[Path, _core.FoundFile] | None,
     preparing: asyncio.Future[tuple[_FilePlan, bytes | None, _ExecutorFile | None]],
 ) -> None:
-    """The response was cancelled while its file was opened: close it, or what was ``known`` if that never began."""
-    if preparing.cancelled():
-        if known is not None:
-            known[1].close()
+    """The response was cancelled while its file was opened: close it, or what was ``known`` if that failed."""
+    if preparing.cancelled() or preparing.exception() is not None:
+        _close_known(known)
     elif preparing.exception() is None and (file := preparing.result()[2]) is not None:
         file.close_soon()
 

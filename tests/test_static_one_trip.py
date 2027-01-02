@@ -13,6 +13,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures.thread import BrokenThreadPool
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from pathlib import Path
@@ -1078,17 +1079,26 @@ def test_an_error_does_not_keep_a_large_file_open(tree, monkeypatch):
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
-@pytest.mark.parametrize("how", ["refused", "cancelled"])
-async def test_an_executor_that_does_not_run_keeps_no_descriptor(tree, how):
+@pytest.mark.parametrize("caller", ["waits", "is cancelled"])
+@pytest.mark.parametrize("how", ["refused", "cancelled", "broken"])
+async def test_an_executor_that_does_not_run_keeps_no_descriptor(tree, how, caller):
     """Also while somebody keeps the error, and with it the frames of its traceback."""
+    jobs: list[Future[Any]] = []
 
     class Executor(ThreadPoolExecutor):
         def submit(self, *args: Any, **kwargs: Any) -> Future[Any]:
             if how == "refused":
                 raise RuntimeError("no more")
-            future: Future[Any] = Future()
-            future.cancel()
-            return future
+            jobs.append(Future())
+            if caller == "waits":
+                end(jobs[0])
+            return jobs[0]
+
+    def end(job: Future[Any]) -> None:
+        if how == "cancelled":
+            job.cancel()
+        else:  # as with an initializer that fails
+            job.set_exception(BrokenThreadPool("no threads"))
 
     found = find(tree, "small.txt", max_read=-1)
     assert found is not None
@@ -1098,9 +1108,15 @@ async def test_an_executor_that_does_not_run_keeps_no_descriptor(tree, how):
     request = make_mocked_async_request("GET", "/", headers={"If-None-Match": '"old"'})
     with Executor() as executor:
         asyncio.get_running_loop().set_default_executor(executor)
-        with pytest.raises(RuntimeError if how == "refused" else asyncio.CancelledError) as kept:
-            await response._send_async(request)
+        sending = asyncio.ensure_future(response._send_async(request))
         await asyncio.sleep(0)
+        if caller == "is cancelled" and jobs:
+            sending.cancel()
+        with pytest.raises((RuntimeError, asyncio.CancelledError)) as kept:
+            await sending
+        if caller == "is cancelled" and jobs:
+            end(jobs[0])
+        await asyncio.sleep(0.01)
     assert open_files(tree) == []
     del kept
 
