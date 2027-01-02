@@ -164,6 +164,9 @@ all, it is opened again.)
 - Conditions only apply to GET and HEAD, and to responses with a 2xx status: an error page sent with
   `FileResponse("404.html", status=404)` always has its body.
 
+An application may keep a `FileResponse` and return it for many requests, also at the same time. Each one gets its own
+answer, and the status and headers of the kept object stay as you set them.
+
 The `ETag`, the length and the content always belong to the same file, also if it is replaced while the
 response is prepared. To replace a file safely, write a new one and rename it: a file that is changed in place may be sent
 half old and half new.
@@ -2676,7 +2679,9 @@ compression are both disabled, it skips this step entirely.
   `HTTPException` bodies and the debug 500 page.
 - Changing `status` updates the reason phrase unless you set `reason=`
   explicitly. If requests share a `Response`, the hooks run once for each
-  request that sends it and mutate the shared object.
+  request that sends it and mutate the shared object. Compression doesn't: each
+  client gets a coding that it accepts. Of a `FileResponse`, each request sends a
+  copy, and the hooks get that copy: what they change is for that request only.
 - If a hook is cancelled, the server drops the exchange and logs it as
   `aborted` without retrying the hooks. This applies to normal responses and
   error pages in both sync and async handlers.

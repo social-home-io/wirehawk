@@ -837,6 +837,49 @@ def test_shared_response_object_runs_the_hooks_per_request(serve, mode):
     assert counter["n"] == 33
 
 
+@pytest.mark.parametrize("form", ["async", "sync", "threaded"])
+def test_a_shared_response_is_compressed_for_each_request(serve, form):
+    """What the first client accepts doesn't decide for the others."""
+    app = Application()
+    page = b"<p>the page</p>" * 200
+    shared = Response(body=page, content_type="text/html", headers=[("Vary", "Origin"), ("Vary", "Cookie")])
+    if form == "async":
+
+        @app.get("/")
+        async def index(request: AsyncRequest) -> Response:
+            return shared
+    else:
+
+        @app.get("/")
+        def sync_index(request: SyncRequest) -> Response:
+            return shared
+
+    mode = ExecutionMode.THREADED if form == "threaded" else ExecutionMode.AUTO
+    config = replace(CFG, decompress=False)
+    with (
+        serve(app, mode=mode, compression=CompressionConfig(enabled=True)) as srv,
+        SyncClient(config=config) as c,
+    ):
+        for accept, coding in (
+            ("zstd", "zstd"),
+            ("identity", None),
+            ("gzip", "gzip"),
+            ("identity;q=1, *;q=0", None),
+            ("br", "br"),
+            ("zstd", "zstd"),
+        ):
+            r = c.get(srv.url(), headers={"Accept-Encoding": accept})
+            assert r.headers.get("content-encoding") == coding, accept
+            if coding is None:
+                assert r.content == page and r.headers.get_all("vary") == ["Origin", "Cookie"]
+            else:
+                assert len(r.content) < len(page)
+                assert r.headers.get_all("vary") == ["Origin, Cookie, Accept-Encoding"]
+                if coding == "gzip":
+                    assert gzip.decompress(r.content) == page
+    assert shared.body == page and "content-encoding" not in shared.headers
+
+
 def test_hook_does_not_tighten_handler_headers(serve):
     """Only fields a hook adds or changes are validated: registering a hook changes nothing else."""
     app = Application()

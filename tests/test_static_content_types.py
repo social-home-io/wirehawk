@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import mimetypes
 from pathlib import Path
 from typing import Any
 
 import pytest
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import Application, ExecutionMode, StaticFiles
+from wirehawk.web.response import _guess_type
 
 CFG = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1)
 TYPES = {".ts": "video/mp2t", ".HTML": "text/html; charset=utf-8", ".gz": "application/x-own"}
@@ -88,3 +90,38 @@ def test_invalid_types_are_refused_at_once(root, types: Any, error):
 def test_only_a_mapping(root):
     with pytest.raises(TypeError, match="content_types"):
         StaticFiles(root, content_types=[(".ts", "video/mp2t")])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("inited", [False, True])
+def test_the_type_is_that_of_mimetypes(monkeypatch, inited):
+    """Also in the cases that FileResponse doesn't look up itself, and for a type that is added late."""
+    mimetypes.init()
+    monkeypatch.setitem(mimetypes.types_map, ".late", "text/late")
+    monkeypatch.setattr(mimetypes, "inited", inited)
+    names = [
+        "a.txt",
+        "A.HTML",
+        "a.b.css",
+        "a.tar.gz",
+        "a.tgz",
+        "a.svgz",
+        "a.js.br",
+        "a.Z",
+        "a.z",
+        ".txt",
+        "..txt",
+        "a",
+        "a.",
+    ]
+    names += [
+        "a.unknown",
+        "http:a.txt",
+        "data:text/x,a.png",
+        "a.txt?b.css",
+        "a b.png",
+        "\u00e9.pdf",
+        "a.late",
+        "a.LATE",
+    ]
+    for name in names:
+        assert _guess_type(name) == mimetypes.guess_type(name), name

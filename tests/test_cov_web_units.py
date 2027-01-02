@@ -481,21 +481,36 @@ def _big(ctype: str = "text/plain", **kw) -> Response:
     ],
 )
 def test_compressor_apply(response, accept, compressed):
-    before = bytes(response.body)
-    ResponseCompressor(CompressionConfig(enabled=True)).apply(response, accept)
-    assert (response.headers.get("content-encoding") == "gzip") is compressed
-    assert (bytes(response.body) != before) is compressed
-    if compressed:
+    before, headers = bytes(response.body), response.headers.multi_items()
+    coded = ResponseCompressor(CompressionConfig(enabled=True)).apply(response, accept)
+    assert (coded is not None) is compressed
+    if coded is not None:
         import gzip
 
-        assert gzip.decompress(response.body) == before
-        assert response.headers["vary"] == "Accept-Encoding"
+        assert coded[0] == "gzip" and gzip.decompress(coded[1]) == before
+    assert (response.body, response.headers.multi_items()) == (before, headers)  # other requests may share it
 
 
-def test_compressor_apply_appends_vary():
-    r = _big(headers={"Vary": "Origin"})
-    ResponseCompressor(CompressionConfig(enabled=True, codings=("gzip",))).apply(r, "gzip")
-    assert r.headers["vary"] == "Origin, Accept-Encoding"
+def test_compressor_keeps_the_result_for_the_same_body():
+    compressor, r = ResponseCompressor(CompressionConfig(enabled=True)), _big()
+    first = compressor.apply(r, "gzip")
+    assert compressor.apply(r, "gzip")[1] is first[1]
+    assert compressor.apply(r, "br")[0] == "br"
+    assert compressor.apply(r, "gzip")[1] is first[1]
+    r.body = b"b" * 3000
+    import gzip
+
+    assert gzip.decompress(compressor.apply(r, "gzip")[1]) == r.body
+
+
+def test_compressor_follows_a_body_that_is_changed_in_place():
+    import gzip
+
+    compressor, r = ResponseCompressor(CompressionConfig(enabled=True)), _big()
+    r.body = bytearray(b"a" * 2000)
+    for letter in (b"a", b"b"):
+        r.body[:] = letter * 2000
+        assert gzip.decompress(compressor.apply(r, "gzip")[1]) == letter * 2000
 
 
 # ------------------------------------------------------------------ middleware
