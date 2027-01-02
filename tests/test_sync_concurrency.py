@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import os
 import statistics
 import threading
@@ -74,6 +75,43 @@ def test_short_jobs_stay_on_few_threads():
         pool.stop()
     # The best of a few rounds: on a busy machine a pause can look like a job that blocks.
     assert max(shares) > 0.5, shares
+
+
+def test_jobs_that_began_come_before_new_ones():
+    """Jobs that only compute, more than the workers can do at a time: none waits for the GIL while hundreds pass it."""
+    pool = _core.WorkerPool(16)
+    begun = itertools.count()
+    passed: list[int] = []  # by each job: how many began while it ran
+    over = threading.Event()
+    ended = threading.Semaphore(0)
+
+    def job() -> None:
+        mine = next(begun)
+        for _ in range(8000):
+            pass
+        passed.append(next(begun) - mine)
+        if over.is_set():
+            ended.release()
+        else:
+            pool.submit(job)
+
+    shares = []
+    try:
+        for _ in range(3):  # on a busy machine one of them may be off
+            over.clear()
+            passed.clear()
+            for _ in range(48):
+                pool.submit(job)
+            time.sleep(0.5)
+            over.set()
+            for _ in range(48):
+                assert ended.acquire(timeout=10)
+            shares.append(sum(n > 100 for n in passed) / len(passed))
+            if shares[-1] < 0.004:  # without that order it is above 0.01
+                return
+    finally:
+        pool.stop()
+    raise AssertionError(shares)
 
 
 @pytest.mark.parametrize("workers", [1, 16])

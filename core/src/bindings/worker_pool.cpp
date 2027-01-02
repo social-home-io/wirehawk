@@ -151,14 +151,28 @@ bool WorkerPool::join_for(std::chrono::milliseconds timeout) {
   return done;
 }
 
+bool WorkerPool::step_aside(Clock::time_point now) {
+#ifndef Py_GIL_DISABLED
+  if (stopped_ || draining_ < 2 || now - looked_ < kLate) return false;
+  looked_ = now;
+  for (size_t i = 0; i < begun_; ++i) {
+    Worker& w = workers_[i];
+    if (w.job && !w.passed && now - w.since >= kSwitch) return w.passed = true;
+  }
+#endif
+  return false;
+}
+
 void WorkerPool::run() {
   std::unique_lock lk(mu_);
   Worker& me = workers_[begun_++];
+  bool aside = false;  // it goes to sleep, although there may be jobs
   for (;;) {
     // With a job that came after the last look at the queue it goes on: push() counted on this worker.
-    if (!stopped_ && q_.empty()) {
-      // The others that are awake took their jobs earlier, and may be held by them for long.
-      if (last_.worker == &me) taken_ = {};
+    if (const bool rest = std::exchange(aside, false); !stopped_ && (q_.empty() || rest)) {
+      // The others that are awake took their jobs earlier, and may be held by them for long. Not so if this one
+      // stepped aside for them: then they have until kStall to show that they aren't.
+      if (q_.empty() && last_.worker == &me) taken_ = {};
       me.job = 0;
       asleep_.push_back(&me);
       me.stalled = false;
@@ -179,6 +193,7 @@ void WorkerPool::run() {
     ++draining_;
     ++entering_;
     const uint64_t done = done_;
+    const auto asked = Clock::now();
     lk.unlock();
     // with_gil, not nb::gil_scoped_acquire: its noexcept constructor would
     // turn a forced unwind out of PyGILState_Ensure into std::terminate.
@@ -190,6 +205,11 @@ void WorkerPool::run() {
         // blocked next, so the others are needed, too. Short jobs that end in between say nothing about that.
         if (std::exchange(me.stalled, false) && (done_ == done || me.behind.lasts()) && q_.size() > 1)
           wake(/*stalled=*/true, me.behind);
+        // Jobs went on, and for that long none of them gave up the GIL: this worker would only be in their way.
+        if (draining_ > 1 && done_ != done && !me.behind.lasts() && Clock::now() - asked >= kLate) {
+          aside = true;
+          return;
+        }
       }
       for (bool first = true;; first = false) {
         Job job;
@@ -197,9 +217,17 @@ void WorkerPool::run() {
           std::lock_guard l2(mu_);
           if (!first) ++done_;
           if (q_.empty()) break;
+          const auto now = Clock::now();
+          if (!first) me.job = 0;
+          if (!first && step_aside(now)) {
+            aside = true;
+            taken_ = now;  // the other one has its time
+            break;
+          }
           job = std::move(q_.front().job);
           q_.pop_front();
-          taken_ = Clock::now();
+          taken_ = me.since = now;
+          me.passed = false;
           me.job = ++jobs_;
           last_ = {&me, me.job};
         }
