@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from pathlib import Path
@@ -21,7 +22,7 @@ import pytest
 from wirehawk import _core
 from wirehawk._runtime.bridge import LoopBridge
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
-from wirehawk.testing import make_mocked_sync_request
+from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
 from wirehawk.web import (
     Application,
     AsyncMiddleware,
@@ -1074,6 +1075,34 @@ def test_an_error_does_not_keep_a_large_file_open(tree, monkeypatch):
     with pytest.raises(OSError, match="no"):
         r._open_found(found, 5)
     assert open_files(tree) == []
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+@pytest.mark.parametrize("how", ["refused", "cancelled"])
+async def test_an_executor_that_does_not_run_keeps_no_descriptor(tree, how):
+    """Also while somebody keeps the error, and with it the frames of its traceback."""
+
+    class Executor(ThreadPoolExecutor):
+        def submit(self, *args: Any, **kwargs: Any) -> Future[Any]:
+            if how == "refused":
+                raise RuntimeError("no more")
+            future: Future[Any] = Future()
+            future.cancel()
+            return future
+
+    found = find(tree, "small.txt", max_read=-1)
+    assert found is not None
+    response = FileResponse(tree / "small.txt")
+    response._known, response._below = (response.path, found), (response.path, tree)
+    assert open_files(tree) == [str(tree)]
+    request = make_mocked_async_request("GET", "/", headers={"If-None-Match": '"old"'})
+    with Executor() as executor:
+        asyncio.get_running_loop().set_default_executor(executor)
+        with pytest.raises(RuntimeError if how == "refused" else asyncio.CancelledError) as kept:
+            await response._send_async(request)
+        await asyncio.sleep(0)
+    assert open_files(tree) == []
+    del kept
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
