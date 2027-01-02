@@ -826,7 +826,9 @@ async with AsyncClient(auth=with_token) as c:
 :::
 ::::
 
-It is called again for a redirect within the origin. A redirect to another origin is sent without it.
+It gets a copy of the request and is called again, with a new copy, for a redirect within the origin.
+A redirect to another origin is sent without it: nothing that the function added or changed goes there. The same
+holds for an `Auth` subclass of your own.
 
 Custom `Auth` subclasses serve both forms: `auth_flow()` is a plain
 generator that receives a `SyncResponse` or an `AsyncResponse` (typed as

@@ -86,6 +86,83 @@ async def test_redirects(serve) -> None:
             assert tokens.made == 1
 
 
+class Seen:
+    """An application that notes the headers of each request, and where ``/away`` and ``/hop`` lead."""
+
+    def __init__(self, other: str = "") -> None:
+        self.headers: list[dict[str, str]] = []
+        self.app = Application()
+        for path, location in (("/", None), ("/hop", "/away"), ("/away", other)):
+            self.app.get(path)(self.handler(location))
+
+    def handler(self, location: str | None) -> Callable[[SyncRequest], Response]:
+        def handle(request: SyncRequest) -> Response:
+            self.headers.append({name.lower(): value for name, value in request.headers.items()})
+            return Response(text="fine") if location is None else Response(status=307, headers={"Location": location})
+
+        return handle
+
+
+def with_key(request: Request) -> Request:
+    request.headers["X-Api-Key"] = "secret"
+    request.headers.add("X-Signature", "signature")
+    return request
+
+
+async def async_with_key(request: Request) -> Request:
+    return with_key(request)
+
+
+class KeyAuth(Auth):
+    def auth_flow(self, request: Request) -> AuthFlow:
+        yield with_key(request)
+
+
+@pytest.mark.parametrize("path", ["/away", "/hop"])
+@pytest.mark.parametrize("auth", [with_key, KeyAuth()], ids=["function", "class"])
+def test_another_origin_gets_nothing_that_the_auth_added(serve, auth: Any, path: str) -> None:
+    there = Seen()
+    with serve(there.app) as other:
+        here = Seen(other.url() + "/")
+        with serve(here.app) as srv, SyncClient(CFG, auth=auth, headers={"X-Own": "kept"}) as c:
+            assert c.get(srv.url() + path, follow_redirects=True).text == "fine"
+    for headers in here.headers:  # once, also after a redirect within the origin
+        assert (headers["x-api-key"], headers["x-signature"]) == ("secret", "signature")
+    (headers,) = there.headers
+    assert headers["x-own"] == "kept"
+    assert not headers.keys() & {"x-api-key", "x-signature"}
+
+
+@pytest.mark.parametrize("path", ["/away", "/hop"])
+@pytest.mark.parametrize("auth", [async_with_key, with_key, KeyAuth()], ids=["async", "function", "class"])
+async def test_another_origin_gets_nothing_that_the_auth_added_async(serve, auth: Any, path: str) -> None:
+    there = Seen()
+    with serve(there.app) as other:
+        here = Seen(other.url() + "/")
+        with serve(here.app) as srv:
+            async with AsyncClient(CFG, auth=auth, headers={"X-Own": "kept"}) as c:
+                assert (await c.get(srv.url() + path, follow_redirects=True)).text == "fine"
+    for headers in here.headers:
+        assert (headers["x-api-key"], headers["x-signature"]) == ("secret", "signature")
+    (headers,) = there.headers
+    assert headers["x-own"] == "kept"
+    assert not headers.keys() & {"x-api-key", "x-signature"}
+
+
+def test_a_request_that_is_sent_again_is_signed_anew(serve) -> None:
+    """The function gets a copy: what it adds doesn't stay on the caller's request."""
+    there = Seen()
+    with serve(there.app) as other:
+        here = Seen(other.url() + "/")
+        with serve(here.app) as srv, SyncClient(CFG) as c:
+            request = c.build_request("GET", srv.url() + "/away")
+            for _ in range(2):
+                assert c.send(request, auth=with_key, follow_redirects=True).text == "fine"
+            assert "x-api-key" not in request.headers
+    assert [headers["x-signature"] for headers in here.headers] == ["signature"] * 2
+    assert not any("x-api-key" in headers for headers in there.headers)
+
+
 async def test_an_error_of_the_function_is_the_error_of_the_request(serve) -> None:
     async def fail(request: Request) -> Request:
         raise LookupError("no token")
