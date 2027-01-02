@@ -197,6 +197,7 @@ struct H2ServerSession::Impl {
   // places of max_concurrent_streams: a client could otherwise start any number of handlers by
   // resetting its streams, or by making the session reset them. Null until there is one.
   std::shared_ptr<std::atomic<uint32_t>> left_behind;
+  uint32_t admitted = 0;       // open streams whose request went to the application
   bool fault_counted = false;  // an error that may be why the connection closes
 
   std::shared_ptr<H2ServerSession> self() { return owner->shared_from_this(); }

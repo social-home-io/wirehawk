@@ -161,3 +161,28 @@ def test_places_come_back_one_by_one(serve: Any) -> None:
         finally:
             work.go.set()
             peer.sock.close()
+
+
+@pytest.mark.parametrize("held", [1, 2, 3])
+def test_requests_that_arrive_together_get_all_free_places(serve: Any, held: int) -> None:
+    """Only those over the limit are refused, not each one because of the others."""
+    work = Work("async")
+    with serve(work.app, http2=HTTP2Config(max_concurrent_streams=4, max_rst_per_second=100_000)) as srv:
+        peer = Peer(srv)
+        try:
+            for _ in range(held):
+                reset_by_the_client(peer, work)
+            send, peer.send = peer.send, lambda: None  # type: ignore[method-assign]
+            streams = [peer.request("/slow") for _ in range(4)]
+            peer.send = send  # type: ignore[method-assign]
+            peer.send()
+            assert peer.read(lambda: len(peer.resets) >= held)
+            free = 4 - held
+            assert [peer.resets.get(s) for s in streams] == [None] * free + [h2.errors.ErrorCodes.REFUSED_STREAM] * held
+            end = time.monotonic() + WAIT
+            while work.running < 4 and time.monotonic() < end:
+                time.sleep(0.01)
+            assert (work.running, work.peak) == (4, 4)
+        finally:
+            work.go.set()
+            peer.sock.close()
