@@ -53,8 +53,8 @@ struct Fixture {
   }
 };
 
-// What the server answers to these bytes.
-std::string exchange(const uint8_t* data, size_t size) {
+// What the server answers to these bytes. It is over when nothing comes for `wait_ms`.
+std::string exchange(const uint8_t* data, size_t size, int wait_ms = 100) {
   static Fixture fx;
   int sv[2];
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return {};
@@ -82,7 +82,7 @@ std::string exchange(const uint8_t* data, size_t size) {
   char buf[16384];
   for (int rounds = 0; rounds < 50; ++rounds) {  // drain responses until EOF (bounded)
     pollfd p{sv[0], POLLIN, 0};
-    if (::poll(&p, 1, 100) <= 0) break;
+    if (::poll(&p, 1, wait_ms) <= 0) break;
     ssize_t n = ::read(sv[0], buf, sizeof buf);
     if (n <= 0) break;
     answer.append(buf, static_cast<size_t>(n));
@@ -97,7 +97,8 @@ extern "C" int LLVMFuzzerInitialize(int*, char***) {
   ::signal(SIGPIPE, SIG_IGN);  // the server may close first
   // Without an answer to this the harness tests nothing, and would not show it.
   constexpr std::string_view kRequest = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
-  const std::string answer = exchange(reinterpret_cast<const uint8_t*>(kRequest.data()), kRequest.size());
+  // The server ends the connection, so only a slow machine waits that long.
+  const std::string answer = exchange(reinterpret_cast<const uint8_t*>(kRequest.data()), kRequest.size(), 10'000);
   if (!answer.starts_with("HTTP/1.1 200 ")) {
     std::fprintf(stderr, "fuzz_server_conn: the server does not answer: \"%s\"\n", answer.c_str());
     std::abort();
