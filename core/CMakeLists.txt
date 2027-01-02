@@ -72,9 +72,10 @@ if(WIREHAWK_PYTHON)
   execute_process(COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
     OUTPUT_STRIP_TRAILING_WHITESPACE OUTPUT_VARIABLE nanobind_ROOT)
   find_package(nanobind CONFIG REQUIRED)
-  file(GLOB WH_BIND_SOURCES CONFIGURE_DEPENDS src/bindings/*.cpp)
+  file(GLOB WH_BIND_SOURCES CONFIGURE_DEPENDS src/bindings/*.cpp src/bindings/*/*.cpp)
   # NOMINSIZE: for speed (-O3) instead of size, as the bindings run for each request. 0.2 MB more.
   nanobind_add_module(_core NB_STATIC LTO NOMINSIZE ${WH_BIND_SOURCES})
+  target_include_directories(_core PRIVATE src/bindings)
   target_link_libraries(_core PRIVATE wh_core)
   wh_warnings(_core)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

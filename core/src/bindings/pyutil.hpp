@@ -248,6 +248,8 @@ struct Content {
 // bytes, Content (zero-copy), bytearray/memoryview/str (copy). Content works for every body, but is internal: only
 // the stub of Exchange.respond() names it.
 wh::Payload to_payload(nb::handle obj, bool borrow_small = false);
+// The bytes of a header's name or value, or of a reason: Latin-1, or UTF-8 if there is any other character.
+std::string to_str(nb::handle o);
 wh::Headers to_headers(nb::handle seq);  // iterable of (name, value) str/bytes pairs
 nb::list headers_to_list(const wh::Headers& h);
 // The same as bytes, with the names in lower case.

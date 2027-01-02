@@ -961,16 +961,19 @@ class Server:
     def _engine(counts: _ThreadCounts) -> _core.Engine:
         return EngineProvider.dedicated(counts.io, counts.serving)
 
+    @property
+    def _processes(self) -> int:
+        """How many processes serve, with this one: a worker's own configuration is that of one."""
+        supervisor: WorkerSupervisor | None = getattr(self, "_supervisor", None)
+        return (self if supervisor is None else supervisor.server).config.workers.processes
+
     def _count_threads(self) -> _ThreadCounts:
         """What a start on this thread uses now."""
         execution = self.config.execution
-        # A worker's own configuration is that of one process: its supervisor knows how many share the CPUs.
-        supervisor: WorkerSupervisor | None = getattr(self, "_supervisor", None)
-        config = self.config if supervisor is None else supervisor.server.config
         return _ThreadCounts(
             handlers=execution.resolved_handler_threads,
             io=execution.resolved_io_threads,
-            serving=execution._io_scale(config.workers.processes),
+            serving=execution._io_scale(self._processes, self.app._least_io_threads),
         )
 
     def _native_config(self) -> _core.ServerConfig:

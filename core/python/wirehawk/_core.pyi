@@ -11,6 +11,7 @@ from collections.abc import (
     Sequence
 )
 import socket
+from typing import Any
 
 
 tls_library: str
@@ -452,6 +453,9 @@ def check_response_head(status: int, headers: Iterable[tuple[str | bytes, str | 
     """
     Raise the ValueError with which an exchange refuses this head (for mocked requests).
     """
+
+def cgi_variables(into: dict[str, Any], prefix: int, scheme: str, method: str, target: str, version: str, authority: str, remote: tuple[str, int], local: tuple[str, int], headers: Iterable[tuple[str | bytes, str | bytes]]) -> None:
+    """Exchange.cgi_variables() without an exchange (for mocked requests)."""
 
 class ServerLimits:
     def __init__(self) -> None: ...
@@ -1026,6 +1030,11 @@ class Exchange:
         The headers as bytes, with their names in lower case. A new list each time.
         """
 
+    def cgi_variables(self, into: dict[str, Any], prefix: int, scheme: str, headers: Iterable[tuple[str | bytes, str | bytes]] | None = None) -> bool:
+        """
+        Add the CGI/1.1 variables of the request to `into`, with the bytes of their values as Latin-1. PATH_INFO is the path without its first `prefix` characters. `headers`: those to use in place of the request's. Returns whether the request has a body. Left out are names with '_', Proxy and Transfer-Encoding.
+        """
+
     @property
     def has_forwarding_headers(self) -> bool:
         """
@@ -1116,6 +1125,9 @@ class Exchange:
         """
 
     def respond(self, status: int, headers: Iterable[tuple[str | bytes, str | bytes]], body: Content | Buffer | str | None, bridge: Bridge | None = None, on_head: Callable[[bool], None] | None = None, write_timeout: float | None = None) -> bool: ...
+
+    def respond_head(self, head: ResponseHead, body: Buffer | str) -> bool:
+        """respond() with a head made before."""
 
     def start_response(self, status: int, headers: Iterable[tuple[str | bytes, str | bytes]], bridge: Bridge, future: asyncio.Future[None] | None, write_timeout: float | None = None) -> bool: ...
 
@@ -1664,3 +1676,51 @@ def _header_first[T](items: list[tuple[str, str]], name: str, missing: T, /) -> 
 def _header_all(items: list[tuple[str, str]], name: str, /) -> list[str]: ...
 
 def _header_without(items: list[tuple[str, str]], name: str, /) -> list[tuple[str, str]]: ...
+
+class ResponseHead:
+    """
+    A response's status and headers, checked and ready for Exchange.respond_head(). `status` is a status line as of CGI, '200 OK'. A ValueError for what can't be sent.
+    """
+
+    def __init__(self, status: str, headers: Iterable[tuple[str | bytes, str | bytes]]) -> None: ...
+
+    @property
+    def status(self) -> int: ...
+
+    @property
+    def reason(self, /) -> str | None:
+        """None: the usual one of the status."""
+
+    @property
+    def length(self) -> int | None:
+        """The declared Content-Length."""
+
+    @property
+    def headers(self, /) -> list[tuple[str, str]]: ...
+
+class StartResponse:
+    """The `start_response` of a WSGI request."""
+
+    def __init__(self, call: object, exchange: object) -> None: ...
+
+    def __call__(self, status: str, headers: Iterable[tuple[str | bytes, str | bytes]], exc_info: object = None) -> Callable[[bytes], object]: ...
+
+    def write(self, data: bytes) -> None: ...
+
+    @property
+    def head(self) -> ResponseHead | None: ...
+
+    @property
+    def sent(self) -> bool:
+        """Whether the head went out."""
+
+    @sent.setter
+    def sent(self, arg: bool, /) -> None: ...
+
+    def end(self) -> None:
+        """The request is over."""
+
+def serve_wsgi(exchange: Exchange, app: Callable[..., Any], common: dict[str, Any], prefix: int, call: object, exchange_type: type) -> Any:
+    """
+    Serve a request of a WSGI application. NotImplemented: its body isn't here, nothing was done. Otherwise the result of `exchange_type(call, start_response).finish(result, chunk, chunks)`, or None if the whole response was sent here, as most are.
+    """

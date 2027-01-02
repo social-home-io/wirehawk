@@ -23,6 +23,7 @@ from .plain_http import PlainHTTPOption, check_route_plain_http
 from .view import AsyncView, SyncView, View, _call_sync_view, _handler_attribute, _serving_method
 
 if TYPE_CHECKING:
+    from ._gateway import Gateway
     from .exceptions import HTTPException
     from .rate_limit import Limits, RateLimitOption
     from .request import AsyncRequest, SyncRequest
@@ -232,6 +233,13 @@ class Route:
     #: The same for the routes of one path or pattern, which stand in for each other by method. That is the path,
     #: unless a ``regex`` or :meth:`match` of the route's own decides what it answers.
     _pattern: Hashable = field(default="", init=False, repr=False, compare=False)
+    #: The parameter of a path that ends with ``{name:.*}`` and has no other one: what follows ``_begins``.
+    _rest: str | None = field(default=None, init=False, repr=False, compare=False)
+    #: The handler, if it is a :class:`Gateway` and the route has no checks of its own, so that a request can go
+    #: to it without the objects that they need.
+    _gateway: Gateway | None = field(default=None, init=False, repr=False, compare=False)
+    #: Whether there are limits or timeouts to set for each request.
+    _limited: bool = field(default=False, init=False, repr=False, compare=False)
     #: The handler, if it is a ``StaticFiles`` that an event loop can serve without a worker thread.
     _static: StaticFiles | None = field(default=None, init=False, repr=False, compare=False)
     #: ``signed``, if it needs the body.
@@ -260,6 +268,8 @@ class Route:
         _check_options(
             self.max_body_size, self.body_read_timeout, self.body_total_timeout, self.write_timeout, self.cors
         )
+        own = self.max_body_size, self.body_read_timeout, self.body_total_timeout, self.write_timeout
+        self._limited = any(option is not None for option in own)
         check_route_cross_site(self.cross_site)
         _check_body_delivery(self.body, self.method, self.max_body_size)
         if not self.path.startswith("/"):
@@ -274,9 +284,10 @@ class Route:
         self._static = _static_files(self.handler)
         own_match = type(self).match is not Route.match
         self._pattern = self.path
+        param = None if self.prefix else _PARAM.search(self.path)
         if self.prefix:
             self._begins = self.path.rstrip("/") + "/"
-        elif param := _PARAM.search(self.path):
+        elif param:
             self.regex = _compile(self.path)
             self._begins = self.path[: self.path.rindex("/", 0, param.start()) + 1]
         elif self.regex is not None:
@@ -285,6 +296,16 @@ class Route:
             self._pattern = self._pattern, type(self).match
         if own_match or not _keeps_to_its_place(self.path, self.regex):
             self._begins = ""
+        elif param and self.path == f"{self._begins}{{{param['name']}:.*}}":
+            self._rest = param["name"]
+        if (
+            getattr(self.handler, "_is_gateway", False) is True
+            and self.signed is None
+            and self.body is BodyDelivery.STREAM
+            and (self.auth is None or self.public)
+            and self._limits in (None, DefaultLimit.APPLICATION)
+        ):
+            self._gateway = cast("Gateway", self.handler)
 
     @property
     def public(self) -> bool:
@@ -310,10 +331,15 @@ class Route:
             return None
         if self.regex is None:
             return {} if path == self.path else None
-        m = self.regex.fullmatch(path)
-        if m is None:
-            return None
-        params = m.groupdict()
+        if (name := self._rest) is not None and "\n" not in path:  # a mount: the same without the expression
+            if not path.startswith(self._begins):
+                return None
+            params = {name: path[len(self._begins) :]}
+        else:
+            m = self.regex.fullmatch(path)
+            if m is None:
+                return None
+            params = m.groupdict()
         if _ENCODED_SLASH in path:
             return {k: v and v.replace(_ENCODED_SLASH, "/") for k, v in params.items()}
         return params
@@ -501,9 +527,11 @@ class _RouteTable:
         "cors",
         "dynamic",
         "dynamic_methods",
+        "gateways",
         "longest_prefix",
         "mounts",
         "siblings",
+        "sole_gateway",
         "static",
         "static_matches",
     )
@@ -535,6 +563,10 @@ class _RouteTable:
         #: Whether a route has ``networks`` or ``plain_http`` of its own: only then (or with the application's)
         #: must they be checked.
         self.bars = False
+        #: Whether a route has a ``_gateway``.
+        self.gateways = False
+        #: The route of a gateway that is mounted at "/", if there is no other one.
+        self.sole_gateway: Route | None = None
 
     def add(self, route: Route) -> None:
         if route.name:
@@ -545,6 +577,9 @@ class _RouteTable:
             self.cors = True
         if route.networks is not None or route.plain_http is not None:
             self.bars = True
+        if route._gateway is not None:
+            self.gateways = True
+        self.sole_gateway = None
         if route.dynamic:
             self._index(route)
             self.dynamic.append(route)
@@ -553,6 +588,8 @@ class _RouteTable:
                 return
             methods = self.dynamic_methods.setdefault(route._pattern, {})
             methods.setdefault(route.method, route)
+            if route._gateway is not None and not self.static and len(self.dynamic) == 1 and self.gateway("/") is route:
+                self.sole_gateway = route
         else:
             methods = self.static.setdefault(route.path, {})
             if route.method in methods:
@@ -635,6 +672,26 @@ class _RouteTable:
                 return self._match(picked, params)
             allowed.add(route.method)
         return RouteMatch(None, {}, frozenset(allowed))
+
+    def gateway(self, path: str) -> Route | None:
+        """The route of a gateway for ``path`` and any method, if that can be told at once; else :meth:`resolve` it."""
+        # A gateway looks where such slashes lead: Gateway.__call__()
+        if path in self.static or _ENCODED_SLASH in path or "//" in path:
+            return None
+        candidates = self._candidates(path)
+        if not candidates:
+            return None
+        route = candidates[0]
+        if (
+            route._gateway is not None
+            and route._rest is not None
+            and route.method == "*"
+            and path.startswith(route._begins)
+            and "\n" not in path
+            and len(self.dynamic_methods[route._pattern]) == 1
+        ):
+            return route
+        return None
 
     def _match(self, route: Route, params: dict[str, str]) -> RouteMatch:
         """A match; a ``*`` route (a view) also gets the methods of the other routes on its path (for 405s)."""

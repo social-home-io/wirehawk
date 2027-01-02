@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import assert_type
+from typing import Any, assert_type
 
 from wirehawk.client import BasicAuth, ClientConfig
 from wirehawk.testing import (
@@ -57,6 +57,8 @@ async def mocked_requests() -> None:
     assert_type(make_mocked_async_request("GET", "/", disconnected=True).disconnected, bool)
     assert_type(make_mocked_async_request("GET", "/").raw_headers, list[tuple[bytes, bytes]])
     assert_type(make_mocked_sync_request("GET", "/").raw_headers, list[tuple[bytes, bytes]])
+    assert_type(make_mocked_async_request("GET", "/").cgi_variables(), dict[str, Any])
+    assert_type(make_mocked_sync_request("GET", "/").cgi_variables("/a"), dict[str, Any])
     assert_type(make_mocked_async_request("GET", "/").public_scheme, str)
     assert_type(make_mocked_sync_request("GET", "/").public_scheme, str)
     assert_type(make_mocked_async_request("GET", "/").local_address, Address | None)

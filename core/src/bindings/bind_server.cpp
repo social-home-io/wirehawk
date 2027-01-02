@@ -11,6 +11,8 @@
 #include <utility>
 #include <vector>
 #include "connector/host.hpp"
+#include "gateway/cgi.hpp"
+#include "gateway/response_head.hpp"
 #include "memory_stream.hpp"
 #include "net/kernel_tls.hpp"
 #include "proxy/forward.hpp"
@@ -25,16 +27,6 @@ namespace whpy {
 namespace {
 
 using ExPtr = std::shared_ptr<wh::Exchange>;
-
-// Validate synchronously so user errors raise in the calling Python frame.
-wh::Headers response_headers(nb::handle seq) {
-  wh::Headers h = to_headers(seq);
-  for (auto& [k, v] : h) {
-    if (k != wh::kReasonField && !wh::is_token(k)) throw nb::value_error(("invalid header name: " + k).c_str());
-    if (!wh::is_valid_field_value(v)) throw nb::value_error(("header value contains CR, LF or NUL: " + k).c_str());
-  }
-  return h;
-}
 
 // Informational (1xx) responses cannot be sent through respond/start_response
 // (101 is accept_websocket's), and the core would refuse them.
@@ -478,6 +470,29 @@ void init_server(nb::module_& m) {
       nb::arg("status"), nb::arg("headers"),
       nb::sig("def check_response_head(status: int, headers: " WH_HEADERS ") -> None"),
       "Raise the ValueError with which an exchange refuses this head (for mocked requests).");
+  m.def(
+      "cgi_variables",
+      [](nb::dict into, size_t prefix, const std::string& scheme, const std::string& method, const std::string& target,
+         const std::string& version, const std::string& authority, const std::tuple<std::string, uint16_t>& remote,
+         const std::tuple<std::string, uint16_t>& local, nb::handle headers) {
+        const wh::Headers fields = to_headers(headers);
+        cgi_variables({.method = method,
+                       .target = target,
+                       .version = version,
+                       .authority = authority,
+                       .remote_address = std::get<0>(remote),
+                       .remote_port = std::get<1>(remote),
+                       .local_address = std::get<0>(local),
+                       .local_port = std::get<1>(local),
+                       .headers = fields},
+                      std::move(into), prefix, scheme);
+      },
+      nb::arg("into"), nb::arg("prefix"), nb::arg("scheme"), nb::arg("method"), nb::arg("target"), nb::arg("version"),
+      nb::arg("authority"), nb::arg("remote"), nb::arg("local"), nb::arg("headers"),
+      nb::sig("def cgi_variables(into: dict[str, typing.Any], prefix: int, scheme: str, method: str, target: str, "
+              "version: str, authority: str, remote: tuple[str, int], local: tuple[str, int], headers: " WH_HEADERS
+              ") -> None"),
+      "Exchange.cgi_variables() without an exchange (for mocked requests).");
   nb::class_<wh::ServerLimits>(m, "ServerLimits")
       .def(nb::init<>())
       .def_rw("max_request_line", &wh::ServerLimits::max_request_line)
@@ -880,6 +895,20 @@ void init_server(nb::module_& m) {
           "raw_headers", [](const wh::Exchange& e) { return headers_to_raw_list(e.head.headers); },
           nb::for_getter(nb::sig("def raw_headers(self, /) -> list[tuple[bytes, bytes]]")),
           "The headers as bytes, with their names in lower case. A new list each time.")
+      .def(
+          "cgi_variables",
+          [](const wh::Exchange& e, nb::dict into, size_t prefix, const std::string& scheme, nb::handle headers) {
+            const wh::Headers changed = to_headers(headers);
+            cgi_variables(cgi_request(e, headers.is_none() ? e.head.headers : changed), std::move(into), prefix,
+                          scheme);
+            return has_body(e);
+          },
+          nb::arg("into"), nb::arg("prefix"), nb::arg("scheme"), nb::arg("headers") = nb::none(),
+          nb::sig("def cgi_variables(self, into: dict[str, typing.Any], prefix: int, scheme: str, "
+                  "headers: " WH_HEADERS " | None = None) -> bool"),
+          "Add the CGI/1.1 variables of the request to `into`, with the bytes of their values as Latin-1. PATH_INFO "
+          "is the path without its first `prefix` characters. `headers`: those to use in place of the request's. "
+          "Returns whether the request has a body. Left out are names with '_', Proxy and Transfer-Encoding.")
       .def_prop_ro(
           "has_forwarding_headers",
           [](const wh::Exchange& e) {
@@ -1002,6 +1031,12 @@ void init_server(nb::module_& m) {
               "def respond(self, status: int, headers: " WH_HEADERS ", body: Content | " WH_BODY
               " | None, bridge: Bridge | None = None, on_head: collections.abc.Callable[[bool], None] | None = None, "
               "write_timeout: float | None = None) -> bool"))
+      .def(
+          "respond_head",
+          [](ExPtr ex, const ResponseHead& head, nb::handle body) { return respond_head(*ex, head, to_payload(body)); },
+          nb::arg("head"), nb::arg("body"),
+          nb::sig("def respond_head(self, head: ResponseHead, body: " WH_BODY ") -> bool"),
+          "respond() with a head made before.")
       .def(
           "start_response",
           [](ExPtr ex, int status, nb::handle headers, std::shared_ptr<Bridge> b, nb::handle fut,

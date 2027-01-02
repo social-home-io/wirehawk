@@ -210,7 +210,6 @@ wh::Payload to_payload(nb::handle obj, bool borrow_small) {
   return wh::Payload::from_string(std::move(copy));
 }
 
-namespace {
 std::string to_str(nb::handle o) {
   if (PyUnicode_Check(o.ptr())) {
     // Latin-1, the inverse of how we decode; UTF-8 if there is any other character.
@@ -231,7 +230,6 @@ std::string to_str(nb::handle o) {
   }
   throw nb::type_error("header names and values must be str or bytes");
 }
-}  // namespace
 
 wh::Headers to_headers(nb::handle seq) {
   wh::Headers out;

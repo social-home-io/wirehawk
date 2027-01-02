@@ -91,6 +91,7 @@ class Application(RouteMethods):
         if not isinstance(request_context, bool):
             raise TypeError(f"request_context must be a bool, got {type(request_context).__name__}")
         self._cors = cors
+        self._least_io_threads = 2  # that serve, unless there are fewer CPUs (IoThreadScaling.ADAPTIVE)
         self._cross_site = cross_site
         self._auth = auth
         self._networks = check_networks(networks)
