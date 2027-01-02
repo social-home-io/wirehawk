@@ -15,6 +15,9 @@ pip install wirehawk-server
 # server for ASGI applications (FastAPI, Starlette, Django, Quart)
 pip install "wirehawk[asgi]"
 
+# server for WSGI applications (Flask, Django, Pyramid, Bottle)
+pip install "wirehawk[wsgi]"
+
 # pytest fixtures and client mocking
 pip install pytest-wirehawk
 
@@ -28,7 +31,7 @@ and platform (manylinux_2_28, musllinux_1_2, macOS 11+); there is no
 abi3 wheel, and free-threaded builds are not shipped yet.
 `wirehawk-plugin-snitun` ships one abi3 wheel per platform, for CPython 3.12
 and every later version. The other packages
-are pure Python. All seven are released together with the same version.
+are pure Python. All eight are released together with the same version.
 
 (file-streaming)=
 ## File streaming
@@ -58,6 +61,7 @@ closing the file while a transfer is active.
 | `wirehawk-client` | `wirehawk.client` |
 | `wirehawk-server` | `wirehawk.web` |
 | `wirehawk-asgi` | `wirehawk.asgi`: runs ASGI applications on the server; `wirehawk[asgi]` adds both |
+| `wirehawk-wsgi` | `wirehawk.wsgi`: runs WSGI applications on the server; `wirehawk[wsgi]` adds both |
 | `wirehawk` | core + client; `wirehawk[server]` adds the server |
 | `pytest-wirehawk` | `wirehawk.testing`: pytest fixtures, test server/client, client mocking |
 | `wirehawk-plugin-snitun` | `wirehawk.plugins.snitun`: SniTun connector plugin for the server; `wirehawk[snitun]` adds it |

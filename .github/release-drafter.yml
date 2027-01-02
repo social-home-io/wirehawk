@@ -98,5 +98,7 @@ autolabeler:
     files: ["server/**"]
   - label: asgi
     files: ["asgi/**"]
+  - label: wsgi
+    files: ["wsgi/**"]
   - label: testing
     files: ["pytest-plugin/**"]

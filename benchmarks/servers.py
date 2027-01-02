@@ -2,7 +2,10 @@
 
 impl: wirehawk-async | wirehawk-sync | wirehawk-threaded | aiohttp, and for the same ASGI
 application: asgi-wirehawk | asgi-uvicorn | fastapi-wirehawk | fastapi-uvicorn (FastAPI with a
-``BaseHTTPMiddleware``; uvicorn with httptools and uvloop)
+``BaseHTTPMiddleware``; uvicorn with httptools and uvloop), and for the same WSGI application:
+wsgi-wirehawk | wsgi-granian | flask-wirehawk | flask-granian
+
+``WORKERS`` and ``THREADS`` (default 1) are the processes and threads of the WSGI servers.
 
 ``/stream`` writes ten chunks of 100 bytes by hand (``write()``).
 
@@ -225,6 +228,45 @@ def asgi_server(port: int, app: object, server: str) -> None:
     outer.run()
 
 
+def wsgi_app(environ, start_response):
+    """The routes of the other servers, without a framework."""
+    path, headers, body = environ["PATH_INFO"], [("Content-Type", "text/plain")], b"Hello, World!"
+    if path == "/stream":
+        start_response("200 OK", headers)
+        return (b"x" * 100 for _ in range(10))
+    if path == "/echo":
+        body = environ["wsgi.input"].read()
+    headers.append(("Content-Length", str(len(body))))
+    start_response("200 OK", headers)
+    return [body]
+
+
+def flask_app():
+    from flask import Flask, jsonify
+
+    app = Flask(__name__)
+
+    @app.get("/")
+    def hello():
+        return jsonify(message="Hello, World!")
+
+    return app
+
+
+def wsgi_server(port: int, kind: str, server: str) -> None:
+    workers, threads = int(os.environ.get("WORKERS", "1")), int(os.environ.get("THREADS", "1"))
+    name = "servers:wsgi_app" if kind == "wsgi" else "servers:flask_app"
+    if server == "granian":
+        args = ["--interface", "wsgi", "--no-access-log", "--log-level", "error", "--host", "127.0.0.1"]
+        args += ["--port", str(port), "--workers", str(workers), "--blocking-threads", str(threads), name]
+        os.chdir(os.path.dirname(os.path.abspath(__file__)))
+        os.execvp("granian", ["granian", *args, *(["--factory"] if kind == "flask" else [])])
+    from wirehawk.wsgi.__main__ import main
+
+    args = [name, "--port", str(port), "--workers", str(workers), "--threads", str(threads), "--log-level", "warning"]
+    main(args + (["--factory"] if kind == "flask" else []))
+
+
 if __name__ == "__main__":
     impl, port = sys.argv[1], int(sys.argv[2])
     if impl == "aiohttp":
@@ -232,5 +274,8 @@ if __name__ == "__main__":
     elif impl.startswith(("asgi-", "fastapi-")):
         kind, _, name = impl.partition("-")
         asgi_server(port, asgi_app if kind == "asgi" else fastapi_app(), name)
+    elif impl.startswith(("wsgi-", "flask-")):
+        kind, _, name = impl.partition("-")
+        wsgi_server(port, kind, name)
     else:
         wirehawk(port, impl.removeprefix("wirehawk-"))

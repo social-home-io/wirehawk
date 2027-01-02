@@ -529,6 +529,8 @@ class ExecutionConfig:
             )
         if not 0 <= self.io_threads <= 1024:
             raise ValueError("io_threads must be in [0, 1024]")
+        if not 0 <= self.handler_threads <= 1024:
+            raise ValueError("handler_threads must be in [0, 1024]")
         if not 1 <= self.file_threads <= 1024:
             raise ValueError("file_threads must be in [1, 1024]")
 

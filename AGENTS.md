@@ -215,8 +215,8 @@ in the same pull request.
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
-pip install -r requirements-dev.txt -r tests/requirements-asgi.txt
-pip install -e ./core -e ./client -e ./server -e ./asgi -e ./pytest-plugin
+pip install -r requirements-dev.txt -r tests/requirements-asgi.txt -r tests/requirements-wsgi.txt
+pip install -e ./core -e ./client -e ./server -e ./asgi -e ./wsgi -e ./pytest-plugin
 pip install --no-build-isolation ./connectors/snitun  # connector plugin, not editable; its tests skip without it
 ```
 
@@ -227,7 +227,7 @@ Run what CI runs (`.github/workflows/ci.yml`):
 ```bash
 ruff check . && ruff format --check .
 git ls-files '*.c' '*.cpp' '*.h' '*.hpp' | xargs clang-format --dry-run --Werror  # -i formats
-mypy -p wirehawk.client -p wirehawk.web -p wirehawk.asgi -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing -p wirehawk.plugins -p wirehawk.plugins.snitun
+mypy -p wirehawk.client -p wirehawk.web -p wirehawk.asgi -p wirehawk.wsgi -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing -p wirehawk.plugins -p wirehawk.plugins.snitun
 mypy tests/typing
 python scripts/check_version.py
 python scripts/sync_readme.py --check

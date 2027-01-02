@@ -15,7 +15,7 @@ updates:
     # Root: requirements-test.txt / requirements-dev.txt; docs: requirements.txt
     # (docs.yml builds every pull request with it); the others: build
     # requirements and runtime dependencies in each pyproject.toml.
-    directories: ["/", "/core", "/client", "/server", "/asgi", "/pytest-plugin", "/meta", "/connectors/snitun", "/docs"]
+    directories: ["/", "/core", "/client", "/server", "/asgi", "/wsgi", "/pytest-plugin", "/meta", "/connectors/snitun", "/docs"]
     schedule:
       interval: weekly
     ignore:

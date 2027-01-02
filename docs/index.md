@@ -107,6 +107,7 @@ client
 server
 websockets
 asgi
+wsgi
 testing
 aiohttp-migration
 ```

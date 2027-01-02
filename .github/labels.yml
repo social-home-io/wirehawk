@@ -48,6 +48,9 @@
 - name: asgi
   color: "c5def5"
   description: wirehawk-asgi
+- name: wsgi
+  color: "c5def5"
+  description: wirehawk-wsgi
 - name: testing
   color: "c5def5"
   description: pytest-wirehawk

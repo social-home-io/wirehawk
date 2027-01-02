@@ -63,6 +63,7 @@ jobs:
             echo "pip install \"wirehawk==${VERSION}\"            # client"
             echo "pip install \"wirehawk[server]==${VERSION}\"    # client + server"
             echo "pip install \"wirehawk[asgi]==${VERSION}\"      # the same + ASGI applications"
+            echo "pip install \"wirehawk[wsgi]==${VERSION}\"      # the same + WSGI applications"
             echo '```'
             if [ -n "$previous" ]; then
               echo
