@@ -53,6 +53,7 @@ from .websocket import WebSocketHandshake
 if TYPE_CHECKING:
     from .app import Application
     from .login import LoginAttempt
+    from .routing import _RouteTable
     from .server import Server
 
 __all__ = ["AsyncRequest", "Request", "SyncRequest"]
@@ -120,6 +121,7 @@ class Request:
         "_query",
         "_query_string",
         "_raw_path",
+        "_routes",
         "_server",
         "_state",
         "_url",
@@ -151,6 +153,9 @@ class Request:
         #: The server, set by it like the config; None: there is none, or it is gone.
         self._server: weakref.ref[Server] | None = None
         self.match_info = match_info
+        #: The routes that this request was matched with (``runtime_routes`` may change them meanwhile), set by
+        #: the dispatcher of an event loop; None: nobody did.
+        self._routes: _RouteTable | None = None
         #: Per-request storage (:attr:`state`), created on first write.
         self._state: dict[Any, Any] | None = None
         self._url: URL | None = None

@@ -774,6 +774,7 @@ class AsyncDispatcher(_DispatchBase):
             request = SyncRequest(SyncChannel(ex), self.app, MatchInfo(), parts)
         else:
             request = AsyncRequest(AsyncChannel(ex, self.bridge), self.app, MatchInfo(), parts)
+            request._routes = table
         request._config, request._prepare, request._server = self.config, self.prepare, self.server
         if self.access_log is not None and ex.version == "2":
             request._channel.log_bridge = self.bridge.native

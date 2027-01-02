@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import inspect
+import re
 import weakref
 from types import MethodType
 from typing import Any, Final, Unpack
 
-from wirehawk.web import Application, AsyncRequest, RouteOptions, StreamResponse
+from wirehawk.web import Application, AsyncRequest, HTTPNotFound, RouteOptions, StreamResponse
 
 from ._config import ASGIConfig, Lifespan
 from ._http import HTTPExchange
@@ -18,6 +19,7 @@ from ._websocket import WebSocketExchange
 
 __all__ = ["mount_asgi"]
 
+_ENCODED_SLASH: Final = re.compile("%2f", re.IGNORECASE)
 _ASGI_HTTP: Final = {"version": "3.0", "spec_version": "2.3"}
 _ASGI_WEBSOCKET: Final = {"version": "3.0", "spec_version": "2.4"}  # sending after the end raises an OSError
 
@@ -55,7 +57,21 @@ class _Mount:
         self._root_path = config.root_path
         self._lifespan = lifespan
 
+    def _check_path(self, request: AsyncRequest) -> None:
+        """404 for an encoded slash that hides the path of another route.
+
+        It is no separator for the router, but it is one for the application, which routes by the decoded
+        path: it would serve what another route, or another mount, answers or protects.
+        """
+        # In the routes that led here: they may have changed since.
+        routes = request._routes if request._routes is not None else request.app.router
+        route = routes.resolve(request.method, request.path).route
+        if route is None or route.handler != self.handle:
+            raise HTTPNotFound()
+
     async def handle(self, request: AsyncRequest) -> StreamResponse | None:
+        if "%" in request.raw_path and _ENCODED_SLASH.search(request.raw_path) is not None:
+            self._check_path(request)
         scope = connection_scope(request, self._root_path, self._prefix)
         if request.is_websocket and request.method in ("GET", "CONNECT"):
             scope["type"] = "websocket"
