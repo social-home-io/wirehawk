@@ -1,7 +1,8 @@
 # The frameworks of tests/test_asgi_frameworks.py, which skips those that are missing.
 # Not in requirements-test.txt: the wheel tests run where some of their dependencies have no wheels.
-starlette>=1.0
-fastapi>=0.130
-django>=5.2
-quart>=0.20
-python-multipart>=0.0.20  # forms of Starlette and FastAPI
+starlette>=1.11.2
+fastapi>=0.170.4
+django>=6.1.4
+quart>=0.23.1; python_version >= "3.13"
+quart>=0.20; python_version < "3.13"  # 0.23 needs Python 3.13
+python-multipart>=0.0.37  # forms of Starlette and FastAPI
