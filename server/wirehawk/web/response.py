@@ -302,9 +302,10 @@ class StreamResponse:
         ch = request._channel
         state = ch.prepare_state
         if state is not None and state[0] is self:
-            if state[1] == _HOOKS_DONE:
-                return again
-            raise RuntimeError("response not sendable: an on_response_prepare hook failed or is still running")
+            if state[1] == _HOOKS_DONE and not again:
+                return False
+            if state[1] != _HOOKS_DONE:
+                raise RuntimeError("response not sendable: an on_response_prepare hook failed or is still running")
         ch.prepare_state = (self, _HOOKS_RUNNING)  # stays so if a hook raises
         self._check_released(request)
         return True

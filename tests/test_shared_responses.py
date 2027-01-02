@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 from typing import Any
 
@@ -98,17 +99,20 @@ def test_the_access_log_shows_how_a_body_was_compressed(
     serve: Any, caplog: pytest.LogCaptureFixture, form: str, respond: bool
 ) -> None:
     caplog.set_level(logging.INFO, logger="wirehawk.access")
-    lines: list[tuple[Any, ...]] = []
 
-    def formatter(request: Request, response: StreamResponse | None, duration: float) -> None:
-        assert isinstance(response, Response)
-        h = response.headers
-        lines.append((h.get("content-encoding"), h.get("vary"), bytes(response.body)))
+    class Lines(list[tuple[Any, ...]]):
+        """A formatter that is false as long as it is empty."""
 
+        def __call__(self, request: Request, response: StreamResponse | None, duration: float) -> None:
+            assert isinstance(response, Response)
+            h = response.headers
+            self.append((h.get("content-encoding"), h.get("vary"), bytes(response.body)))
+
+    lines = Lines()
     kept = Response(text=TEXT, headers={"Vary": "Origin"})
     app = Application()
     add(app, form, "/", kept, respond)
-    log = AccessLogConfig(enabled=True, formatter=formatter)
+    log = AccessLogConfig(enabled=True, formatter=lines)
     got: list[tuple[Any, ...]] = []
     with (
         serve(app, mode=mode_of(form), access_log=log, compression=CompressionConfig(enabled=True)) as srv,
@@ -193,6 +197,68 @@ def test_a_repaired_response_is_prepared_as_well(
     assert (r.status_code, r.headers.get_all("x-hook")) == (200, ["yes"])
     assert r.headers.get("content-encoding") == ("gzip" if kind == "text" else None)
     assert len(hooked) == (1 if kind == "text" else 2)  # of a file, each copy goes through them
+
+
+@FORMS
+def test_a_hook_that_fails_on_a_repaired_file_does_not_run_again(serve: Any, tmp_path: Path, form: str) -> None:
+    (tmp_path / "file").write_text(TEXT)
+    hooked: list[int] = []
+    app = Application()
+
+    @app.on_response_prepare.append
+    def hook(request: Request, response: StreamResponse) -> None:
+        if isinstance(response, FileResponse):
+            hooked.append(1)
+            if len(hooked) == 2:
+                raise LookupError("the hook failed")
+
+    if form == "async":
+
+        async def handler(request: AsyncRequest) -> StreamResponse:
+            response = FileResponse(tmp_path / "file", headers={"X-Bad": "a\nb"})
+            with pytest.raises(ValueError, match="header"):
+                await request.respond(response)
+            del response.headers["X-Bad"]
+            with pytest.raises(LookupError):
+                await request.respond(response)
+            return response
+
+        app.get("/")(handler)
+    else:
+
+        def sync_handler(request: SyncRequest) -> StreamResponse:
+            response = FileResponse(tmp_path / "file", headers={"X-Bad": "a\nb"})
+            with pytest.raises(ValueError, match="header"):
+                request.respond(response)
+            del response.headers["X-Bad"]
+            with pytest.raises(LookupError):
+                request.respond(response)
+            return response
+
+        app.get("/")(sync_handler)
+    with serve(app, mode=mode_of(form)) as srv, client(srv) as c:
+        assert c.get("/").status_code == 500
+    assert len(hooked) == 2
+
+
+def test_a_compressed_response_is_only_copied_for_a_line(
+    serve: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    copies: list[Any] = []
+    as_sent = Response._as_sent
+    monkeypatch.setattr(Response, "_as_sent", lambda self, coded: copies.append(coded) or as_sent(self, coded))
+    caplog.set_level(logging.WARNING, logger="wirehawk.access")
+    app = Application()
+    add(app, "async", "/", Response(text=TEXT))
+    log = AccessLogConfig(enabled=True, formatter=lambda request, response, duration: "line")
+    with serve(app, access_log=log, compression=CompressionConfig(enabled=True)) as srv, client(srv) as c:
+        for level, n in ((logging.WARNING, 0), (logging.INFO, 1)):
+            caplog.set_level(level, logger="wirehawk.access")
+            assert c.get("/", headers={"Accept-Encoding": "gzip"}).headers["content-encoding"] == "gzip"
+            deadline = time.monotonic() + 5
+            while len(copies) < n and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert len(copies) == n
 
 
 def test_a_replaced_body_is_not_kept() -> None:
