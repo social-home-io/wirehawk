@@ -7,6 +7,7 @@ import functools
 import mimetypes
 import os
 import re
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -66,6 +67,30 @@ def _checked_codings(codings: Sequence[str]) -> tuple[str, ...]:
     return checked
 
 
+class _Call:
+    """A subclass chooses the file for a response on this thread."""
+
+    __slots__ = ("found", "max_read")
+
+    def __init__(self, max_read: int) -> None:
+        self.max_read = max_read
+        #: What :meth:`StaticFiles.resolve` returned last, the directory it is in, and the file.
+        self.found: tuple[Path, Path, _core.FoundFile] | None = None
+
+
+class _Calls(threading.local):
+    current: _Call | None = None
+
+
+_calls = _Calls()
+
+
+def _is_below(path: Path, directory: Path) -> bool:
+    """As ``path.is_relative_to(directory)``, which is slow, and without ``..`` on the path."""
+    name, root = str(path), str(directory)
+    return name.startswith(root if root.endswith("/") else f"{root}/") and ".." not in name[len(root) :].split("/")
+
+
 @dataclass(frozen=True, slots=True)
 class StaticFiles:
     """Maps ``<prefix>/<tail>`` to files below ``directory``.
@@ -113,7 +138,13 @@ class StaticFiles:
 
     def resolve(self, tail: str) -> Path:
         """The file that ``<prefix>/<tail>`` stands for; ``HTTPNotFound`` or ``HTTPForbidden`` if there is none."""
-        return self._locate(tail)[0]
+        call = _calls.current
+        if call is None:
+            return self._locate(tail)[0]
+        # For a response: if a subclass returns this path, nobody has to look for the file again.
+        path, found, _ = self._locate(tail, call.max_read)
+        call.found = path, self.directory, found
+        return path
 
     def _locate(self, tail: str, max_read: int = -1, codings: Sequence[str] = ()) -> tuple[Path, _core.FoundFile, bool]:
         """:meth:`resolve`, with the file's metadata, and its content if it has at most ``max_read`` bytes;
@@ -238,12 +269,36 @@ class StaticFiles:
 
     def __call__(self, request: Request) -> FileResponse:
         tail = self._tail(request)
-        if type(self).resolve is not StaticFiles.resolve:  # a subclass with its own rules
-            return self._with_policy(FileResponse(self.resolve(tail), chunk_size=self.chunk_size))
         # On a worker thread, unless an async handler calls this.
         max_read = -1 if asyncio._get_running_loop() is not None else FileResponse._read_ahead(request, self.chunk_size)
+        if type(self).resolve is not StaticFiles.resolve:  # a subclass with its own rules
+            outer, call = _calls.current, _Call(max_read)
+            _calls.current = call
+            try:
+                path = self.resolve(tail)
+            finally:
+                _calls.current = outer
+            return self._resolved(path, call)
         codings = self._codings(request) if self.precompressed else ()
         return self._response(request, codings, *self._locate(tail, max_read, codings))
+
+    def _resolved(self, path: Path, call: _Call) -> FileResponse:
+        """The response with the file that a subclass chose. In the directory, no symlink is followed to it."""
+        response = self._with_policy(FileResponse(path, chunk_size=self.chunk_size))
+        if call.found is not None and call.found[0] is path:  # as StaticFiles.resolve() found it
+            _, directory, found = call.found
+            response._below = response.path, directory
+        elif self.follow_symlinks or not _is_below(response.path, self.directory):
+            return response
+        else:
+            response._below = response.path, self.directory
+            names = response._names()
+            assert names is not None
+            if (looked_up := _core.find_file(*names, None, call.max_read)) is None:
+                raise HTTPNotFound()
+            found = looked_up
+        response._known = response.path, found
+        return response
 
     @staticmethod
     def _with_slash(request: Request) -> str | None:

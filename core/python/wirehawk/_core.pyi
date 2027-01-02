@@ -863,7 +863,12 @@ class FoundFile:
     def is_open(self) -> bool: ...
 
     def close(self) -> None:
-        """Close the file if it is still open."""
+        """Close the file, or its directory, if it is still open."""
+
+    def open(self) -> int | None:
+        """
+        As open_file(), once, if find_file() neither read nor opened it: from the directory where that found it.
+        """
 
     def range(self, offset: int, length: int, chunk_size: int) -> FileRange:
         """

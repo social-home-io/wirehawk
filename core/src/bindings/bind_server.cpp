@@ -411,12 +411,32 @@ struct FoundFile {
   int variant;
   std::optional<Content> content;
   wh::Fd file;
+  wh::Fd dir;
+  std::string name;
 };
 
 [[noreturn]] void raise_errno(int error) {
   errno = error;
   PyErr_SetFromErrno(PyExc_OSError);
   throw nb::python_error();
+}
+
+// The descriptor that `open` returns, without the GIL. None: there is no such file.
+template <class Open>
+std::optional<int> open_without_gil(Open open) {
+  wh::Fd file;
+  int error = 0;
+  {
+    GilRelease release;
+    try {
+      file = open();
+    } catch (const std::system_error& e) {
+      error = e.code().value();
+    }
+  }
+  if (error) raise_errno(error);
+  if (!file) return std::nullopt;
+  return file.release();
 }
 
 // A call of wh::find_file(): run() without the GIL, then result() with it.
@@ -459,8 +479,9 @@ std::optional<FoundFile> FileQuery::result() {
     p.size = static_cast<size_t>(f->size);
     p.owner = std::move(data);
   }
-  return FoundFile{f->mode,     f->size,    f->mtime,           f->mtime_ns,
-                   f->is_index, f->variant, std::move(content), std::move(f->file)};
+  return FoundFile{f->mode,           f->size,           f->mtime,           f->mtime_ns,
+                   f->is_index,       f->variant,        std::move(content), std::move(f->file),
+                   std::move(f->dir), std::move(f->name)};
 }
 
 nb::bytes chunk_to_py(const wh::Payload& p, bool eof) {
@@ -651,11 +672,20 @@ void init_server(nb::module_& m) {
       .def(
           "close",
           [](FoundFile& f) {
-            wh::Fd file(std::move(f.file));
+            wh::Fd file(std::move(f.file)), dir(std::move(f.dir));
             GilRelease release;  // it may block
             file = wh::Fd();
+            dir = wh::Fd();
           },
-          "Close the file if it is still open.")
+          "Close the file, or its directory, if it is still open.")
+      .def(
+          "open",
+          [](FoundFile& f) {
+            if (!f.dir) throw nb::value_error("the file was read or opened already");
+            return open_without_gil(
+                [dir = std::move(f.dir), name = std::move(f.name)] { return wh::open_file(dir, name); });
+          },
+          "As open_file(), once, if find_file() neither read nor opened it: from the directory where that found it.")
       .def(
           "range",
           [](FoundFile& f, int64_t offset, int64_t length, size_t chunk) {
@@ -683,20 +713,9 @@ void init_server(nb::module_& m) {
   m.def(
       "open_file",
       [](const nb::bytes& r, const nb::bytes& p) -> std::optional<int> {
-        const std::string root(r.c_str(), r.size()), path(p.c_str(), p.size());
-        wh::Fd file;
-        int error = 0;
-        {
-          GilRelease release;
-          try {
-            file = wh::open_file(root, path);
-          } catch (const std::system_error& e) {
-            error = e.code().value();
-          }
-        }
-        if (error) raise_errno(error);
-        if (!file) return std::nullopt;
-        return file.release();
+        return open_without_gil([root = std::string(r.c_str(), r.size()), path = std::string(p.c_str(), p.size())] {
+          return wh::open_file(root, path);
+        });
       },
       nb::arg("root"), nb::arg("path"),
       "A descriptor of the regular file `path` below the directory `root`, opened without following symlinks; the "

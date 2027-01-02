@@ -103,9 +103,9 @@ def test_a_file_replaced_after_the_comparison_is_looked_at_again(serve, root, si
     new.write_bytes(b"newer")
     opened = FileResponse._open
 
-    def replace(self: FileResponse) -> int:
+    def replace(self: FileResponse, *args: Any) -> int:
         new.replace(path)
-        return opened(self)
+        return opened(self, *args)
 
     with start(serve, side, root) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         etag = c.head("/new").headers["etag"]
