@@ -93,7 +93,7 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   The request method, target and host are validated for every protocol.
   Buffered response bodies are capped by `Limits.max_response_body` and
   decompressed bodies by `Limits.max_decompressed_body` (256 MiB each by
-  default; stream larger downloads). The cookie jar parses `Set-Cookie` per RFC 6265
+  default; stream larger downloads), also between two stacked content codings. The cookie jar parses `Set-Cookie` per RFC 6265
   (unknown attributes ignored, lifetimes capped at 400 days), refuses
   single-label and `<registry>.<cc>` domains, `__Secure-` / `__Host-` misuse
   and insecure overwrites of `Secure` cookies, and holds at most 50 cookies

@@ -311,3 +311,47 @@ def test_client_connects_to_the_host_it_parsed(serve, spelling, path):
         r = c.get(url)
         assert r.text == f"127.0.0.1:{port} {path}"
         assert str(r.request.url) == f"http://127.0.0.1:{port}{path}"
+
+
+def _stacked_app(body: bytes) -> Application:
+    app = Application()
+
+    @app.get("/")
+    async def index(request: AsyncRequest) -> Response:
+        return Response(body=body, headers={"content-encoding": "gzip, gzip"})
+
+    return app
+
+
+def test_stacked_codings_count_what_is_between_them(serve):
+    """A gzip stream of empty blocks decodes to nothing: only the one around it shows how long that takes."""
+    blocks = b"\0\0\0\xff\xff" * (4 * 2**20 // 5)
+    inner = b"\x1f\x8b\x08\0\0\0\0\0\0\xff" + blocks + b"\1\0\0\xff\xff" + bytes(8)
+    assert gzip.decompress(inner) == b""
+    # Not compressed, so that it arrives in many pieces: each one alone is far below the limit.
+    with serve(_stacked_app(gzip.compress(inner, 0))) as srv:
+        for limit, refused in ((2**20, True), (8 * 2**20, False)):
+            cfg = ClientConfig(trust_env=False, limits=Limits(max_decompressed_body=limit))
+            with SyncClient(config=cfg) as c:
+                if refused:
+                    with pytest.raises(WirehawkError, match="exceeds limit"):
+                        c.get(srv.url() + "/")
+                else:
+                    assert c.get(srv.url() + "/").content == b""
+
+
+@pytest.mark.parametrize("size", [1, 100, 2**20])
+def test_stacked_codings_of_a_body_at_the_limit(serve, size: int):
+    """It doesn't compress, so that it is larger between the two."""
+    body = os.urandom(size)
+    with serve(_stacked_app(gzip.compress(gzip.compress(body)))) as srv:
+        for limit in (size, size - 1):
+            if not limit:
+                continue
+            cfg = ClientConfig(trust_env=False, limits=Limits(max_decompressed_body=limit))
+            with SyncClient(config=cfg) as c:
+                if limit == size:
+                    assert c.get(srv.url() + "/").content == body
+                else:
+                    with pytest.raises(WirehawkError, match="exceeds limit"):
+                        c.get(srv.url() + "/")
