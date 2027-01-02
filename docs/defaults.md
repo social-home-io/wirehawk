@@ -11,10 +11,12 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   `X-Forwarded-Proto` and `X-Forwarded-Host` only if you [turn that on](public-origin)
   (others are ignored, or [refused](strict-forwarded) if you want); header, body-read, h2c-sniff,
   write and keep-alive timeouts; HTTP/2 rapid-reset, CONTINUATION and
-  SETTINGS flood limits; a handler whose HTTP/2 or HTTP/3 stream was reset keeps its place among the streams of
-  its connection until it ends, so resets don't get a client more handlers
-  (`HTTP2Config.max_concurrent_streams`; over HTTP/2, a request without a place is refused with
-  `REFUSED_STREAM`, and clients may repeat it); at most 10,000 connections per process by default
+  SETTINGS flood limits; a request whose HTTP/2 or HTTP/3 stream was reset keeps its place among the streams of
+  its connection until the application is done with it: its handler ended, and nothing holds the request object
+  any more. So resets don't get a client more handlers. The places are `HTTP2Config.max_concurrent_streams`, where
+  a request without one is refused with `REFUSED_STREAM` and clients may repeat it, and
+  `HTTP3Config.max_streams_bidi`, where the client has to wait for one. Don't keep request objects after the
+  response: behind a proxy, they take places from other users of the connection; at most 10,000 connections per process by default
   (`ServerLimits.max_connections`, TCP and QUIC together, counting handshakes
   in progress), but no
   [limit per client address](connections-per-client) unless you set one, nor one on a client's

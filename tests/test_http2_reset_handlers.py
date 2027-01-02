@@ -99,9 +99,9 @@ class Peer:
 
 
 def reset_by_the_client(peer: Peer, work: Work) -> int:
-    stream = peer.request()
     started = work.started
-    peer.read(lambda: work.started > started or stream in peer.resets, 0.3)
+    stream = peer.request()
+    assert peer.read(lambda: work.started > started or stream in peer.resets)
     if stream not in peer.resets:
         peer.h2.reset_stream(stream, h2.errors.ErrorCodes.CANCEL)
         peer.send()
@@ -112,7 +112,7 @@ def reset_by_the_server(peer: Peer, work: Work) -> int:
     """The body ends before its Content-Length: the server resets the stream."""
     started = work.started
     stream = peer.request("/slow", ("content-length", "300000"), method="POST", end=False)
-    peer.read(lambda: work.started > started or stream in peer.resets, 0.3)
+    assert peer.read(lambda: work.started > started or stream in peer.resets)
     if stream not in peer.resets:
         # A DATA frame without content and with END_STREAM; h2 itself would check the length.
         peer.sock.sendall(b"\0\0\0\0\1" + stream.to_bytes(4, "big"))
