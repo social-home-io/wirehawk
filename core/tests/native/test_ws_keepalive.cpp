@@ -614,6 +614,49 @@ void test_a_write_that_cannot_begin(bool after_a_throw) {
   CHECK(held.expired());
 }
 
+// The peer breaks the protocol and there is no memory for the close frame: the session ends at once and keeps
+// nothing. It doesn't wait, without a timeout, for the peer to go.
+void test_no_memory_to_refuse_a_frame(std::string_view frame, uint16_t code) {
+  auto refuse = [&](bool no_write, int nth) {  // returns whether there was no memory
+    WsMessage last;
+    int told = 0, ends = 0;
+    Session s(/*ping_interval=*/0, kNever);
+    s.ws->add_on_close([&] { ++ends; });
+    auto keepalive = std::make_shared<int>();
+    std::weak_ptr<int> held = keepalive;
+    s.ws->set_keepalive(std::move(keepalive));
+    s.ws->receive([&](WsMessage m) {
+      last = std::move(m);
+      ++told;
+    });
+    s.turn();
+    s.stream->no_memory = no_write;
+    t_fail_in = nth;
+    try {
+      s.stream->feed(frame);
+    } catch (const std::bad_alloc&) {  // the stream's: it drops the read
+    }
+    const bool hit = std::exchange(t_fail_in, 0) == 0 && nth > 0;
+    if (no_write || hit) {
+      CHECK(s.ws->closed());
+      CHECK(!s.stream->writing());
+    }
+    s.turn();
+    CHECK(s.ws->closed());  // with memory, after the close frame was written
+    CHECK_EQ(told, 1);
+    CHECK_EQ(int(last.type), int(WsMessage::close));
+    if (no_write || !hit) CHECK_EQ(last.close_code, code);
+    CHECK_EQ(ends, 1);
+    CHECK(held.expired());
+    return hit;
+  };
+  CHECK(!refuse(false, 0));
+  refuse(true, 0);
+  int nth = 1;
+  while (nth < 100 && refuse(false, nth)) ++nth;
+  CHECK(nth > 1 && nth < 100);
+}
+
 // The write fails or takes too long: every sender hears why, once, also if a callback throws.
 void test_every_sender_hears_of_a_failed_write(bool timeout) {
   std::vector<std::string> ran;
@@ -1503,6 +1546,14 @@ int main() {
   test_a_send_callback_that_throws_keeps_nothing_from_the_others<std::bad_function_call>(/*ends=*/false);
   test_a_send_callback_that_throws_keeps_nothing_from_the_others<std::bad_alloc>(/*ends=*/true);
   for (bool after_a_throw : {false, true}) test_a_write_that_cannot_begin(after_a_throw);
+  using namespace std::string_view_literals;
+  for (auto frame : {"\x83\x80\0\0\0\0"sv, "\x8b\x80\0\0\0\0"sv,  // unknown opcodes
+                     "\xa1\x80\0\0\0\0"sv, "\x81\x00"sv,          // a reserved bit, not masked
+                     "\x09\x80\0\0\0\0"sv,                        // a ping in fragments
+                     "\x81\xfe\0\x01"sv,                          // lengths that are longer than they need to be
+                     "\x81\xff\0\0\0\0\0\0\0\x01"sv, "\x80\x80\0\0\0\0"sv})  // a continuation of nothing: a whole frame
+    test_no_memory_to_refuse_a_frame(frame, 1002);
+  test_no_memory_to_refuse_a_frame("\x81\xff\0\0\0\x01\0\0\0\0"sv, 1009);  // 4 GiB
   for (bool timeout : {false, true}) test_every_sender_hears_of_a_failed_write(timeout);
   test_an_old_exception_of_the_receiver_excuses_nothing();
   test_a_receiver_that_throws_at_the_end_keeps_no_engine();

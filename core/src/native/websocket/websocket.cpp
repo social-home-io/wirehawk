@@ -313,7 +313,7 @@ void WebSocket::do_read() {
     WH_RETHROW_FORCED_UNWIND
     catch (...) {
       // The application's receiver threw. The session is whole (anything else that fails ends it,
-      // see process_frames()) and goes on with what the application asks for next, but it must
+      // see process()) and goes on with what the application asks for next, but it must
       // read meanwhile: only a read tells it of the peer's end, and without one the server would
       // count the connection for good.
       self->do_read();
@@ -400,11 +400,22 @@ bool WebSocket::process() {
     bool& flag;
     ~Scope() { flag = false; }
   } scope{processing_ = true};
-  return process_frames();
+  try {
+    return process_frames();
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {
+    // A receiver that threw had its whole message, and the session goes on. Anything else lost a
+    // frame, or a part of what it was to do (also a close frame that refuses one): the session ends,
+    // it does not hand out a message with a hole in it, nor wait for the answer to what it never sent.
+    if (!std::exchange(receiver_threw_, false)) give_up();
+    throw;
+  }
 }
 
 bool WebSocket::process_frames() {
   for (;;) {
+    receiver_threw_ = false;  // for process(): only what this frame does counts
     if (state_ == State::closed) return false;
     // One read can carry many (compressed) messages: stop expanding them once
     // the application is behind; resume() goes on from rbuf_.
@@ -490,20 +501,7 @@ bool WebSocket::process_frames() {
     }
     std::string_view pl(payload, static_cast<size_t>(len));
     rpos_ += hdr + static_cast<size_t>(len);
-    bool more;
-    receiver_threw_ = false;
-    try {
-      more = handle_frame(opcode, fin, rsv1, pl);
-    }
-    WH_RETHROW_FORCED_UNWIND
-    catch (...) {
-      // The frame is out of the buffer. A receiver that threw had its whole message, and the
-      // session goes on. Anything else lost the frame, or a part of what it was to do: the session
-      // ends, it does not hand out a message with a hole in it.
-      if (!std::exchange(receiver_threw_, false)) give_up();
-      throw;
-    }
-    if (!more) return false;
+    if (!handle_frame(opcode, fin, rsv1, pl)) return false;
   }
   if (rpos_ == rbuf_.size()) {
     rbuf_.clear();
