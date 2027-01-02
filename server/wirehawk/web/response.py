@@ -880,6 +880,7 @@ class FileResponse(StreamResponse):
         if (names := self._names()) is not None:
             if (found := _core.find_file(*names, None, -1)) is None:
                 raise HTTPNotFound()
+            found.close()  # only its metadata counts
             return found
         try:
             st = os.stat(self.path)
@@ -1072,7 +1073,10 @@ class FileResponse(StreamResponse):
         anew. It counts once: a response that is sent again looks at the file again.
         """
         known, self._known = self._known, None
-        if known is None or known[0] is not self.path:  # (another path was set since)
+        if known is None:
+            return None
+        if known[0] is not self.path:  # (another path was set since)
+            known[1].close()
             return None
         st = known[1]
         content = st.content
@@ -1084,15 +1088,21 @@ class FileResponse(StreamResponse):
             if plan.status == 206:
                 content = content.part(plan.offset, plan.length)
             return plan, None if plan.status == 304 else content, None
-        if request.method == "HEAD":
-            return self._plan(request, st), None, None
-        if not st.is_open:  # a conditional request, or an async handler asked for the file
-            return None if (unchanged := self._unchanged(request, st)) is None else (unchanged, None, None)
+        # What is open is closed here if it isn't handed on: a traceback that somebody keeps would hold it.
+        keep = False
         try:
-            return self._plan(request, st), None, st
-        except BaseException:
-            st.close()
-            raise
+            if request.method == "HEAD":
+                return self._plan(request, st), None, None
+            if not st.is_open:  # a conditional request, or an async handler asked for the file
+                unchanged = self._unchanged(request, st)
+                keep = unchanged is None  # for the caller, who opens the file
+                return None if unchanged is None else (unchanged, None, None)
+            plan = self._plan(request, st)
+            keep = True
+            return plan, None, st
+        finally:
+            if not keep:
+                st.close()
 
     @staticmethod
     def _range(

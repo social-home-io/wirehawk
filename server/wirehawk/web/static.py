@@ -77,6 +77,12 @@ class _Call:
         #: What :meth:`StaticFiles.resolve` returned last, the directory it is in, and the file.
         self.found: tuple[Path, Path, _core.FoundFile] | None = None
 
+    def drop(self) -> None:
+        """Nobody takes what was found: close it, as a traceback that somebody keeps would hold it."""
+        if self.found is not None:
+            self.found[2].close()
+            self.found = None
+
 
 class _Calls(threading.local):
     current: _Call | None = None
@@ -239,7 +245,10 @@ class StaticFiles:
     def _result(
         self, tail: str, path: str, found: _core.FoundFile | None, is_index: bool = False
     ) -> tuple[Path, _core.FoundFile, bool]:
-        if found is None or (tail.endswith("/") and not (is_index or found.is_index)):
+        if found is None:
+            raise HTTPNotFound()
+        if tail.endswith("/") and not (is_index or found.is_index):
+            found.close()  # the traceback may be kept
             raise HTTPNotFound()  # "/a.txt/" is not a directory
         if found.is_index:
             path, is_index = f"{path}/{self.index}", True
@@ -276,8 +285,13 @@ class StaticFiles:
             _calls.current = call
             try:
                 path = self.resolve(tail)
+            except BaseException:
+                call.drop()
+                raise
             finally:
                 _calls.current = outer
+            if call.found is not None and call.found[0] is not path:
+                call.drop()
             return self._resolved(path, call)
         codings = self._codings(request) if self.precompressed else ()
         return self._response(request, codings, *self._locate(tail, max_read, codings))
@@ -285,7 +299,7 @@ class StaticFiles:
     def _resolved(self, path: Path, call: _Call) -> FileResponse:
         """The response with the file that a subclass chose. In the directory, no symlink is followed to it."""
         response = self._with_policy(FileResponse(path, chunk_size=self.chunk_size))
-        if call.found is not None and call.found[0] is path:  # as StaticFiles.resolve() found it
+        if call.found is not None:  # as StaticFiles.resolve() found it
             _, directory, found = call.found
             response._below = response.path, directory
         elif self.follow_symlinks or not _is_below(response.path, self.directory):
