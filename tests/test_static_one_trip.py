@@ -12,6 +12,8 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures.thread import BrokenThreadPool
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from pathlib import Path
@@ -21,7 +23,7 @@ import pytest
 from wirehawk import _core
 from wirehawk._runtime.bridge import LoopBridge
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
-from wirehawk.testing import make_mocked_sync_request
+from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
 from wirehawk.web import (
     Application,
     AsyncMiddleware,
@@ -35,6 +37,7 @@ from wirehawk.web import (
     StreamResponse,
     SyncMiddleware,
     SyncRequest,
+    _dispatch,
 )
 from wirehawk.web import response as _response
 
@@ -764,6 +767,203 @@ def after_the_handler(mode: ExecutionMode, change: Callable[[FileResponse], None
     return ChangeSync()
 
 
+CONDITIONAL = {"If-None-Match": '"old"'}
+
+
+@MODES
+@pytest.mark.parametrize("follow", [False, True])
+@pytest.mark.parametrize("what", ["file", "directory"])
+@pytest.mark.parametrize("name", ["f.txt", "empty.txt"])
+def test_a_symlink_that_takes_the_place_of_a_file_is_not_followed(serve, tree, base, mode, follow, what, name):
+    """A conditional request opens the file when it is sent: under the same rules as when it was found."""
+    place = tree / base / "d"
+    place.mkdir()
+    (place / name).write_bytes(b"inside" if name == "f.txt" else b"")
+    outside = tree.parent / "d"
+    outside.mkdir()
+    (outside / name).write_bytes(b"secret")
+
+    def change(response: FileResponse) -> None:
+        if what == "file":
+            (place / name).unlink()
+            (place / name).symlink_to(outside / name)
+        else:
+            place.rename(tree / "moved")
+            place.symlink_to(outside)
+
+    app = Application(middlewares=[after_the_handler(mode, change)])
+    app.add_static("/s", tree, follow_symlinks=follow)
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        r = c.get(f"/s/{base}d/{name}", headers=CONDITIONAL)
+        if what == "file":
+            assert (r.status_code, b"secret" in r.content) == (404, False)
+        else:  # the file is still where it was found
+            assert (r.status_code, r.content) == (200, b"inside" if name == "f.txt" else b"")
+
+
+@MODES
+@pytest.mark.parametrize("headers", [{}, CONDITIONAL])
+@pytest.mark.parametrize("name", ["small.txt", "large.bin"])
+@pytest.mark.parametrize("how", ["super", "super, links", "own"])
+def test_a_subclass_does_not_follow_a_symlink_either(serve, tree, mode, headers, name, how):
+    """Its own rules choose the file, those of the directory still apply to it."""
+
+    class Own(StaticFiles):
+        def resolve(self, tail: str) -> Path:
+            return self.directory / tail if tail == "link" or how == "own" else StaticFiles.resolve(self, tail)
+
+    (tree.parent / "secret").write_bytes(b"secret")
+    (tree / "link").symlink_to(tree.parent / "secret")
+    content = (tree / name).read_bytes()
+    swapped: list[bool] = []
+
+    def change(response: FileResponse) -> None:
+        if swapped:
+            (tree / name).unlink()
+            (tree / name).symlink_to(tree.parent / "secret")
+
+    app = Application(middlewares=[after_the_handler(mode, change)])
+    app.router.add_route("GET", "/s/{tail:.*}", Own(tree, follow_symlinks=how == "super, links"))
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        assert c.get(f"/s/{name}", headers=headers).content == content
+        if how != "super, links":
+            assert c.get("/s/link", headers=headers).status_code == 404
+        swapped.append(True)
+        r = c.get(f"/s/{name}", headers=headers)
+        if headers:
+            assert r.status_code == 404
+        else:  # it was read, or opened, when it was found
+            assert (r.status_code, r.content) == (200, content)
+
+
+@MODES
+def test_what_a_subclass_may_still_choose(serve, tree, mode):
+    """A file elsewhere, and a symlink if it follows them."""
+
+    class Own(StaticFiles):
+        def resolve(self, tail: str) -> Path:
+            return self.directory / tail
+
+    outside = tree.parent / "chosen"
+    outside.write_bytes(b"chosen")
+
+    class Chosen(StaticFiles):
+        def resolve(self, tail: str) -> Path:
+            return self.directory / ".." / "chosen"
+
+    class Elsewhere(StaticFiles):
+        def resolve(self, tail: str) -> Path:
+            return StaticFiles(outside.parent).resolve("chosen")  # of other files
+
+    (tree / "link").symlink_to(outside)
+    app = Application()
+    app.router.add_route("GET", "/s/{tail:.*}", Own(tree))
+    app.router.add_route("GET", "/links/{tail:.*}", Own(tree, follow_symlinks=True))
+    app.router.add_route("GET", "/up", Chosen(tree))
+    app.router.add_route("GET", "/else", Elsewhere(tree))
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        for path, status in (("/s/link", 404), ("/s/missing", 404), ("/links/link", 200), ("/up", 200), ("/else", 200)):
+            r = c.get(path)
+            assert (r.status_code, r.content == b"chosen") == (status, status == 200), path
+
+
+def test_a_response_that_is_sent_again_does_not_follow_a_symlink(serve, tree):
+    """It looks at the file again, for HEAD as well."""
+    (tree.parent / "secret").write_bytes(b"secret")
+    files, sent = StaticFiles(tree), []
+    app = Application()
+
+    @app.route("*", "/s/{tail:.*}")
+    def handler(request: SyncRequest) -> StreamResponse:
+        if not sent:
+            sent.append(files(request))
+        return sent[0]
+
+    with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        assert c.get("/s/small.txt").content == SMALL
+        assert c.get("/s/small.txt").content == SMALL
+        assert c.head("/s/small.txt").headers["content-length"] == str(len(SMALL))
+        (tree / "small.txt").unlink()
+        (tree / "small.txt").symlink_to(tree.parent / "secret")
+        for method in ("GET", "HEAD"):
+            for headers in ({}, CONDITIONAL):
+                assert c.request(method, "/s/small.txt", headers=headers).status_code == 404
+
+
+def test_open_file(tree, base, monkeypatch):
+    top = tree / base
+    (top / "f").write_bytes(b"f")
+    (top / "l").symlink_to("f")
+    (top / "up").symlink_to(tree.parent)
+    os.mkfifo(top / "pipe")
+    monkeypatch.chdir(top)  # the path of a socket must be short
+    with socket.socket(socket.AF_UNIX) as s:
+        s.bind("socket")
+
+    def opened(path: str) -> bytes | None:
+        fd = _core.open_file(os.fsencode(tree), os.fsencode(base + path))
+        if fd is None:
+            return None
+        assert not os.get_inheritable(fd)
+        with open(fd, "rb") as file:
+            return file.read()
+
+    assert opened("f") == b"f"
+    for path in (
+        "",
+        "missing",
+        "missing/f",
+        "f/f",
+        "l",
+        "up/outside.txt",
+        "../outside.txt",
+        "f\0",
+        "pipe",
+        "socket",
+        "n" * 300,
+    ):
+        assert opened(path) is None, path
+    assert _core.open_file(os.fsencode(tree / "missing"), b"f") is None
+
+
+@pytest.mark.parametrize("name", ["small.txt", "app.js"])
+def test_a_found_file_is_opened_where_it_was_found(tree, name):
+    (tree / "d").mkdir()
+    (tree / "d" / name).write_bytes(b"original")
+    (tree / "d" / "app.js.gz").write_bytes(b"coded")
+
+    def find() -> _core.FoundFile:
+        found = _core.find_file(os.fsencode(tree), b"d/" + name.encode(), None, -1, [".gz"])
+        assert found is not None
+        return found
+
+    found, late, closed = find(), find(), find()
+    (tree / "d").rename(tree / "moved")
+    fd = found.open()
+    assert fd is not None and not os.get_inheritable(fd)
+    with open(fd, "rb") as file:
+        assert file.read() == (b"coded" if name == "app.js" else b"original")
+    with pytest.raises(ValueError, match="already"):  # once
+        found.open()
+    for path in (tree / "moved").iterdir():
+        path.unlink()
+        path.symlink_to(tree / "small.txt")
+    assert late.open() is None
+    closed.close()
+    with pytest.raises(ValueError, match="already"):
+        closed.open()
+    read = _core.find_file(os.fsencode(tree), b"small.txt", None, 1000)
+    with pytest.raises(ValueError, match="already"):
+        read.open()
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root may read everything")
+def test_open_file_says_why_a_file_cannot_be_opened(tree):
+    (tree / "small.txt").chmod(0)
+    with pytest.raises(PermissionError):
+        _core.open_file(os.fsencode(tree), b"small.txt")
+
+
 @MODES
 @pytest.mark.parametrize(
     ("name", "headers", "opened"),
@@ -876,6 +1076,94 @@ def test_an_error_does_not_keep_a_large_file_open(tree, monkeypatch):
     with pytest.raises(OSError, match="no"):
         r._open_found(found, 5)
     assert open_files(tree) == []
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+@pytest.mark.parametrize("caller", ["waits", "is cancelled"])
+@pytest.mark.parametrize("how", ["refused", "cancelled", "broken"])
+async def test_an_executor_that_does_not_run_keeps_no_descriptor(tree, how, caller):
+    """Also while somebody keeps the error, and with it the frames of its traceback."""
+    jobs: list[Future[Any]] = []
+
+    class Executor(ThreadPoolExecutor):
+        def submit(self, *args: Any, **kwargs: Any) -> Future[Any]:
+            if how == "refused":
+                raise RuntimeError("no more")
+            jobs.append(Future())
+            if caller == "waits":
+                end(jobs[0])
+            return jobs[0]
+
+    def end(job: Future[Any]) -> None:
+        if how == "cancelled":
+            job.cancel()
+        else:  # as with an initializer that fails
+            job.set_exception(BrokenThreadPool("no threads"))
+
+    found = find(tree, "small.txt", max_read=-1)
+    assert found is not None
+    response = FileResponse(tree / "small.txt")
+    response._known, response._below = (response.path, found), (response.path, tree)
+    assert open_files(tree) == [str(tree)]
+    request = make_mocked_async_request("GET", "/", headers={"If-None-Match": '"old"'})
+    with Executor() as executor:
+        asyncio.get_running_loop().set_default_executor(executor)
+        sending = asyncio.ensure_future(response._send_async(request))
+        await asyncio.sleep(0)
+        if caller == "is cancelled" and jobs:
+            sending.cancel()
+        with pytest.raises((RuntimeError, asyncio.CancelledError)) as kept:
+            await sending
+        if caller == "is cancelled" and jobs:
+            end(jobs[0])
+        await asyncio.sleep(0.01)
+    assert open_files(tree) == []
+    del kept
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+@MODES
+@pytest.mark.parametrize("what", ["hook", "changed", "no directory", "subclass fails", "subclass chooses another"])
+def test_a_kept_error_keeps_no_descriptor(serve, tree, monkeypatch, mode, what):
+    """Somebody may keep it, such as in a log record, and with it the frames of its traceback."""
+
+    class Own(StaticFiles):
+        def resolve(self, tail: str) -> Path:
+            path = super().resolve(tail)
+            if what == "subclass fails":
+                raise RuntimeError("no")
+            return path.with_name("empty.txt") if what == "subclass chooses another" else path
+
+    def hook(request: Any, response: StreamResponse) -> None:
+        if what in {"hook", "subclass chooses another"} and isinstance(response, FileResponse):
+            raise RuntimeError("no")
+
+    kept: list[BaseException] = []
+    answer = _dispatch._DispatchBase.error_response
+
+    def spy(self: Any, request: Any, error: BaseException) -> Response:
+        kept.append(error)
+        return answer(self, request, error)
+
+    monkeypatch.setattr(_dispatch._DispatchBase, "error_response", spy)
+    app = Application()
+    app.on_response_prepare.append(hook)
+    if what.startswith("subclass"):
+        app.router.add_route("GET", "/s/{tail:.*}", Own(tree))
+    else:
+        app.add_static("/s", tree)
+    path, status = {"no directory": ("/s/{}/", 404), "changed": ("/s/{}", 412)}.get(what, ("/s/{}", 500))
+    headers = {"If-Match": '"other"'} if what == "changed" else {}
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        for name in ("small.txt", "large.bin"):
+            for more in ({}, {"If-None-Match": "*"}, {"If-None-Match": '"old"'}):
+                assert c.get(path.format(name), headers={**headers, **more}).status_code == status
+            assert c.head(path.format(name), headers=headers).status_code == status
+        deadline = time.monotonic() + 5
+        while open_files(tree) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert open_files(tree) == []
+    assert len(kept) == 8
 
 
 def test_a_large_file_is_never_closed_on_the_loop(serve, tree, monkeypatch):
