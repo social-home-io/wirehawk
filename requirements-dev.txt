@@ -20,4 +20,4 @@ ninja
 
 # HTTP/2 interop peers for the native tests (WH_H2_PYTHON, ASan job).
 h2>=4.4.1
-hypercorn>=0.18.0
+hypercorn>=0.19.1
