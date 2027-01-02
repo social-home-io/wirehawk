@@ -21,6 +21,7 @@ from wirehawk.exceptions import WirehawkError
 from wirehawk.web import (
     AccessLogConfig,
     Application,
+    AsyncMiddleware,
     AsyncRequest,
     AsyncServer,
     ClientDisconnect,
@@ -30,6 +31,7 @@ from wirehawk.web import (
     Response,
     ServerConfig,
     ServerLimits,
+    StreamResponse,
     SyncServer,
     UnixListenConfig,
 )
@@ -243,6 +245,29 @@ def test_an_encoded_slash_does_not_lead_past_another_route(serve: Any, pki: Any,
             assert c.get(srv.url() + path).content == b"fine"
             assert seen.scope["path"] == path.replace(slash, "/")
             assert seen.scope["raw_path"] == path.encode()
+
+
+@pytest.mark.parametrize(("path", "then"), [("/own/x", 403), ("/own%2Fx", 404)])
+@pytest.mark.parametrize("keep", [True, False])
+def test_routes_that_change_meanwhile_count_for_the_next_request(
+    serve: Any, pki: Any, path: str, then: int, keep: bool
+) -> None:
+    """A request keeps the routes it was matched with, with an encoded slash as well."""
+
+    class Update(AsyncMiddleware):
+        async def __call__(self, request: AsyncRequest, handler: Any) -> StreamResponse:
+            if (route := request.match_info.route) is not None and len(app.router) == 1:
+                with app.update_routes() as update:
+                    update.remove(route)
+                    update.add_route("*", "/own/{path:.*}", lambda request: Response(status=403))
+                    if keep:  # behind the new one
+                        update.add_route("*", "/{path:.*}", route.handler)
+            return await handler(request)
+
+    app = Application(runtime_routes=True, middlewares=[Update()])
+    mount_asgi(app, recording(Seen()), config=OFF)
+    with start(serve, pki, app) as srv, client(pki) as c:
+        assert [c.get(srv.url() + path).status_code for _ in range(2)] == [200, then]
 
 
 @pytest.mark.parametrize("method", ["POST", "DELETE", "OPTIONS", "PROPFIND"])

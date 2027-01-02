@@ -63,7 +63,9 @@ class _Mount:
         It is no separator for the router, but it is one for the application, which routes by the decoded
         path: it would serve what another route, or another mount, answers or protects.
         """
-        route = request.app.router.resolve(request.method, request.path).route
+        # In the routes that led here: they may have changed since.
+        routes = request._routes if request._routes is not None else request.app.router
+        route = routes.resolve(request.method, request.path).route
         if route is None or route.handler != self.handle:
             raise HTTPNotFound()
 
