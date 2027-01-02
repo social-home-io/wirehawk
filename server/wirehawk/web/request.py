@@ -408,6 +408,48 @@ class Request:
         # Somebody has them, and may have changed them.
         return [(name.lower().encode("latin-1"), value.encode("latin-1")) for name, value in self._headers.raw()]
 
+    def cgi_variables(self, script_name: str = "") -> dict[str, Any]:
+        """The request as the variables of CGI/1.1 (RFC 3875), for gateways to CGI, FastCGI, WSGI and the like.
+
+        ``script_name``: the beginning of the path that belongs to the
+        application behind the gateway. ``PATH_INFO`` is the rest, decoded:
+        an encoded slash, which is no separator for the router, is a ``/``
+        there (``ServerConfig.strict_paths`` refuses such paths).
+        Every value is a ``str`` whose characters stand for bytes (Latin-1).
+        A new dict each time.
+
+        ``REMOTE_ADDR`` is :attr:`client_ip` behind a trusted proxy, and there
+        is no ``REMOTE_PORT`` then. Neither exists if the address is unknown,
+        as on a Unix domain socket. What a middleware changed in
+        :attr:`headers` is changed here as well.
+
+        Some headers have no variable, as it could be taken for another's:
+        those with ``_`` in their names (``X_User`` for ``X-User``) and
+        ``Proxy`` (``HTTP_PROXY`` configures HTTP clients). Nor has
+        ``Transfer-Encoding``, which the body arrives without.
+        """
+        if script_name and (
+            not script_name.startswith("/")
+            or not (self._path + "/").startswith(script_name + "/")
+            or not script_name.isascii()
+        ):
+            raise ValueError(
+                f"script_name must be '' or the ASCII path of a mount that has the request, got {script_name!r}"
+            )
+        config = self._config
+        scheme = self.public_scheme if config.forwarded_origin or config.public_origin else self.scheme
+        variables: dict[str, Any] = {
+            "GATEWAY_INTERFACE": "CGI/1.1",
+            "SERVER_SOFTWARE": "wirehawk",
+            "SCRIPT_NAME": script_name,
+        }
+        headers = None if self._headers is None else self._headers.raw()
+        self._channel.exchange.cgi_variables(variables, len(script_name), scheme, headers)
+        if config._trusted and (client := str(self.client_ip)) != variables.get("REMOTE_ADDR"):
+            variables["REMOTE_ADDR"] = client
+            variables.pop("REMOTE_PORT", None)
+        return variables
+
     @property
     def content_type(self) -> str:
         ct = self.headers.get("content-type")

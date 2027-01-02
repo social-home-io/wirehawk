@@ -21,6 +21,7 @@ void init_form(nb::module_& m);
 void init_url(nb::module_& m);
 void init_forwarded(nb::module_& m);
 void init_headers(nb::module_& m);
+void init_gateway(nb::module_& m);
 }  // namespace whpy
 
 namespace {
@@ -65,4 +66,5 @@ NB_MODULE(_core, m) {
   whpy::init_url(m);
   whpy::init_forwarded(m);
   whpy::init_headers(m);
+  whpy::init_gateway(m);
 }

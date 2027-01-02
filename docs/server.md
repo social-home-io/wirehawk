@@ -2413,6 +2413,30 @@ the functions of an [`AuthConfig`](authentication.md), `check_subject` of [`Sign
 `claim` of [`SignedRequests`](signed-requests-repeats), and `on_change` of a [`BanList`](storing-bans). Functions that only compute
 something are a plain `def` everywhere: the access log `formatter`, and `message` of `SignedRequests`.
 
+(cgi-variables)=
+## CGI variables
+
+`request.cgi_variables(script_name="")` describes the request with the variables of CGI, which gateways to CGI, FastCGI and
+similar programs need. It is the same in both forms, and nothing is waited for:
+
+```python
+variables = request.cgi_variables("/legacy")
+# {"REQUEST_METHOD": "GET", "SCRIPT_NAME": "/legacy", "PATH_INFO": "/report", "QUERY_STRING": "year=2026",
+#  "REMOTE_ADDR": "192.0.2.7", "HTTP_HOST": "example.org", ...}
+```
+
+- `script_name` is the path that belongs to the program behind the gateway: `PATH_INFO` is what follows it. A path that the
+  request isn't under is a `ValueError`.
+- `PATH_INFO` is decoded, and `REQUEST_URI` is the path and query as they were sent. The characters of every value stand for bytes (Latin-1).
+- A `%2F` in the path is a `/` in `PATH_INFO`, but no separator for the router. A program that routes by `PATH_INFO` may thus
+  serve a path that another route answers or protects: refuse such paths with [`strict_paths`](strict-paths), or compare
+  `request.raw_path` yourself.
+- `HTTP_HOST`, `SERVER_NAME` and `SERVER_PORT` are those of `request.host`, which a middleware that changes the `Host` header doesn't change.
+- `REMOTE_ADDR` is the client behind a [trusted proxy](behind-a-reverse-proxy), then without a `REMOTE_PORT`. On a Unix domain
+  socket both are missing.
+- Headers are those that middlewares left in `request.headers`. Several of one name are joined. `Proxy`, `Transfer-Encoding`
+  and names with an underscore are left out: a client could pretend with them to be someone else.
+
 ## Middlewares
 
 A middleware wraps the handler chain: it receives the request and the rest

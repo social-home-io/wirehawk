@@ -121,6 +121,22 @@ class _MockExchange:
         self.body_read_timeout = 60.0
         self.body_total_timeout = 0.0  # none
 
+    def cgi_variables(
+        self, into: dict[str, Any], prefix: int, scheme: str, headers: list[tuple[str, str]] | None = None
+    ) -> None:
+        _core.cgi_variables(
+            into,
+            prefix,
+            scheme,
+            self.method,
+            self.target,
+            self.version,
+            self.authority,
+            self.remote,
+            self.local,
+            self.headers if headers is None else headers,
+        )
+
     def set_max_body_size(self, size: int) -> bool:
         if self._body_read:
             return False

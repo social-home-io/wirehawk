@@ -74,6 +74,7 @@ _IMMEDIATE = {
     "Response": {"raise_for_status", "json"},  # Inspect status or decode already buffered bytes.
     "Request": {
         "get",
+        "cgi_variables",
         "query_all",
         "set_max_body_size",
         "set_body_read_timeout",

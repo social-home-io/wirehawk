@@ -536,14 +536,17 @@ class ExecutionConfig:
     def resolved_io_threads(self) -> int:
         return self.io_threads or min(4, usable_cpus())
 
-    def _io_scale(self, processes: int) -> tuple[int, int] | None:
-        """The fewest and the most threads that serve connections; None: all, always."""
+    def _io_scale(self, processes: int, least: int = 2) -> tuple[int, int] | None:
+        """The fewest and the most threads that serve connections; None: all, always.
+
+        ``least``: as many at first, if there are CPUs for more.
+        """
         threads = self.resolved_io_threads
         if self.io_scaling is IoThreadScaling.FIXED or not _core.can_scale():
             return None
         cpus = max(1, usable_cpus() // processes)
         most = min(threads, cpus)
-        least = min(most, 2 if cpus > 2 else 1)
+        least = min(most, least if cpus > 2 else 1)
         return None if least == threads else (least, most)
 
     @property

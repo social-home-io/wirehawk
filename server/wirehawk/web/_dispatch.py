@@ -24,6 +24,7 @@ from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 from ._channel import AsyncChannel, Cancellable, SyncChannel
 from ._error_log import ERROR_INTERVAL, _ErrorRateLimit
 from ._forwarded import RawAddress, forwarding_error, scan_client
+from ._gateway import GatewayCall
 from ._networks import FixedNetworks
 from ._prepare import HookCancelled, ResponsePrepare
 from ._report_only import ReportOnly
@@ -66,6 +67,7 @@ from .view import AsyncView, SyncView, View, _serving_method
 from .websocket import WebSocketHandshake
 
 if TYPE_CHECKING:
+    from ._gateway import Gateway
     from ._reports import Reports
     from .app import Application
     from .config import ServerConfig
@@ -168,6 +170,72 @@ class _DispatchBase:
         self.access_level = access.level
         self.access_formatter = access.formatter
         self.formatter_errors = _ErrorRateLimit(ERROR_INTERVAL)
+        #: Whether nothing here looks at each request or response, so that one for a gateway can go straight to it.
+        self.plain = not (
+            app.middlewares
+            or self.strict
+            or self.cors
+            or self.bars
+            or self.cancels
+            or self.request_context
+            or self.prepare is not None
+            or self.codec is not None
+            or self.auth is not None
+            or self.limits is not None
+            or self.access_log is not None
+            or self.config.security_headers is not None
+        )
+        #: Whether the connection tells who the client is and where it wants to go, and no proxy or setting does.
+        self.direct_clients = not (self.config._trusted or self.config.public_origin or self.config.forwarded_origin)
+
+    def make_request(self, channel: SyncChannel, route: Route) -> SyncRequest:
+        """The request of a :class:`GatewayCall`."""
+        request = SyncRequest(channel, self.app, MatchInfo())
+        request._config, request._prepare, request._server = self.config, self.prepare, self.server
+        params = route.match(request._routing_path())
+        request.match_info._set(RouteMatch(route, params or {}))
+        return request
+
+    def gateway_route(self, table: _RouteTable, target: str) -> Route | None:
+        """The route that :meth:`call_gateway` can serve, if :attr:`plain`; ``None``: everything else, as usual."""
+        if table.cors or table.bars or self.reports is not None:
+            return None
+        route = table.sole_gateway
+        if route is not None and target.startswith("/") and "%0" not in target:  # "%0A": no route matches it
+            return route
+        path = target.partition("?")[0]
+        return table.gateway(path if "%" not in path and path.isascii() else _split_target(target)[0])
+
+    def call_gateway(self, ex: _core.Exchange, route: Route) -> None:
+        """Serve a request in this worker thread. ``route``: that of :meth:`gateway_route`."""
+        _handler_thread.dispatcher = self
+        if route._limited:
+            _apply_options(ex, route)
+        call = GatewayCall(self, ex, route)
+        response: StreamResponse | None = None
+        try:
+            response = cast("Gateway", route._gateway).answer(call)
+            if (request := call._request) is None:
+                if response is None and ex.response_claimed:
+                    return  # it was sent
+                request = call.request
+            if not request._channel.aborted:
+                response = self.finalize(request, response)
+                if response is not None and (
+                    request._channel.response is not response or not request._channel.finished
+                ):
+                    response._send_sync(request)
+        except Exception as exc:
+            if call.sent:  # as a whole: the client gets all of it, whatever came after
+                log.error("Error handling %s %s after its response", ex.method, route._label, exc_info=exc)
+                return
+            request = call.request
+            response = _fail_sync(self, request, exc, 0.0)
+        except BaseException:
+            if not call.sent:
+                _abort(call.request)
+            raise
+        self.log_access(request, response, 0.0)
 
     def set_websockets(self, websockets: _core.WebSocketLimit) -> None:
         """What counts the server's WebSockets. Before it starts."""
@@ -757,12 +825,10 @@ class AsyncDispatcher(_DispatchBase):
         # One table for the whole request: routes that change meanwhile (runtime_routes) don't split it.
         table = self.router._table
         target = ex.target
-        path, _, query = target.partition("?")
-        if "%" not in path and "#" not in query and target.isascii():  # most targets: nothing to decode
-            parts = path, query, path
-        else:
-            parts = _target_parts(path, query)
-            path = _routing_path(path, parts[2])
+        if self.plain and table.gateways and (gateway := self.gateway_route(table, target)) is not None:
+            self.workers.submit(contextvars.copy_context().run, self.call_gateway, ex, gateway)
+            return
+        path, parts = _split_target(target)
         match = table.resolve(ex.method, path)
         route = match.route
         # Decided once, before the checks. They are the same for both forms and use only what Request has:
@@ -1052,6 +1118,13 @@ class ThreadedDispatcher(_DispatchBase):
 
     def __call__(self, ex: _core.Exchange) -> None:
         """Serve a request in a context of its own: what its code sets doesn't reach the next one in the queue."""
+        if (
+            self.plain
+            and (table := self.router._table).gateways
+            and (route := self.gateway_route(table, ex.target)) is not None
+        ):
+            contextvars.copy_context().run(self.call_gateway, ex, route)
+            return
         contextvars.copy_context().run(self._serve, ex)
 
     def _serve(self, ex: _core.Exchange, admitted: tuple[SyncRequest, Route, float] | None = None) -> None:
@@ -1135,6 +1208,15 @@ class ThreadedDispatcher(_DispatchBase):
         self.log_access(request, response, start)
 
 
+def _split_target(target: str) -> tuple[str, tuple[str, str, str]]:
+    """The path for the router, and what :func:`_target_parts` makes of the target."""
+    path, _, query = target.partition("?")
+    if "%" not in path and "#" not in query and target.isascii():  # most targets: nothing to decode
+        return path, (path, query, path)
+    parts = _target_parts(path, query)
+    return _routing_path(path, parts[2]), parts
+
+
 def _is_in(address: RawAddress, networks: CheckedNetworks) -> bool:
     current = networks.networks if isinstance(networks, NetworkList) else networks
     if not isinstance(current, FixedNetworks):  # of a subclass, or set on a route later
@@ -1164,6 +1246,8 @@ def _check_signature(request: SyncRequest, route: Route) -> None:
 
 
 def _apply_options(ex: _core.Exchange, route: Route) -> None:
+    if not route._limited:
+        return
     if route.max_body_size is not None:
         ex.set_max_body_size(route.max_body_size)
     if route.body_read_timeout is not None:
