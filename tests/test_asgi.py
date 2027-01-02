@@ -222,6 +222,29 @@ def test_other_routes_are_left_alone(serve: Any, pki: Any) -> None:
         assert c.get(srv.url() + "/").status_code == 404
 
 
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("slash", ["%2F", "%2f"])
+def test_an_encoded_slash_does_not_lead_past_another_route(serve: Any, pki: Any, version: str, slash: str) -> None:
+    """The application decodes the path: it would serve what belongs to a route before it."""
+    seen = Seen()
+    app = Application()
+    app.route("*", "/own/{path:.*}")(lambda request: Response(status=403))
+    app.get("/one/page")(lambda request: Response(status=403))
+    mount_asgi(app, recording(Seen()), "/lan", config=OFF, networks=["192.0.2.0/24"])
+    mount_asgi(app, recording(seen), config=OFF)
+    with start(serve, pki, app, version) as srv, client(pki, version) as c:
+        for path in ("/own/x", "/one/page", "/lan/x"):
+            assert c.get(srv.url() + path).status_code == 403
+        for path in (f"/own{slash}x", f"/own{slash}x{slash}y", f"/%6Fwn{slash}x", f"/one{slash}page", f"/lan{slash}x"):
+            assert c.get(srv.url() + path).status_code == 404, path
+        assert seen.scope == {}
+        # No other route has these.
+        for path in (f"/a{slash}b", f"/a/own{slash}x", f"/one{slash}other"):
+            assert c.get(srv.url() + path).content == b"fine"
+            assert seen.scope["path"] == path.replace(slash, "/")
+            assert seen.scope["raw_path"] == path.encode()
+
+
 @pytest.mark.parametrize("method", ["POST", "DELETE", "OPTIONS", "PROPFIND"])
 def test_every_method(serve: Any, pki: Any, method: str) -> None:
     seen = Seen()
