@@ -1037,8 +1037,8 @@ def test_middlewares_and_access_rules_hold(serve: Any, pki: Any) -> None:
     assert seen in ([], ["/x"])
 
 
-def test_it_uses_the_public_api_only() -> None:
-    """The server and the core know nothing of ASGI, and the adapter nothing of their insides."""
+def test_it_uses_one_private_module_of_the_server() -> None:
+    """That for programs which serve one application. The server and the core know nothing of ASGI."""
     root = Path(__file__).parent.parent
 
     def imports(file: Path) -> Iterator[str]:
@@ -1051,7 +1051,8 @@ def test_it_uses_the_public_api_only() -> None:
     for package in wirehawk.asgi.__path__:
         for file in Path(package).rglob("*.py"):
             for name in imports(file):
-                assert not (name.startswith("wirehawk") and "._" in name), f"{file.name} imports {name}"
+                private = name.startswith("wirehawk") and "._" in name
+                assert not private or name.startswith("wirehawk.web._launch."), f"{file.name} imports {name}"
     for folder in ("server", "client", "core/python"):
         for file in (root / folder).rglob("*.py"):
             assert not any("asgi" in name.lower() for name in imports(file)), file
