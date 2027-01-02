@@ -258,15 +258,15 @@ def test_a_compressed_response_is_only_copied_for_a_line(
     copies: list[Any] = []
     as_sent = Response._as_sent
     monkeypatch.setattr(Response, "_as_sent", lambda self, coded: copies.append(coded) or as_sent(self, coded))
-    caplog.set_level(logging.WARNING, logger="wirehawk.access")
     app = Application()
     add(app, "async", "/", Response(text=TEXT))
     log = AccessLogConfig(enabled=True, formatter=lambda request, response, duration: "line")
-    with serve(app, access_log=log, compression=CompressionConfig(enabled=True)) as srv, client(srv) as c:
-        for level, n in ((logging.WARNING, 0), (logging.INFO, 1)):
-            caplog.set_level(level, logger="wirehawk.access")
+    for level, n in ((logging.WARNING, 0), (logging.INFO, 1)):
+        caplog.set_level(level, logger="wirehawk.access")
+        # Each with a server of its own: its end waits for the line.
+        with serve(app, access_log=log, compression=CompressionConfig(enabled=True)) as srv, client(srv) as c:
             assert c.get("/", headers={"Accept-Encoding": "gzip"}).headers["content-encoding"] == "gzip"
-            wait_for(copies, n)
+        assert len(copies) == n
 
 
 def test_a_replaced_body_is_not_kept() -> None:
