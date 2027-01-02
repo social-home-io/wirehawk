@@ -14,9 +14,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from wirehawk.asgi import AppImportError, AppNotFoundError, ASGIConfig, Lifespan, __main__, _run, run_asgi
+from wirehawk.asgi import AppImportError, AppNotFoundError, ASGIConfig, Lifespan, __main__, run_asgi
+from wirehawk.asgi._run import ASGI
 from wirehawk.client import SyncClient
 from wirehawk.web import HardenedServerConfig, ServerConfig, WorkersConfig
+from wirehawk.web._launch import load_app
 
 WAIT = 20.0
 SCRIPT = Path(sys.executable).parent / "wirehawk-asgi"
@@ -190,7 +192,7 @@ def test_an_application_without_a_signature(shop: Path) -> None:
     (shop / "shop_pkg" / "native.py").write_text(
         "class Native:\n    __signature__ = 1\n    def __call__(self, *_): ...\n\napp = Native()\n"
     )
-    assert callable(_run.load_app("shop_pkg.native:app"))
+    assert callable(load_app("shop_pkg.native:app", ASGI))
 
 
 def test_a_check_that_dies(shop: Path, started: list[Any]) -> None:
@@ -217,8 +219,8 @@ def test_decorated_functions(shop: Path) -> None:
         "@configured\n"
         "def create_app(settings): return app\n"
     )
-    app = _run.load_app("shop_pkg.wrapped:app")
-    assert _run.load_app("shop_pkg.wrapped:create_app", factory=True) is app
+    app = load_app("shop_pkg.wrapped:app", ASGI)
+    assert load_app("shop_pkg.wrapped:create_app", ASGI, factory=True) is app
 
 
 @pytest.mark.parametrize(
@@ -301,10 +303,10 @@ def test_a_handler_of_the_program_is_called_during_the_check(
 def test_names(shop: Path) -> None:
     import shop_pkg.main as main  # type: ignore[import-not-found]
 
-    assert _run.load_app("shop_pkg.main:app") is main.app
-    assert _run.load_app("shop_pkg.main:Space.app") is main.app
-    assert _run.load_app("shop_pkg.main:make", factory=True) is main.app
-    assert isinstance(_run.load_app("shop_pkg.main:Framework", factory=True), main.Framework)
+    assert load_app("shop_pkg.main:app", ASGI) is main.app
+    assert load_app("shop_pkg.main:Space.app", ASGI) is main.app
+    assert load_app("shop_pkg.main:make", ASGI, factory=True) is main.app
+    assert isinstance(load_app("shop_pkg.main:Framework", ASGI, factory=True), main.Framework)
 
 
 @pytest.mark.parametrize(
@@ -327,13 +329,13 @@ def test_names(shop: Path) -> None:
 )
 def test_names_of_nothing(shop: Path, target: str, factory: bool, error: str) -> None:
     with pytest.raises(AppNotFoundError, match=error):
-        _run.load_app(target, factory=factory)
+        load_app(target, ASGI, factory=factory)
 
 
 @pytest.mark.parametrize("module", ["broken", "wrong"])
 def test_an_error_of_the_application_keeps_its_traceback(shop: Path, module: str) -> None:
     with pytest.raises(ImportError) as info:
-        _run.load_app(f"shop_pkg.{module}:app")
+        load_app(f"shop_pkg.{module}:app", ASGI)
     assert not isinstance(info.value, AppNotFoundError)
 
 

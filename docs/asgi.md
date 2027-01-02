@@ -46,7 +46,7 @@ wirehawk-asgi shop.main:app --port 8000
 | `--host`, `--port` | `127.0.0.1`, `8000` | The address to listen on |
 | `--tls-cert`, `--tls-key` | | HTTPS, with HTTP/2; `--http3` adds HTTP/3 |
 | `--workers` | `1` | Processes that share the port. More than one need a fixed `--port` |
-| `--trusted-proxy` | | A reverse proxy, as address or network, whose `X-Forwarded-For`, `-Proto` and `-Host` are believed; can be repeated. **No proxy is trusted by default**, not even one on this machine. The proxy has to set or remove all three: a value that is not valid is answered with 400 |
+| `--trusted-proxy` | | A reverse proxy, as address or network, whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed; can be repeated. **No proxy is trusted by default**, not even one on this machine. The proxy has to set or remove both, and `X-Forwarded-Host`: a value that is not valid is answered with 400. It has to pass the `Host` header on, which the application gets as it is |
 | `--root-path`, `--lifespan` | | [See below](asgi-settings) |
 | `--loop` | `auto` | `asyncio`, `uvloop`, or uvloop if it is installed: `pip install "wirehawk-asgi[uvloop]"` |
 | `--hardened` | | [`HardenedServerConfig`](security-profile.md). Browsers then can't open WebSockets: for these list your origins in Python, with `run_asgi()` and `WebSocketConfig(allowed_origins=...)` |
