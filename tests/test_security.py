@@ -311,3 +311,61 @@ def test_client_connects_to_the_host_it_parsed(serve, spelling, path):
         r = c.get(url)
         assert r.text == f"127.0.0.1:{port} {path}"
         assert str(r.request.url) == f"http://127.0.0.1:{port}{path}"
+
+
+def _stacked_app(body: bytes) -> Application:
+    app = Application()
+
+    @app.get("/")
+    async def index(request: AsyncRequest) -> Response:
+        return Response(body=body, headers={"content-encoding": "gzip, gzip"})
+
+    return app
+
+
+READS = pytest.mark.parametrize("read", ["sync", "sync stream", "async", "async stream"])
+
+
+def _read(read: str, url: str, limit: int) -> bytes:
+    """The body, with a client whose ``max_decompressed_body`` is ``limit``."""
+    cfg = ClientConfig(trust_env=False, limits=Limits(max_decompressed_body=limit))
+
+    async def with_async_client() -> bytes:
+        async with AsyncClient(config=cfg) as c:
+            if read == "async":
+                return (await c.get(url)).content
+            async with c.stream("GET", url) as r:
+                return b"".join([chunk async for chunk in r.iter_bytes()])
+
+    if read.startswith("async"):
+        return asyncio.run(with_async_client())
+    with SyncClient(config=cfg) as c:
+        if read == "sync":
+            return c.get(url).content
+        with c.stream("GET", url) as r:
+            return b"".join(r.iter_bytes())
+
+
+@READS
+def test_stacked_codings_count_what_is_between_them(serve, read: str):
+    """A gzip stream of empty blocks decodes to nothing: only the one around it shows how long that takes."""
+    blocks = b"\0\0\0\xff\xff" * (4 * 2**20 // 5)
+    inner = b"\x1f\x8b\x08\0\0\0\0\0\0\xff" + blocks + b"\1\0\0\xff\xff" + bytes(8)
+    assert gzip.decompress(inner) == b""
+    # Not compressed, so that it arrives in many pieces: each one alone is far below the limit.
+    with serve(_stacked_app(gzip.compress(inner, 0))) as srv:
+        with pytest.raises(WirehawkError, match="exceeds limit"):
+            _read(read, srv.url() + "/", 2**20)
+        assert _read(read, srv.url() + "/", 8 * 2**20) == b""
+
+
+@READS
+@pytest.mark.parametrize("size", [1, 100, 2**20])
+def test_stacked_codings_of_a_body_at_the_limit(serve, size: int, read: str):
+    """It doesn't compress, so that it is larger between the two."""
+    body = os.urandom(size)
+    with serve(_stacked_app(gzip.compress(gzip.compress(body)))) as srv:
+        assert _read(read, srv.url() + "/", size) == body
+        if size > 1:  # 0 is no limit
+            with pytest.raises(WirehawkError, match="exceeds limit"):
+                _read(read, srv.url() + "/", size - 1)

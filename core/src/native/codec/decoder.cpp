@@ -5,6 +5,7 @@
 #include <zstd.h>
 
 #include <algorithm>
+#include <cstdint>
 
 #include "codec/zlib.hpp"
 
@@ -167,28 +168,40 @@ class ZstdDec final : public Single {
 class Chain final : public ContentDecoder {
  public:
   explicit Chain(uint64_t limit) : limit_(limit) {}
-  std::vector<std::unique_ptr<Single>> stages;  // applied in order
+  void add(std::unique_ptr<Single> s) { stages_.push_back({std::move(s)}); }  // applied in order
   Error feed(std::string_view in, std::string& out) override {
     std::string cur(in), next;
-    for (auto& s : stages) {
+    for (size_t i = 0; i < stages_.size(); ++i) {
+      Stage& s = stages_[i];
+      const uint64_t limit = i + 1 == stages_.size() ? limit_ : between();
       next.clear();
-      if (Error e = s->feed(cur, next, limit_)) return e;
+      if (Error e = s.single->feed(cur, next, limit ? std::max<uint64_t>(limit - s.total, 1) : 0)) return e;
+      s.total += next.size();
+      if (limit && s.total > limit) return too_large();
       cur.swap(next);
     }
-    total_ += cur.size();
-    if (limit_ && total_ > limit_) return too_large();
     out.append(cur);
     return {};
   }
   Error finish(std::string& out) override {
-    for (auto& s : stages)
-      if (Error e = s->finish(out, limit_)) return e;
+    for (auto& s : stages_)
+      if (Error e = s.single->finish(out, limit_)) return e;
     return {};
   }
 
  private:
+  struct Stage {
+    std::unique_ptr<Single> single;
+    uint64_t total = 0;  // of its output
+  };
+  // What a stage before the last may put out in all: a stream that decodes to little or nothing
+  // costs as much time as the body would. Data that doesn't compress grows a bit when it is coded.
+  uint64_t between() const {
+    const uint64_t more = limit_ / 16 + 1024;
+    return limit_ == 0 || limit_ > UINT64_MAX - more ? 0 : limit_ + more;
+  }
+  std::vector<Stage> stages_;
   uint64_t limit_;
-  uint64_t total_ = 0;
 };
 
 class One final : public ContentDecoder {
@@ -256,7 +269,7 @@ std::unique_ptr<ContentDecoder> ContentDecoder::create(std::string_view ce, uint
   for (auto it = names.rbegin(); it != names.rend(); ++it) {
     auto s = make_single(*it, err);
     if (!s) return nullptr;
-    chain->stages.push_back(std::move(s));
+    chain->add(std::move(s));
   }
   return chain;
 }
