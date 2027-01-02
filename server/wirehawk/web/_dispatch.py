@@ -573,9 +573,9 @@ class _DispatchBase:
         """What the client got, for the access log: the copy of a file's response, or ``response`` compressed."""
         if isinstance(sent, StreamResponse):
             return sent
-        # The line of the server's own shows nothing of that.
-        shown = self.access_formatter is not None and isinstance(response, Response)
-        return response._as_sent(sent) if shown else response
+        if self.access_formatter is not None and isinstance(response, Response):
+            return response._as_sent(sent)
+        return response  # the line of the server's own shows nothing of that
 
     def _write_access(
         self,

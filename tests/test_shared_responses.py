@@ -55,6 +55,14 @@ def add(app: Application, form: str, path: str, response: StreamResponse, respon
         app.get(path)(sync_handler)
 
 
+def wait_for(lines: list[Any], n: int) -> None:
+    """The line is written after the response, maybe in another thread than the next one."""
+    deadline = time.monotonic() + 5
+    while len(lines) < n and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert len(lines) == n
+
+
 @FORMS
 @pytest.mark.parametrize("size", [1000, 600_000])
 @pytest.mark.parametrize("hooked", [False, True])
@@ -85,9 +93,11 @@ def test_the_access_log_shows_what_the_client_got_of_a_file(
     log = AccessLogConfig(enabled=True, formatter=formatter)
     with serve(app, mode=mode_of(form), access_log=log) as srv, client(srv) as c:
         etag = c.get(path, headers={"X-Client": "0"}).headers["etag"]
+        wait_for(lines, 1)
         for n, headers in enumerate(({"Range": "bytes=5-9"}, {"If-None-Match": etag}, {}), 1):
             r = c.get(path, headers={"X-Client": str(n), **headers})
             got.append((r.status_code, r.headers.get("content-range"), r.headers["etag"], r.headers.get("x-for"), True))
+            wait_for(lines, n + 1)
     assert [line[0] for line in lines] == [200, 206, 304, 200]
     assert lines[1:] == got
     assert (kept.status, kept.headers.get("etag")) == (200, None)
@@ -121,6 +131,7 @@ def test_the_access_log_shows_how_a_body_was_compressed(
         for accept in ("gzip", "br", "identity"):
             r = c.get("/", headers={"Accept-Encoding": accept})
             got.append((r.headers.get("content-encoding"), r.headers.get("vary"), r.content))
+            wait_for(lines, len(got))
     assert [coding for coding, *_ in got] == ["gzip", "br", None]
     assert lines == got
     assert kept.headers["vary"] == "Origin"
@@ -255,10 +266,7 @@ def test_a_compressed_response_is_only_copied_for_a_line(
         for level, n in ((logging.WARNING, 0), (logging.INFO, 1)):
             caplog.set_level(level, logger="wirehawk.access")
             assert c.get("/", headers={"Accept-Encoding": "gzip"}).headers["content-encoding"] == "gzip"
-            deadline = time.monotonic() + 5
-            while len(copies) < n and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert len(copies) == n
+            wait_for(copies, n)
 
 
 def test_a_replaced_body_is_not_kept() -> None:
