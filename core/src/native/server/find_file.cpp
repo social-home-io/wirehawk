@@ -274,7 +274,7 @@ Fd open_file(const Fd& dir, const std::string& name) {
     file = open_at(dir.get(), name.c_str(), kRead & ~O_NONBLOCK);
   }
   if (!file) {
-    if (errno == ENXIO) return Fd();  // a socket
+    if (errno == ENXIO || errno == EOPNOTSUPP) return Fd();  // a socket (the second one on macOS)
     if (errno == EACCES || errno == EPERM) throw std::system_error(errno, std::generic_category(), "static file");
     found_nothing();
     return Fd();
