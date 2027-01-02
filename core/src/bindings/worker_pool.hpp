@@ -30,6 +30,15 @@ namespace whpy {
 // wait as well.
 // It is always the worker that slept for the shortest time: taking turns, each
 // one would start with cold caches.
+// A thread that waits for the GIL takes it from another one in the middle of that
+// one's job (after sys.getswitchinterval()), which then waits along with all the
+// others, for many turns if they are many. So no more workers than needed stay awake:
+//  * one that had to wait for the GIL for kLate, while jobs went on, goes back to
+//    sleep: nobody gave it up, so the jobs don't block;
+//  * jobs that began come before new ones: a worker that ended a job goes to sleep if
+//    another one is at its job for kSwitch. That one can have the GIL now. If it is
+//    blocked instead, the supervisor wakes a worker after kStall, and nobody steps
+//    aside for that job again.
 // CPU-bound bursts therefore stay on one thread (no GIL ping-pong), while
 // blocking handlers still overlap. On a free-threaded build there is no GIL
 // to fight for: every job that finds no free worker awake wakes one.
@@ -38,6 +47,7 @@ class WorkerPool {
   using Job = std::function<void()>;  // runs with the GIL held
   static constexpr auto kStall = std::chrono::microseconds(100);
   static constexpr auto kLate = std::chrono::microseconds(1000);
+  static constexpr auto kSwitch = std::chrono::microseconds(5000);  // as sys.getswitchinterval() at the start
 
   explicit WorkerPool(unsigned n);
   ~WorkerPool() { stop(); }
@@ -89,10 +99,12 @@ class WorkerPool {
   };
   struct Worker {
     std::condition_variable cv;
-    bool woken = false;    // taken from `asleep_` by wake()
-    bool stalled = false;  // why: see wake()
-    Turn behind;           // which job was in the way
-    uint64_t job = 0;      // what it is at
+    bool woken = false;         // taken from `asleep_` by wake()
+    bool stalled = false;       // why: see wake()
+    Turn behind;                // which job was in the way
+    uint64_t job = 0;           // what it is at
+    bool passed = false;        // another worker stepped aside for that one
+    Clock::time_point since{};  // when it took that one
   };
 
   // fork() child of the creating process: the workers do not exist here.
@@ -100,6 +112,9 @@ class WorkerPool {
   // mu_ held: one more worker, the one that slept for the shortest time. `stalled`: it wakes the next one
   // itself if that goes on, with `behind`. False: none sleeps, or one is on its way.
   bool wake(bool stalled, Turn behind);
+  // mu_ and the GIL held, between two jobs: whether to leave the GIL to another worker, which may be waiting
+  // for it in the middle of its job. Looks at most every kLate.
+  bool step_aside(Clock::time_point now);
   void run();
   void supervise();
   void spawn(void (WorkerPool::*fn)(), std::thread& slot);
@@ -116,13 +131,14 @@ class WorkerPool {
   std::mutex join_mu_;           // serializes joining/detaching the threads
   std::vector<Worker*> asleep_;  // the last one that went to sleep is at the back
   size_t draining_ = 0;
-  size_t waking_ = 0;          // notified, not yet awake
-  size_t entering_ = 0;        // awake, waiting for the GIL
-  uint64_t done_ = 0;          // jobs that ended, of workers that looked for another one
-  uint64_t jobs_ = 0;          // jobs that were taken
-  Turn last_;                  // the last one of them
-  Clock::time_point taken_{};  // and when that was
-  size_t live_ = 0;            // started threads that have not returned yet
+  size_t waking_ = 0;           // notified, not yet awake
+  size_t entering_ = 0;         // awake, waiting for the GIL
+  uint64_t done_ = 0;           // jobs that ended, of workers that looked for another one
+  uint64_t jobs_ = 0;           // jobs that were taken
+  Turn last_;                   // the last one of them
+  Clock::time_point taken_{};   // and when that was
+  Clock::time_point looked_{};  // when step_aside() last did
+  size_t live_ = 0;             // started threads that have not returned yet
   bool stopped_ = false;
   bool watcher_asleep_ = false;  // the supervisor waits for the next push()
   const long pid_;
