@@ -144,7 +144,7 @@ neither way follows a symlink or leaves the directory.
 
 A static file that is replaced on disk after it was found is still sent whole, as it was then and
 with its own `ETag`. (Only for a request with `If-None-Match` or `If-Modified-Since` that needs the file after
-all, it is opened again.)
+all, it is opened again, in the same way.)
 
 (file-conditions)=
 `FileResponse` and static files answer conditional requests as RFC 9110 describes, in both server forms:

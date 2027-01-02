@@ -764,6 +764,88 @@ def after_the_handler(mode: ExecutionMode, change: Callable[[FileResponse], None
     return ChangeSync()
 
 
+CONDITIONAL = {"If-None-Match": '"old"'}
+
+
+@MODES
+@pytest.mark.parametrize("follow", [False, True])
+@pytest.mark.parametrize("what", ["file", "directory"])
+@pytest.mark.parametrize("name", ["f.txt", "empty.txt"])
+def test_a_symlink_that_takes_the_place_of_a_file_is_not_followed(serve, tree, base, mode, follow, what, name):
+    """A conditional request opens the file when it is sent: under the same rules as when it was found."""
+    place = tree / base / "d"
+    place.mkdir()
+    (place / name).write_bytes(b"inside" if name == "f.txt" else b"")
+    outside = tree.parent / "d"
+    outside.mkdir()
+    (outside / name).write_bytes(b"secret")
+
+    def change(response: FileResponse) -> None:
+        if what == "file":
+            (place / name).unlink()
+            (place / name).symlink_to(outside / name)
+        else:
+            place.rename(tree / "moved")
+            place.symlink_to(outside)
+
+    app = Application(middlewares=[after_the_handler(mode, change)])
+    app.add_static("/s", tree, follow_symlinks=follow)
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        r = c.get(f"/s/{base}d/{name}", headers=CONDITIONAL)
+        assert (r.status_code, b"secret" in r.content) == (404, False)
+
+
+def test_a_response_that_is_sent_again_does_not_follow_a_symlink(serve, tree):
+    """It looks at the file again, for HEAD as well."""
+    (tree.parent / "secret").write_bytes(b"secret")
+    files, sent = StaticFiles(tree), []
+    app = Application()
+
+    @app.route("*", "/s/{tail:.*}")
+    def handler(request: SyncRequest) -> StreamResponse:
+        if not sent:
+            sent.append(files(request))
+        return sent[0]
+
+    with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        assert c.get("/s/small.txt").content == SMALL
+        assert c.get("/s/small.txt").content == SMALL
+        assert c.head("/s/small.txt").headers["content-length"] == str(len(SMALL))
+        (tree / "small.txt").unlink()
+        (tree / "small.txt").symlink_to(tree.parent / "secret")
+        for method in ("GET", "HEAD"):
+            for headers in ({}, CONDITIONAL):
+                assert c.request(method, "/s/small.txt", headers=headers).status_code == 404
+
+
+def test_open_file(tree, base):
+    top = tree / base
+    (top / "f").write_bytes(b"f")
+    (top / "l").symlink_to("f")
+    (top / "up").symlink_to(tree.parent)
+    os.mkfifo(top / "pipe")
+
+    def opened(path: str) -> bytes | None:
+        fd = _core.open_file(os.fsencode(tree), os.fsencode(base + path))
+        if fd is None:
+            return None
+        assert not os.get_inheritable(fd)
+        with open(fd, "rb") as file:
+            return file.read()
+
+    assert opened("f") == b"f"
+    for path in ("", "missing", "missing/f", "f/f", "l", "up/outside.txt", "../outside.txt", "f\0", "pipe", "n" * 300):
+        assert opened(path) is None, path
+    assert _core.open_file(os.fsencode(tree / "missing"), b"f") is None
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may read everything")
+def test_open_file_says_why_a_file_cannot_be_opened(tree):
+    (tree / "small.txt").chmod(0)
+    with pytest.raises(PermissionError):
+        _core.open_file(os.fsencode(tree), b"small.txt")
+
+
 @MODES
 @pytest.mark.parametrize(
     ("name", "headers", "opened"),

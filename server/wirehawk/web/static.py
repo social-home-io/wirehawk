@@ -271,6 +271,7 @@ class StaticFiles:
                 response.path = path.with_name(path.name + _SUFFIXES[coding])
                 response._coded = response.path, coding, path.name
         response._known = response.path, found
+        response._below = response.path, self.directory
         return response
 
     def _with_policy(self, response: FileResponse) -> FileResponse:

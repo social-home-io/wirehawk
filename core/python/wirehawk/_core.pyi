@@ -875,6 +875,11 @@ def find_file(root: bytes, path: bytes, index: bytes | None, max_read: int, vari
     The regular file `path` below the directory `root` (`index`: if that is a directory, this one in it), without following symlinks. Its content comes with it if it has at most `max_read` bytes; a larger one is open (-1: neither). The first file next to it with one of the suffixes `variants` takes its place. Blocks.
     """
 
+def open_file(root: bytes, path: bytes) -> int | None:
+    """
+    A descriptor of the regular file `path` below the directory `root`, opened without following symlinks; the caller closes it. None: there is no such file. Blocks.
+    """
+
 def _openat2(state: int | None = None) -> int | None:
     """
     For the tests only: how find_file() uses openat2(), and set that. None: this build doesn't have it.

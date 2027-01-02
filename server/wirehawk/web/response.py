@@ -778,7 +778,7 @@ class _FilePlan:
 class FileResponse(StreamResponse):
     """Send a file, or the ranges of it that a client asks for, with Last-Modified/ETag validation."""
 
-    __slots__ = ("_coded", "_known", "_own", "_undo", "chunk_size", "path")
+    __slots__ = ("_below", "_coded", "_known", "_own", "_undo", "chunk_size", "path")
 
     INLINE_LIMIT = 256 * 1024  # smaller files are sent in a single respond()
     MAX_RANGES = 32  # a request for more gets the whole file: each one takes a read of its own
@@ -799,6 +799,8 @@ class FileResponse(StreamResponse):
         self.chunk_size = chunk_size
         #: For the next send: which ``path``, and what StaticFiles found there (see ``_read_ahead()``).
         self._known: tuple[Path, _core.FoundFile] | None = None
+        #: Which ``path`` StaticFiles found, and the directory that it must not leave, nor follow a symlink in.
+        self._below: tuple[Path, Path] | None = None
         #: The ``ETag`` and ``Last-Modified`` of the file at the last send. Any others are the handler's.
         self._own: tuple[str, str] | None = None
         #: Which ``path`` is a file that StaticFiles found next to the one asked for: its coding and the original name.
@@ -824,7 +826,18 @@ class FileResponse(StreamResponse):
             return -1
         return min(cls.INLINE_LIMIT, chunk_size or request._config.file_chunk_size)
 
-    def _stat(self) -> os.stat_result:
+    def _names(self) -> tuple[bytes, bytes] | None:
+        """The directory and the path below it, for a file that only the native code may look up again."""
+        if (below := self._below) is None or below[0] is not self.path:  # (another path was set since)
+            return None
+        root = os.fsencode(below[1])
+        return root, os.fsencode(below[0])[len(root) :]  # a slash at the beginning does no harm
+
+    def _stat(self) -> _FileStat:
+        if (names := self._names()) is not None:
+            if (found := _core.find_file(*names, None, -1)) is None:
+                raise HTTPNotFound()
+            return found
         try:
             st = os.stat(self.path)
         except OSError as exc:
@@ -835,6 +848,10 @@ class FileResponse(StreamResponse):
 
     def _open(self) -> int:
         """A descriptor of the file. Its metadata and content come from there: the path may lead to another one soon."""
+        if (names := self._names()) is not None:
+            if (fd := _core.open_file(*names)) is None:
+                raise HTTPNotFound()
+            return fd
         try:
             return os.open(self.path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)  # a pipe would block
         except OSError:

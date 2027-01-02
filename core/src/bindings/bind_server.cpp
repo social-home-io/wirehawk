@@ -413,6 +413,12 @@ struct FoundFile {
   wh::Fd file;
 };
 
+[[noreturn]] void raise_errno(int error) {
+  errno = error;
+  PyErr_SetFromErrno(PyExc_OSError);
+  throw nb::python_error();
+}
+
 // A call of wh::find_file(): run() without the GIL, then result() with it.
 class FileQuery {
  public:
@@ -442,11 +448,7 @@ class FileQuery {
 };
 
 std::optional<FoundFile> FileQuery::result() {
-  if (error_) {
-    errno = error_;
-    PyErr_SetFromErrno(PyExc_OSError);
-    throw nb::python_error();
-  }
+  if (error_) raise_errno(error_);
   auto& f = found_;
   if (!f) return std::nullopt;
   std::optional<Content> content;
@@ -678,6 +680,27 @@ void init_server(nb::module_& m) {
       "The regular file `path` below the directory `root` (`index`: if that is a directory, this one in it), without "
       "following symlinks. Its content comes with it if it has at most `max_read` bytes; a larger one is open (-1: "
       "neither). The first file next to it with one of the suffixes `variants` takes its place. Blocks.");
+  m.def(
+      "open_file",
+      [](const nb::bytes& r, const nb::bytes& p) -> std::optional<int> {
+        const std::string root(r.c_str(), r.size()), path(p.c_str(), p.size());
+        wh::Fd file;
+        int error = 0;
+        {
+          GilRelease release;
+          try {
+            file = wh::open_file(root, path);
+          } catch (const std::system_error& e) {
+            error = e.code().value();
+          }
+        }
+        if (error) raise_errno(error);
+        if (!file) return std::nullopt;
+        return file.release();
+      },
+      nb::arg("root"), nb::arg("path"),
+      "A descriptor of the regular file `path` below the directory `root`, opened without following symlinks; the "
+      "caller closes it. None: there is no such file. Blocks.");
   m.def("_openat2", &wh::openat2_for_tests, nb::arg("state").none() = nb::none(),
         "For the tests only: how find_file() uses openat2(), and set that. None: this build doesn't have it.");
 
