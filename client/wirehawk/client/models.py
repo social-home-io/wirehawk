@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import copy
 import re
 import warnings
 from collections.abc import AsyncIterator, Iterator, Mapping
@@ -69,6 +70,10 @@ class Request:
 
     def _copy(self) -> Request:
         """One with headers of its own. Several times as fast as ``dataclasses.replace()``."""
+        if type(self) is not Request:  # with what a subclass added
+            request = copy.copy(self)
+            request.headers = self.headers.copy()
+            return request
         return Request(
             self.method,
             self.url,
