@@ -35,6 +35,7 @@ from wirehawk.web import (
     StreamResponse,
     SyncMiddleware,
     SyncRequest,
+    _dispatch,
 )
 from wirehawk.web import response as _response
 
@@ -1073,6 +1074,51 @@ def test_an_error_does_not_keep_a_large_file_open(tree, monkeypatch):
     with pytest.raises(OSError, match="no"):
         r._open_found(found, 5)
     assert open_files(tree) == []
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+@MODES
+@pytest.mark.parametrize("what", ["hook", "changed", "no directory", "subclass fails", "subclass chooses another"])
+def test_a_kept_error_keeps_no_descriptor(serve, tree, monkeypatch, mode, what):
+    """Somebody may keep it, such as in a log record, and with it the frames of its traceback."""
+
+    class Own(StaticFiles):
+        def resolve(self, tail: str) -> Path:
+            path = super().resolve(tail)
+            if what == "subclass fails":
+                raise RuntimeError("no")
+            return path.with_name("empty.txt") if what == "subclass chooses another" else path
+
+    def hook(request: Any, response: StreamResponse) -> None:
+        if what in {"hook", "subclass chooses another"} and isinstance(response, FileResponse):
+            raise RuntimeError("no")
+
+    kept: list[BaseException] = []
+    answer = _dispatch._DispatchBase.error_response
+
+    def spy(self: Any, request: Any, error: BaseException) -> Response:
+        kept.append(error)
+        return answer(self, request, error)
+
+    monkeypatch.setattr(_dispatch._DispatchBase, "error_response", spy)
+    app = Application()
+    app.on_response_prepare.append(hook)
+    if what.startswith("subclass"):
+        app.router.add_route("GET", "/s/{tail:.*}", Own(tree))
+    else:
+        app.add_static("/s", tree)
+    path, status = {"no directory": ("/s/{}/", 404), "changed": ("/s/{}", 412)}.get(what, ("/s/{}", 500))
+    headers = {"If-Match": '"other"'} if what == "changed" else {}
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        for name in ("small.txt", "large.bin"):
+            for more in ({}, {"If-None-Match": "*"}, {"If-None-Match": '"old"'}):
+                assert c.get(path.format(name), headers={**headers, **more}).status_code == status
+            assert c.head(path.format(name), headers=headers).status_code == status
+        deadline = time.monotonic() + 5
+        while open_files(tree) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert open_files(tree) == []
+    assert len(kept) == 8
 
 
 def test_a_large_file_is_never_closed_on_the_loop(serve, tree, monkeypatch):
