@@ -197,7 +197,7 @@ jobs:
           path: dist/*.tar.gz
 
   pure:
-    name: client / server / asgi / pytest-plugin / meta
+    name: client / server / asgi / wsgi / pytest-plugin / meta
     needs: version
     runs-on: ubuntu-latest
     steps:
@@ -208,7 +208,7 @@ jobs:
         with:
           version: ${{ needs.version.outputs.version }}
       - run: |
-          for p in client server asgi pytest-plugin meta; do pipx run build "$p" --outdir dist; done
+          for p in client server asgi wsgi pytest-plugin meta; do pipx run build "$p" --outdir dist; done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: pure
@@ -233,16 +233,16 @@ jobs:
           case "$VERSION" in *dev*|0.0.0*|"") echo "::error::refusing to publish $VERSION"; exit 1 ;; esac
           bad=$(find dist -type f ! -name "*-${VERSION}-*.whl" ! -name "*-${VERSION}.tar.gz" -print)
           if [ -n "$bad" ]; then echo "::error::unexpected files: $bad"; exit 1; fi
-          # 7 distributions: 7 sdists, 5 pure wheels, the core wheels (one per
+          # 8 distributions: 8 sdists, 6 pure wheels, the core wheels (one per
           # platform and CPython) and the plugin wheels (one per platform, abi3).
-          [ "$(find dist -name '*.tar.gz' | wc -l)" -eq 7 ]
-          [ "$(find dist -name '*-py3-none-any.whl' | wc -l)" -eq 5 ]
+          [ "$(find dist -name '*.tar.gz' | wc -l)" -eq 8 ]
+          [ "$(find dist -name '*-py3-none-any.whl' | wc -l)" -eq 6 ]
           [ "$(find dist -name 'wirehawk_plugin_snitun-*.whl' | wc -l)" -eq 5 ]
           [ "$(find dist -name 'wirehawk_plugin_snitun-*-cp312-abi3-*.whl' | wc -l)" -eq 5 ]
-      - name: Only the seven projects of this repository
+      - name: Only the eight projects of this repository
         run: |
           set -euo pipefail
-          expected="pytest_wirehawk wirehawk wirehawk_asgi wirehawk_client wirehawk_core wirehawk_plugin_snitun wirehawk_server"
+          expected="pytest_wirehawk wirehawk wirehawk_asgi wirehawk_client wirehawk_core wirehawk_plugin_snitun wirehawk_server wirehawk_wsgi"
           found=$(find dist -type f -printf '%f\n' | cut -d- -f1 | LC_ALL=C sort -u | xargs)
           [ "$found" = "$expected" ] || { echo "::error::expected $expected, found $found"; exit 1; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -250,7 +250,7 @@ jobs:
           name: release
           path: dist/*
 
-  # One upload for all seven projects. Each of them needs a trusted publisher on
+  # One upload for all eight projects. Each of them needs a trusted publisher on
   # PyPI for this workflow and the pypi environment. If one is missing, the
   # upload stops there; add the publisher and re-run the failed job:
   # skip-existing makes a re-run upload only what is missing.

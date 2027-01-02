@@ -39,7 +39,7 @@ jobs:
       - name: clang-format
         run: git ls-files '*.c' '*.cpp' '*.h' '*.hpp' | xargs clang-format --dry-run --Werror
       - name: mypy
-        run: mypy -p wirehawk.client -p wirehawk.web -p wirehawk.asgi -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing -p wirehawk.plugins -p wirehawk.plugins.snitun
+        run: mypy -p wirehawk.client -p wirehawk.web -p wirehawk.asgi -p wirehawk.wsgi -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing -p wirehawk.plugins -p wirehawk.plugins.snitun
       - name: mypy (typing checks of the public API)
         run: mypy tests/typing
 
@@ -257,7 +257,7 @@ jobs:
         run: |
           ln -sf "$PWD"/core/build/asan/_core*.so core/python/wirehawk/
           # No connector plugin here: its module isn't built with the sanitizers, and its Python tests skip.
-          export PYTHONPATH="$PWD/core/python:$PWD/client:$PWD/server:$PWD/asgi:$PWD/pytest-plugin"
+          export PYTHONPATH="$PWD/core/python:$PWD/client:$PWD/server:$PWD/asgi:$PWD/wsgi:$PWD/pytest-plugin"
           export LD_PRELOAD="$(gcc -print-file-name=libasan.so) $(gcc -print-file-name=libubsan.so)"
           python -m pytest -q
 

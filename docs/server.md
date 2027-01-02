@@ -448,7 +448,7 @@ two follow the CPUs that the process may use: a CPU set (`taskset`,
 `docker --cpuset-cpus`, `CPUAffinity=` in systemd) counts on Linux, a quota
 (`docker --cpus`, `CPUQuota=`) doesn't. With a quota, set both, or
 `PYTHON_CPU_COUNT` with Python 3.13 or later. The defaults are per worker
-process.
+process. Each can be set to up to 1024; 0 is the default for the first two.
 
 A section of the wrong type, such as `execution="threaded"` or
 `websocket=None`, raises `TypeError` when the `ServerConfig` is made. Leave a
@@ -2436,6 +2436,8 @@ variables = request.cgi_variables("/legacy")
   socket both are missing.
 - Headers are those that middlewares left in `request.headers`. Several of one name are joined. `Proxy`, `Transfer-Encoding`
   and names with an underscore are left out: a client could pretend with them to be someone else.
+
+[WSGI applications](wsgi.md) are served with it, and need no gateway of your own.
 
 ## Middlewares
 

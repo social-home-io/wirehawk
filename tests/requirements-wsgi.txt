@@ -1,0 +1,3 @@
+# The frameworks of tests/test_wsgi_frameworks.py, which skips those that are missing.
+flask>=3.1
+django>=5.2

@@ -73,6 +73,8 @@ def test_only_a_member_is_taken(value: object) -> None:
 def test_the_number_of_threads_is_checked(value: int) -> None:
     with pytest.raises(ValueError, match="io_threads"):
         ExecutionConfig(io_threads=value)
+    with pytest.raises(ValueError, match="handler_threads"):
+        ExecutionConfig(handler_threads=value)
 
 
 @pytest.mark.parametrize(

@@ -19,6 +19,7 @@ dependencies = [
 [project.optional-dependencies]
 server = ["wirehawk-server==0.0.0.dev0"]
 asgi = ["wirehawk-asgi==0.0.0.dev0"]  # runs ASGI applications (wirehawk.asgi); brings the server
+wsgi = ["wirehawk-wsgi==0.0.0.dev0"]  # runs WSGI applications (wirehawk.wsgi); brings the server
 client = []  # accepted for symmetry; the client is always installed
 testing = ["pytest-wirehawk==0.0.0.dev0"]  # pytest fixtures and client mocking (wirehawk.testing)
 snitun = ["wirehawk-plugin-snitun==0.0.0.dev0"]  # SniTun connector (wirehawk.plugins.snitun); needs the server

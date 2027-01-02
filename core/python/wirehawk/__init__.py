@@ -6,6 +6,7 @@ Distributions:
 * ``wirehawk-client`` :mod:`wirehawk.client` (requests-like sync/async client)
 * ``wirehawk-server`` :mod:`wirehawk.web` (aiohttp-like sync/async server)
 * ``wirehawk-asgi``   :mod:`wirehawk.asgi` (runs ASGI applications on the server)
+* ``wirehawk-wsgi``   :mod:`wirehawk.wsgi` (runs WSGI applications on the server)
 * ``wirehawk``        core + client (``pip install wirehawk``); the server is
   the ``wirehawk[server]`` extra
 
